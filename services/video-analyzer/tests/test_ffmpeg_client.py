@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import logging
+import re
 import socket
 import subprocess
 import sys
@@ -1168,3 +1170,256 @@ def test_raw_stream_stop_process_terminates_waits_then_kills_without_communicate
     proc = _StubbornProcess()
     _RawFrameStream._stop_process(proc)  # type: ignore[arg-type]
     assert proc.events == ["terminate", "wait", "kill", "wait"]
+
+
+# ------------------------------------------------- forced IDR keyframes and chunk re-cuts
+
+_FFMPEG_LOGGER = "video_analyzer.media.ffmpeg_client"
+
+
+class _MediaFake:
+    """Fake ``_run_command`` that models stream-copy cuts and per-chunk duration probes.
+
+    A copied chunk lasts exactly its ``-t`` (what ``-c copy`` produces after snapping to a
+    keyframe), so sparse keyframes make chunks overrun their windows like a non-IDR mezzanine.
+    """
+
+    def __init__(
+        self,
+        keyframes: str = "",
+        encoder_listing: str = "",
+        duration_error: Exception | None = None,
+    ) -> None:
+        self.keyframes = keyframes
+        self.encoder_listing = encoder_listing
+        self.duration_error = duration_error
+        self.calls: list[tuple[str, list[str]]] = []
+        self._durations: dict[str, float] = {}
+
+    def __call__(self, cmd, stage_name, **kwargs):
+        self.calls.append((stage_name, cmd))
+        stdout = ""
+        if "-encoders" in cmd:
+            stdout = self.encoder_listing
+        elif "packet=pts_time,flags" in cmd:
+            stdout = self.keyframes
+        elif "stream=duration" in cmd:
+            if self.duration_error is not None:
+                raise self.duration_error
+            stdout = f"{self._durations[cmd[-1]]:.6f}\n"
+        elif "-t" in cmd:
+            self._durations[cmd[-1]] = float(cmd[cmd.index("-t") + 1])
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=stdout, stderr="")
+
+    def stage(self, name: str) -> list[list[str]]:
+        return [cmd for stage_name, cmd in self.calls if stage_name == name]
+
+
+def _media_client(monkeypatch: pytest.MonkeyPatch, fake: _MediaFake, **kwargs) -> FFmpegClient:
+    client = FFmpegClient(**kwargs)
+    monkeypatch.setattr(client, "_run_command", fake)
+    return client
+
+
+# Keyframes only every 100 s: the 105 s / 210 s windows snap far back (a non-IDR mezzanine).
+_SPARSE_KEYFRAMES = "0.000000,K__\n100.000000,K__\n200.000000,K__\n"
+_GRID_KEYFRAMES = "".join(f"{t:.6f},K__\n" for t in range(0, 300, 5))
+
+
+@pytest.mark.parametrize(
+    ("encoder", "flag"),
+    [
+        ("h264_nvenc", "-forced-idr"),
+        ("h264_qsv", "-forced_idr"),
+        ("h264_amf", "-forced_idr"),
+        ("libx264", "-forced-idr"),
+    ],
+)
+def test_mezzanine_forces_idr_keyframes_with_the_encoder_specific_flag(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, encoder: str, flag: str
+) -> None:
+    client, cmds = _recording_client(monkeypatch, video_encoder=encoder)
+    client.create_pass1_chunks(
+        video_path=tmp_path / "m.mp4", probe=_probe(), output_dir=tmp_path / "o"
+    )
+
+    mezzanine = _mezzanine_commands(cmds)[0]
+    assert mezzanine[mezzanine.index("-c:v") + 1] == encoder
+    force_at = mezzanine.index("-force_key_frames")
+    assert mezzanine[force_at + 2 : force_at + 4] == [flag, "1"], "IDR flag sits beside it"
+
+
+def test_oversized_stream_copy_chunks_are_recut_accurately_with_a_warning(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake = _MediaFake(keyframes=_SPARSE_KEYFRAMES)
+    client = _media_client(monkeypatch, fake, video_encoder="libx264")
+    mezzanine = tmp_path / "mezz.mp4"
+
+    with caplog.at_level(logging.WARNING, logger=_FFMPEG_LOGGER):
+        chunks = client.slice_chunks(
+            mezzanine, [(0.0, 120.0), (105.0, 225.0), (210.0, 300.0)], tmp_path / "c"
+        )
+
+    # Chunk 0 starts on a keyframe; chunks 1 and 2 overran (125 s / 100 s vs 120 s / 90 s).
+    assert [chunk.start_sec for chunk in chunks] == [0.0, 105.0, 210.0]
+    recuts = fake.stage("ffmpeg pass1 chunk re-cut")
+    assert len(recuts) == 2
+    for cmd, chunk, (start, duration) in zip(
+        recuts, chunks[1:], [("105.000", "120.000"), ("210.000", "90.000")], strict=True
+    ):
+        assert cmd.index("-ss") < cmd.index("-i")
+        assert cmd[cmd.index("-ss") + 1] == start
+        assert cmd[cmd.index("-t") + 1] == duration
+        assert cmd[cmd.index("-c:v") + 1] == "libx264"
+        assert cmd[cmd.index("-preset") + 1] == "ultrafast"
+        assert cmd[cmd.index("-ar") + 1] == "16000"
+        assert cmd[cmd.index("-ac") + 1] == "1"
+        assert "0:a:0?" in cmd
+        assert cmd[-1] == str(chunk.path)
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("chunk 1 is 5.000s longer than its 120.000s window" in w for w in warnings)
+    assert any("chunk 2 is 10.000s longer than its 90.000s window" in w for w in warnings)
+
+
+def test_chunks_within_tolerance_keep_the_stream_copy_cut(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Keyframes at 0 and 104.2 s: chunk 1 runs 0.8 s long, inside the 1 s tolerance.
+    fake = _MediaFake(keyframes="0.000000,K__\n104.200000,K__\n")
+    client = _media_client(monkeypatch, fake)
+
+    chunks = client.slice_chunks(
+        tmp_path / "mezz.mp4", [(0.0, 120.0), (105.0, 225.0)], tmp_path / "c"
+    )
+
+    assert fake.stage("ffmpeg pass1 chunk re-cut") == []
+    assert len(fake.stage("ffmpeg pass1 chunk slicing")) == 2
+    assert len(fake.stage("ffprobe pass1 chunk duration")) == 2
+    assert [chunk.start_sec for chunk in chunks] == [0.0, pytest.approx(104.2)]
+
+
+@pytest.mark.parametrize(
+    "error", [RuntimeError("ffprobe failed"), TimeoutError("ffprobe timed out")]
+)
+def test_duration_probe_failure_keeps_the_copy_cut_and_warns(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    error: Exception,
+) -> None:
+    fake = _MediaFake(keyframes=_SPARSE_KEYFRAMES, duration_error=error)
+    client = _media_client(monkeypatch, fake)
+
+    with caplog.at_level(logging.WARNING, logger=_FFMPEG_LOGGER):
+        chunks = client.slice_chunks(tmp_path / "mezz.mp4", [(105.0, 225.0)], tmp_path / "c")
+
+    assert fake.stage("ffmpeg pass1 chunk re-cut") == []
+    assert [chunk.start_sec for chunk in chunks] == [100.0]
+    assert any(
+        "Duration probe of 'pass1_chunk_0000.mp4' failed" in r.getMessage()
+        and "keeping the stream-copy cut" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_duration_probe_without_a_positive_duration_counts_as_a_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def fake(cmd, stage_name, **kwargs):
+        stdout = "N/A\n\n0.000\n" if "stream=duration" in cmd else ""
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=stdout, stderr="")
+
+    client = FFmpegClient()
+    monkeypatch.setattr(client, "_run_command", fake)
+
+    assert client._probe_video_duration_sec(tmp_path / "c.mp4", None) is None
+    assert FFmpegClient._parse_probed_duration("N/A\n119.875000,\n") == pytest.approx(119.875)
+
+
+def test_duration_probe_cancellation_is_not_swallowed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    fake = _MediaFake(duration_error=FFmpegCancelledError("cancelled"))
+    client = _media_client(monkeypatch, fake)
+
+    with pytest.raises(FFmpegCancelledError):
+        client.slice_chunks(tmp_path / "mezz.mp4", [(0.0, 10.0)], tmp_path / "c")
+
+
+def test_selected_mezzanine_encoder_and_elapsed_time_are_logged_at_info(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake = _MediaFake(keyframes=_GRID_KEYFRAMES, encoder_listing=_ENCODER_LISTING)
+    client = _media_client(monkeypatch, fake)
+
+    with caplog.at_level(logging.INFO, logger=_FFMPEG_LOGGER):
+        client.create_pass1_chunks(
+            video_path=tmp_path / "m.mp4", probe=_probe(300.0), output_dir=tmp_path / "o"
+        )
+
+    messages = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert any(
+        re.fullmatch(r"Pass 1 mezzanine built with video encoder 'h264_qsv' in \d+\.\ds\.", m)
+        for m in messages
+    )
+
+
+def test_create_mezzanine_keeps_returning_only_the_output_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    client = _media_client(monkeypatch, _MediaFake(), video_encoder="libx264")
+    out = tmp_path / "mezz.mp4"
+
+    result = client.create_mezzanine(
+        video_path=tmp_path / "m.mp4",
+        probe=_probe(),
+        output_path=out,
+        target_height=720,
+        fps=4.0,
+        keyframe_interval_sec=5,
+    )
+
+    assert result == out
+
+
+def test_encoder_that_forced_a_recut_is_discarded_for_future_jobs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake = _MediaFake(keyframes=_SPARSE_KEYFRAMES, encoder_listing=_ENCODER_LISTING)
+    client = _media_client(monkeypatch, fake)
+
+    with caplog.at_level(logging.WARNING, logger=_FFMPEG_LOGGER):
+        client.create_pass1_chunks(
+            video_path=tmp_path / "m.mp4", probe=_probe(300.0), output_dir=tmp_path / "a"
+        )
+    assert client._video_encoder_candidates(None) == ["h264_amf", "libx264"]
+    assert any(
+        "Video encoder 'h264_qsv' produced a mezzanine" in r.getMessage() for r in caplog.records
+    )
+
+    fake.keyframes = _GRID_KEYFRAMES
+    client.create_pass1_chunks(
+        video_path=tmp_path / "m.mp4", probe=_probe(300.0), output_dir=tmp_path / "b"
+    )
+    encoders = [cmd[cmd.index("-c:v") + 1] for cmd in fake.stage("ffmpeg pass1 mezzanine")]
+    assert encoders == ["h264_qsv", "h264_amf"], "the next job skips the drifting encoder"
+    assert client._video_encoder_candidates(None) == ["h264_amf", "libx264"]
+
+
+def test_libx264_is_never_discarded_even_when_its_chunks_needed_a_recut(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake = _MediaFake(keyframes=_SPARSE_KEYFRAMES)
+    client = _media_client(monkeypatch, fake, video_encoder="libx264")
+
+    with caplog.at_level(logging.WARNING, logger=_FFMPEG_LOGGER):
+        client.create_pass1_chunks(
+            video_path=tmp_path / "m.mp4", probe=_probe(300.0), output_dir=tmp_path / "a"
+        )
+
+    assert client._video_encoder_candidates(None) == ["libx264"]
+    assert any(
+        "Pass 1 chunk(s) needed an accurate re-cut with encoder 'libx264'" in r.getMessage()
+        for r in caplog.records
+    )

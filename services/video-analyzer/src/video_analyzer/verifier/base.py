@@ -29,9 +29,14 @@ class BaseEventVerifier(ABC):
         work_dir: Path,
         conflict_groups: Sequence[LabelConflictGroup] = (),
         cancel_event: threading.Event | None = None,
+        max_candidates: int | None = None,
     ) -> VerificationResult:
         """Verify ``events`` and ``anchors`` using clips cut from ``mezzanine_path``.
 
         Implementations must fail open: when verification is impossible (breaker, budget, API
         error) the candidate is kept and flagged for review instead of being lost.
+
+        Args:
+            max_candidates: Per-job override of the configured candidate cap (e.g. scaled with
+                the video duration); ``None`` keeps the configured cap.
         """

@@ -12,7 +12,12 @@ from pydantic import ValidationError
 
 from video_analyzer.config import DEFAULT_GEMINI_MODEL
 from video_analyzer.gemini.request_config import build_generate_content_config
-from video_analyzer.gemini.resilience import GeminiResilience, GeminiResilienceError
+from video_analyzer.gemini.resilience import (
+    FILES_UPLOAD_LABEL,
+    GENERATE_CONTENT_LABEL,
+    GeminiResilience,
+    GeminiResilienceError,
+)
 from video_analyzer.media.ffmpeg_client import VideoChunk
 from video_analyzer.pass1.models import ActingTeam, AttackDirection, Pass1ChunkResult
 from video_analyzer.pass1.prompt_builder import Pass1PromptBuilder
@@ -141,6 +146,7 @@ class GeminiPass1Analyzer(BasePass1Analyzer):
             lambda: client.files.upload(file=str(chunk.path)),
             paced=False,
             counted=False,
+            label=FILES_UPLOAD_LABEL,
         )
         try:
             active_file = self._wait_until_active(client, uploaded_file)
@@ -209,7 +215,8 @@ class GeminiPass1Analyzer(BasePass1Analyzer):
                         model=self._model_name,
                         contents=[uploaded_file, prompt],
                         config=config,
-                    )
+                    ),
+                    label=GENERATE_CONTENT_LABEL,
                 )
                 usage = extract_usage_metadata(response)
                 if usage is not None:

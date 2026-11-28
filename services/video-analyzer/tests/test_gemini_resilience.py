@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from types import SimpleNamespace
 
@@ -11,12 +12,16 @@ from google.genai import errors as genai_errors
 
 from video_analyzer.config import Settings
 from video_analyzer.gemini.resilience import (
+    _MAX_DETAIL_CHARS,
+    FILES_UPLOAD_LABEL,
     BreakerReason,
+    FailureDiagnostics,
     GeminiCallBlockedError,
     GeminiErrorKind,
     GeminiJobScope,
     GeminiResilience,
     GeminiRetriesExhaustedError,
+    JobBudget,
     RpmPacer,
     classify_gemini_error,
     current_job_scope,
@@ -169,8 +174,8 @@ def test_pass_rpm_defaults_per_slot_come_from_settings() -> None:
     settings = Settings(_env_file=None)
     pass1 = GeminiResilience.from_settings(settings, "pass1")
     pass2 = GeminiResilience.from_settings(settings, "pass2")
-    assert (settings.gemini_pass1_rpm, settings.gemini_pass2_rpm) == (60, 120)
-    assert pass1._pacer._interval_sec == pytest.approx(1.0)
+    assert (settings.gemini_pass1_rpm, settings.gemini_pass2_rpm) == (10, 120)
+    assert pass1._pacer._interval_sec == pytest.approx(6.0)
     assert pass2._pacer._interval_sec == pytest.approx(0.5)
     assert pass2.model == "gemini-3.5-flash-lite"
     with pytest.raises(ValueError, match="Unknown Gemini slot"):
@@ -475,3 +480,136 @@ def test_budget_is_reserved_only_when_the_call_is_dispatched() -> None:
 
     assert order == ["acquire(calls=0)", "fn"]
     assert scope.budget.calls == 1
+
+
+# --------------------------------------------------------------- diagnosable logs
+
+
+def _records(caplog: pytest.LogCaptureFixture, level: int) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "video_analyzer.gemini.resilience" and record.levelno == level
+    ]
+
+
+def test_retry_warning_carries_slot_label_status_kind_retry_delay_and_detail(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    resilience = _resilience(_Recorder())
+    attempts = iter(
+        [
+            _api_error(
+                429,
+                "RESOURCE_EXHAUSTED",
+                delay="12s",
+                quota_id="GenerateRequestsPerMinutePerProjectPerModel",
+                msg="Quota exceeded for requests per minute",
+            ),
+            _api_error(503, "UNAVAILABLE", msg="The model is overloaded"),
+            None,
+        ]
+    )
+
+    def flaky():
+        error = next(attempts)
+        if error is not None:
+            raise error
+        return "ok"
+
+    with caplog.at_level(logging.WARNING, logger="video_analyzer.gemini.resilience"):
+        assert resilience.call(flaky, label=FILES_UPLOAD_LABEL) == "ok"
+
+    rate_limited, overloaded = _records(caplog, logging.WARNING)
+    assert rate_limited.startswith("Gemini pass1 files.upload call failed (")
+    assert "status=429" in rate_limited
+    assert "kind=rate_limited" in rate_limited
+    assert "retryDelay=12.0s" in rate_limited
+    assert "ClientError: 429 RESOURCE_EXHAUSTED" in rate_limited
+    assert "retry 1/3" in rate_limited
+    assert "status=503" in overloaded
+    assert "kind=transient" in overloaded
+    assert "retryDelay=none" in overloaded
+    assert "The model is overloaded" in overloaded
+    assert _records(caplog, logging.ERROR) == []
+
+
+def test_retries_exhausted_is_logged_at_error_with_the_same_fields(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    resilience = _resilience(_Recorder(), max_retries=1)
+    long_message = "upstream connect error " * 40
+
+    def always_503():
+        raise _api_error(503, "UNAVAILABLE", msg=long_message)
+
+    with (
+        caplog.at_level(logging.WARNING, logger="video_analyzer.gemini.resilience"),
+        pytest.raises(GeminiRetriesExhaustedError, match="generate_content"),
+    ):
+        resilience.call(always_503)
+
+    assert len(_records(caplog, logging.WARNING)) == 1
+    (exhausted,) = _records(caplog, logging.ERROR)
+    assert exhausted.startswith("Gemini pass1 generate_content call retries exhausted (")
+    assert "status=503" in exhausted
+    assert "kind=transient" in exhausted
+    assert "retryDelay=none" in exhausted
+    assert "gave up after 1 retries" in exhausted
+    detail = exhausted.split("): ", 1)[1].rsplit("; gave up", 1)[0]
+    assert detail.startswith("ServerError: 503 UNAVAILABLE")
+    assert len(detail) == _MAX_DETAIL_CHARS, "detail is truncated to _MAX_DETAIL_CHARS"
+
+
+def test_failure_diagnostics_fold_whitespace_and_report_missing_fields_as_none() -> None:
+    diagnostics = FailureDiagnostics.describe(
+        TimeoutError("read\n   timed out"), classify_gemini_error(TimeoutError("x"))
+    )
+    assert diagnostics.kind is GeminiErrorKind.TRANSIENT
+    assert diagnostics.detail == "TimeoutError: read timed out"
+    assert (diagnostics.status_text, diagnostics.retry_delay_text) == ("none", "none")
+
+
+def test_delay_for_failure_returns_the_delay_with_its_classification() -> None:
+    resilience = _resilience(_Recorder())
+    error = _api_error(429, "RESOURCE_EXHAUSTED", delay="7s")
+
+    delay, diagnostics = resilience._delay_for_failure(error, 0, GeminiJobScope().breaker_for("x"))
+
+    assert delay == pytest.approx(7.0)  # rng=0 -> no jitter on top of the server delay
+    assert diagnostics.kind is GeminiErrorKind.RATE_LIMITED
+    assert diagnostics.status_code == 429
+    assert diagnostics.retry_after_sec == 7.0
+
+
+# ------------------------------------------------------------- budget scaling
+
+
+def test_job_budget_raise_limits_only_ever_raises() -> None:
+    budget = JobBudget(max_calls=120, max_cost_usd=3.0)
+
+    budget.raise_limits(max_calls=242, max_cost_usd=4.83)
+    assert (budget.max_calls, budget.max_cost_usd) == (242, 4.83)
+
+    budget.raise_limits(max_calls=50, max_cost_usd=1.0)
+    assert (budget.max_calls, budget.max_cost_usd) == (242, 4.83), "lower values are ignored"
+
+    budget.raise_limits()
+    assert (budget.max_calls, budget.max_cost_usd) == (242, 4.83)
+
+    unlimited = JobBudget(max_calls=None, max_cost_usd=None)
+    unlimited.raise_limits(max_calls=10, max_cost_usd=1.0)
+    assert (unlimited.max_calls, unlimited.max_cost_usd) == (None, None), "unlimited stays so"
+
+
+def test_raised_call_limit_lets_more_calls_through_before_the_breaker_trips() -> None:
+    scope = GeminiJobScope(max_calls=1)
+    scope.budget.raise_limits(max_calls=2)
+    resilience = GeminiResilience("pass1", "m")
+
+    with job_scope(scope):
+        resilience.call(lambda: "a")
+        resilience.call(lambda: "b")
+        with pytest.raises(GeminiCallBlockedError) as exc_info:
+            resilience.call(lambda: "c")
+    assert exc_info.value.reason is BreakerReason.BUDGET_EXCEEDED

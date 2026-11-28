@@ -16,6 +16,7 @@ from video_analyzer.pass1.models import Pass1EventCandidate
 from video_analyzer.pass2.cap_resolver import CapResolutionResult, LocalOcrCapResolver
 from video_analyzer.pass2.failure_reasons import Pass2FailureReason, failure_reason_for_breaker
 from video_analyzer.pass2.lineup_matcher import LineupMatcher
+from video_analyzer.pipeline.budget_scaling import scale_job_limits
 from video_analyzer.pipeline.orchestrator import VideoAnalysisOrchestrator, _CapOutcome
 from video_analyzer.pipeline.parallel import ordered_parallel_map
 from video_analyzer.schemas.request import AnalysisOptions
@@ -37,6 +38,10 @@ _INFRA_ENV_VARS = (
     "GEMINI_PASS2_RPM",
     "GEMINI_MAX_RETRIES",
     "GEMINI_RETRY_BASE_SEC",
+    "GEMINI_MAX_CALLS_PER_VIDEO_MINUTE",
+    "GEMINI_MAX_COST_USD_PER_VIDEO_MINUTE",
+    "VERIFIER_MAX_CONCURRENCY",
+    "VERIFIER_MAX_CANDIDATES_PER_VIDEO_MINUTE",
     "ROBOFLOW_MAX_RETRIES",
     "ROBOFLOW_RETRY_BASE_SEC",
 )
@@ -65,9 +70,14 @@ def test_infrastructure_setting_defaults_match_the_tier_1_profile(
     assert settings.ffmpeg_extraction_max_concurrency == 2
     assert settings.ffmpeg_extraction_threads == 2
     assert settings.ffmpeg_extraction_hwaccel == "none"
-    assert (settings.gemini_pass1_rpm, settings.gemini_pass2_rpm) == (60, 120)
-    assert (settings.gemini_max_retries, settings.gemini_retry_base_sec) == (3, 2.0)
+    assert (settings.gemini_pass1_rpm, settings.gemini_pass2_rpm) == (10, 120)
+    assert (settings.gemini_max_retries, settings.gemini_retry_base_sec) == (6, 5.0)
     assert (settings.roboflow_max_retries, settings.roboflow_retry_base_sec) == (3, 1.0)
+    # The verifier shares the 10 RPM Pass 1 pacer; 2 workers overlap clip cutting with waits.
+    assert settings.verifier_max_concurrency == 2
+    assert settings.gemini_max_calls_per_video_minute == 6.0
+    assert settings.gemini_max_cost_usd_per_video_minute == 0.12
+    assert settings.verifier_max_candidates_per_video_minute == 5.0
 
 
 def test_infrastructure_settings_are_overridable_from_the_environment(
@@ -110,6 +120,48 @@ def test_infrastructure_settings_are_overridable_from_the_environment(
     monkeypatch.setenv("PASS1_MAX_CONCURRENCY", "0")
     with pytest.raises(ValueError):
         Settings(_env_file=None)
+
+
+@pytest.mark.parametrize(
+    ("duration_sec", "expected"),
+    [
+        (0.0, (120, 3.0, 80)),
+        (4 * 60.0, (120, 3.0, 80)),  # short clip: static floors win
+        (20 * 60.0, (120, 3.0, 100)),  # rates overtake the floors at different durations
+        (2420.0, (242, 4.84, 202)),  # ~40.3-minute full match
+        (70 * 60.0, (420, 8.4, 350)),
+        (-5.0, (120, 3.0, 80)),
+    ],
+)
+def test_job_limits_scale_per_video_minute_above_the_static_floors(
+    monkeypatch: pytest.MonkeyPatch,
+    duration_sec: float,
+    expected: tuple[int, float, int],
+) -> None:
+    _clear_infra_env(monkeypatch)
+    for name in ("GEMINI_MAX_CALLS_PER_JOB", "GEMINI_MAX_ESTIMATED_COST_USD"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("VERIFIER_MAX_CANDIDATES", raising=False)
+
+    limits = scale_job_limits(Settings(_env_file=None), duration_sec)
+
+    assert (limits.max_calls, limits.max_cost_usd, limits.verifier_max_candidates) == expected
+    assert limits.duration_minutes == pytest.approx(max(0.0, duration_sec) / 60.0)
+
+
+def test_job_limit_scaling_respects_overrides_and_unlimited_budgets() -> None:
+    settings = Settings(
+        _env_file=None,
+        gemini_max_calls_per_job=None,
+        gemini_max_estimated_cost_usd=None,
+        verifier_max_candidates=10,
+        verifier_max_candidates_per_video_minute=0.0,
+    )
+
+    limits = scale_job_limits(settings, 70 * 60.0)
+
+    assert (limits.max_calls, limits.max_cost_usd) == (None, None)
+    assert limits.verifier_max_candidates == 10, "a zero rate disables scaling"
 
 
 def test_analysis_options_use_fast_pass2_defaults() -> None:

@@ -70,6 +70,23 @@ _ENCODER_QUALITY_ARGS: dict[str, list[str]] = {
     "h264_amf": ["-quality", "speed", "-rc", "cqp", "-qp_i", "28", "-qp_p", "28"],
 }
 
+# Per-encoder flags that turn every ``-force_key_frames`` keyframe into an IDR frame. Without them
+# some hardware encoders (notably QSV) emit forced keyframes as non-IDR I-frames, which the MP4
+# muxer does not mark as sync samples, so ``-c copy`` chunks start far before their window.
+_ENCODER_FORCED_IDR_ARGS: dict[str, list[str]] = {
+    "h264_nvenc": ["-forced-idr", "1"],
+    "h264_qsv": ["-forced_idr", "1"],
+    "h264_amf": ["-forced_idr", "1"],
+    LIBX264_ENCODER: ["-forced-idr", "1"],
+}
+
+# A ``-c copy`` chunk may run longer than its nominal window by at most this much (keyframe
+# snapping) before it is re-cut accurately from the mezzanine.
+CHUNK_START_TOLERANCE_SEC: float = 1.0
+MIN_CUT_DURATION_SEC: float = 0.5
+_CHUNK_RECUT_STAGE = "ffmpeg pass1 chunk re-cut"
+_VERIFICATION_CLIP_STAGE = "ffmpeg verification clip"
+
 
 class FFmpegCancelledError(RuntimeError):
     """Raised when a media download or FFmpeg/FFprobe subprocess is cancelled cooperatively."""
@@ -634,7 +651,7 @@ class FFmpegClient:
         )
 
         t_mezzanine = time.monotonic()
-        mezzanine_path = self.create_mezzanine(
+        mezzanine_path, encoder = self._create_mezzanine_with_encoder(
             video_path=video_path,
             probe=probe,
             output_path=self.mezzanine_path(output_dir),
@@ -644,7 +661,11 @@ class FFmpegClient:
             cancel_event=cancel_event,
         )
         t_slicing = time.monotonic()
-        chunks = self.slice_chunks(mezzanine_path, windows, output_dir, cancel_event=cancel_event)
+        chunks, recut_count = self._slice_chunks_counting_recuts(
+            mezzanine_path, windows, output_dir, cancel_event
+        )
+        if recut_count:
+            self._evict_drifting_encoder(encoder, recut_count)
         if timings is not None:
             timings["pass1Mezzanine"] = round(t_slicing - t_mezzanine, 3)
             timings["pass1ChunkSlicing"] = round(time.monotonic() - t_slicing, 3)
@@ -676,13 +697,39 @@ class FFmpegClient:
 
         ``fps`` is applied before ``scale`` so a 30/60 fps 4K source is decimated to the
         mezzanine rate first; scaling every 4K frame only to discard most of them is ~4x slower.
+
+        Returns:
+            ``output_path``, once the mezzanine has been written.
         """
+        mezzanine_path, _ = self._create_mezzanine_with_encoder(
+            video_path=video_path,
+            probe=probe,
+            output_path=output_path,
+            target_height=target_height,
+            fps=fps,
+            keyframe_interval_sec=keyframe_interval_sec,
+            cancel_event=cancel_event,
+        )
+        return mezzanine_path
+
+    def _create_mezzanine_with_encoder(
+        self,
+        video_path: Path,
+        probe: VideoProbeResult,
+        output_path: Path,
+        target_height: int,
+        fps: float,
+        keyframe_interval_sec: int,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[Path, str]:
+        """Build the mezzanine (see :meth:`create_mezzanine`) and return it with its encoder."""
         last_error: RuntimeError | None = None
         failed_encoders: list[str] = []
         for encoder in self._video_encoder_candidates(cancel_event):
             cmd = self._build_mezzanine_command(
                 video_path, probe, output_path, encoder, target_height, fps, keyframe_interval_sec
             )
+            started = time.monotonic()
             try:
                 self._run_mezzanine(cmd, self._mezzanine_timeout_sec(probe), cancel_event)
             except FFmpegCancelledError:
@@ -696,9 +743,34 @@ class FFmpegClient:
                 continue
             for failed_encoder in failed_encoders:
                 self._discard_video_encoder(failed_encoder)
-            return output_path
+            logger.info(
+                "Pass 1 mezzanine built with video encoder '%s' in %.1fs.",
+                encoder,
+                time.monotonic() - started,
+            )
+            return output_path, encoder
         assert last_error is not None
         raise last_error
+
+    def _evict_drifting_encoder(self, encoder: str, recut_count: int) -> None:
+        """Stop using ``encoder`` for future jobs after its mezzanine forced chunk re-cuts.
+
+        ``libx264`` is the final fallback and is never discarded; its re-cuts are only logged.
+        """
+        if encoder == LIBX264_ENCODER:
+            logger.warning(
+                "%d Pass 1 chunk(s) needed an accurate re-cut with encoder '%s'.",
+                recut_count,
+                encoder,
+            )
+            return
+        logger.warning(
+            "Video encoder '%s' produced a mezzanine whose stream-copy chunks overran their "
+            "windows (%d re-cut); it is discarded for future jobs on this client.",
+            encoder,
+            recut_count,
+        )
+        self._discard_video_encoder(encoder)
 
     def slice_chunks(
         self,
@@ -713,43 +785,111 @@ class FFmpegClient:
         back to the nearest keyframe at or before it (read from the mezzanine), and the returned
         ``VideoChunk.start_sec`` is that real first-packet time, so timeline offsets stay exact
         for any ``pass1Fps`` even when forced keyframes do not land on the nominal grid.
+
+        After each cut the chunk's real video duration is probed. When it exceeds the nominal
+        window (``end - window start``) by more than :data:`CHUNK_START_TOLERANCE_SEC` (the
+        mezzanine lacks usable keyframes near the window start), the chunk is re-cut accurately
+        with a re-encode and its ``start_sec`` becomes the nominal window start.
+
+        Returns:
+            One :class:`VideoChunk` per window, in window order.
         """
+        chunks, _ = self._slice_chunks_counting_recuts(
+            mezzanine_path, windows, output_dir, cancel_event
+        )
+        return chunks
+
+    def _slice_chunks_counting_recuts(
+        self,
+        mezzanine_path: Path,
+        windows: list[tuple[float, float]],
+        output_dir: Path,
+        cancel_event: threading.Event | None,
+    ) -> tuple[list[VideoChunk], int]:
+        """Implement :meth:`slice_chunks` and also return how many chunks were re-cut."""
         output_dir.mkdir(parents=True, exist_ok=True)
         keyframes = self._probe_keyframe_times(mezzanine_path, cancel_event)
         chunks: list[VideoChunk] = []
+        recut_count = 0
         for idx, (window_start_sec, end_sec) in enumerate(windows):
-            start_sec = self._snap_to_keyframe(window_start_sec, keyframes)
             chunk_path = output_dir / f"pass1_chunk_{idx:04d}.mp4"
-            cmd = [
-                self._ffmpeg_bin,
-                "-y",
-                "-hide_banner",
-                "-ss",
-                f"{start_sec:.6f}",  # keyframe times carry 6 decimals; avoid rounding below one
-                "-i",
-                str(mezzanine_path),
-                "-t",
-                f"{max(0.5, end_sec - start_sec):.3f}",
-                "-map_metadata",
-                "-1",
-                "-c",
-                "copy",
-                "-avoid_negative_ts",
-                "make_zero",
-                "-movflags",
-                _MOVFLAGS_FASTSTART,
-                str(chunk_path),
-            ]
-            self._run_command(
-                cmd,
-                "ffmpeg pass1 chunk slicing",
-                timeout_sec=self._ffmpeg_timeout_sec,
-                cancel_event=cancel_event,
-            )
+            start_sec = self._snap_to_keyframe(window_start_sec, keyframes)
+            self._copy_cut(mezzanine_path, start_sec, end_sec, chunk_path, cancel_event)
+            nominal_sec = max(MIN_CUT_DURATION_SEC, end_sec - window_start_sec)
+            if self._chunk_overruns(idx, chunk_path, nominal_sec, cancel_event):
+                self._cut_accurate(
+                    mezzanine_path,
+                    window_start_sec,
+                    nominal_sec,
+                    chunk_path,
+                    cancel_event=cancel_event,
+                    stage_name=_CHUNK_RECUT_STAGE,
+                )
+                start_sec = window_start_sec
+                recut_count += 1
             chunks.append(
                 VideoChunk(index=idx, start_sec=start_sec, end_sec=end_sec, path=chunk_path)
             )
-        return chunks
+        return chunks, recut_count
+
+    def _copy_cut(
+        self,
+        mezzanine_path: Path,
+        start_sec: float,
+        end_sec: float,
+        out_path: Path,
+        cancel_event: threading.Event | None,
+    ) -> None:
+        """Stream-copy ``[start_sec, end_sec]`` of the mezzanine into ``out_path``."""
+        cmd = [
+            self._ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-ss",
+            f"{start_sec:.6f}",  # keyframe times carry 6 decimals; avoid rounding below one
+            "-i",
+            str(mezzanine_path),
+            "-t",
+            f"{max(MIN_CUT_DURATION_SEC, end_sec - start_sec):.3f}",
+            "-map_metadata",
+            "-1",
+            "-c",
+            "copy",
+            "-avoid_negative_ts",
+            "make_zero",
+            "-movflags",
+            _MOVFLAGS_FASTSTART,
+            str(out_path),
+        ]
+        self._run_command(
+            cmd,
+            "ffmpeg pass1 chunk slicing",
+            timeout_sec=self._ffmpeg_timeout_sec,
+            cancel_event=cancel_event,
+        )
+
+    def _chunk_overruns(
+        self,
+        index: int,
+        chunk_path: Path,
+        nominal_sec: float,
+        cancel_event: threading.Event | None,
+    ) -> bool:
+        """Return True (and warn) when a copied chunk runs past its window beyond tolerance."""
+        actual_sec = self._probe_video_duration_sec(chunk_path, cancel_event)
+        if actual_sec is None:
+            return False
+        drift_sec = actual_sec - nominal_sec
+        if drift_sec <= CHUNK_START_TOLERANCE_SEC:
+            return False
+        logger.warning(
+            "Pass 1 chunk %d is %.3fs longer than its %.3fs window after the stream-copy cut "
+            "(mezzanine keyframes missing or not IDR); re-cutting it accurately.",
+            index,
+            drift_sec,
+            nominal_sec,
+        )
+        return True
 
     def cut_verification_clip(
         self,
@@ -768,7 +908,26 @@ class FFmpegClient:
         clamped at 0 s; the end is naturally clamped by the end of the mezzanine.
         """
         start_sec = max(0.0, center_sec - pre_sec)
-        duration_sec = max(0.5, center_sec + post_sec - start_sec)
+        duration_sec = max(MIN_CUT_DURATION_SEC, center_sec + post_sec - start_sec)
+        return self._cut_accurate(
+            mezzanine_path, start_sec, duration_sec, out_path, cancel_event=cancel_event
+        )
+
+    def _cut_accurate(
+        self,
+        mezzanine_path: Path,
+        start_sec: float,
+        duration_sec: float,
+        out_path: Path,
+        *,
+        cancel_event: threading.Event | None = None,
+        stage_name: str = _VERIFICATION_CLIP_STAGE,
+    ) -> Path:
+        """Re-encode ``[start_sec, start_sec + duration_sec]`` of the mezzanine frame-accurately.
+
+        Uses an input-side ``-ss`` with ``libx264 -preset ultrafast``; the first audio stream (if
+        any) is kept as 16 kHz mono AAC, matching the mezzanine's audio layout.
+        """
         out_path.parent.mkdir(parents=True, exist_ok=True)
         cmd = [
             self._ffmpeg_bin,
@@ -808,11 +967,57 @@ class FFmpegClient:
         ]
         self._run_command(
             cmd,
-            "ffmpeg verification clip",
+            stage_name,
             timeout_sec=self._ffmpeg_timeout_sec,
             cancel_event=cancel_event,
         )
         return out_path
+
+    def _probe_video_duration_sec(
+        self, video_path: Path, cancel_event: threading.Event | None
+    ) -> float | None:
+        """Return the first video stream's duration in seconds, or None (with a warning)."""
+        cmd = [
+            self._ffprobe_bin,
+            "-v",
+            "quiet",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=duration",
+            "-of",
+            "csv=p=0",
+            str(video_path),
+        ]
+        try:
+            completed = self._run_command(
+                cmd,
+                "ffprobe pass1 chunk duration",
+                timeout_sec=self._ffprobe_timeout_sec,
+                cancel_event=cancel_event,
+            )
+            return self._parse_probed_duration(completed.stdout)
+        except FFmpegCancelledError:
+            raise
+        except (RuntimeError, TimeoutError) as exc:
+            logger.warning(
+                "Duration probe of '%s' failed (%s); keeping the stream-copy cut.",
+                video_path.name,
+                exc,
+            )
+            return None
+
+    @staticmethod
+    def _parse_probed_duration(stdout: str | None) -> float:
+        """Return the first positive number in ffprobe output; raise RuntimeError if none."""
+        for line in (stdout or "").splitlines():
+            try:
+                value = float(line.strip().rstrip(","))
+            except ValueError:
+                continue
+            if value > 0:
+                return value
+        raise RuntimeError("ffprobe reported no positive video duration")
 
     def _mezzanine_timeout_sec(self, probe: VideoProbeResult) -> float:
         """Timeout for the one-pass transcode: fixed base plus time proportional to the source."""
@@ -898,6 +1103,7 @@ class FFmpegClient:
         # make `-c copy` chunks start late and drift against the audio track.
         cmd += ["-bf", "0", "-g", str(gop_frames)]
         cmd += ["-force_key_frames", f"expr:gte(t,n_forced*{keyframe_interval_sec})"]
+        cmd += _ENCODER_FORCED_IDR_ARGS.get(encoder, [])
         if probe.has_audio:
             cmd += ["-c:a", "aac", "-ac", "1", "-ar", "16000", "-b:a", "32k"]
         else:

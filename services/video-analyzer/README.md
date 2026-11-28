@@ -118,15 +118,18 @@ All values are environment variables (see `.env.example`). Defaults target a sin
 | `GEMINI_PASS1_THINKING_LEVEL` | `LOW` | unset if the model has no thinking field |
 | `GEMINI_VERIFIER_THINKING_LEVEL` | `LOW` (unset = model default budget, ~10k thought tokens per batch) | same |
 | `GEMINI_PASS2_THINKING_LEVEL` | unset | same |
-| `GEMINI_PASS1_RPM` / `GEMINI_PASS2_RPM` | `60` / `120` | `5` / `15` |
-| `GEMINI_MAX_RETRIES`, `GEMINI_RETRY_BASE_SEC` | `3`, `2.0` | same |
-| `GEMINI_MAX_CALLS_PER_JOB` | `120` | `20` |
-| `GEMINI_MAX_ESTIMATED_COST_USD` | `3.00` | `0.50` (or empty = unlimited) |
+| `GEMINI_PASS1_RPM` (shared by Pass 1 and the verifier) / `GEMINI_PASS2_RPM` | `10` / `120` | `5` / `15` |
+| `GEMINI_MAX_RETRIES`, `GEMINI_RETRY_BASE_SEC` | `6`, `5.0` | same |
+| `GEMINI_MAX_CALLS_PER_JOB` (floor; see duration scaling) | `120` | `20` |
+| `GEMINI_MAX_ESTIMATED_COST_USD` (floor; see duration scaling) | `3.00` | `0.50` (or empty = unlimited) |
+| `GEMINI_MAX_CALLS_PER_VIDEO_MINUTE` | `6.0` | `0` (no scaling) |
+| `GEMINI_MAX_COST_USD_PER_VIDEO_MINUTE` | `0.12` | `0` (no scaling) |
 | `PASS1_MAX_CONCURRENCY` | `3` | `1` |
 | `VERIFIER_ENABLED` | `true` | `false` to save calls |
-| `VERIFIER_MAX_CANDIDATES` (events + anchors verified per job; the rest stay `UNVERIFIED`) | `80` | `20` |
+| `VERIFIER_MAX_CANDIDATES` (events + anchors verified per job; the rest stay `UNVERIFIED`; floor) | `80` | `20` |
+| `VERIFIER_MAX_CANDIDATES_PER_VIDEO_MINUTE` | `5.0` | `0` (no scaling) |
 | `VERIFIER_BATCH_SIZE` (clips per Gemini call, 3-5) | `4` | `5` |
-| `VERIFIER_MAX_CONCURRENCY` | `2` | `1` |
+| `VERIFIER_MAX_CONCURRENCY` (shares the Pass 1 RPM pacer; 2 overlaps clip cutting with network waits) | `2` | `1` |
 | `PASS2_PHASE_A_MAX_CONCURRENCY` / `PASS2_PHASE_B_MAX_CONCURRENCY` | `4` / `4` | `1` / `1` |
 | `PASS2_BATCH_SIZE` (events per Phase A -> Phase B batch) | `48` | `48` |
 | `DETECTOR_MAX_CONCURRENCY` (global semaphore across all Phase A tasks) | `4` | `1` |
@@ -139,7 +142,11 @@ All values are environment variables (see `.env.example`). Defaults target a sin
 
 **Thinking control.** A thinking level (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH`) is sent per slot as `thinking_level`. When a level is unset the whole `thinking_config` is omitted from the request (some models, such as `gemini-3.5-flash-lite`, reject the field with HTTP 400). `thinking_budget` is never sent and `include_thoughts` is never enabled. Automatic function calling is disabled on every `generate_content` call.
 
-**Encoder selection.** With `FFMPEG_VIDEO_ENCODER=auto` the mezzanine encoder candidates come from `ffmpeg -encoders` in the order `h264_nvenc`, `h264_qsv`, `h264_amf`, `libx264`. An encoder that fails at runtime (a listed encoder may have no matching GPU) is dropped and the **next** candidate is tried, ending with `libx264`; failed encoders are not retried for the life of the process.
+**Encoder selection.** With `FFMPEG_VIDEO_ENCODER=auto` the mezzanine encoder candidates come from `ffmpeg -encoders` in the order `h264_nvenc`, `h264_qsv`, `h264_amf`, `libx264`. An encoder that fails at runtime (a listed encoder may have no matching GPU) is dropped and the **next** candidate is tried, ending with `libx264`; failed encoders are not retried for the life of the process. The selected encoder and the mezzanine build time are logged at `INFO`.
+
+**Keyframe-exact Pass 1 chunks.** Every encoder is asked to emit the forced keyframes as **IDR** frames (`-forced-idr 1` for `h264_nvenc`/`libx264`, `-forced_idr 1` for `h264_qsv`/`h264_amf`); without it QSV writes non-IDR I-frames that MP4 does not mark as sync samples, so `-c copy` chunks started up to a whole GOP early. As a defensive invariant, each stream-copied chunk's real video duration is probed: a chunk more than `1.0 s` longer than its nominal window is logged at `WARNING` and re-cut accurately (`libx264 -preset ultrafast`, 16 kHz mono AAC). An encoder whose mezzanine needed any re-cut is dropped for later jobs (`libx264` is never dropped). If the duration probe fails the copy cut is kept with a warning.
+
+**Duration-scaled budgets.** Right after probing, each job's limits become `max(floor, rate x video minutes)`: calls `max(GEMINI_MAX_CALLS_PER_JOB, ceil(6.0 x min))`, cost `max(GEMINI_MAX_ESTIMATED_COST_USD, 0.12 x min)`, verifier candidates `max(VERIFIER_MAX_CANDIDATES, ceil(5.0 x min))`. A 4-minute clip keeps `120` / `$3.00` / `80`; a ~40-minute match gets about `242` / `$4.84` / `202`; a 70-minute match `420` / `$8.40` / `350`. An empty (unlimited) static limit stays unlimited. Set a rate to `0` to disable its scaling.
 
 **Pass 1 transcode speed.** The mezzanine filter is `fps=...,scale=...` (decimate first, then downscale): on a 4K 30 fps HEVC clip, scaling every frame before dropping ~93% of them was about 4x slower. At 2 fps the encoder is never the bottleneck, so the cost is dominated by decoding the 4K source; on the 4-minute Clip 1 the mezzanine takes about 60 s on a laptop with only an Intel iGPU (QSV is picked after NVENC fails).
 
@@ -147,6 +154,7 @@ All values are environment variables (see `.env.example`). Defaults target a sin
 
 **Error handling (shared by Pass 1 and Pass 2).**
 - Transient failures (HTTP 500/502/503/504, timeouts) and short per-minute `429`s (`retryDelay <= 60 s`, honoring the server delay) are retried with jittered exponential backoff.
+- Every retry is logged at `WARNING` and a final give-up at `ERROR`, both with the slot, operation (`files.upload` or `generate_content`), HTTP status, error kind, server `retryDelay` (or `none`), and the error detail truncated to 300 characters.
 - HTTP 400/401/403, daily (`PerDay`) `429 RESOURCE_EXHAUSTED`, or a `retryDelay > 60 s` get **zero retries** and open that slot's circuit breaker; later calls fail fast without touching the API.
 - `GEMINI_MAX_CALLS_PER_JOB` and `GEMINI_MAX_ESTIMATED_COST_USD` are enforced per job across all slots (every attempt counts; cost is estimated from `usage_metadata` and the pricing table, and unpriced models never trip the cost limit).
 - Each RPM pacer is per model and process-wide; breaker state and budget are per job.
