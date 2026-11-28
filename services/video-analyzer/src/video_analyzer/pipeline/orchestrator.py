@@ -68,6 +68,7 @@ from video_analyzer.pass2.failure_reasons import (
 from video_analyzer.pass2.lineup_matcher import ActorEvidence, LineupMatcher, LineupMatchOutcome
 from video_analyzer.pass2.team_classifier import TeamClass
 from video_analyzer.pass2.tracker import BoTSortTracker, TrackingResult
+from video_analyzer.pipeline.budget_scaling import ScaledJobLimits, scale_job_limits
 from video_analyzer.pipeline.parallel import ordered_parallel_map
 from video_analyzer.pipeline.timestamp_aligner import (
     resolve_video_start_utc,
@@ -357,6 +358,7 @@ class VideoAnalysisOrchestrator:
             )
             probe = self._ffmpeg.probe(video_path, cancel_event=cancel_event)
             timings["probe"] = round(time.monotonic() - t_probe, 3)
+            limits = self._apply_duration_scaled_limits(scope, probe)
 
             video_start_utc, start_source, start_warnings = resolve_video_start_utc(
                 requested_start_utc=request.video_start_utc,
@@ -400,6 +402,7 @@ class VideoAnalysisOrchestrator:
                 work_dir=work_dir,
                 cancel_event=cancel_event,
                 progress_callback=progress_callback,
+                max_candidates=limits.verifier_max_candidates,
             )
             timings["pass1Verification"] = verifier_sec
             warnings.extend(verification.warnings)
@@ -528,6 +531,7 @@ class VideoAnalysisOrchestrator:
         work_dir: Path,
         cancel_event: threading.Event | None,
         progress_callback: Callable[[str, int], None] | None,
+        max_candidates: int | None = None,
     ) -> tuple[VerificationResult, float]:
         """Run the clip verifier; any non-cancellation failure keeps candidates, flagged."""
         unchanged = VerificationResult(events=list(dedup.candidates), anchors=list(anchors))
@@ -545,6 +549,7 @@ class VideoAnalysisOrchestrator:
                 work_dir=work_dir,
                 conflict_groups=dedup.conflict_groups,
                 cancel_event=cancel_event,
+                max_candidates=max_candidates,
             )
         except FFmpegCancelledError:
             raise
@@ -557,6 +562,22 @@ class VideoAnalysisOrchestrator:
             unchanged.warnings.append(f"Candidate verification failed open: {exc}")
             return unchanged, round(time.monotonic() - started, 3)
         return result, round(time.monotonic() - started, 3)
+
+    def _apply_duration_scaled_limits(
+        self, scope: GeminiJobScope, probe: VideoProbeResult
+    ) -> ScaledJobLimits:
+        """Raise the job's Gemini budget for long videos and return the scaled limits."""
+        limits = scale_job_limits(self._settings, probe.duration_sec)
+        scope.budget.raise_limits(max_calls=limits.max_calls, max_cost_usd=limits.max_cost_usd)
+        logger.info(
+            "Gemini job limits for a %.1f-minute video: max calls %s, max estimated cost %s USD, "
+            "verifier candidates %d.",
+            limits.duration_minutes,
+            scope.budget.max_calls,
+            scope.budget.max_cost_usd,
+            limits.verifier_max_candidates,
+        )
+        return limits
 
     @staticmethod
     def _breaker_warnings(scope: GeminiJobScope) -> list[str]:

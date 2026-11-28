@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 
 from video_analyzer.config import DEFAULT_GEMINI_PASS2_MODEL, Settings
 from video_analyzer.gemini.request_config import build_generate_content_config
-from video_analyzer.gemini.resilience import GeminiResilience
+from video_analyzer.gemini.resilience import GENERATE_CONTENT_LABEL, GeminiResilience
 from video_analyzer.pass2.color_constants import colors_match
 from video_analyzer.pass2.crop_selector import SelectedCrops
 from video_analyzer.schemas.draft import GeminiTokenUsage
@@ -224,7 +224,8 @@ class GeminiCropGridCapResolver(BaseCapResolver):
                 model=self._model_name,
                 contents=[image_part, prompt],
                 config=config,
-            )
+            ),
+            label=GENERATE_CONTENT_LABEL,
         )
         usage = extract_usage_metadata(response)
         try:

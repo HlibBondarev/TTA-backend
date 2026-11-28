@@ -1426,6 +1426,7 @@ def test_gemini_job_scope_budget_is_applied_per_job_through_worker_threads(
         tmp_path,
         cap_resolver=BudgetedResolver(),
         gemini_max_calls_per_job=2,
+        gemini_max_calls_per_video_minute=0.0,  # keep the static ceiling: no duration scaling
         pass2_phase_b_max_concurrency=3,
     ).run(sample_job_request)
 
@@ -1440,6 +1441,7 @@ def test_gemini_job_scope_budget_is_applied_per_job_through_worker_threads(
         tmp_path,
         cap_resolver=BudgetedResolver(),
         gemini_max_calls_per_job=2,
+        gemini_max_calls_per_video_minute=0.0,
         pass2_phase_b_max_concurrency=1,
     ).run(sample_job_request)
     assert len([e for e in second.events if e.resolved_cap_number == 7]) == 2

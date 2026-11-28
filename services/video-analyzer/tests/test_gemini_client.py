@@ -614,6 +614,35 @@ def test_pass2_resolver_uses_resilience_and_stops_calling_when_breaker_is_open()
     assert client.generate_calls == 1
 
 
+class _LabelRecordingResilience(GeminiResilience):
+    """Real resilience layer that also records the operation label of every call."""
+
+    def __init__(self, slot: str) -> None:
+        super().__init__(slot, "m", max_retries=0, sleep=lambda _: None)
+        self.labels: list[str] = []
+
+    def call(self, fn, *, label: str = "<not passed>", **kwargs):
+        self.labels.append(label)
+        return super().call(fn, label=label, **kwargs)
+
+
+def test_call_sites_label_files_upload_and_generate_content_operations(
+    sample_context: AnalysisContext,
+    tmp_path: Path,
+) -> None:
+    pass1_resilience = _LabelRecordingResilience("pass1")
+    GeminiPass1Analyzer(
+        api_key="k", client=_RecordingGeminiClient(_EMPTY_PASS1_JSON), resilience=pass1_resilience
+    ).analyze_chunk(sample_context, _chunk(tmp_path))
+    pass2_resilience = _LabelRecordingResilience("pass2")
+    GeminiCropGridCapResolver(
+        api_key="k", client=_RecordingGeminiClient(_CAP_JSON), resilience=pass2_resilience
+    ).resolve(_selected_crops(), allowed_cap_numbers=[7])
+
+    assert pass1_resilience.labels == ["files.upload", "generate_content"]
+    assert pass2_resilience.labels == ["generate_content"]
+
+
 def test_gemini_calls_count_against_the_per_job_call_budget(
     sample_context: AnalysisContext,
     tmp_path: Path,

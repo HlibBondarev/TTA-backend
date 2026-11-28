@@ -86,18 +86,26 @@ class Settings(BaseSettings):
         default_factory=lambda: _default_gemini_pricing_table()
     )
 
-    # Gemini resilience: per-model RPM pacing, retries, and per-job budget breaker
-    gemini_pass1_rpm: int = Field(default=60, ge=1)
+    # Gemini resilience: per-model RPM pacing, retries, and per-job budget breaker.
+    # Pass 1 and the verifier share one pacer (same model), so 10 RPM covers both: a full match
+    # keeps a steady request rate instead of bursting into per-minute 429s.
+    gemini_pass1_rpm: int = Field(default=10, ge=1)
     gemini_pass2_rpm: int = Field(default=120, ge=1)
-    gemini_max_retries: int = Field(default=3, ge=0, le=10)
-    gemini_retry_base_sec: float = Field(default=2.0, gt=0)
+    gemini_max_retries: int = Field(default=6, ge=0, le=10)
+    gemini_retry_base_sec: float = Field(default=5.0, gt=0)
+    # Static per-job ceilings; they act as floors that per-video-minute scaling can only raise.
     gemini_max_calls_per_job: int | None = Field(default=120, ge=1)
     gemini_max_estimated_cost_usd: float | None = Field(default=3.0, ge=0.0)
+    # Per-video-minute budget rates (a 40 min match gets ~240 calls / ~$4.80; 70 min 420 / $8.40).
+    gemini_max_calls_per_video_minute: float = Field(default=6.0, ge=0.0)
+    gemini_max_cost_usd_per_video_minute: float = Field(default=0.12, ge=0.0)
 
     # Clip-based Pass 1 verifier: re-checks every candidate on a short 4 fps clip before Pass 2.
     verifier_enabled: bool = Field(default=True)
     # Upper bound on candidates (events + anchors) sent to the verifier; the rest stay UNVERIFIED.
+    # Acts as a floor for the per-video-minute rate below (40 min ~200, 70 min 350 candidates).
     verifier_max_candidates: int = Field(default=80, ge=1, le=1000)
+    verifier_max_candidates_per_video_minute: float = Field(default=5.0, ge=0.0)
     # Clips per Gemini call (3-5 keeps each request small while amortizing the prompt).
     verifier_batch_size: int = Field(default=4, ge=3, le=5)
     verifier_max_concurrency: int = Field(default=2, ge=1, le=16)

@@ -378,6 +378,44 @@ def test_candidates_above_the_limit_stay_unverified(
     assert any("VERIFIER_MAX_CANDIDATES" in w for w in result.warnings)
 
 
+def test_verify_max_candidates_override_replaces_the_configured_cap_for_one_job(
+    sample_context: AnalysisContext, tmp_path: Path
+) -> None:
+    verifier, models, ffmpeg = _verifier(max_candidates=2, batch_size=3)
+    events = [_event(sample_context, "Steal", 10.0 + 10 * i) for i in range(5)]
+
+    raised = verifier.verify(
+        sample_context, events, (), tmp_path / "mezz.mp4", tmp_path, max_candidates=4
+    )
+
+    assert len(ffmpeg.calls) == 4
+    assert len(models.requests) == 2
+    assert [bool(e.needs_review) for e in raised.events] == [False] * 4 + [True]
+    assert any("VERIFIER_MAX_CANDIDATES=4" in w for w in raised.warnings)
+
+    default = _run(verifier, sample_context, events, tmp_path=tmp_path)
+    assert sum(bool(e.needs_review) for e in default.events) == 3, "configured cap of 2 applies"
+
+
+def test_verifier_passes_the_generate_content_label_to_the_resilience_layer(
+    sample_context: AnalysisContext, tmp_path: Path
+) -> None:
+    labels: list[str] = []
+
+    class _LabelRecorder:
+        def call(self, fn, *, label="<not passed>", **kwargs):
+            labels.append(label)
+            return fn()
+
+        def backoff_delay(self, attempt: int) -> float:
+            return 0.0
+
+    verifier, _, _ = _verifier(resilience=_LabelRecorder())
+    _run(verifier, sample_context, [_event(sample_context, "Steal", 10.0)], tmp_path=tmp_path)
+
+    assert labels == ["generate_content"]
+
+
 def test_missing_verdict_and_failed_clip_leave_only_those_candidates_unverified(
     sample_context: AnalysisContext, tmp_path: Path
 ) -> None:

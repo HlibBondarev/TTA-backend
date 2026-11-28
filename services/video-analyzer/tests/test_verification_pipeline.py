@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import threading
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from tests.test_orchestrator_and_api import (
     _orchestrator_with,
 )
 from video_analyzer.config import Settings
+from video_analyzer.gemini.resilience import current_job_scope
 from video_analyzer.media.ffmpeg_client import FFmpegCancelledError, VideoChunk
 from video_analyzer.pass1.gemini_client import BasePass1Analyzer
 from video_analyzer.pass1.models import Pass1ChunkResult, Pass1RawAnchor, Pass1RawEvent
@@ -47,6 +49,7 @@ class _RecordingVerifier(BaseEventVerifier):
         work_dir,
         conflict_groups=(),
         cancel_event=None,
+        max_candidates=None,
     ) -> VerificationResult:
         self.calls.append(
             {
@@ -55,6 +58,7 @@ class _RecordingVerifier(BaseEventVerifier):
                 "mezzanine_exists": Path(mezzanine_path).exists(),
                 "mezzanine_name": Path(mezzanine_path).name,
                 "conflict_groups": list(conflict_groups),
+                "max_candidates": max_candidates,
             }
         )
         result = VerificationResult(
@@ -360,6 +364,82 @@ def test_field_player_event_still_blocks_on_a_red_cap_mismatch(
 
     assert "CAP_COLOR_HINT_MISMATCH" in draft.events[0].review_reasons
     assert draft.events[0].match_lineup_id is None
+
+
+# ------------------------------------------------------------- duration-scaled job limits
+
+
+class _DurationFFmpeg(MockFFmpegClient):
+    """Mock media client whose probed video lasts ``duration_sec``."""
+
+    def __init__(self, duration_sec: float) -> None:
+        self._duration_sec = duration_sec
+
+    def probe(self, video_path: Path, cancel_event=None):
+        return dataclasses.replace(super().probe(video_path), duration_sec=self._duration_sec)
+
+
+class _ScopeCapturingPass1(MockPass1Analyzer):
+    """Records the job budget visible while Pass 1 runs."""
+
+    def __init__(self) -> None:
+        self.limits: list[tuple[int | None, float | None]] = []
+
+    def analyze_chunk(self, context: AnalysisContext, chunk: VideoChunk) -> Pass1ChunkResult:
+        scope = current_job_scope()
+        assert scope is not None
+        self.limits.append((scope.budget.max_calls, scope.budget.max_cost_usd))
+        return super().analyze_chunk(context, chunk)
+
+
+@pytest.mark.parametrize(
+    ("duration_sec", "expected_calls", "expected_cost", "expected_candidates"),
+    [
+        (240.0, 120, 3.0, 80),  # a 4-minute clip keeps the static floors
+        (40 * 60.0, 240, 4.8, 200),
+        (2420.0, 242, 4.84, 202),  # ~40.3 min full match
+        (70 * 60.0, 420, 8.4, 350),
+    ],
+)
+def test_job_budget_and_verifier_cap_scale_with_the_video_duration(
+    sample_job_request: AnalyzeJobRequest,
+    tmp_path: Path,
+    duration_sec: float,
+    expected_calls: int,
+    expected_cost: float,
+    expected_candidates: int,
+) -> None:
+    verifier = _RecordingVerifier()
+    pass1 = _ScopeCapturingPass1()
+
+    _orchestrator(
+        tmp_path,
+        verifier,
+        pass1=pass1,
+        ffmpeg=_DurationFFmpeg(duration_sec),
+        cap_resolver=MockCapResolver(),
+    ).run(sample_job_request)
+
+    assert pass1.limits == [(expected_calls, pytest.approx(expected_cost))]
+    assert verifier.calls[0]["max_candidates"] == expected_candidates
+
+
+def test_unlimited_static_budget_stays_unlimited_for_long_videos(
+    sample_job_request: AnalyzeJobRequest, tmp_path: Path
+) -> None:
+    pass1 = _ScopeCapturingPass1()
+
+    _orchestrator(
+        tmp_path,
+        _RecordingVerifier(),
+        pass1=pass1,
+        ffmpeg=_DurationFFmpeg(70 * 60.0),
+        cap_resolver=MockCapResolver(),
+        gemini_max_calls_per_job="",
+        gemini_max_estimated_cost_usd="none",
+    ).run(sample_job_request)
+
+    assert pass1.limits == [(None, None)]
 
 
 # --------------------------------------------------------------------------- factory wiring

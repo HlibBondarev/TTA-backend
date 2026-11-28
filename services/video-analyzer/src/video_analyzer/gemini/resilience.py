@@ -38,6 +38,10 @@ logger = logging.getLogger(__name__)
 
 SHORT_RETRY_DELAY_LIMIT_SEC: float = 60.0
 MAX_BACKOFF_SEC: float = 60.0
+# Operation labels used in retry / exhaustion logs to tell API surfaces apart.
+GENERATE_CONTENT_LABEL: str = "generate_content"
+FILES_UPLOAD_LABEL: str = "files.upload"
+_NOT_AVAILABLE: str = "none"
 _MAX_DETAIL_CHARS: int = 300
 _TRANSIENT_STATUS_CODES: frozenset[int] = frozenset({408, 500, 502, 503, 504})
 _HTTP_TOO_MANY_REQUESTS: int = 429
@@ -93,6 +97,39 @@ class ErrorClassification:
     kind: GeminiErrorKind
     retry_after_sec: float | None = None
     status_code: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FailureDiagnostics:
+    """Structured, log-friendly description of one failed Gemini attempt."""
+
+    kind: GeminiErrorKind
+    status_code: int | None
+    retry_after_sec: float | None
+    detail: str
+
+    @classmethod
+    def describe(
+        cls, exc: BaseException, classification: ErrorClassification
+    ) -> FailureDiagnostics:
+        """Build diagnostics from ``exc`` and its classification (detail is whitespace-folded)."""
+        detail = " ".join(f"{type(exc).__name__}: {exc}".split())
+        return cls(
+            kind=classification.kind,
+            status_code=classification.status_code,
+            retry_after_sec=classification.retry_after_sec,
+            detail=detail[:_MAX_DETAIL_CHARS],
+        )
+
+    @property
+    def status_text(self) -> str:
+        """HTTP status code, or ``none`` when the failure carried no status."""
+        return _NOT_AVAILABLE if self.status_code is None else str(self.status_code)
+
+    @property
+    def retry_delay_text(self) -> str:
+        """Server-suggested ``retryDelay`` (e.g. ``12.0s``), or ``none`` when absent."""
+        return _NOT_AVAILABLE if self.retry_after_sec is None else f"{self.retry_after_sec:.1f}s"
 
 
 def _status_code_of(exc: BaseException) -> int | None:
@@ -336,6 +373,25 @@ class JobBudget:
         with self._lock:
             self._cost_usd += max(0.0, cost_usd)
 
+    def raise_limits(
+        self,
+        max_calls: int | None = None,
+        max_cost_usd: float | None = None,
+    ) -> None:
+        """Raise the ceilings monotonically; limits never decrease through this method.
+
+        Args:
+            max_calls: New call ceiling; applied only when higher than the current one.
+            max_cost_usd: New estimated-cost ceiling; applied only when higher than the current one.
+
+        ``None`` arguments are ignored, and an unlimited (``None``) current limit stays unlimited.
+        """
+        with self._lock:
+            if max_calls is not None and self.max_calls is not None:
+                self.max_calls = max(self.max_calls, max_calls)
+            if max_cost_usd is not None and self.max_cost_usd is not None:
+                self.max_cost_usd = max(self.max_cost_usd, max_cost_usd)
+
 
 class GeminiJobScope:
     """Job-scoped breaker and budget state shared by every Gemini slot during one job."""
@@ -440,13 +496,24 @@ class GeminiResilience:
         exponential = min(MAX_BACKOFF_SEC, self._retry_base_sec * (2.0**attempt))
         return exponential * (0.5 + 0.5 * self._rng())
 
-    def call[T](self, fn: Callable[[], T], *, paced: bool = True, counted: bool = True) -> T:
+    def call[T](
+        self,
+        fn: Callable[[], T],
+        *,
+        paced: bool = True,
+        counted: bool = True,
+        label: str = GENERATE_CONTENT_LABEL,
+    ) -> T:
         """Run ``fn`` (one Gemini API request) under pacing, retry, and breaker policies.
 
         Args:
             fn: Zero-argument callable performing a single API request.
             paced: Apply the per-model RPM pacer before each attempt.
             counted: Count each attempt (and the response cost) against the job budget.
+            label: Operation name used in retry and exhaustion logs (e.g. ``files.upload``).
+
+        Returns:
+            The value returned by ``fn``.
 
         Raises:
             GeminiCallBlockedError: A breaker is open or the failure was non-retryable.
@@ -466,11 +533,16 @@ class GeminiResilience:
             try:
                 response = fn()
             except Exception as exc:
-                delay = self._delay_for_failure(exc, attempt, breaker)
+                delay, diagnostics = self._delay_for_failure(exc, attempt, breaker, label)
                 logger.warning(
-                    "Gemini %s call failed (%s); retry %d/%d in %.1fs.",
+                    "Gemini %s %s call failed (status=%s, kind=%s, retryDelay=%s): %s; "
+                    "retry %d/%d in %.1fs.",
                     self.slot,
-                    type(exc).__name__,
+                    label,
+                    diagnostics.status_text,
+                    diagnostics.kind.value,
+                    diagnostics.retry_delay_text,
+                    diagnostics.detail,
                     attempt + 1,
                     self._max_retries,
                     delay,
@@ -503,25 +575,56 @@ class GeminiResilience:
         exc: Exception,
         attempt: int,
         breaker: CircuitBreaker,
-    ) -> float:
+        label: str = GENERATE_CONTENT_LABEL,
+    ) -> tuple[float, FailureDiagnostics]:
+        """Return the backoff before the next attempt and the failure's diagnostics.
+
+        Raises:
+            Exception: ``exc`` itself when it is not a recognizable Gemini/HTTP failure.
+            GeminiCallBlockedError: The failure is non-retryable; the slot breaker is opened.
+            GeminiRetriesExhaustedError: Every allowed retry was used (logged at ``ERROR``).
+        """
         classification = classify_gemini_error(exc)
         kind = classification.kind
         if kind is GeminiErrorKind.UNKNOWN:
             raise exc
         if kind in (GeminiErrorKind.PERMANENT, GeminiErrorKind.QUOTA_EXHAUSTED):
-            reason = (
-                BreakerReason.QUOTA_EXHAUSTED
-                if kind is GeminiErrorKind.QUOTA_EXHAUSTED
-                else BreakerReason.API_ERROR
-            )
-            detail = f"HTTP {classification.status_code}: {exc}"
-            breaker.trip(reason, detail)
-            raise GeminiCallBlockedError(self.slot, reason, detail[:_MAX_DETAIL_CHARS]) from exc
+            self._trip_breaker_and_raise(exc, classification, breaker)
+        diagnostics = FailureDiagnostics.describe(exc, classification)
         if attempt >= self._max_retries:
+            self._log_retries_exhausted(label, diagnostics)
             raise GeminiRetriesExhaustedError(
-                f"Gemini {self.slot} call failed after {self._max_retries} retries: {exc}"
+                f"Gemini {self.slot} {label} call failed after {self._max_retries} retries: {exc}"
             ) from exc
-        return self.backoff_delay(attempt, classification.retry_after_sec)
+        return self.backoff_delay(attempt, classification.retry_after_sec), diagnostics
+
+    def _trip_breaker_and_raise(
+        self,
+        exc: Exception,
+        classification: ErrorClassification,
+        breaker: CircuitBreaker,
+    ) -> None:
+        reason = (
+            BreakerReason.QUOTA_EXHAUSTED
+            if classification.kind is GeminiErrorKind.QUOTA_EXHAUSTED
+            else BreakerReason.API_ERROR
+        )
+        detail = f"HTTP {classification.status_code}: {exc}"
+        breaker.trip(reason, detail)
+        raise GeminiCallBlockedError(self.slot, reason, detail[:_MAX_DETAIL_CHARS]) from exc
+
+    def _log_retries_exhausted(self, label: str, diagnostics: FailureDiagnostics) -> None:
+        logger.error(
+            "Gemini %s %s call retries exhausted (status=%s, kind=%s, retryDelay=%s): %s; "
+            "gave up after %d retries.",
+            self.slot,
+            label,
+            diagnostics.status_text,
+            diagnostics.kind.value,
+            diagnostics.retry_delay_text,
+            diagnostics.detail,
+            self._max_retries,
+        )
 
     def _record_response_cost(self, scope: GeminiJobScope, response: Any) -> None:
         usage = extract_usage_metadata(response)

@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from video_analyzer.config import DEFAULT_GEMINI_MODEL
 from video_analyzer.gemini.request_config import build_generate_content_config
 from video_analyzer.gemini.resilience import (
+    GENERATE_CONTENT_LABEL,
     GeminiCallBlockedError,
     GeminiResilience,
     GeminiResilienceError,
@@ -147,9 +148,11 @@ class GeminiClipVerifier(BaseEventVerifier):
         work_dir: Path,
         conflict_groups: Sequence[LabelConflictGroup] = (),
         cancel_event: threading.Event | None = None,
+        max_candidates: int | None = None,
     ) -> VerificationResult:
+        limit = self._max_candidates if max_candidates is None else max(1, max_candidates)
         items = self._build_items(events, anchors)
-        selected, skipped = items[: self._max_candidates], items[self._max_candidates :]
+        selected, skipped = items[:limit], items[limit:]
         competing = self._competing_labels(conflict_groups)
         blocked = threading.Event()
         batches = [
@@ -178,7 +181,7 @@ class GeminiClipVerifier(BaseEventVerifier):
         if skipped:
             warnings.append(
                 f"Verifier skipped {len(skipped)} candidate(s) above VERIFIER_MAX_CANDIDATES="
-                f"{self._max_candidates}; they stay UNVERIFIED."
+                f"{limit}; they stay UNVERIFIED."
             )
         return self._apply(context, items, verdicts, conflict_groups, usages, warnings)
 
@@ -382,7 +385,8 @@ class GeminiClipVerifier(BaseEventVerifier):
             response = self._resilience.call(
                 lambda: client.models.generate_content(
                     model=self._model_name, contents=contents, config=config
-                )
+                ),
+                label=GENERATE_CONTENT_LABEL,
             )
             usages.append(extract_usage_or_unknown(response))
             try:
