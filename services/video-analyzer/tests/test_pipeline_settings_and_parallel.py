@@ -38,9 +38,12 @@ _INFRA_ENV_VARS = (
     "GEMINI_PASS2_RPM",
     "GEMINI_MAX_RETRIES",
     "GEMINI_RETRY_BASE_SEC",
+    "GEMINI_MAX_CALLS_PER_JOB",
+    "GEMINI_MAX_ESTIMATED_COST_USD",
     "GEMINI_MAX_CALLS_PER_VIDEO_MINUTE",
     "GEMINI_MAX_COST_USD_PER_VIDEO_MINUTE",
     "VERIFIER_MAX_CONCURRENCY",
+    "VERIFIER_MAX_CANDIDATES",
     "VERIFIER_MAX_CANDIDATES_PER_VIDEO_MINUTE",
     "ROBOFLOW_MAX_RETRIES",
     "ROBOFLOW_RETRY_BASE_SEC",
@@ -139,14 +142,27 @@ def test_job_limits_scale_per_video_minute_above_the_static_floors(
     expected: tuple[int, float, int],
 ) -> None:
     _clear_infra_env(monkeypatch)
-    for name in ("GEMINI_MAX_CALLS_PER_JOB", "GEMINI_MAX_ESTIMATED_COST_USD"):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.delenv("VERIFIER_MAX_CANDIDATES", raising=False)
 
     limits = scale_job_limits(Settings(_env_file=None), duration_sec)
 
-    assert (limits.max_calls, limits.max_cost_usd, limits.verifier_max_candidates) == expected
+    expected_calls, expected_cost, expected_candidates = expected
+    actual_counts = (limits.max_calls, limits.verifier_max_candidates)
+    assert actual_counts == (expected_calls, expected_candidates)
+    assert limits.max_cost_usd == pytest.approx(expected_cost)
     assert limits.duration_minutes == pytest.approx(max(0.0, duration_sec) / 60.0)
+
+
+def test_sub_cent_cost_rates_keep_their_unrounded_allowance() -> None:
+    settings = Settings(
+        _env_file=None,
+        gemini_max_estimated_cost_usd=0.0,
+        gemini_max_cost_usd_per_video_minute=0.003,
+    )
+
+    limits = scale_job_limits(settings, 60.0)
+
+    assert limits.max_cost_usd == pytest.approx(0.003), "rounding to cents would give 0.0"
+    assert scale_job_limits(settings, 0.0).max_cost_usd == 0.0, "the static floor still applies"
 
 
 def test_job_limit_scaling_respects_overrides_and_unlimited_budgets() -> None:

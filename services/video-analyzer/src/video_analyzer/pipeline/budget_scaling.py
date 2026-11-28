@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from video_analyzer.config import Settings
 
 SECONDS_PER_MINUTE: float = 60.0
-_COST_DECIMALS: int = 2
 # Absorbs float noise so e.g. 6.0 x (2420 / 60) = 242.00000000000003 rounds up to 242, not 243.
 _CEIL_EPSILON: float = 1e-9
 
@@ -69,4 +68,5 @@ def _scaled_count(floor: int | None, rate_per_minute: float, minutes: float) -> 
 def _scaled_cost(floor: float | None, rate_per_minute: float, minutes: float) -> float | None:
     if floor is None:
         return None
-    return max(floor, round(rate_per_minute * minutes, _COST_DECIMALS))
+    # Unrounded: rounding to cents first would erase sub-cent per-minute allowances.
+    return max(floor, rate_per_minute * minutes)
