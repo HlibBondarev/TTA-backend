@@ -193,7 +193,7 @@ def test_evaluate_cli_runs_fully_offline_without_settings_or_api_keys(
     assert exit_code == 0
     stdout = capsys.readouterr().out
     assert "synthetic-fixture" in stdout
-    assert "tolerance +/-3s" in stdout
+    assert "tolerance +/-5s" in stdout  # canonical default tolerance
     assert "Event precision:" in stdout
     assert "75.0% (3/4)" in stdout
     assert "Event recall:" in stdout

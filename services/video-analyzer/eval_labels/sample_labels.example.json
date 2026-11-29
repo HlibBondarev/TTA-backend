@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.0",
   "clipId": "example-clip-REPLACE-ME",
-  "description": "TEMPLATE ONLY - placeholder values, not real match data. Copy to eval_labels/<your-clip>.json (git-ignored) and replace every value with the coach's labels. Field reference: events[].timeSec = event time in video seconds; events[].eventDefinitionId = TTA event definition id (eventDefinitions[].id from the analysis-snapshot, e.g. the system Goal definition); events[].periodNumber = optional match period; events[].capNumber = cap number of the acting tracked-team player, or null when the event has no tracked-team actor; events[].notes = free text; anchors[].type = PeriodStart | PeriodEnd | StoppageStart | StoppageEnd; anchors[].periodNumber = optional period. Time matching uses --tolerance-sec (default 3).",
+  "description": "TEMPLATE ONLY - placeholder values, not real match data. Copy to eval_labels/<your-clip>.json (git-ignored) and replace every value with the coach's labels. Field reference: events[].timeSec = event time in video seconds; events[].eventDefinitionId = TTA event definition id (eventDefinitions[].id from the analysis-snapshot, e.g. the system Goal definition); events[].periodNumber = optional match period; events[].capNumber = cap number of the acting tracked-team player, or null when the event has no tracked-team actor; events[].notes = free text; anchors[].type = PeriodStart | PeriodEnd | StoppageStart | StoppageEnd; anchors[].periodNumber = optional period. Time matching uses --tolerance-sec (default 5).",
   "events": [
     {
       "timeSec": 12.0,

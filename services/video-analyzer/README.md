@@ -179,7 +179,7 @@ All values are environment variables (see `.env.example`). Defaults target a sin
 Score a generated draft against coach-provided ground truth without any network or paid API calls:
 
 ```powershell
-tta-video-analyzer evaluate --draft .\output\clip1_draft.json --labels .\eval_labels\clip1.json --tolerance-sec 3
+tta-video-analyzer evaluate --draft .\output\clip1_draft.json --labels .\eval_labels\clip1.json --tolerance-sec 5
 ```
 
 Metrics (events are matched one-to-one by time within `--tolerance-sec`, closest pair first):
@@ -196,6 +196,22 @@ A ratio with a zero denominator is shown as `n/a`.
 1. Copy the template to `eval_labels/clip1.json` (dev clip) and `eval_labels/clip2.json` (unseen holdout clip) and fill in the coach's labels. `eval_labels/*` is git-ignored except the example, so real labels never enter the repository.
 2. Run `analyze` on each clip, then `evaluate` on each draft.
 3. Tune prompts, thinking levels and thresholds against the **dev** clip only; use the **holdout** clip to confirm the changes generalize and to catch overfitting.
+
+The default `--tolerance-sec` is **5.0 s** (the canonical tolerance).
+
+### Full-match ground truth
+
+Labels with `schemaVersion: "1.0-ground-truth"` (`periods`, `groundTruthEvents`, `groundTruthTimeAnchors`, `v3FalsePositiveTimeAnchors`, `v3ModelComparisons`) are scored by `video_analyzer.eval.full_match`. Unknown keys fail validation, so a renamed key never parses zero labels. Anchor `evidence` and `coachNote` text are never validated or scored.
+
+```powershell
+tta-video-analyzer evaluate --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_v3_ground_truth.json [--tolerance-sec 5] [--match-mode mapped|time] [--json-out .\output\full_match_v3_eval.json]
+```
+
+- **Match modes**: `mapped` pairs draft events through the coach's `v3ModelComparisons[].draftEventId`; `time` matches greedily by time. Without `--match-mode`, both are reported when the mapping resolves against the draft, else only `time`.
+- **Events**: exact type at row level and strict (`abs(dt) <= tolerance`), exact recall, real-event precision, any-label recall, exact type per ground-truth period, and period-label accuracy.
+- **Auto-confirm precision** over **all** auto-confirmed draft events (unmatched ones count as wrong); **cap accuracy** accepts any value in `capNumberCandidates`.
+- **`isLeadToGoal`** precision and recall, plus a count of `isLeadToGoal=true` on Goal definitions (`...4f57`, `...4f72`).
+- **Anchors** are paired by type and time (period is a separate metric); `PeriodStart` is scored against `firstBallTouchVideoTimeSec` with the whistle offset reported separately. The report shows anchors within 0.5 s, signed offsets per type (mean, max), missed and false anchors.
 
 ---
 
