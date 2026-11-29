@@ -90,6 +90,14 @@ Useful optional flags:
 - `--video-start-utc "2026-11-23T15:00:00Z"`: Align timestamps to a known recording start UTC time. If omitted, the pipeline automatically selects a safe past `T0` so `T0 + duration <= UtcNow`.
 - `--skip-pass2`: Quickly validate Pass 1 Gemini event detection and time anchors only.
 - `--generate-presences`: Opt in to emitting closed (`timeOut > timeIn`) player presence intervals for resolved players (disabled by default: `playerPresences: []`).
+- `--debug-dir <dir>`: Write debug artifacts. Besides the Pass 2 per-event dumps, this writes replayable JSON artifacts, each carrying `artifactSchemaVersion`:
+  - `pass1/chunk_NNN_raw.json`: the parsed Gemini Pass 1 response per chunk, before timeline normalization. Includes `tracked_attack_direction`, each event's `acting_team`, the model name, the prompt SHA-256 and token usage.
+  - `pass1/merged_candidates.json`: the deduplicated candidates (`candNNN`) with merge provenance (source chunks and raw event ids) and label-conflict groups.
+  - `pass1/anchor_reconciliation.json`: the input and output anchors, plus one decision per input anchor with its time, type and reason. Decisions are `kept`, `paired`, `collapsed`, `ignored_out_of_bounds`, `ignored_out_of_range`, `ignored_low_confidence` or `orphaned`.
+  - `verifier/verdicts.json`: one record per verified item. Each record has the clip window and fps, the status (`verdict` / `missing` / `skipped`), the verdict, the relabel target, the confidence and rationale, and whether the item survived.
+  - `pipeline/stages.json`: the ids and counts entering and leaving each stage (dedup, reconcile, verifier, dead-time filter, Pass 2), and the links from candidates to draft event ids.
+
+  `video_analyzer.debug.load_replay_bundle(debug_dir)` loads these artifacts into typed models. The artifacts never contain API keys or uploaded file URIs. Lineup names are redacted from free text. The draft is byte-identical with and without `--debug-dir`.
 
 ### Start the Internal FastAPI Server
 

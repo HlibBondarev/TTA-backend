@@ -41,6 +41,8 @@ from video_analyzer.verifier.apply import (
 )
 from video_analyzer.verifier.base import BaseEventVerifier
 from video_analyzer.verifier.models import (
+    VerdictRecord,
+    VerdictStatus,
     VerificationResult,
     VerifierBatchResponse,
     VerifierVerdict,
@@ -91,6 +93,14 @@ class _Item:
     @property
     def post_sec(self) -> float:
         return ANCHOR_POST_SEC if self.is_anchor else EVENT_POST_SEC
+
+    @property
+    def clip_start_sec(self) -> float:
+        return max(0.0, self.time_sec - self.pre_sec)
+
+    @property
+    def clip_end_sec(self) -> float:
+        return self.time_sec + self.post_sec
 
 
 @dataclass(slots=True)
@@ -183,7 +193,8 @@ class GeminiClipVerifier(BaseEventVerifier):
                 f"Verifier skipped {len(skipped)} candidate(s) above VERIFIER_MAX_CANDIDATES="
                 f"{limit}; they stay UNVERIFIED."
             )
-        return self._apply(context, items, verdicts, conflict_groups, usages, warnings)
+        skipped_ids = frozenset(item.item_id for item in skipped)
+        return self._apply(context, items, verdicts, conflict_groups, usages, warnings, skipped_ids)
 
     # ------------------------------------------------------------------ batching
 
@@ -440,15 +451,20 @@ class GeminiClipVerifier(BaseEventVerifier):
         conflict_groups: Sequence[LabelConflictGroup],
         usages: list[GeminiTokenUsage | None],
         warnings: list[str],
+        skipped_ids: frozenset[int] = frozenset(),
     ) -> VerificationResult:
         catalog = {definition.prompt_code: definition for definition in context.event_catalog}
         events: list[Pass1EventCandidate] = []
         anchors: list[Pass1AnchorCandidate] = []
+        records: list[VerdictRecord] = []
         unverified = 0
         for item in items:
             verdict = verdicts.get(item.item_id)
             if verdict is None:
                 unverified += 1
+            records.append(
+                GeminiClipVerifier._new_record(item, verdict, catalog, item.item_id in skipped_ids)
+            )
             if item.anchor is not None:
                 kept_anchor = GeminiClipVerifier._settle_anchor(item.anchor, verdict, warnings)
                 if kept_anchor is not None:
@@ -468,7 +484,83 @@ class GeminiClipVerifier(BaseEventVerifier):
         warnings.extend(orphan_warnings)
         if unverified:
             warnings.append(f"Verifier left {unverified} candidate(s) UNVERIFIED (failed open).")
-        return VerificationResult(events=events, anchors=anchors, usages=usages, warnings=warnings)
+        GeminiClipVerifier._finalize_records(records, items, events, anchors)
+        return VerificationResult(
+            events=events, anchors=anchors, usages=usages, warnings=warnings, verdicts=records
+        )
+
+    @staticmethod
+    def _new_record(
+        item: _Item,
+        verdict: VerifierVerdict | None,
+        catalog: dict[str, Any],
+        skipped: bool,
+    ) -> VerdictRecord:
+        """Describe ``item`` and its verdict before the verdict mutates the candidate."""
+        record = VerdictRecord(
+            item_id=item.item_id,
+            is_anchor=item.is_anchor,
+            video_time_sec=item.time_sec,
+            period_number=GeminiClipVerifier._period_of(item),
+            label=GeminiClipVerifier._label_of(item),
+            clip_start_sec=round(item.clip_start_sec, 3),
+            clip_end_sec=round(item.clip_end_sec, 3),
+            fps=VERIFIER_VIDEO_FPS,
+            status=VerdictStatus.SKIPPED if skipped else VerdictStatus.MISSING,
+            event_definition_id=item.event.definition.event_definition_id if item.event else None,
+            subject_object_id=id(item.anchor if item.anchor is not None else item.event),
+        )
+        if verdict is None:
+            return record
+        target = catalog.get(verdict.relabel_prompt_code or "")
+        record.status = VerdictStatus.VERDICT
+        record.verdict = verdict.verdict
+        record.relabel_prompt_code = verdict.relabel_prompt_code
+        record.relabel_event_definition_id = target.event_definition_id if target else None
+        record.acting_team = verdict.acting_team
+        record.is_live_play = verdict.is_live_play
+        record.actor_cap_color = verdict.actor_cap_color
+        record.confidence = verdict.confidence
+        record.rationale = verdict.reason
+        logger.info(
+            "Verifier verdict for item %d (%s at %.3fs): %s, confidence %.2f.",
+            item.item_id,
+            record.label,
+            item.time_sec,
+            verdict.verdict.value,
+            verdict.confidence,
+        )
+        return record
+
+    @staticmethod
+    def _finalize_records(
+        records: list[VerdictRecord],
+        items: list[_Item],
+        events: list[Pass1EventCandidate],
+        anchors: list[Pass1AnchorCandidate],
+    ) -> None:
+        """Record the final label and survival of every item after verdicts and pruning."""
+        survivors = {id(event) for event in events} | {id(anchor) for anchor in anchors}
+        for record, item in zip(records, items, strict=True):
+            candidate = item.anchor if item.anchor is not None else item.event
+            record.survived = id(candidate) in survivors
+            record.final_label = GeminiClipVerifier._label_of(item)
+            if item.event is not None:
+                record.final_event_definition_id = item.event.definition.event_definition_id
+
+    @staticmethod
+    def _label_of(item: _Item) -> str:
+        if item.anchor is not None:
+            return item.anchor.type.value
+        assert item.event is not None
+        return item.event.definition.prompt_code
+
+    @staticmethod
+    def _period_of(item: _Item) -> int:
+        if item.anchor is not None:
+            return item.anchor.period_number
+        assert item.event is not None
+        return item.event.period_number
 
     @staticmethod
     def _settle_event(

@@ -29,6 +29,32 @@ _OUT_OF_RANGE_EPSILON_SEC: float = 1e-6
 class _MergedEntry:
     candidate: Pass1EventCandidate
     source_chunks: set[int] = field(default_factory=set)
+    members: list[Pass1EventCandidate] = field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class RawEventKey:
+    """Position of one raw Pass 1 event: chunk index and index inside ``period_events``."""
+
+    chunk_index: int
+    event_index: int
+
+
+@dataclass(frozen=True, slots=True)
+class MergeMember:
+    """One raw Pass 1 event folded into a deduplicated candidate."""
+
+    key: RawEventKey
+    video_time_sec: float
+    confidence: float
+
+
+@dataclass(frozen=True, slots=True)
+class MergeProvenance:
+    """Which raw Pass 1 events were merged into one deduplicated candidate."""
+
+    source_chunks: tuple[int, ...]
+    members: tuple[MergeMember, ...]
 
 
 @dataclass(slots=True)
@@ -39,6 +65,8 @@ class DeduplicationResult:
     raw_count: int
     warnings: list[str]
     conflict_groups: list[LabelConflictGroup] = field(default_factory=list)
+    # Aligned with ``candidates`` by index; used only for replayable debug artifacts.
+    provenance: list[MergeProvenance] = field(default_factory=list)
 
 
 class EventDeduplicator:
@@ -78,13 +106,14 @@ class EventDeduplicator:
         sport_profile = profile or DefaultProfile()
         warnings: list[str] = []
         raw_candidates: list[tuple[int, Pass1EventCandidate]] = []
+        raw_keys: dict[int, RawEventKey] = {}
         chunk_bounds: dict[int, tuple[float, float]] = {}
         raw_count = 0
 
         for chunk, result in chunk_results:
             chunk_bounds[chunk.index] = (chunk.start_sec, chunk.end_sec)
             raw_count += len(result.period_events)
-            for raw in result.period_events:
+            for event_index, raw in enumerate(result.period_events):
                 candidate = self._to_candidate(
                     chunk,
                     raw,
@@ -97,16 +126,18 @@ class EventDeduplicator:
                 )
                 if candidate is not None:
                     raw_candidates.append((chunk.index, candidate))
+                    raw_keys[id(candidate)] = RawEventKey(chunk.index, event_index)
 
         merged = self._merge_entries(raw_candidates, chunk_bounds)
+        ordered = sorted(
+            merged, key=lambda e: (e.candidate.period_number, e.candidate.video_time_sec)
+        )
         return DeduplicationResult(
-            candidates=sorted(
-                (entry.candidate for entry in merged),
-                key=lambda c: (c.period_number, c.video_time_sec),
-            ),
+            candidates=[entry.candidate for entry in ordered],
             raw_count=raw_count,
             warnings=warnings,
             conflict_groups=self._find_conflict_groups(merged, chunk_bounds),
+            provenance=[_provenance(entry, raw_keys) for entry in ordered],
         )
 
     def _to_candidate(
@@ -238,11 +269,16 @@ class EventDeduplicator:
         for chunk_index, candidate in ordered:
             match_idx = self._find_merge_target(merged, chunk_index, candidate, chunk_bounds)
             if match_idx is None:
-                merged.append(_MergedEntry(candidate=candidate, source_chunks={chunk_index}))
+                merged.append(
+                    _MergedEntry(
+                        candidate=candidate, source_chunks={chunk_index}, members=[candidate]
+                    )
+                )
                 continue
 
             entry = merged[match_idx]
             entry.source_chunks.add(chunk_index)
+            entry.members.append(candidate)
             existing = entry.candidate
             if candidate.confidence > existing.confidence:
                 entry.candidate = self._merge_candidates(winner=candidate, loser=existing)
@@ -402,6 +438,20 @@ class EventDeduplicator:
         if x2 <= x1 or y2 <= y1:
             return None
         return [x1, y1, x2, y2]
+
+
+def _provenance(entry: _MergedEntry, raw_keys: dict[int, RawEventKey]) -> MergeProvenance:
+    """Describe the raw events merged into ``entry`` (members without a key are skipped)."""
+    members = tuple(
+        MergeMember(
+            key=raw_keys[id(member)],
+            video_time_sec=member.video_time_sec,
+            confidence=member.confidence,
+        )
+        for member in entry.members
+        if id(member) in raw_keys
+    )
+    return MergeProvenance(source_chunks=tuple(sorted(entry.source_chunks)), members=members)
 
 
 def _normalize_hint(value: str | None) -> str:

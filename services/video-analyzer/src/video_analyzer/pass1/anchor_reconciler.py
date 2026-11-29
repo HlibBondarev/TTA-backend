@@ -8,6 +8,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from video_analyzer.media.ffmpeg_client import VideoChunk
+from video_analyzer.pass1.anchor_decisions import (
+    AnchorDecisionKind,
+    AnchorInput,
+    AnchorReconciliationResult,
+    classify_anchor_decisions,
+)
 from video_analyzer.pass1.models import Pass1AnchorCandidate, Pass1ChunkResult
 from video_analyzer.schemas.draft import TimeAnchorType
 
@@ -50,35 +56,33 @@ class AnchorReconciler:
         min_confidence: float = 0.5,
     ) -> tuple[list[Pass1AnchorCandidate], list[str]]:
         """Deduplicate, enforce 1 PeriodStart + 1 PeriodEnd per period, and pair stoppages."""
-        warnings: list[str] = []
-        by_period: dict[int, list[_IndexedAnchor]] = defaultdict(list)
-        chunk_bounds: dict[int, tuple[float, float]] = {}
+        result = self.reconcile_detailed(chunk_results, total_duration_sec, min_confidence)
+        return result.anchors, result.warnings
 
-        for chunk, result in chunk_results:
-            chunk_bounds[chunk.index] = (chunk.start_sec, chunk.end_sec)
-            chunk_duration = max(0.0, chunk.end_sec - chunk.start_sec)
-            for raw in result.time_anchors:
-                if raw.time_sec < 0.0 or raw.time_sec > chunk_duration + 1e-6:
-                    warnings.append(
-                        f"Ignored out-of-range Pass 1 anchor offset {raw.time_sec:.3f}s "
-                        f"in chunk {chunk.index} (valid range: 0.000s..{chunk_duration:.3f}s)."
-                    )
-                    continue
-                if raw.confidence < min_confidence:
-                    continue
-                abs_time = max(0.0, min(total_duration_sec, chunk.start_sec + raw.time_sec))
-                by_period[raw.period_number].append(
-                    _IndexedAnchor(
-                        chunk_index=chunk.index,
-                        anchor=Pass1AnchorCandidate(
-                            video_time_sec=round(abs_time, 3),
-                            period_number=raw.period_number,
-                            type=TimeAnchorType(raw.type),
-                            confidence=raw.confidence,
-                            needs_review=raw.confidence < 0.80,
-                            evidence=raw.evidence,
-                        ),
-                    )
+    def reconcile_detailed(
+        self,
+        chunk_results: Sequence[tuple[VideoChunk, Pass1ChunkResult]],
+        total_duration_sec: float,
+        min_confidence: float = 0.5,
+    ) -> AnchorReconciliationResult:
+        """Like :meth:`reconcile`, additionally returning every input and its decision.
+
+        Args:
+            chunk_results: Chunk-relative Pass 1 results with their chunks.
+            total_duration_sec: Video duration used to clamp absolute anchor times.
+            min_confidence: Anchors below this confidence are ignored.
+
+        Returns:
+            The reconciled anchors, warnings, inputs and one decision per input.
+        """
+        warnings: list[str] = []
+        inputs = self._collect_inputs(chunk_results, total_duration_sec, min_confidence, warnings)
+        chunk_bounds = {chunk.index: (chunk.start_sec, chunk.end_sec) for chunk, _ in chunk_results}
+        by_period: dict[int, list[_IndexedAnchor]] = defaultdict(list)
+        for item in inputs:
+            if item.candidate is not None:
+                by_period[item.period_number].append(
+                    _IndexedAnchor(chunk_index=item.chunk_index, anchor=item.candidate)
                 )
 
         by_period_reconciled: dict[int, list[Pass1AnchorCandidate]] = {}
@@ -98,7 +102,59 @@ class AnchorReconciler:
         for period_num in sorted(by_period_reconciled):
             reconciled.extend(by_period_reconciled[period_num])
         reconciled.sort(key=lambda a: (a.period_number, a.video_time_sec, a.type.value))
-        return reconciled, warnings
+        return AnchorReconciliationResult(
+            anchors=reconciled,
+            warnings=warnings,
+            inputs=inputs,
+            decisions=classify_anchor_decisions(inputs, reconciled, self._merge_window_sec),
+        )
+
+    @staticmethod
+    def _collect_inputs(
+        chunk_results: Sequence[tuple[VideoChunk, Pass1ChunkResult]],
+        total_duration_sec: float,
+        min_confidence: float,
+        warnings: list[str],
+    ) -> list[AnchorInput]:
+        """Convert raw anchors to absolute time; out-of-range and low-confidence ones are marked."""
+        inputs: list[AnchorInput] = []
+        for chunk, result in chunk_results:
+            chunk_duration = max(0.0, chunk.end_sec - chunk.start_sec)
+            for anchor_index, raw in enumerate(result.time_anchors):
+                abs_time = round(
+                    max(0.0, min(total_duration_sec, chunk.start_sec + raw.time_sec)), 3
+                )
+                item = AnchorInput(
+                    input_id=len(inputs) + 1,
+                    chunk_index=chunk.index,
+                    anchor_index=anchor_index,
+                    offset_sec=raw.time_sec,
+                    video_time_sec=abs_time,
+                    period_number=raw.period_number,
+                    type=TimeAnchorType(raw.type),
+                    confidence=raw.confidence,
+                    evidence=raw.evidence,
+                )
+                inputs.append(item)
+                if raw.time_sec < 0.0 or raw.time_sec > chunk_duration + 1e-6:
+                    warnings.append(
+                        f"Ignored out-of-range Pass 1 anchor offset {raw.time_sec:.3f}s "
+                        f"in chunk {chunk.index} (valid range: 0.000s..{chunk_duration:.3f}s)."
+                    )
+                    item.ignored = AnchorDecisionKind.IGNORED_OUT_OF_RANGE
+                    continue
+                if raw.confidence < min_confidence:
+                    item.ignored = AnchorDecisionKind.IGNORED_LOW_CONFIDENCE
+                    continue
+                item.candidate = Pass1AnchorCandidate(
+                    video_time_sec=abs_time,
+                    period_number=raw.period_number,
+                    type=TimeAnchorType(raw.type),
+                    confidence=raw.confidence,
+                    needs_review=raw.confidence < 0.80,
+                    evidence=raw.evidence,
+                )
+        return inputs
 
     def _reconcile_period(
         self,

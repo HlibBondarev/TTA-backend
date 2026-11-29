@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import time
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from typing import Any, get_args
 
 from pydantic import ValidationError
@@ -100,12 +102,37 @@ def _build_pass1_response_schema(types_module: Any) -> Any:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class Pass1RequestInfo:
+    """Non-secret description of the Pass 1 request for one chunk (for debug artifacts)."""
+
+    model_name: str | None = None
+    prompt_sha256: str | None = None
+
+
+def prompt_sha256(prompt: str) -> str:
+    """Return the hex SHA-256 digest of a UTF-8 prompt."""
+    return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+
+
 class BasePass1Analyzer(ABC):
     """Interface for Pass 1 global chunk analyzers (facilitates testing and model swaps)."""
 
     @abstractmethod
     def analyze_chunk(self, context: AnalysisContext, chunk: VideoChunk) -> Pass1ChunkResult:
         """Analyze one overlapping chunk and return chunk-relative candidate events and anchors."""
+
+    def describe_request(self, context: AnalysisContext, chunk: VideoChunk) -> Pass1RequestInfo:
+        """Describe the request for ``chunk`` without calling any API.
+
+        Args:
+            context: Per-job analysis context.
+            chunk: The chunk the request is (or was) made for.
+
+        Returns:
+            The model name and prompt digest; unknown values are ``None``.
+        """
+        return Pass1RequestInfo()
 
 
 class GeminiPass1Analyzer(BasePass1Analyzer):
@@ -165,6 +192,10 @@ class GeminiPass1Analyzer(BasePass1Analyzer):
             )
         finally:
             self._safe_delete_file(client, uploaded_file)
+
+    def describe_request(self, context: AnalysisContext, chunk: VideoChunk) -> Pass1RequestInfo:
+        prompt = self._prompt_builder.build_chunk_prompt(context, chunk)
+        return Pass1RequestInfo(model_name=self._model_name, prompt_sha256=prompt_sha256(prompt))
 
     def _get_client(self) -> Any:
         if self._client is None:

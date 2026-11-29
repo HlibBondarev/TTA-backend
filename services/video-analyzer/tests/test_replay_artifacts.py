@@ -1,0 +1,481 @@
+"""Replayable Pass 1 / verifier / stage-flow debug artifacts and their loader."""
+
+from __future__ import annotations
+
+import itertools
+import json
+import re
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from uuid import UUID
+
+import pytest
+
+from tests.support import CODE_GOAL, CODE_GOAL_CONCEDED, CODE_STEAL
+from tests.test_orchestrator_and_api import MockFFmpegClient, _orchestrator_with
+from tests.test_verifier import FakeModels
+from video_analyzer.debug import ArtifactRedactor, ReplayBundleError, load_replay_bundle
+from video_analyzer.debug.models import (
+    ARTIFACT_SCHEMA_VERSION,
+    chunk_raw_path,
+    merged_candidates_path,
+    stages_path,
+    verdicts_path,
+)
+from video_analyzer.debug.recorder import ReplayRecorder
+from video_analyzer.media.ffmpeg_client import FFmpegClient, VideoChunk
+from video_analyzer.pass1.anchor_decisions import AnchorDecisionKind
+from video_analyzer.pass1.anchor_reconciler import AnchorReconciler
+from video_analyzer.pass1.gemini_client import BasePass1Analyzer, GeminiPass1Analyzer
+from video_analyzer.pass1.models import Pass1ChunkResult, Pass1RawAnchor, Pass1RawEvent
+from video_analyzer.pipeline.orchestrator import VideoAnalysisOrchestrator
+from video_analyzer.schemas.draft import TimeAnchorType
+from video_analyzer.schemas.request import AnalyzeJobRequest
+from video_analyzer.sport import AnalysisContext
+from video_analyzer.verifier import GeminiClipVerifier
+
+PLAYER_FIRST = "Ivanka"
+PLAYER_LAST = "Petrenko"
+GEMINI_SECRET = "gemini-secret-value-0123456789"
+ROBOFLOW_SECRET = "roboflow-secret-value-9876543210"
+FIXED_START_UTC = datetime(2026, 1, 10, 12, 0, tzinfo=UTC)
+ARTIFACT_KINDS = (
+    "pass1/chunk_000_raw.json",
+    "pass1/chunk_001_raw.json",
+    "pass1/merged_candidates.json",
+    "pass1/anchor_reconciliation.json",
+    "verifier/verdicts.json",
+    "pipeline/stages.json",
+)
+
+
+# ----------------------------------------------------------------------------- fixtures
+
+
+class _TwoChunkFFmpeg(MockFFmpegClient):
+    """Two 130 s chunks overlapping by 20 s, plus the mezzanine the verifier needs."""
+
+    def create_pass1_chunks(self, video_path, probe, output_dir, **kwargs):
+        output_dir.mkdir(parents=True, exist_ok=True)
+        FFmpegClient.mezzanine_path(output_dir).write_bytes(b"mezzanine")
+        chunks = []
+        for index, (start, end) in enumerate(((0.0, 130.0), (110.0, 240.0))):
+            path = output_dir / f"chunk_{index}.mp4"
+            path.write_bytes(b"mp4")
+            chunks.append(VideoChunk(index=index, start_sec=start, end_sec=end, path=path))
+        return chunks
+
+
+def _anchor(time_sec: float, anchor_type: TimeAnchorType, confidence: float = 0.9):
+    return Pass1RawAnchor(
+        time_sec=time_sec,
+        period_number=1,
+        type=anchor_type,
+        confidence=confidence,
+        evidence=f"whistle near {PLAYER_FIRST} {PLAYER_LAST}",
+    )
+
+
+def _event(code: str, time_sec: float, acting_team: str, **kwargs: Any) -> Pass1RawEvent:
+    return Pass1RawEvent(
+        time_sec=time_sec,
+        prompt_code=code,
+        period_number=1,
+        confidence=0.9,
+        acting_team=acting_team,
+        evidence=f"{PLAYER_LAST} shoots; key {GEMINI_SECRET}",
+        **kwargs,
+    )
+
+
+_CHUNK_RESULTS: dict[int, Pass1ChunkResult] = {
+    0: Pass1ChunkResult(
+        tracked_attack_direction="left",
+        time_anchors=[
+            _anchor(5.0, TimeAnchorType.PERIOD_START, 0.95),
+            _anchor(8.0, TimeAnchorType.PERIOD_START),
+            _anchor(60.0, TimeAnchorType.STOPPAGE_START),
+            _anchor(70.0, TimeAnchorType.STOPPAGE_END),
+            _anchor(90.0, TimeAnchorType.STOPPAGE_START, 0.3),
+            _anchor(500.0, TimeAnchorType.STOPPAGE_END),
+        ],
+        period_events=[
+            _event(CODE_GOAL, 45.0, "tracked", actor_bbox_normalized=[0.45, 0.35, 0.55, 0.65]),
+            _event(CODE_STEAL, 115.0, "unknown", pool_zone_hint="center"),
+        ],
+    ),
+    1: Pass1ChunkResult(
+        tracked_attack_direction="right",
+        time_anchors=[
+            _anchor(10.0, TimeAnchorType.STOPPAGE_END),
+            _anchor(110.0, TimeAnchorType.PERIOD_END, 0.96),
+            _anchor(118.0, TimeAnchorType.STOPPAGE_START),
+        ],
+        period_events=[
+            _event(CODE_STEAL, 5.5, "unknown"),
+            _event(CODE_GOAL_CONCEDED, 70.0, "opponent"),
+        ],
+    ),
+}
+
+
+class _ScriptedPass1(BasePass1Analyzer):
+    def analyze_chunk(self, context: AnalysisContext, chunk: VideoChunk) -> Pass1ChunkResult:
+        return _CHUNK_RESULTS[chunk.index].model_copy(deep=True)
+
+
+def _first_line_codes(contents: list[Any]) -> dict[int, str]:
+    labels: dict[int, str] = {}
+    for item in contents:
+        if isinstance(item, str) and (match := re.match(r"Clip (\d+) ", item)):
+            labels[int(match.group(1))] = item.split("\n", 1)[0]
+    return labels
+
+
+def _drop_steals(ids: list[int], contents: list[Any]) -> list[dict[str, Any]]:
+    labels = _first_line_codes(contents)
+    verdicts = []
+    for item_id in ids:
+        is_steal = CODE_STEAL in labels.get(item_id, "")
+        verdicts.append(
+            {
+                "item_id": item_id,
+                "verdict": "drop" if is_steal else "keep",
+                "acting_team": "tracked",
+                "is_live_play": True,
+                "confidence": 0.8,
+                "reason": f"{PLAYER_FIRST} {PLAYER_LAST} visible",
+            }
+        )
+    return verdicts
+
+
+def _orchestrator(tmp_path: Path) -> VideoAnalysisOrchestrator:
+    ffmpeg = _TwoChunkFFmpeg()
+    orchestrator = _orchestrator_with(
+        tmp_path,
+        ffmpeg=ffmpeg,
+        pass1=_ScriptedPass1(),
+        gemini_api_key=GEMINI_SECRET,
+        roboflow_api_key=ROBOFLOW_SECRET,
+    )
+    orchestrator._verifier = GeminiClipVerifier(  # noqa: SLF001 - wire the stage directly
+        api_key="test-key",
+        ffmpeg_client=ffmpeg,  # type: ignore[arg-type]
+        client=SimpleNamespace(models=FakeModels(_drop_steals)),
+    )
+    return orchestrator
+
+
+@pytest.fixture
+def named_request(sample_job_request: AnalyzeJobRequest) -> AnalyzeJobRequest:
+    """Sample request with a real-looking first lineup name and a fixed video start."""
+    snapshot = sample_job_request.match_snapshot
+    lineup = list(snapshot.lineup)
+    lineup[0] = lineup[0].model_copy(update={"first_name": PLAYER_FIRST, "last_name": PLAYER_LAST})
+    return sample_job_request.model_copy(
+        update={
+            "video_start_utc": FIXED_START_UTC,
+            "match_snapshot": snapshot.model_copy(update={"lineup": lineup}),
+        }
+    )
+
+
+def _deterministic_draft_bytes(
+    request: AnalyzeJobRequest,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    debug_dir: Path | None,
+) -> bytes:
+    counter = itertools.count(1)
+    monkeypatch.setattr(
+        "video_analyzer.pipeline.orchestrator.uuid4",
+        lambda: UUID(int=next(counter)),
+    )
+    draft = _orchestrator(tmp_path).run(request, debug_dir=debug_dir)
+    payload = draft.model_dump(mode="json", by_alias=True)
+    payload["diagnostics"].pop("timingsSec")
+    return json.dumps(payload, sort_keys=True).encode("utf-8")
+
+
+# ----------------------------------------------------------------------------- pipeline
+
+
+def test_pipeline_writes_all_artifact_types_and_the_bundle_round_trips(
+    named_request: AnalyzeJobRequest, tmp_path: Path
+) -> None:
+    debug_dir = tmp_path / "debug"
+
+    _orchestrator(tmp_path).run(named_request, debug_dir=debug_dir)
+
+    for relative in ARTIFACT_KINDS:
+        payload = json.loads((debug_dir / relative).read_text(encoding="utf-8"))
+        assert payload["artifactSchemaVersion"] == ARTIFACT_SCHEMA_VERSION
+        assert payload["jobId"] == str(named_request.job_id)
+    bundle = load_replay_bundle(debug_dir)
+    assert [chunk.chunk_index for chunk in bundle.chunks] == [0, 1]
+    pairs = [(chunk_raw_path(debug_dir, c.chunk_index), c) for c in bundle.chunks]
+    pairs += [
+        (merged_candidates_path(debug_dir), bundle.merged_candidates),
+        (debug_dir / "pass1/anchor_reconciliation.json", bundle.anchor_reconciliation),
+        (verdicts_path(debug_dir), bundle.verdicts),
+        (stages_path(debug_dir), bundle.stages),
+    ]
+    for path, artifact in pairs:
+        assert artifact is not None
+        on_disk = json.loads(path.read_text(encoding="utf-8"))
+        assert artifact.model_dump(mode="json", by_alias=True) == on_disk
+
+
+def test_chunk_artifacts_keep_the_raw_payload_and_request_description(
+    named_request: AnalyzeJobRequest, tmp_path: Path
+) -> None:
+    debug_dir = tmp_path / "debug"
+
+    _orchestrator(tmp_path).run(named_request, debug_dir=debug_dir)
+
+    chunk = load_replay_bundle(debug_dir).chunks[1]
+    assert (chunk.start_sec, chunk.end_sec) == (110.0, 240.0)
+    assert chunk.response.tracked_attack_direction == "right"
+    assert [event.acting_team for event in chunk.response.period_events] == [
+        "unknown",
+        "opponent",
+    ]
+    # The default analyzer interface describes nothing it does not know.
+    assert chunk.model_name is None and chunk.prompt_sha256 is None
+
+
+def test_acting_team_attack_direction_and_merge_provenance_survive_dedup(
+    named_request: AnalyzeJobRequest, tmp_path: Path
+) -> None:
+    debug_dir = tmp_path / "debug"
+
+    _orchestrator(tmp_path).run(named_request, debug_dir=debug_dir)
+
+    merged = load_replay_bundle(debug_dir).merged_candidates
+    assert merged is not None and merged.raw_event_count == 4
+    by_code = {record.prompt_code: record for record in merged.candidates}
+    assert by_code[CODE_GOAL].acting_team == "tracked"
+    assert by_code[CODE_GOAL].tracked_attack_direction == "left"
+    assert by_code[CODE_GOAL].actor_bbox_normalized == [0.45, 0.35, 0.55, 0.65]
+    assert by_code[CODE_GOAL_CONCEDED].acting_team == "opponent"
+    assert by_code[CODE_GOAL_CONCEDED].tracked_attack_direction == "right"
+    steal = by_code[CODE_STEAL]
+    assert steal.acting_team == "unknown"
+    assert steal.pool_zone_hint == "center"
+    assert steal.source_chunks == [0, 1]
+    assert {member.raw_event_id for member in steal.merged_from} == {
+        "chunk000/event001",
+        "chunk001/event000",
+    }
+
+
+def test_every_input_anchor_has_a_decision_with_time_type_and_reason(
+    named_request: AnalyzeJobRequest, tmp_path: Path
+) -> None:
+    debug_dir = tmp_path / "debug"
+
+    _orchestrator(tmp_path).run(named_request, debug_dir=debug_dir)
+
+    recon = load_replay_bundle(debug_dir).anchor_reconciliation
+    assert recon is not None
+    assert len(recon.decisions) == len(recon.inputs) == 9
+    decided = {(d.type, d.video_time_sec): d.decision for d in recon.decisions}
+    assert decided == {
+        ("PeriodStart", 5.0): AnchorDecisionKind.KEPT,
+        ("PeriodStart", 8.0): AnchorDecisionKind.COLLAPSED,
+        ("StoppageStart", 60.0): AnchorDecisionKind.PAIRED,
+        ("StoppageEnd", 70.0): AnchorDecisionKind.PAIRED,
+        ("StoppageStart", 90.0): AnchorDecisionKind.IGNORED_LOW_CONFIDENCE,
+        ("StoppageEnd", 240.0): AnchorDecisionKind.IGNORED_OUT_OF_RANGE,
+        ("StoppageEnd", 120.0): AnchorDecisionKind.ORPHANED,
+        ("PeriodEnd", 220.0): AnchorDecisionKind.KEPT,
+        ("StoppageStart", 228.0): AnchorDecisionKind.IGNORED_OUT_OF_BOUNDS,
+    }
+    assert all(decision.reason for decision in recon.decisions)
+    collapsed = next(d for d in recon.decisions if d.decision == AnchorDecisionKind.COLLAPSED)
+    assert collapsed.anchor_id == "anchor001"
+    assert [output.source_input_ids for output in recon.outputs][0] == [1, 2]
+
+
+def test_every_verifier_verdict_is_recorded_with_its_clip_window(
+    named_request: AnalyzeJobRequest, tmp_path: Path
+) -> None:
+    debug_dir = tmp_path / "debug"
+
+    _orchestrator(tmp_path).run(named_request, debug_dir=debug_dir)
+
+    verdicts = load_replay_bundle(debug_dir).verdicts
+    assert verdicts is not None and verdicts.verifier_enabled is True
+    # 4 reconciled anchors + 3 merged events, every one answered by the fake model.
+    assert len(verdicts.verdicts) == 7
+    assert all(record.status == "verdict" for record in verdicts.verdicts)
+    for record in verdicts.verdicts:
+        assert record.fps == 4
+        assert record.clip_start_sec <= record.video_time_sec < record.clip_end_sec
+    steal = next(record for record in verdicts.verdicts if record.label == CODE_STEAL)
+    assert steal.verdict == "drop" and steal.survived is False
+    assert steal.subject_id == "cand002"
+    assert (steal.clip_start_sec, steal.clip_end_sec) == (112.0, 117.0)
+    goal = next(record for record in verdicts.verdicts if record.label == CODE_GOAL)
+    assert goal.verdict == "keep" and goal.survived is True and goal.confidence == 0.8
+
+
+def test_stage_flow_tracks_counts_and_ids_through_pass2(
+    named_request: AnalyzeJobRequest, tmp_path: Path
+) -> None:
+    debug_dir = tmp_path / "debug"
+
+    draft = _orchestrator(tmp_path).run(named_request, debug_dir=debug_dir)
+
+    stages = load_replay_bundle(debug_dir).stages
+    assert stages is not None
+    by_name = {stage.name: stage for stage in stages.stages}
+    assert list(by_name) == [
+        "pass1_dedup",
+        "anchor_reconcile",
+        "verifier_events",
+        "verifier_anchors",
+        "dead_time_filter",
+        "pass2",
+    ]
+    assert (by_name["pass1_dedup"].input_count, by_name["pass1_dedup"].output_count) == (4, 3)
+    assert by_name["verifier_events"].output_ids == ["cand001", "cand003"]
+    assert by_name["pass2"].input_ids == ["cand001", "cand003"]
+    assert list(stages.draft_event_ids.values()) == [event.id for event in draft.events]
+
+
+def test_artifacts_contain_no_secrets_or_player_names(
+    named_request: AnalyzeJobRequest, tmp_path: Path
+) -> None:
+    debug_dir = tmp_path / "debug"
+
+    _orchestrator(tmp_path).run(named_request, debug_dir=debug_dir)
+
+    forbidden = (PLAYER_FIRST, PLAYER_LAST, GEMINI_SECRET, ROBOFLOW_SECRET, "test-key")
+    texts = [path.read_text(encoding="utf-8") for path in debug_dir.rglob("*.json")]
+    assert len(texts) >= len(ARTIFACT_KINDS)
+    for text in texts:
+        lowered = text.lower()
+        assert not [term for term in forbidden if term.lower() in lowered]
+        assert "files/" not in text  # no uploaded Gemini file URIs
+    merged = json.loads(merged_candidates_path(debug_dir).read_text(encoding="utf-8"))
+    assert "[redacted-name]" in merged["candidates"][0]["evidence"]
+    assert "[redacted-secret]" in merged["candidates"][0]["evidence"]
+
+
+def test_draft_is_byte_identical_with_and_without_debug_dir(
+    named_request: AnalyzeJobRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    without = _deterministic_draft_bytes(named_request, tmp_path, monkeypatch, None)
+    with_debug = _deterministic_draft_bytes(
+        named_request, tmp_path, monkeypatch, tmp_path / "debug"
+    )
+
+    assert (tmp_path / "debug" / "pipeline" / "stages.json").is_file()
+    assert with_debug == without
+
+
+def test_recorder_failures_never_change_or_fail_the_draft(
+    named_request: AnalyzeJobRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    without = _deterministic_draft_bytes(named_request, tmp_path, monkeypatch, None)
+
+    def explode(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("recording exploded")
+
+    monkeypatch.setattr(ReplayRecorder, "_write", explode)
+    broken = _deterministic_draft_bytes(named_request, tmp_path, monkeypatch, tmp_path / "debug")
+
+    assert broken == without
+    assert not (tmp_path / "debug" / "pipeline").exists()
+
+
+# ----------------------------------------------------------------------------- units
+
+
+def test_gemini_analyzer_describes_model_and_prompt_digest_without_api_calls(
+    sample_context: AnalysisContext, tmp_path: Path
+) -> None:
+    analyzer = GeminiPass1Analyzer(api_key="", model_name="gemini-test", client=object())
+    chunk = VideoChunk(index=0, start_sec=0.0, end_sec=60.0, path=tmp_path / "c.mp4")
+
+    info = analyzer.describe_request(sample_context, chunk)
+
+    assert info.model_name == "gemini-test"
+    assert info.prompt_sha256 is not None and re.fullmatch(r"[0-9a-f]{64}", info.prompt_sha256)
+    assert analyzer.describe_request(sample_context, chunk) == info
+
+
+def test_reconcile_detailed_matches_reconcile_and_marks_trailing_start_kept(
+    tmp_path: Path,
+) -> None:
+    chunk = VideoChunk(index=0, start_sec=0.0, end_sec=100.0, path=tmp_path / "c.mp4")
+    result = Pass1ChunkResult(
+        time_anchors=[
+            _anchor(1.0, TimeAnchorType.PERIOD_START),
+            _anchor(40.0, TimeAnchorType.STOPPAGE_START),
+        ]
+    )
+    reconciler = AnchorReconciler()
+
+    detailed = reconciler.reconcile_detailed([(chunk, result)], total_duration_sec=100.0)
+    plain, warnings = reconciler.reconcile([(chunk, result)], total_duration_sec=100.0)
+
+    assert [(a.type, a.video_time_sec) for a in detailed.anchors] == [
+        (a.type, a.video_time_sec) for a in plain
+    ]
+    assert detailed.warnings == warnings
+    assert [d.kind for d in detailed.decisions] == [
+        AnchorDecisionKind.KEPT,
+        AnchorDecisionKind.KEPT,
+    ]
+    assert "trailing" in detailed.decisions[1].reason
+
+
+def test_redactor_replaces_whole_word_names_and_secrets_only() -> None:
+    redactor = ArtifactRedactor(names=["Ann", "Ann Lee", "X"], secrets=["s3cr3t-key"])
+
+    payload = redactor.redact(
+        {"a": "Ann Lee scored; Annual review, key=s3cr3t-key", "b": [1, "x ann"], "c": None}
+    )
+
+    assert payload == {
+        "a": "[redacted-name] scored; Annual review, key=[redacted-secret]",
+        "b": [1, "x [redacted-name]"],
+        "c": None,
+    }
+
+
+def test_disabled_recorder_writes_nothing(tmp_path: Path) -> None:
+    recorder = ReplayRecorder(None, UUID(int=1))
+
+    recorder.record_dead_time([], [])
+
+    assert recorder.enabled is False
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_loader_rejects_missing_dirs_and_unsupported_versions(tmp_path: Path) -> None:
+    with pytest.raises(ReplayBundleError, match="not found"):
+        load_replay_bundle(tmp_path / "missing")
+
+    stage_file = stages_path(tmp_path)
+    stage_file.parent.mkdir(parents=True)
+    stage_file.write_text(
+        json.dumps({"artifactSchemaVersion": 99, "jobId": str(UUID(int=1))}), encoding="utf-8"
+    )
+    with pytest.raises(ReplayBundleError, match="unsupported artifactSchemaVersion"):
+        load_replay_bundle(tmp_path)
+
+
+def test_loader_returns_an_empty_bundle_for_a_debug_dir_without_artifacts(
+    tmp_path: Path,
+) -> None:
+    bundle = load_replay_bundle(tmp_path)
+
+    assert bundle.chunks == []
+    assert bundle.merged_candidates is None and bundle.verdicts is None
+    assert bundle.anchor_reconciliation is None and bundle.stages is None
