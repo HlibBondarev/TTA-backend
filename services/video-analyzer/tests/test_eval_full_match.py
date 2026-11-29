@@ -355,3 +355,176 @@ def test_evaluate_cli_reports_invalid_ground_truth(
     not_json = tmp_path / "not_json.json"
     not_json.write_text("{not json", encoding="utf-8")
     assert cli_main(["evaluate", "--draft", str(DRAFT_FIXTURE), "--labels", str(not_json)]) == 2
+
+
+# --------------------------------------------------------------------------------------------
+# Review hardening: boundaries, finite times, conflicting verdicts, safe JSON output
+# --------------------------------------------------------------------------------------------
+
+
+def test_period_start_is_scored_against_first_touch_not_the_generic_time() -> None:
+    _, truth = _load()
+    period_start = truth.ground_truth_time_anchors[0]
+    assert (period_start.video_time_sec, period_start.first_ball_touch_video_time_sec) == (
+        9.0,
+        15.0,
+    )
+    assert period_start.scored_time_sec == 15.0
+    # A scorer reading videoTimeSec would pair the 9.0 s draft anchor with a 0.0 s offset.
+    assert _report(MatchMode.MAPPED).anchors.offsets_by_type["PeriodStart"].max_offset_sec == -6.0
+
+
+@pytest.mark.parametrize(("draft_time", "paired"), [(80.55, True), (80.551, False)])
+def test_mapped_anchor_epsilon_is_inclusive(draft_time: float, paired: bool) -> None:
+    payload = _draft_payload()
+    payload["timeAnchors"][1]["videoTimeSec"] = draft_time  # coach mapped 80.5 s
+    draft = EvalDraft.model_validate(payload)
+    _, truth = _load()
+
+    anchors = evaluate_full_match(draft, truth, match_mode=MatchMode.MAPPED).anchors
+
+    assert anchors.offsets_by_type["StoppageStart"].count == (2 if paired else 1)
+
+
+@pytest.mark.parametrize("field", ["whistleVideoTimeSec", "firstBallTouchVideoTimeSec"])
+def test_non_finite_anchor_times_are_rejected(field: str) -> None:
+    payload = _truth_payload()
+    payload["groundTruthTimeAnchors"][0][field] = float("inf")
+    with pytest.raises(ValidationError, match="finite"):
+        parse_labels(json.dumps(payload))  # json.dumps emits Infinity, as 1e309 would decode
+
+
+def test_absent_whistle_time_stays_valid() -> None:
+    payload = _truth_payload()
+    payload["groundTruthTimeAnchors"][0]["whistleVideoTimeSec"] = None
+    truth = parse_labels(json.dumps(payload))
+    assert isinstance(truth, FullMatchGroundTruth)
+    draft, _ = _load()
+    whistle = evaluate_full_match(draft, truth).anchors.period_start_whistle_offset
+    assert whistle.count == 1
+
+
+def test_conflicting_verdicts_for_one_draft_event_are_rejected() -> None:
+    payload = _truth_payload()
+    false_positive = copy.deepcopy(payload["v3ModelComparisons"][3])
+    false_positive["row"] = 8
+    false_positive["draftEventId"] = payload["v3ModelComparisons"][0]["draftEventId"]
+    false_positive["groundTruth"]["periodNumber"] = None
+    payload["v3ModelComparisons"].append(false_positive)
+    with pytest.raises(ValidationError, match="mixes false-positive and real-event verdicts"):
+        parse_labels(json.dumps(payload))
+
+
+@pytest.mark.parametrize("period", [1, None])
+def test_single_false_positive_row_is_unmatched_with_or_without_period(period) -> None:
+    payload = _truth_payload()
+    payload["v3ModelComparisons"][3]["groundTruth"]["periodNumber"] = period
+    truth = parse_labels(json.dumps(payload))
+    assert isinstance(truth, FullMatchGroundTruth)
+    draft, _ = _load()
+
+    events = evaluate_full_match(draft, truth, match_mode=MatchMode.MAPPED).events
+
+    assert events.matched_events == 6
+    assert _pair(events.real_event_precision) == (6, 8)
+
+
+def _evaluate_args(labels: Path, draft: Path = DRAFT_FIXTURE) -> list[str]:
+    return ["evaluate", "--draft", str(draft), "--labels", str(labels)]
+
+
+@pytest.mark.parametrize("target", ["labels", "draft"])
+def test_json_out_must_not_overwrite_an_input(
+    target: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    labels = tmp_path / "truth.json"
+    draft = tmp_path / "draft.json"
+    labels.write_bytes(TRUTH_FIXTURE.read_bytes())
+    draft.write_bytes(DRAFT_FIXTURE.read_bytes())
+    protected = labels if target == "labels" else draft
+    original = protected.read_bytes()
+
+    exit_code = cli_main([*_evaluate_args(labels, draft), "--json-out", str(protected)])
+
+    assert exit_code == 2
+    assert "must not overwrite the draft or labels" in capsys.readouterr().err
+    assert protected.read_bytes() == original
+
+
+def test_json_out_rejects_a_hard_link_to_the_labels(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    labels = tmp_path / "truth.json"
+    labels.write_bytes(TRUTH_FIXTURE.read_bytes())
+    alias = tmp_path / "alias.json"
+    try:
+        alias.hardlink_to(labels)
+    except OSError:
+        pytest.skip("hard links are not supported on this filesystem")
+
+    assert cli_main([*_evaluate_args(labels), "--json-out", str(alias)]) == 2
+    assert "must not overwrite" in capsys.readouterr().err
+    assert labels.read_bytes() == TRUTH_FIXTURE.read_bytes()
+
+
+def test_json_out_rejects_a_symlink_to_the_labels(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    labels = tmp_path / "truth.json"
+    labels.write_bytes(TRUTH_FIXTURE.read_bytes())
+    alias = tmp_path / "alias.json"
+    try:
+        alias.symlink_to(labels)
+    except OSError:
+        pytest.skip("symlinks are not permitted in this environment")
+
+    assert cli_main([*_evaluate_args(labels), "--json-out", str(alias)]) == 2
+    assert "must not overwrite" in capsys.readouterr().err
+
+
+def test_json_out_symlink_loop_exits_with_code_2(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    first, second = tmp_path / "loop_a", tmp_path / "loop_b"
+    try:
+        first.symlink_to(second)
+        second.symlink_to(first)
+    except OSError:
+        pytest.skip("symlinks are not permitted in this environment")
+
+    exit_code = cli_main([*_evaluate_args(TRUTH_FIXTURE), "--json-out", str(first / "r.json")])
+
+    assert exit_code == 2
+    assert "cannot write JSON report" in capsys.readouterr().err
+
+
+def test_json_report_writer_rejects_non_finite_values(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    from video_analyzer.cli import _write_json_report
+
+    out = tmp_path / "report.json"
+    assert _write_json_report(str(out), {"offset": float("-inf")}) == 2
+    assert "cannot write JSON report" in capsys.readouterr().err
+    assert not out.exists()
+    assert _write_json_report(str(out), {"offset": -6.0}) == 0
+    assert json.loads(out.read_text(encoding="utf-8")) == {"offset": -6.0}
+
+
+@pytest.mark.parametrize("error", [RuntimeError("Symlink loop"), OSError("Too many links")])
+def test_json_out_resolution_failure_exits_with_code_2(
+    error: Exception,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """Python 3.12 raises RuntimeError and 3.13+ OSError for a symlink loop in resolve()."""
+    from video_analyzer.cli import _write_json_report
+
+    def failing_resolve(self: Path, strict: bool = False) -> Path:
+        raise error
+
+    monkeypatch.setattr(Path, "resolve", failing_resolve)
+
+    assert _write_json_report(str(tmp_path / "report.json"), {"ok": 1}) == 2
+    assert "cannot write JSON report" in capsys.readouterr().err

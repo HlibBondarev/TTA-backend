@@ -201,11 +201,13 @@ def pair_events_mapped(draft: EvalDraft, truth: FullMatchGroundTruth) -> EventPa
     index_by_id = {event.id: idx for idx, event in enumerate(draft.events) if event.id}
     pairs: dict[int, int] = {}
     row_periods: dict[int, int] = {}
+    seen: set[int] = set()
     resolved = 0
     for comparison in truth.v3_model_comparisons:
         draft_idx = index_by_id.get(comparison.draft_event_id)
-        if draft_idx is None or draft_idx in pairs or draft_idx in row_periods:
+        if draft_idx is None or draft_idx in seen:
             continue
+        seen.add(draft_idx)
         resolved += 1
         truth_idx = truth.linked_event_index(comparison)
         if truth_idx is not None and truth_idx not in pairs.values():
@@ -256,7 +258,7 @@ def _closest_anchor(
         for idx, pred in enumerate(predicted)
         if idx not in used
         and pred.type == anchor.type
-        and abs(pred.video_time_sec - target_sec) <= MAPPED_ANCHOR_EPSILON_SEC
+        and _within(pred.video_time_sec - target_sec, MAPPED_ANCHOR_EPSILON_SEC)
     ]
     return min(candidates)[1] if candidates else None
 

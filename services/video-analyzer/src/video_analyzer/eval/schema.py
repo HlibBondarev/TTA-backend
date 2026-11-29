@@ -80,9 +80,9 @@ class GroundTruthPeriod(StrictCamelCaseModel):
     """Timing of one match period in video seconds."""
 
     period_number: int = Field(ge=1)
-    whistle_start_sec: float = Field(ge=0.0)
-    clock_start_first_touch_sec: float = Field(ge=0.0)
-    period_end_sec: float = Field(ge=0.0)
+    whistle_start_sec: float = Field(ge=0.0, allow_inf_nan=False)
+    clock_start_first_touch_sec: float = Field(ge=0.0, allow_inf_nan=False)
+    period_end_sec: float = Field(ge=0.0, allow_inf_nan=False)
     tracked_defended_goal_side: str | None = None
     tracked_attacked_goal_side: str | None = None
 
@@ -91,7 +91,7 @@ class GroundTruthEvent(StrictCamelCaseModel):
     """One coach-verified game event of the full match."""
 
     source: str = Field(min_length=1, description="Origin key, e.g. v3_row_01_e01 or missed_fn_01.")
-    video_time_sec: float = Field(ge=0.0)
+    video_time_sec: float = Field(ge=0.0, allow_inf_nan=False)
     period_number: int | None = Field(default=None, ge=1)
     event_definition_id: UUID
     short_name: str | None = None
@@ -113,15 +113,17 @@ class GroundTruthAnchor(StrictCamelCaseModel):
 
     period_number: int | None = Field(default=None, ge=1)
     type: TimeAnchorType
-    video_time_sec: float = Field(ge=0.0)
+    video_time_sec: float = Field(ge=0.0, allow_inf_nan=False)
     model_video_time_sec: float | None = Field(
-        default=None, description="Time of the draft anchor the coach mapped to this anchor."
+        default=None,
+        allow_inf_nan=False,
+        description="Time of the draft anchor the coach mapped to this anchor.",
     )
     was_missed_by_v3: bool | None = None
     evidence: Any = None
     coach_note: Any = None
-    whistle_video_time_sec: float | None = None
-    first_ball_touch_video_time_sec: float | None = None
+    whistle_video_time_sec: float | None = Field(default=None, allow_inf_nan=False)
+    first_ball_touch_video_time_sec: float | None = Field(default=None, allow_inf_nan=False)
 
     @property
     def scored_time_sec(self) -> float:
@@ -200,9 +202,20 @@ class FullMatchGroundTruth(StrictCamelCaseModel):
 
     @model_validator(mode="after")
     def _comparisons_link_to_events(self) -> FullMatchGroundTruth:
+        verdicts: dict[UUID, set[bool]] = {}
         for comparison in self.v3_model_comparisons:
+            verdicts.setdefault(comparison.draft_event_id, set()).add(
+                comparison.ground_truth.is_false_positive
+            )
             if not comparison.ground_truth.is_false_positive:
                 self.linked_event_index(comparison)
+        conflicting = sorted(str(key) for key, seen in verdicts.items() if len(seen) > 1)
+        if conflicting:
+            raise ValueError(
+                "v3ModelComparisons mixes false-positive and real-event verdicts for draftEventId "
+                + ", ".join(conflicting)
+                + "."
+            )
         return self
 
     @property

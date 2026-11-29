@@ -204,7 +204,18 @@ The default `--tolerance-sec` is **5.0 s** (the canonical tolerance).
 Labels with `schemaVersion: "1.0-ground-truth"` (`periods`, `groundTruthEvents`, `groundTruthTimeAnchors`, `v3FalsePositiveTimeAnchors`, `v3ModelComparisons`) are scored by `video_analyzer.eval.full_match`. Unknown keys fail validation, so a renamed key never parses zero labels. Anchor `evidence` and `coachNote` text are never validated or scored.
 
 ```powershell
-tta-video-analyzer evaluate --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_v3_ground_truth.json [--tolerance-sec 5] [--match-mode mapped|time] [--json-out .\output\full_match_v3_eval.json]
+tta-video-analyzer evaluate --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_v3_ground_truth.json
+```
+
+Optional arguments:
+- `--tolerance-sec 5`: time tolerance in seconds (default `5`).
+- `--match-mode mapped` or `--match-mode time`: score a single mode (default: both when the mapping resolves, else `time`).
+- `--json-out .\output\full_match_v3_eval.json`: also write the full JSON report. The path must differ from `--draft` and `--labels`.
+
+For example:
+
+```powershell
+tta-video-analyzer evaluate --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_v3_ground_truth.json --match-mode mapped --json-out .\output\full_match_v3_eval.json
 ```
 
 - **Match modes**: `mapped` pairs draft events through the coach's `v3ModelComparisons[].draftEventId`; `time` matches greedily by time. Without `--match-mode`, both are reported when the mapping resolves against the draft, else only `time`.

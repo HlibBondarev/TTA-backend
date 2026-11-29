@@ -32,7 +32,7 @@
     {
       "periodNumber": 1,
       "type": "PeriodStart",
-      "videoTimeSec": 15.0,
+      "videoTimeSec": 9.0,
       "modelVideoTimeSec": 9.0,
       "wasMissedByV3": false,
       "evidence": "Synthetic model text; never scored.",
