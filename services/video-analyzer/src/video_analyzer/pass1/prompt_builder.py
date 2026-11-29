@@ -8,7 +8,7 @@ from decimal import Decimal
 from video_analyzer.media.ffmpeg_client import VideoChunk
 from video_analyzer.sport.context import AnalysisContext
 from video_analyzer.sport.events import EventDefinition
-from video_analyzer.sport.profile import PromptRuleBlock
+from video_analyzer.sport.profile import PromptRuleBlock, SportProfile
 
 
 def _format_definition_line(definition: EventDefinition) -> str:
@@ -23,21 +23,19 @@ def _format_definition_line(definition: EventDefinition) -> str:
     )
 
 
-def _polarity_example(catalog: Sequence[EventDefinition]) -> str:
-    """Build an example pair of same-name definitions with opposite polarity (or empty text)."""
-    by_name: dict[str, dict[bool, EventDefinition]] = {}
-    for definition in catalog:
-        by_name.setdefault(definition.name.strip().casefold(), {}).setdefault(
-            definition.is_positive, definition
-        )
-    for variants in by_name.values():
-        if True in variants and False in variants:
-            positive, negative = variants[True], variants[False]
-            return (
-                f" (for example `{positive.prompt_code}` ({positive.name}, POSITIVE) vs "
-                f"`{negative.prompt_code}` ({negative.name}, NEGATIVE))"
-            )
-    return ""
+def _polarity_example(catalog: Sequence[EventDefinition], profile: SportProfile) -> str:
+    """Quote the profile's opposite-polarity example pair when both ids are in the catalog."""
+    pair = profile.polarity_example_ids
+    if pair is None:
+        return ""
+    by_id = {definition.event_definition_id: definition for definition in catalog}
+    positive, negative = by_id.get(pair[0]), by_id.get(pair[1])
+    if positive is None or negative is None:
+        return ""
+    return (
+        f" (for example `{positive.prompt_code}` ({positive.name}, POSITIVE) vs "
+        f"`{negative.prompt_code}` ({negative.name}, NEGATIVE))"
+    )
 
 
 def _format_rule_blocks(blocks: Sequence[PromptRuleBlock]) -> str:
@@ -90,7 +88,7 @@ class Pass1PromptBuilder:
             "the time in the full match video.\n"
             "2. ALWAYS identify actions using the exact `promptCode` from the catalog below. "
             "NEVER invent codes or confuse positive vs negative definitions with the same name"
-            f"{_polarity_example(context.event_catalog)}.\n"
+            f"{_polarity_example(context.event_catalog, context.profile)}.\n"
             f"3. Use BOTH visual action AND audio cues {text.audio_cues} to pinpoint "
             "timestamps.\n"
             "4. `actor_bbox_normalized` is REQUIRED for every event whenever the acting "

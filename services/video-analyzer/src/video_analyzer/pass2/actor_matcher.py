@@ -252,7 +252,9 @@ class ActorMatcher:
         return _MatchInputs(
             target_bbox_px=target_bbox_px,
             diag=hypot(frame_width, frame_height),
-            is_goalkeeper_event=context.profile.is_goalkeeper_event(candidate.definition),
+            is_goalkeeper_event=context.profile.is_goalkeeper_event(
+                candidate.definition.event_definition_id
+            ),
             event_time_sec=event_time,
             spec=TeamClassificationSpec.from_context(context),
             frames_by_index={f.index: f for f in frames} if frames is not None else None,

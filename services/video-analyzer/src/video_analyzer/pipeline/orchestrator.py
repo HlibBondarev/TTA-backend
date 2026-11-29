@@ -942,7 +942,7 @@ class VideoAnalysisOrchestrator:
             event_time_sec=prepared.candidate.video_time_sec,
             geometry=profile.cap_zone_geometry,
             expected_color=profile.expected_actor_cap_color(
-                prepared.candidate.definition, analysis.tracked_cap_color_hint
+                prepared.candidate.definition.event_definition_id, analysis.tracked_cap_color_hint
             ),
             opponent_color=analysis.hints.opponent_cap_color_hint,
             tracked_color=analysis.tracked_cap_color_hint,
@@ -1047,7 +1047,7 @@ class VideoAnalysisOrchestrator:
         assert item.selected_crops is not None
         profile = ctx.analysis.profile
         expected_color = profile.expected_actor_cap_color(
-            item.candidate.definition, ctx.cap_color_hint
+            item.candidate.definition.event_definition_id, ctx.cap_color_hint
         )
         return resolver.resolve(
             selected_crops=item.selected_crops,
@@ -1100,7 +1100,7 @@ class VideoAnalysisOrchestrator:
         analysis = ctx.analysis
         cand = item.candidate
         expected_color = analysis.profile.expected_actor_cap_color(
-            cand.definition, analysis.tracked_cap_color_hint
+            cand.definition.event_definition_id, analysis.tracked_cap_color_hint
         )
         lineup = self._resolve_lineup(item, outcome, ctx, expected_color)
         counters.record_event(

@@ -60,7 +60,8 @@ The analyzer consumes the response of the `.NET` endpoint `GET api/matches/{matc
 
 - `matchLineupId` in the draft output is the snapshot's `lineup[].id`.
 - A snapshot with `lineup: []` parses, but analysis fails fast: `POST /v1/analysis/jobs` returns `422`, and `analyze` exits with code `2` and a clear message before any ffmpeg or Gemini work.
-- Sport-specific behavior (goalkeeper detection from `positionName` / `positionShortName`, prompt wording) lives in a `SportProfile` resolved from `sport`: `WaterPoloProfile` for water polo, a neutral `DefaultProfile` otherwise.
+- Sport-specific behavior lives in a `SportProfile` resolved from `sport.id` (`WaterPoloProfile` for the seeded water polo sport). Every role check is keyed by system UUIDs only: goalkeeper detection by `lineup[].positionId`, goalkeeper / conceded / field-only / confusable events by `eventDefinitions[].id`. Names and short names appear only in logs and prompt text. Event, sport and position ids are distinct types because the seed reuses some UUIDs across kinds (for example `...4f61` is both the Goalkeeper position and the Counter-Attack Stopped event).
+- Only system snapshots are accepted. An unknown `sport.id`, or any `eventDefinitions[*].id` outside the sport profile's system allowlist (custom definitions), is rejected: `POST /v1/analysis/jobs` returns `422` and the CLI snapshot loaders raise `SnapshotSourceError` naming the offending ids. This is defense in depth alongside `.NET`, which already serves system definitions only.
 
 ### Run CLI Analysis on a Local 4K Match Video
 

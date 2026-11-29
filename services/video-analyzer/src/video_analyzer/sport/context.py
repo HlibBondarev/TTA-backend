@@ -7,7 +7,12 @@ from typing import Literal
 
 from video_analyzer.schemas.request import LineupEntry, MatchSnapshot, RuntimeHints, TeamRef
 from video_analyzer.sport.events import EventDefinition
-from video_analyzer.sport.profile import SportProfile, resolve_sport_profile
+from video_analyzer.sport.profile import (
+    SportProfile,
+    UnsupportedSnapshotError,
+    find_non_system_event_definition_ids,
+    resolve_sport_profile,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,13 +50,52 @@ class AnalysisContext:
         return self.hints.tracked_cap_color_hint
 
 
+def ensure_system_snapshot(snapshot: MatchSnapshot) -> SportProfile:
+    """Validate that the snapshot only references the system catalog of a supported sport.
+
+    Defense in depth alongside .NET, which already serves system definitions only: the analyzer
+    also accepts snapshots from API callers and local files.
+
+    Args:
+        snapshot: Parsed match snapshot.
+
+    Returns:
+        The sport profile resolved from ``sport.id``.
+
+    Raises:
+        UnsupportedSnapshotError: When ``sport.id`` has no profile or any
+            ``eventDefinitions[*].id`` is not a system definition of that sport.
+    """
+    profile = resolve_sport_profile(snapshot.sport.id)
+    offending = find_non_system_event_definition_ids(
+        profile, [item.id for item in snapshot.event_definitions]
+    )
+    if offending:
+        raise UnsupportedSnapshotError(
+            f"eventDefinitions contain non-system definitions for sport.id {snapshot.sport.id}: "
+            f"{', '.join(str(item) for item in offending)}."
+        )
+    return profile
+
+
 def build_analysis_context(
     snapshot: MatchSnapshot,
     hints: RuntimeHints | None = None,
     profile: SportProfile | None = None,
 ) -> AnalysisContext:
-    """Resolve the sport profile and event catalog for a snapshot."""
-    resolved = profile or resolve_sport_profile(snapshot.sport)
+    """Validate the snapshot catalog and resolve the sport profile and event catalog.
+
+    Args:
+        snapshot: Parsed match snapshot.
+        hints: Optional runtime cap-color hints.
+        profile: Explicit profile override (tests use :class:`DefaultProfile`); the snapshot is
+            validated against its ``sport.id`` profile either way.
+
+    Raises:
+        UnsupportedSnapshotError: See :func:`ensure_system_snapshot`.
+    """
+    system_profile = ensure_system_snapshot(snapshot)
+    resolved = profile or system_profile
     return AnalysisContext(
         snapshot=snapshot,
         profile=resolved,

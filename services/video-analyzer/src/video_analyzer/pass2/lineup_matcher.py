@@ -214,7 +214,9 @@ class LineupMatcher:
                 actor_evidence.team_class not in _VERIFIED_TEAM_CLASSES
             )
         outcomes[REVIEW_OPPONENT_GOALKEEPER_SIDE] = context.profile.goalkeeper_side_violation(
-            candidate.definition, candidate.tracked_attack_direction, candidate.pool_zone_hint
+            candidate.definition.event_definition_id,
+            candidate.tracked_attack_direction,
+            candidate.pool_zone_hint,
         )
         return outcomes
 
@@ -242,9 +244,9 @@ class LineupMatcher:
         profile: SportProfile,
     ) -> bool:
         """Return True when a goalkeeper-only event would be confirmed on a field player."""
-        return profile.is_goalkeeper_event(candidate.definition) and not profile.is_goalkeeper(
-            chosen
-        )
+        return profile.is_goalkeeper_event(
+            candidate.definition.event_definition_id
+        ) and not profile.is_goalkeeper(chosen.position_id)
 
     @staticmethod
     def _is_field_only_event_on_goalkeeper(
@@ -253,7 +255,9 @@ class LineupMatcher:
         profile: SportProfile,
     ) -> bool:
         """Return True when an event a goalkeeper can never perform would be confirmed on one."""
-        return profile.is_field_only_event(candidate.definition) and profile.is_goalkeeper(chosen)
+        return profile.is_field_only_event(
+            candidate.definition.event_definition_id
+        ) and profile.is_goalkeeper(chosen.position_id)
 
     def _no_cap_outcome(
         self,
@@ -335,18 +339,18 @@ class LineupMatcher:
         max_candidates: int,
         profile: SportProfile,
     ) -> list[CandidateLineup]:
-        if profile.is_goalkeeper_event(candidate.definition):
-            gks = [e for e in team_lineup if profile.is_goalkeeper(e)]
-            others = [e for e in team_lineup if not profile.is_goalkeeper(e)]
+        if profile.is_goalkeeper_event(candidate.definition.event_definition_id):
+            gks = [e for e in team_lineup if profile.is_goalkeeper(e.position_id)]
+            others = [e for e in team_lineup if not profile.is_goalkeeper(e.position_id)]
             ordered = gks + others
             return [
                 CandidateLineup(
                     match_lineup_id=e.id,
                     cap_number=e.number,
-                    score=0.45 if profile.is_goalkeeper(e) else 0.1,
+                    score=0.45 if profile.is_goalkeeper(e.position_id) else 0.1,
                     reason=(
                         "Goalkeeper role heuristic"
-                        if profile.is_goalkeeper(e)
+                        if profile.is_goalkeeper(e.position_id)
                         else "Roster fallback"
                     ),
                 )
