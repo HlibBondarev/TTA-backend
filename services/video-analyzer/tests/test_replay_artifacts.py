@@ -244,7 +244,8 @@ def test_chunk_artifacts_keep_the_raw_payload_and_request_description(
         "opponent",
     ]
     # The default analyzer interface describes nothing it does not know.
-    assert chunk.model_name is None and chunk.prompt_sha256 is None
+    assert chunk.model_name is None
+    assert chunk.prompt_sha256 is None
 
 
 def test_acting_team_attack_direction_and_merge_provenance_survive_dedup(
@@ -255,7 +256,8 @@ def test_acting_team_attack_direction_and_merge_provenance_survive_dedup(
     _orchestrator(tmp_path).run(named_request, debug_dir=debug_dir)
 
     merged = load_replay_bundle(debug_dir).merged_candidates
-    assert merged is not None and merged.raw_event_count == 4
+    assert merged is not None
+    assert merged.raw_event_count == 4
     by_code = {record.prompt_code: record for record in merged.candidates}
     assert by_code[CODE_GOAL].acting_team == "tracked"
     assert by_code[CODE_GOAL].tracked_attack_direction == "left"
@@ -308,7 +310,8 @@ def test_every_verifier_verdict_is_recorded_with_its_clip_window(
     _orchestrator(tmp_path).run(named_request, debug_dir=debug_dir)
 
     verdicts = load_replay_bundle(debug_dir).verdicts
-    assert verdicts is not None and verdicts.verifier_enabled is True
+    assert verdicts is not None
+    assert verdicts.verifier_enabled is True
     # 4 reconciled anchors + 3 merged events, every one answered by the fake model.
     assert len(verdicts.verdicts) == 7
     assert all(record.status == "verdict" for record in verdicts.verdicts)
@@ -316,11 +319,14 @@ def test_every_verifier_verdict_is_recorded_with_its_clip_window(
         assert record.fps == 4
         assert record.clip_start_sec <= record.video_time_sec < record.clip_end_sec
     steal = next(record for record in verdicts.verdicts if record.label == CODE_STEAL)
-    assert steal.verdict == "drop" and steal.survived is False
+    assert steal.verdict == "drop"
+    assert steal.survived is False
     assert steal.subject_id == "cand002"
     assert (steal.clip_start_sec, steal.clip_end_sec) == (112.0, 117.0)
     goal = next(record for record in verdicts.verdicts if record.label == CODE_GOAL)
-    assert goal.verdict == "keep" and goal.survived is True and goal.confidence == 0.8
+    assert goal.verdict == "keep"
+    assert goal.survived is True
+    assert goal.confidence == 0.8
 
 
 def test_stage_flow_tracks_counts_and_ids_through_pass2(
@@ -405,7 +411,8 @@ def test_gemini_analyzer_describes_model_and_prompt_digest_without_api_calls(
     info = analyzer.describe_request(sample_context, chunk)
 
     assert info.model_name == "gemini-test"
-    assert info.prompt_sha256 is not None and re.fullmatch(r"[0-9a-f]{64}", info.prompt_sha256)
+    assert info.prompt_sha256 is not None
+    assert re.fullmatch(r"[0-9a-f]{64}", info.prompt_sha256)
     assert analyzer.describe_request(sample_context, chunk) == info
 
 
@@ -477,5 +484,7 @@ def test_loader_returns_an_empty_bundle_for_a_debug_dir_without_artifacts(
     bundle = load_replay_bundle(tmp_path)
 
     assert bundle.chunks == []
-    assert bundle.merged_candidates is None and bundle.verdicts is None
-    assert bundle.anchor_reconciliation is None and bundle.stages is None
+    assert bundle.merged_candidates is None
+    assert bundle.verdicts is None
+    assert bundle.anchor_reconciliation is None
+    assert bundle.stages is None
