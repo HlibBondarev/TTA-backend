@@ -53,7 +53,9 @@ def _resolve_relabel(
     if verdict.verdict != VerdictKind.RELABEL:
         return current
     target = catalog.get(verdict.relabel_prompt_code or "")
-    if target is None or not profile.are_confusable(current, target):
+    if target is None or not profile.are_confusable(
+        current.event_definition_id, target.event_definition_id
+    ):
         _add_reason(candidate, RELABEL_REJECTED_REASON)
         return current
     return target
@@ -76,7 +78,9 @@ def _derive_cap_color_hint(
     observed = (verdict.actor_cap_color or "").strip().lower()
     if observed:
         return observed
-    expected = profile.expected_actor_cap_color(candidate.definition, tracked_cap_color_hint)
+    expected = profile.expected_actor_cap_color(
+        candidate.definition.event_definition_id, tracked_cap_color_hint
+    )
     if expected or actor_changed:
         return expected
     return candidate.cap_color_hint
@@ -105,12 +109,16 @@ def apply_event_verdict(
         return None, f"Verifier dropped event {label}: {verdict.reason or 'not confirmed'}."
 
     definition = _resolve_relabel(candidate, verdict, catalog, profile)
-    if verdict.acting_team == ACTING_TEAM_OPPONENT and not profile.is_conceded_event(definition):
+    if verdict.acting_team == ACTING_TEAM_OPPONENT and not profile.is_conceded_event(
+        definition.event_definition_id
+    ):
         return None, f"Verifier dropped opponent-team event {label}."
     if not verdict.is_live_play:
         return None, f"Verifier dropped event {label}: not live play."
 
-    actor_changed = profile.relabel_changes_actor(candidate.definition, definition)
+    actor_changed = profile.relabel_changes_actor(
+        candidate.definition.event_definition_id, definition.event_definition_id
+    )
     candidate.definition = definition
     if verdict.acting_team != ACTING_TEAM_UNKNOWN:
         candidate.acting_team = verdict.acting_team

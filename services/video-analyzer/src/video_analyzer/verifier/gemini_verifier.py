@@ -328,7 +328,9 @@ class GeminiClipVerifier(BaseEventVerifier):
         alternatives = tuple(
             definition
             for definition in context.event_catalog
-            if context.profile.are_confusable(event.definition, definition)
+            if context.profile.are_confusable(
+                event.definition.event_definition_id, definition.event_definition_id
+            )
         )
         return ClipDescriptor(
             item_id=item.item_id,

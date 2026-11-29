@@ -9,6 +9,7 @@ from uuid import UUID
 from pydantic import Field, field_validator, model_validator
 
 from video_analyzer.schemas.draft import CamelCaseModel, FoulImpact
+from video_analyzer.sport.ids import EventDefinitionId, PositionId, SportId
 
 
 class VideoSource(CamelCaseModel):
@@ -28,9 +29,9 @@ class VideoSource(CamelCaseModel):
 
 
 class SportSnapshot(CamelCaseModel):
-    """Sport metadata from public.sports."""
+    """Sport metadata from public.sports (``id`` is the canonical identity)."""
 
-    id: UUID
+    id: SportId
     name: str
     short_name: str
 
@@ -95,7 +96,7 @@ class LineupEntry(CamelCaseModel):
     first_name: str
     last_name: str
     number: int = Field(ge=0)
-    position_id: UUID
+    position_id: PositionId
     position_name: str
     position_short_name: str
 
@@ -109,9 +110,13 @@ _FOUL_IMPACT_BY_NUMBER: dict[int, FoulImpact] = {
 
 
 class EventDefinitionSnapshot(CamelCaseModel):
-    """Active system-level event definition as exposed by the .NET snapshot."""
+    """Active system-level event definition as exposed by the .NET snapshot.
 
-    id: UUID
+    The contract carries no owner field; system-only membership is enforced on intake against
+    the sport profile allowlist (see :func:`video_analyzer.sport.context.ensure_system_snapshot`).
+    """
+
+    id: EventDefinitionId
     name: str
     short_name: str
     is_positive: bool
@@ -199,6 +204,15 @@ class AnalyzeJobRequest(CamelCaseModel):
     def _validate_tracked_team_consistency(self) -> AnalyzeJobRequest:
         if self.tracked_team_id != self.match_snapshot.teams.tracked.id:
             raise ValueError("trackedTeamId must match matchSnapshot.teams.tracked.id.")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_system_catalog(self) -> AnalyzeJobRequest:
+        """Reject unknown sports and custom (non-system) event definitions with a 422."""
+        # Imported lazily: the sport context module depends on these request schemas.
+        from video_analyzer.sport.context import ensure_system_snapshot
+
+        ensure_system_snapshot(self.match_snapshot)
         return self
 
     @model_validator(mode="after")

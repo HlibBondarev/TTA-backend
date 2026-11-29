@@ -27,12 +27,17 @@ from video_analyzer.sport import (
     AnalysisContext,
     DefaultProfile,
     WaterPoloProfile,
-    definition_key,
 )
+from video_analyzer.sport import water_polo_ids as wp
+from video_analyzer.sport.ids import EventDefinitionId
 
 
 def _definition(context: AnalysisContext, name: str, positive: bool = True):
     return next(d for d in context.event_catalog if d.name == name and d.is_positive == positive)
+
+
+def _id(context: AnalysisContext, name: str, positive: bool = True) -> EventDefinitionId:
+    return _definition(context, name, positive).event_definition_id
 
 
 def _candidate(context: AnalysisContext, name: str, positive: bool = True) -> Pass1EventCandidate:
@@ -51,29 +56,29 @@ def _candidate(context: AnalysisContext, name: str, positive: bool = True) -> Pa
 # ---------------------------------------------------------------------- profile behavior
 
 
-def test_water_polo_goalkeeper_events_use_name_and_polarity_pairs(
+def test_water_polo_goalkeeper_events_are_keyed_by_system_ids(
     sample_context: AnalysisContext,
 ) -> None:
     profile = WaterPoloProfile()
 
     assert profile.goalkeeper_cap_color == "red"
-    assert ("goal", False) in profile.goalkeeper_event_keys
-    assert ("save", True) in profile.goalkeeper_event_keys
-    assert ("goalkeeper error", False) in profile.goalkeeper_event_keys
-    assert profile.is_goalkeeper_event(_definition(sample_context, "Goal", positive=False))
-    assert profile.is_goalkeeper_event(_definition(sample_context, "Save"))
-    assert profile.is_goalkeeper_event(_definition(sample_context, "Goalkeeper Error", False))
+    assert profile.goalkeeper_event_ids == frozenset(
+        {wp.GOAL_CONCEDED, wp.SAVE, wp.GOALKEEPER_ERROR}
+    )
+    assert profile.is_goalkeeper_event(_id(sample_context, "Goal", positive=False))
+    assert profile.is_goalkeeper_event(_id(sample_context, "Save"))
+    assert profile.is_goalkeeper_event(_id(sample_context, "Goalkeeper Error", False))
     # The positive Goal is scored by a field player.
-    assert not profile.is_goalkeeper_event(_definition(sample_context, "Goal", positive=True))
-    assert not profile.is_goalkeeper_event(_definition(sample_context, "Steal"))
+    assert not profile.is_goalkeeper_event(_id(sample_context, "Goal", positive=True))
+    assert not profile.is_goalkeeper_event(_id(sample_context, "Steal"))
 
 
 def test_expected_actor_cap_color_is_red_for_goalkeeper_events_only(
     sample_context: AnalysisContext,
 ) -> None:
     profile = WaterPoloProfile()
-    conceded = _definition(sample_context, "Goal", positive=False)
-    steal = _definition(sample_context, "Steal")
+    conceded = _id(sample_context, "Goal", positive=False)
+    steal = _id(sample_context, "Steal")
 
     assert profile.expected_actor_cap_color(conceded, "white") == "red"
     assert profile.expected_actor_cap_color(steal, "white") == "white"
@@ -85,12 +90,12 @@ def test_confusable_sets_cover_the_tta_disambiguation_pairs(
     sample_context: AnalysisContext,
 ) -> None:
     profile = WaterPoloProfile()
-    sog = _definition(sample_context, "Shot on Goal")
-    miss = _definition(sample_context, "Missed Shot", positive=False)
-    steal = _definition(sample_context, "Steal")
-    save = _definition(sample_context, "Save")
-    goal_pos = _definition(sample_context, "Goal")
-    goal_neg = _definition(sample_context, "Goal", positive=False)
+    sog = _id(sample_context, "Shot on Goal")
+    miss = _id(sample_context, "Missed Shot", positive=False)
+    steal = _id(sample_context, "Steal")
+    save = _id(sample_context, "Save")
+    goal_pos = _id(sample_context, "Goal")
+    goal_neg = _id(sample_context, "Goal", positive=False)
 
     assert profile.are_confusable(sog, miss)
     assert profile.are_confusable(steal, save)
@@ -98,37 +103,34 @@ def test_confusable_sets_cover_the_tta_disambiguation_pairs(
     assert not profile.are_confusable(sog, steal)
     assert not profile.are_confusable(sog, sog)
     assert DefaultProfile().are_confusable(sog, miss) is False
-    assert definition_key(goal_neg) == ("goal", False)
 
 
 def test_conceded_events_are_the_negative_goal_only(sample_context: AnalysisContext) -> None:
     profile = WaterPoloProfile()
 
-    assert profile.is_conceded_event(_definition(sample_context, "Goal", positive=False))
-    assert not profile.is_conceded_event(_definition(sample_context, "Goal"))
-    assert not profile.is_conceded_event(_definition(sample_context, "Own Goal", False))
+    assert profile.is_conceded_event(_id(sample_context, "Goal", positive=False))
+    assert not profile.is_conceded_event(_id(sample_context, "Goal"))
+    # Own Goal shares the conceded goal's metadata but is a different system definition.
+    assert not profile.is_conceded_event(_id(sample_context, "Own Goal", False))
 
 
-def test_default_profile_treats_the_negative_goal_as_conceded(
-    sample_context: AnalysisContext,
-) -> None:
+def test_default_profile_has_no_conceded_events(sample_context: AnalysisContext) -> None:
     profile = DefaultProfile()
 
-    assert profile.is_conceded_event(_definition(sample_context, "Goal", positive=False))
-    assert not profile.is_conceded_event(_definition(sample_context, "Goal"))
-    assert not profile.is_conceded_event(_definition(sample_context, "Steal"))
+    for definition in sample_context.event_catalog:
+        assert not profile.is_conceded_event(definition.event_definition_id)
 
 
 def test_relabel_changes_actor_only_for_goalkeeper_or_conceded_status_changes(
     sample_context: AnalysisContext,
 ) -> None:
     profile = WaterPoloProfile()
-    sog = _definition(sample_context, "Shot on Goal")
-    miss = _definition(sample_context, "Missed Shot", positive=False)
-    steal = _definition(sample_context, "Steal")
-    save = _definition(sample_context, "Save")
-    goal_pos = _definition(sample_context, "Goal")
-    goal_neg = _definition(sample_context, "Goal", positive=False)
+    sog = _id(sample_context, "Shot on Goal")
+    miss = _id(sample_context, "Missed Shot", positive=False)
+    steal = _id(sample_context, "Steal")
+    save = _id(sample_context, "Save")
+    goal_pos = _id(sample_context, "Goal")
+    goal_neg = _id(sample_context, "Goal", positive=False)
 
     assert not profile.relabel_changes_actor(sog, miss)
     assert not profile.relabel_changes_actor(miss, sog)
@@ -168,12 +170,21 @@ def test_default_profile_prompt_has_no_sport_specific_rule_blocks(tmp_path: Path
     assert "Pool Orientation" not in prompt
 
 
-def test_polarity_example_is_omitted_without_same_name_opposite_polarity(
+def test_polarity_example_is_omitted_when_the_profile_pair_is_not_in_the_catalog(
     tmp_path: Path,
 ) -> None:
     snapshot = load_sample_snapshot()
-    unique = [d for d in snapshot.event_definitions if d.name != "Goal"]
+    unique = [d for d in snapshot.event_definitions if d.id != wp.GOAL_CONCEDED]
     context = make_context(snapshot.model_copy(update={"event_definitions": unique}))
+    chunk = VideoChunk(index=0, start_sec=0.0, end_sec=60.0, path=tmp_path / "c.mp4")
+
+    prompt = Pass1PromptBuilder().build_chunk_prompt(context, chunk)
+
+    assert "for example" not in prompt
+
+
+def test_default_profile_prompt_has_no_polarity_example(tmp_path: Path) -> None:
+    context = make_context(profile=DefaultProfile())
     chunk = VideoChunk(index=0, start_sec=0.0, end_sec=60.0, path=tmp_path / "c.mp4")
 
     prompt = Pass1PromptBuilder().build_chunk_prompt(context, chunk)
@@ -282,7 +293,9 @@ def test_deduplicator_drops_opponent_events_except_conceded_goals(
     assert any("opponent-team event" in w for w in warnings)
 
 
-def test_deduplicator_keeps_conceded_goals_for_the_default_profile(tmp_path: Path) -> None:
+def test_deduplicator_drops_every_opponent_event_for_the_default_profile(
+    tmp_path: Path,
+) -> None:
     context = make_context(profile=DefaultProfile())
     chunk = _chunk(tmp_path, 0, 0.0, 120.0)
     result = Pass1ChunkResult(
@@ -296,8 +309,8 @@ def test_deduplicator_keeps_conceded_goals_for_the_default_profile(tmp_path: Pat
         [(chunk, result)], context.event_catalog, 120.0, 0.5, profile=context.profile
     )
 
-    assert [e.definition.prompt_code for e in events] == [CODE_GOAL_CONCEDED]
-    assert any("opponent-team event" in w for w in warnings)
+    assert events == []
+    assert sum("opponent-team event" in w for w in warnings) == 2
 
 
 def test_deduplicator_reports_cross_chunk_label_conflicts_without_merging(
@@ -398,11 +411,9 @@ def test_field_events_and_neutral_profile_are_not_restricted_by_the_goalkeeper_g
 def test_water_polo_sprint_events_are_field_only(sample_context: AnalysisContext) -> None:
     profile = WaterPoloProfile()
 
-    assert profile.field_only_event_keys == frozenset(
-        {("sprint won", True), ("sprint lost", False)}
-    )
-    assert profile.is_field_only_event(_definition(sample_context, "Sprint Won"))
-    assert profile.is_field_only_event(_definition(sample_context, "Sprint Lost", False))
+    assert profile.field_only_event_ids == frozenset({wp.SPRINT_WON, wp.SPRINT_LOST})
+    assert profile.is_field_only_event(_id(sample_context, "Sprint Won"))
+    assert profile.is_field_only_event(_id(sample_context, "Sprint Lost", False))
     # Goalkeepers legitimately pass, assist and turn the ball over.
     for name, positive in (
         ("Key Pass", True),
@@ -411,8 +422,8 @@ def test_water_polo_sprint_events_are_field_only(sample_context: AnalysisContext
         ("Bad Pass", False),
         ("Save", True),
     ):
-        assert not profile.is_field_only_event(_definition(sample_context, name, positive))
-    assert DefaultProfile().field_only_event_keys == frozenset()
+        assert not profile.is_field_only_event(_id(sample_context, name, positive))
+    assert DefaultProfile().field_only_event_ids == frozenset()
 
 
 def test_sprint_event_cannot_auto_confirm_a_goalkeeper(sample_context: AnalysisContext) -> None:

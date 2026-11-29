@@ -5,10 +5,10 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from uuid import UUID
 
 from video_analyzer.schemas.draft import FoulImpact
 from video_analyzer.schemas.request import EventDefinitionSnapshot
+from video_analyzer.sport.ids import EventDefinitionId
 
 _NON_ALNUM = re.compile(r"[^A-Z0-9]+")
 _FALLBACK_SHORT_CODE = "X"
@@ -24,7 +24,7 @@ class EventDefinition:
     """
 
     prompt_code: str
-    event_definition_id: UUID
+    event_definition_id: EventDefinitionId
     name: str
     short_name: str
     is_positive: bool

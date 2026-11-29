@@ -227,7 +227,9 @@ def test_missing_observed_or_expected_color_never_blocks(observed, expected) -> 
 def test_goalkeeper_event_compares_the_observed_color_with_the_goalkeeper_cap_color() -> None:
     context = make_context()
     candidate = make_candidate(context, "Goal", False, cap_color_hint="red")
-    expected = context.profile.expected_actor_cap_color(candidate.definition, "white")
+    expected = context.profile.expected_actor_cap_color(
+        candidate.definition.event_definition_id, "white"
+    )
 
     blocked = VideoAnalysisOrchestrator._apply_cap_color_guard(
         _confirmed_outcome(), candidate, expected, "white"
@@ -391,15 +393,15 @@ def test_side_check_is_review_only_and_runs_without_actor_evidence() -> None:
 )
 def test_water_polo_side_check_ignores_ambiguous_or_unknown_geometry(direction, zone) -> None:
     context = make_context(profile=WaterPoloProfile())
-    conceded = make_candidate(context, "Goal", False).definition
+    conceded = make_candidate(context, "Goal", False).definition.event_definition_id
 
     assert WaterPoloProfile().goalkeeper_side_violation(conceded, direction, zone) is False
 
 
 def test_water_polo_side_check_only_applies_to_goalkeeper_events() -> None:
     context = make_context(profile=WaterPoloProfile())
-    field_goal = make_candidate(context, "Goal", True).definition
-    conceded = make_candidate(context, "Goal", False).definition
+    field_goal = make_candidate(context, "Goal", True).definition.event_definition_id
+    conceded = make_candidate(context, "Goal", False).definition.event_definition_id
     profile = WaterPoloProfile()
 
     assert profile.goalkeeper_side_violation(field_goal, "right", "right_wing") is False
@@ -409,7 +411,7 @@ def test_water_polo_side_check_only_applies_to_goalkeeper_events() -> None:
 
 def test_default_profile_side_check_is_a_no_op() -> None:
     context = make_context(profile=DefaultProfile())
-    conceded = make_candidate(context, "Goal", False).definition
+    conceded = make_candidate(context, "Goal", False).definition.event_definition_id
 
     assert DefaultProfile().goalkeeper_side_violation(conceded, "right", "right_goal") is False
 
@@ -499,7 +501,9 @@ def test_local_ocr_resolver_accepts_the_goalkeeper_cap_color_argument() -> None:
 def test_goalkeeper_red_observation_is_accepted_for_goalkeeper_events() -> None:
     context = make_context()
     candidate = make_candidate(context, "Goal", False, cap_color_hint="red")
-    expected = context.profile.expected_actor_cap_color(candidate.definition, "white")
+    expected = context.profile.expected_actor_cap_color(
+        candidate.definition.event_definition_id, "white"
+    )
     outcome = _confirmed_outcome()
 
     accepted = VideoAnalysisOrchestrator._apply_cap_color_guard(outcome, candidate, expected, "red")

@@ -3,19 +3,20 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from video_analyzer.schemas.request import EventDefinitionSnapshot, LineupEntry, SportSnapshot
+from video_analyzer.sport import water_polo_ids as wp
 from video_analyzer.sport.events import EventDefinition, build_event_catalog
+from video_analyzer.sport.ids import EventDefinitionId, PositionId, SportId
 
-DefinitionKey = tuple[str, bool]
-"""``(casefolded event name, is_positive)`` identity of an event definition within a sport."""
+if TYPE_CHECKING:
+    from video_analyzer.schemas.request import EventDefinitionSnapshot
 
 
-def definition_key(definition: EventDefinition) -> DefinitionKey:
-    """Return the sport-level identity key of an event definition."""
-    return (definition.name.strip().casefold(), definition.is_positive)
+class UnsupportedSnapshotError(ValueError):
+    """The snapshot references a sport or event definitions outside the system catalog."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,13 +95,28 @@ class SportProfile(ABC):
         return None
 
     @property
-    def goalkeeper_event_keys(self) -> frozenset[DefinitionKey]:
-        """``(name, is_positive)`` keys of events normally performed by the goalkeeper."""
+    def sport_id(self) -> SportId | None:
+        """System ``sportId`` served by this profile (``None`` for the neutral profile)."""
+        return None
+
+    @property
+    def system_event_definition_ids(self) -> frozenset[EventDefinitionId]:
+        """Allowlist of the system event definitions this profile accepts on intake."""
         return frozenset()
 
     @property
-    def field_only_event_keys(self) -> frozenset[DefinitionKey]:
-        """``(name, is_positive)`` keys of events a goalkeeper can never perform.
+    def goalkeeper_position_ids(self) -> frozenset[PositionId]:
+        """``positionId`` values of the goalkeeper position."""
+        return frozenset()
+
+    @property
+    def goalkeeper_event_ids(self) -> frozenset[EventDefinitionId]:
+        """Ids of events normally performed by the goalkeeper."""
+        return frozenset()
+
+    @property
+    def field_only_event_ids(self) -> frozenset[EventDefinitionId]:
+        """Ids of events a goalkeeper can never perform.
 
         Only structurally impossible goalkeeper actions belong here. Rare-but-legal goalkeeper
         actions (passes, assists, turnovers, fouls) must stay out of this set, otherwise the
@@ -109,9 +125,14 @@ class SportProfile(ABC):
         return frozenset()
 
     @property
-    def conceded_event_keys(self) -> frozenset[DefinitionKey]:
-        """Keys of events attributed to the tracked team although the opponent acts first."""
+    def conceded_event_ids(self) -> frozenset[EventDefinitionId]:
+        """Ids of events attributed to the tracked team although the opponent acts first."""
         return frozenset()
+
+    @property
+    def polarity_example_ids(self) -> tuple[EventDefinitionId, EventDefinitionId] | None:
+        """``(positive, negative)`` pair quoted in the Pass 1 prompt as a polarity example."""
+        return None
 
     @property
     def pass1_rules(self) -> tuple[PromptRuleBlock, ...]:
@@ -124,8 +145,8 @@ class SportProfile(ABC):
         return ()
 
     @property
-    def verifier_confusable_sets(self) -> tuple[frozenset[DefinitionKey], ...]:
-        """Groups of event definitions the verifier may relabel between."""
+    def verifier_confusable_sets(self) -> tuple[frozenset[EventDefinitionId], ...]:
+        """Groups of event definition ids the verifier may relabel between."""
         return ()
 
     @property
@@ -154,7 +175,7 @@ class SportProfile(ABC):
 
     def goalkeeper_side_violation(
         self,
-        definition: EventDefinition,
+        event_definition_id: EventDefinitionId,
         tracked_attack_direction: str | None,
         pool_zone_hint: str | None,
     ) -> bool:
@@ -165,32 +186,31 @@ class SportProfile(ABC):
         """
         return False
 
-    def is_goalkeeper(self, entry: LineupEntry) -> bool:
-        """Return True when the lineup entry plays the goalkeeper position."""
-        return False
+    def is_goalkeeper(self, position_id: PositionId) -> bool:
+        """Return True when ``position_id`` is the goalkeeper position."""
+        return position_id in self.goalkeeper_position_ids
 
-    def is_goalkeeper_event(self, definition: EventDefinition) -> bool:
+    def is_goalkeeper_event(self, event_definition_id: EventDefinitionId) -> bool:
         """Return True when the event is normally performed by the goalkeeper."""
-        return definition_key(definition) in self.goalkeeper_event_keys
+        return event_definition_id in self.goalkeeper_event_ids
 
-    def is_field_only_event(self, definition: EventDefinition) -> bool:
+    def is_field_only_event(self, event_definition_id: EventDefinitionId) -> bool:
         """Return True when the event can never be performed by a goalkeeper."""
-        return definition_key(definition) in self.field_only_event_keys
+        return event_definition_id in self.field_only_event_ids
 
-    def is_conceded_event(self, definition: EventDefinition) -> bool:
+    def is_conceded_event(self, event_definition_id: EventDefinitionId) -> bool:
         """Return True for events credited to the tracked team although the opponent acts."""
-        return definition_key(definition) in self.conceded_event_keys
+        return event_definition_id in self.conceded_event_ids
 
-    def are_confusable(self, first: EventDefinition, second: EventDefinition) -> bool:
+    def are_confusable(self, first: EventDefinitionId, second: EventDefinitionId) -> bool:
         """Return True when the verifier may relabel ``first`` as ``second`` (or vice versa)."""
-        first_key, second_key = definition_key(first), definition_key(second)
-        if first_key == second_key:
+        if first == second:
             return False
-        return any(
-            first_key in group and second_key in group for group in self.verifier_confusable_sets
-        )
+        return any(first in group and second in group for group in self.verifier_confusable_sets)
 
-    def relabel_changes_actor(self, previous: EventDefinition, relabeled: EventDefinition) -> bool:
+    def relabel_changes_actor(
+        self, previous: EventDefinitionId, relabeled: EventDefinitionId
+    ) -> bool:
         """Return True when relabeling ``previous`` as ``relabeled`` implies a different actor.
 
         The acting player changes when the goalkeeper-event status differs (for example
@@ -203,14 +223,14 @@ class SportProfile(ABC):
         ) or self.is_conceded_event(previous) != self.is_conceded_event(relabeled)
 
     def expected_actor_cap_color(
-        self, definition: EventDefinition, tracked_hint: str | None
+        self, event_definition_id: EventDefinitionId, tracked_hint: str | None
     ) -> str | None:
-        """Cap color the acting player of ``definition`` is expected to wear.
+        """Cap color the acting player of the event is expected to wear.
 
         Goalkeeper-only events use the sport's goalkeeper cap color; every other event falls
         back to the tracked team's cap color hint.
         """
-        if self.goalkeeper_cap_color and self.is_goalkeeper_event(definition):
+        if self.goalkeeper_cap_color and self.is_goalkeeper_event(event_definition_id):
             return self.goalkeeper_cap_color
         return tracked_hint
 
@@ -222,7 +242,11 @@ class SportProfile(ABC):
 
 
 class DefaultProfile(SportProfile):
-    """Neutral fallback for sports without a dedicated profile."""
+    """Neutral profile without sport-specific roles.
+
+    It is never resolved from a snapshot (unknown sports are rejected on intake); callers and
+    tests pass it explicitly to run the pipeline without any role rules.
+    """
 
     _TEXT = Pass1PromptText(
         conceded_events_clause="(plus negative events conceded by the tracked team) ",
@@ -234,16 +258,9 @@ class DefaultProfile(SportProfile):
         stoppage_end_cue="play restart whistle",
     )
 
-    _CONCEDED_EVENT_KEYS: frozenset[DefinitionKey] = frozenset({("goal", False)})
-
     @property
     def key(self) -> str:
         return "default"
-
-    @property
-    def conceded_event_keys(self) -> frozenset[DefinitionKey]:
-        """Negative ``Goal`` events are conceded by the tracked team in every sport."""
-        return self._CONCEDED_EVENT_KEYS
 
     @property
     def pass1_text(self) -> Pass1PromptText:
@@ -253,21 +270,18 @@ class DefaultProfile(SportProfile):
 class WaterPoloProfile(SportProfile):
     """Water polo conventions preserved verbatim from the pre-profile baseline."""
 
-    _GOALKEEPER_POSITION_NAME = "goalkeeper"
-    _GOALKEEPER_POSITION_SHORT = "gk"
+    _GOALKEEPER_POSITION_IDS: frozenset[PositionId] = frozenset({wp.GOALKEEPER_POSITION_ID})
     _GOALKEEPER_CAP_COLOR = "red"
-    _GOALKEEPER_EVENT_KEYS: frozenset[DefinitionKey] = frozenset(
-        {("goal", False), ("save", True), ("goalkeeper error", False)}
+    _GOALKEEPER_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
+        {wp.GOAL_CONCEDED, wp.SAVE, wp.GOALKEEPER_ERROR}
     )
-    _CONCEDED_EVENT_KEYS: frozenset[DefinitionKey] = frozenset({("goal", False)})
+    _CONCEDED_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.GOAL_CONCEDED})
     # Goalkeepers never contest the period-start swim-off.
-    _FIELD_ONLY_EVENT_KEYS: frozenset[DefinitionKey] = frozenset(
-        {("sprint won", True), ("sprint lost", False)}
-    )
-    _CONFUSABLE_SETS: tuple[frozenset[DefinitionKey], ...] = (
-        frozenset({("shot on goal", True), ("missed shot", False)}),
-        frozenset({("steal", True), ("save", True)}),
-        frozenset({("goal", True), ("goal", False)}),
+    _FIELD_ONLY_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.SPRINT_WON, wp.SPRINT_LOST})
+    _CONFUSABLE_SETS: tuple[frozenset[EventDefinitionId], ...] = (
+        frozenset({wp.SHOT_ON_GOAL, wp.MISSED_SHOT}),
+        frozenset({wp.STEAL, wp.SAVE}),
+        frozenset({wp.GOAL, wp.GOAL_CONCEDED}),
     )
     _PASS1_RULES: tuple[PromptRuleBlock, ...] = (
         PromptRuleBlock(
@@ -388,16 +402,32 @@ class WaterPoloProfile(SportProfile):
         return self._GOALKEEPER_CAP_COLOR
 
     @property
-    def goalkeeper_event_keys(self) -> frozenset[DefinitionKey]:
-        return self._GOALKEEPER_EVENT_KEYS
+    def sport_id(self) -> SportId | None:
+        return wp.SPORT_ID
 
     @property
-    def field_only_event_keys(self) -> frozenset[DefinitionKey]:
-        return self._FIELD_ONLY_EVENT_KEYS
+    def system_event_definition_ids(self) -> frozenset[EventDefinitionId]:
+        return wp.SYSTEM_EVENT_DEFINITION_IDS
 
     @property
-    def conceded_event_keys(self) -> frozenset[DefinitionKey]:
-        return self._CONCEDED_EVENT_KEYS
+    def goalkeeper_position_ids(self) -> frozenset[PositionId]:
+        return self._GOALKEEPER_POSITION_IDS
+
+    @property
+    def goalkeeper_event_ids(self) -> frozenset[EventDefinitionId]:
+        return self._GOALKEEPER_EVENT_IDS
+
+    @property
+    def field_only_event_ids(self) -> frozenset[EventDefinitionId]:
+        return self._FIELD_ONLY_EVENT_IDS
+
+    @property
+    def conceded_event_ids(self) -> frozenset[EventDefinitionId]:
+        return self._CONCEDED_EVENT_IDS
+
+    @property
+    def polarity_example_ids(self) -> tuple[EventDefinitionId, EventDefinitionId] | None:
+        return (wp.GOAL, wp.GOAL_CONCEDED)
 
     @property
     def pass1_rules(self) -> tuple[PromptRuleBlock, ...]:
@@ -408,7 +438,7 @@ class WaterPoloProfile(SportProfile):
         return self._VERIFIER_RULES
 
     @property
-    def verifier_confusable_sets(self) -> tuple[frozenset[DefinitionKey], ...]:
+    def verifier_confusable_sets(self) -> tuple[frozenset[EventDefinitionId], ...]:
         return self._CONFUSABLE_SETS
 
     @property
@@ -425,7 +455,7 @@ class WaterPoloProfile(SportProfile):
 
     def goalkeeper_side_violation(
         self,
-        definition: EventDefinition,
+        event_definition_id: EventDefinitionId,
         tracked_attack_direction: str | None,
         pool_zone_hint: str | None,
     ) -> bool:
@@ -434,17 +464,12 @@ class WaterPoloProfile(SportProfile):
         The tracked goalkeeper defends the goal opposite to the attack direction, so a
         goalkeeper event on the attacked side belongs to the opponent goalkeeper.
         """
-        if not self.is_goalkeeper_event(definition):
+        if not self.is_goalkeeper_event(event_definition_id):
             return False
         attack_side = (tracked_attack_direction or "").strip().casefold()
         if attack_side not in (_SIDE_LEFT, _SIDE_RIGHT):
             return False
         return _zone_side(pool_zone_hint) == attack_side
-
-    def is_goalkeeper(self, entry: LineupEntry) -> bool:
-        name = entry.position_name.strip().casefold()
-        short = entry.position_short_name.strip().casefold()
-        return name == self._GOALKEEPER_POSITION_NAME or short == self._GOALKEEPER_POSITION_SHORT
 
 
 def _zone_side(pool_zone_hint: str | None) -> str | None:
@@ -456,12 +481,36 @@ def _zone_side(pool_zone_hint: str | None) -> str | None:
     return _SIDE_LEFT if has_left else _SIDE_RIGHT
 
 
-_WATER_POLO_IDENTIFIERS = frozenset({"wp", "waterpolo", "water polo", "water-polo"})
+_PROFILE_FACTORIES: Mapping[SportId, Callable[[], SportProfile]] = {
+    wp.SPORT_ID: WaterPoloProfile,
+}
+"""Sport profile registry keyed by the system ``sportId``."""
 
 
-def resolve_sport_profile(sport: SportSnapshot) -> SportProfile:
-    """Resolve the profile for a snapshot sport, falling back to :class:`DefaultProfile`."""
-    identifiers = {sport.short_name.strip().casefold(), sport.name.strip().casefold()}
-    if identifiers & _WATER_POLO_IDENTIFIERS:
-        return WaterPoloProfile()
-    return DefaultProfile()
+def resolve_sport_profile(sport_id: SportId) -> SportProfile:
+    """Resolve the profile registered for a system ``sportId``.
+
+    Args:
+        sport_id: ``sport.id`` of the snapshot.
+
+    Returns:
+        A fresh profile instance for the sport.
+
+    Raises:
+        UnsupportedSnapshotError: When no profile is registered for ``sport_id``.
+    """
+    factory = _PROFILE_FACTORIES.get(sport_id)
+    if factory is None:
+        supported = ", ".join(sorted(str(item) for item in _PROFILE_FACTORIES))
+        raise UnsupportedSnapshotError(
+            f"sport.id {sport_id} is not a supported system sport (supported: {supported})."
+        )
+    return factory()
+
+
+def find_non_system_event_definition_ids(
+    profile: SportProfile, event_definition_ids: Sequence[EventDefinitionId]
+) -> list[EventDefinitionId]:
+    """Return the ids, in input order, that are not system definitions of ``profile``."""
+    allowlist = profile.system_event_definition_ids
+    return [item for item in event_definition_ids if item not in allowlist]

@@ -140,7 +140,9 @@ class EventDeduplicator:
         if raw.confidence < min_confidence:
             return None
 
-        if raw.acting_team == ACTING_TEAM_OPPONENT and not profile.is_conceded_event(definition):
+        if raw.acting_team == ACTING_TEAM_OPPONENT and not profile.is_conceded_event(
+            definition.event_definition_id
+        ):
             warnings.append(
                 f"Dropped opponent-team event '{definition.short_name}' at offset "
                 f"{raw.time_sec:.3f}s in chunk {chunk.index}."

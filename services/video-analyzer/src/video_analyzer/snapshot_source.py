@@ -11,6 +11,8 @@ import httpx
 from pydantic import ValidationError
 
 from video_analyzer.schemas.request import MatchSnapshot
+from video_analyzer.sport.context import ensure_system_snapshot
+from video_analyzer.sport.profile import UnsupportedSnapshotError
 
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
 _SNAPSHOT_PATH_TEMPLATE = "api/matches/{match_id}/teams/{team_id}/analysis-snapshot"
@@ -122,12 +124,17 @@ def _describe_http_error(response: httpx.Response) -> str:
 
 def _validate_snapshot(raw: object, origin: str) -> MatchSnapshot:
     try:
-        return MatchSnapshot.model_validate(raw)
+        snapshot = MatchSnapshot.model_validate(raw)
     except ValidationError as exc:
         raise SnapshotSourceError(
             f"{origin} does not match the analysis-snapshot contract: "
             f"{_summarize_validation_error(exc)}"
         ) from exc
+    try:
+        ensure_system_snapshot(snapshot)
+    except UnsupportedSnapshotError as exc:
+        raise SnapshotSourceError(f"{origin} is not a system snapshot: {exc}") from exc
+    return snapshot
 
 
 def _summarize_validation_error(exc: ValidationError) -> str:
