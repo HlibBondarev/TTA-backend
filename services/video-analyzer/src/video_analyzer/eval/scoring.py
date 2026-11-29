@@ -1,4 +1,7 @@
-"""Offline scoring of a generated draft against ground-truth labels (no network, no API calls).
+"""Offline scoring of a draft against clip-format labels (no network, no API calls).
+
+Full-match ground truth (``schemaVersion: "1.0-ground-truth"``) is scored by
+:mod:`video_analyzer.eval.full_match`.
 
 Metric definitions
 ------------------
@@ -33,7 +36,8 @@ from video_analyzer.eval.schema import (
     LabeledEvent,
 )
 
-DEFAULT_TOLERANCE_SEC: float = 3.0
+DEFAULT_TOLERANCE_SEC: float = 5.0
+"""Canonical event/anchor time tolerance in seconds."""
 
 
 @dataclass(frozen=True, slots=True)

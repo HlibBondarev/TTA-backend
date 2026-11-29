@@ -15,7 +15,18 @@ import uvicorn
 from pydantic import ValidationError
 
 from video_analyzer.config import Settings
-from video_analyzer.eval.schema import EvalDraft, GroundTruthLabels
+from video_analyzer.eval.full_match import (
+    MatchMode,
+    available_match_modes,
+    evaluate_full_match,
+    format_full_match_report,
+)
+from video_analyzer.eval.schema import (
+    EvalDraft,
+    FullMatchGroundTruth,
+    GroundTruthLabels,
+    parse_labels,
+)
 from video_analyzer.eval.scoring import DEFAULT_TOLERANCE_SEC, evaluate_draft, format_report
 from video_analyzer.logging_utils import configure_safe_http_logging
 from video_analyzer.pipeline.factory import build_default_orchestrator
@@ -131,13 +142,30 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate_cmd.add_argument(
         "--labels",
         required=True,
-        help="Path to a labels JSON file (see eval_labels/sample_labels.example.json).",
+        help=(
+            "Path to a labels JSON file: clip format (see eval_labels/sample_labels.example.json) "
+            'or full-match ground truth (schemaVersion "1.0-ground-truth").'
+        ),
     )
     evaluate_cmd.add_argument(
         "--tolerance-sec",
         type=float,
         default=DEFAULT_TOLERANCE_SEC,
         help=f"Max time difference for an event/anchor match (default {DEFAULT_TOLERANCE_SEC:g}).",
+    )
+    evaluate_cmd.add_argument(
+        "--match-mode",
+        choices=[mode.value for mode in MatchMode],
+        default=None,
+        help=(
+            "Full-match ground truth only: 'mapped' uses the coach's draftEventId mapping, "
+            "'time' matches greedily by time. Default: both when the mapping resolves, else time."
+        ),
+    )
+    evaluate_cmd.add_argument(
+        "--json-out",
+        default=None,
+        help="Optional path to write the full JSON report.",
     )
 
     return parser
@@ -199,13 +227,84 @@ def _run_evaluate(args: argparse.Namespace) -> int:
 
     try:
         draft = EvalDraft.model_validate_json(draft_path.read_text(encoding="utf-8"))
-        labels = GroundTruthLabels.model_validate_json(labels_path.read_text(encoding="utf-8"))
-    except ValidationError as exc:
+        labels = parse_labels(labels_path.read_text(encoding="utf-8"))
+    except ValueError as exc:  # pydantic.ValidationError and JSON decode errors
         print(f"Error: invalid draft or labels file: {exc}", file=sys.stderr)
         return 2
 
+    if isinstance(labels, FullMatchGroundTruth):
+        return _evaluate_full_match(args, draft, labels)
+    return _evaluate_clip(args, draft, labels)
+
+
+def _evaluate_clip(args: argparse.Namespace, draft: EvalDraft, labels: GroundTruthLabels) -> int:
+    if args.match_mode == MatchMode.MAPPED:
+        print("Error: --match-mode mapped needs full-match ground truth.", file=sys.stderr)
+        return 2
     report = evaluate_draft(draft, labels, tolerance_sec=args.tolerance_sec)
     print(format_report(report, clip_id=labels.clip_id))
+    return _write_json_report(
+        args.json_out, {"clipId": labels.clip_id, **report.to_dict()}, _input_paths(args)
+    )
+
+
+def _evaluate_full_match(
+    args: argparse.Namespace, draft: EvalDraft, truth: FullMatchGroundTruth
+) -> int:
+    modes = [MatchMode(args.match_mode)] if args.match_mode else available_match_modes(draft, truth)
+    try:
+        reports = [
+            evaluate_full_match(draft, truth, tolerance_sec=args.tolerance_sec, match_mode=mode)
+            for mode in modes
+        ]
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    print("\n\n".join(format_full_match_report(report, truth.label_id) for report in reports))
+    payload = {
+        "labels": truth.label_id,
+        "toleranceSec": args.tolerance_sec,
+        "reports": {report.match_mode: report.to_dict() for report in reports},
+    }
+    return _write_json_report(args.json_out, payload, _input_paths(args))
+
+
+def _input_paths(args: argparse.Namespace) -> tuple[Path, ...]:
+    return (Path(args.draft), Path(args.labels))
+
+
+def _is_same_file(candidate: Path, inputs: tuple[Path, ...]) -> bool:
+    """Return True when ``candidate`` is one of ``inputs``, also through symlinks or hard links."""
+    if not candidate.exists():
+        return False
+    return any(path.exists() and candidate.samefile(path) for path in inputs)
+
+
+def _write_json_report(json_out: str | None, payload: dict, inputs: tuple[Path, ...] = ()) -> int:
+    """Write the JSON report; never overwrite an input and never emit NaN or infinity.
+
+    Returns:
+        ``0`` on success (or when no destination is given), ``2`` on any destination error.
+    """
+    if json_out is None:
+        return 0
+    out_path = Path(json_out)
+    try:
+        out_path = out_path.resolve()
+        if _is_same_file(out_path, inputs):
+            print(
+                f"Error: --json-out must not overwrite the draft or labels file: {out_path}",
+                file=sys.stderr,
+            )
+            return 2
+        text = json.dumps(payload, indent=2, allow_nan=False)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(text, encoding="utf-8")
+    except (OSError, RuntimeError, ValueError) as exc:
+        # RuntimeError: symlink loop while resolving; ValueError: non-finite value in the report.
+        print(f"Error: cannot write JSON report to {out_path}: {exc}", file=sys.stderr)
+        return 2
+    print(f"JSON report written to {out_path}")
     return 0
 
 

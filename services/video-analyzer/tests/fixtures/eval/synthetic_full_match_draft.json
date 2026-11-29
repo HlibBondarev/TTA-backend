@@ -1,0 +1,161 @@
+{
+  "schemaVersion": "1.0",
+  "jobId": "00000000-0000-4000-8000-000000000800",
+  "status": "Completed",
+  "timeAnchors": [
+    {
+      "id": "00000000-0000-4000-8000-000000000100",
+      "periodNumber": 1,
+      "type": "PeriodStart",
+      "videoTimeSec": 9.0,
+      "confidence": 0.9,
+      "needsReview": false,
+      "evidence": "Synthetic draft evidence."
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000101",
+      "periodNumber": 1,
+      "type": "StoppageStart",
+      "videoTimeSec": 80.5,
+      "confidence": 0.9,
+      "needsReview": false,
+      "evidence": "Synthetic draft evidence."
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000102",
+      "periodNumber": 1,
+      "type": "StoppageEnd",
+      "videoTimeSec": 103.0,
+      "confidence": 0.9,
+      "needsReview": false,
+      "evidence": "Synthetic draft evidence."
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000103",
+      "periodNumber": 1,
+      "type": "StoppageStart",
+      "videoTimeSec": 200.0,
+      "confidence": 0.9,
+      "needsReview": false,
+      "evidence": "Synthetic draft evidence."
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000104",
+      "periodNumber": 2,
+      "type": "PeriodStart",
+      "videoTimeSec": 325.8,
+      "confidence": 0.9,
+      "needsReview": false,
+      "evidence": "Synthetic draft evidence."
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000105",
+      "periodNumber": 1,
+      "type": "StoppageStart",
+      "videoTimeSec": 342.0,
+      "confidence": 0.9,
+      "needsReview": false,
+      "evidence": "Synthetic draft evidence."
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000106",
+      "periodNumber": 2,
+      "type": "StoppageEnd",
+      "videoTimeSec": 390.0,
+      "confidence": 0.9,
+      "needsReview": false,
+      "evidence": "Synthetic draft evidence."
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000107",
+      "periodNumber": 2,
+      "type": "PeriodEnd",
+      "videoTimeSec": 600.3,
+      "confidence": 0.9,
+      "needsReview": false,
+      "evidence": "Synthetic draft evidence."
+    }
+  ],
+  "events": [
+    {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f62",
+      "promptCode": "EVT_SYNTHETIC",
+      "periodNumber": 1,
+      "videoTimeSec": 21.0,
+      "resolvedCapNumber": 12,
+      "needsReview": false,
+      "isLeadToGoal": false
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000002",
+      "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f51",
+      "promptCode": "EVT_SYNTHETIC",
+      "periodNumber": 1,
+      "videoTimeSec": 58.0,
+      "resolvedCapNumber": 4,
+      "needsReview": true,
+      "isLeadToGoal": true
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000003",
+      "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f72",
+      "promptCode": "EVT_SYNTHETIC",
+      "periodNumber": 2,
+      "videoTimeSec": 80.0,
+      "resolvedCapNumber": null,
+      "needsReview": false,
+      "isLeadToGoal": true
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000004",
+      "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f64",
+      "promptCode": "EVT_SYNTHETIC",
+      "periodNumber": 1,
+      "videoTimeSec": 200.0,
+      "resolvedCapNumber": null,
+      "needsReview": false,
+      "isLeadToGoal": false
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000005",
+      "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f72",
+      "promptCode": "EVT_SYNTHETIC",
+      "periodNumber": 2,
+      "videoTimeSec": 341.0,
+      "resolvedCapNumber": null,
+      "needsReview": false,
+      "isLeadToGoal": false
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000006",
+      "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f51",
+      "promptCode": "EVT_SYNTHETIC",
+      "periodNumber": 2,
+      "videoTimeSec": 402.0,
+      "resolvedCapNumber": 9,
+      "needsReview": true,
+      "isLeadToGoal": false
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000007",
+      "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f64",
+      "promptCode": "EVT_SYNTHETIC",
+      "periodNumber": 1,
+      "videoTimeSec": 450.0,
+      "resolvedCapNumber": 5,
+      "needsReview": true,
+      "isLeadToGoal": false
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000008",
+      "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f57",
+      "promptCode": "EVT_SYNTHETIC",
+      "periodNumber": 2,
+      "videoTimeSec": 499.0,
+      "resolvedCapNumber": 10,
+      "needsReview": false,
+      "isLeadToGoal": true
+    }
+  ]
+}
