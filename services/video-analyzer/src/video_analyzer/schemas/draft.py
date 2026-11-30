@@ -10,6 +10,13 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic.alias_generators import to_camel
 
+from video_analyzer.sport.water_polo_ids import GOAL_ROLE_EVENT_DEFINITION_IDS
+
+GOAL_FLAGGED_AS_LEAD_TO_GOAL: str = "GOAL_FLAGGED_AS_LEAD_TO_GOAL"
+# Goal-role system definitions of every supported sport: a goal is what an isLeadToGoal cause
+# leads to, never a cause itself.
+_GOAL_ROLE_EVENT_DEFINITION_IDS: frozenset[UUID] = frozenset(GOAL_ROLE_EVENT_DEFINITION_IDS)
+
 
 class CamelCaseModel(BaseModel):
     """Base schema configured for camelCase JSON serialization matching TTA.WebAPI."""
@@ -111,6 +118,15 @@ class DraftEvent(CamelCaseModel):
     location_y: float | None = Field(default=None, ge=0.0, le=100.0)
     shot_location_x: float | None = Field(default=None, ge=0.0, le=100.0)
     shot_location_y: float | None = Field(default=None, ge=0.0, le=100.0)
+
+    @model_validator(mode="after")
+    def _reject_goal_flagged_as_lead_to_goal(self) -> DraftEvent:
+        if self.is_lead_to_goal and self.event_definition_id in _GOAL_ROLE_EVENT_DEFINITION_IDS:
+            raise ValueError(
+                f"{GOAL_FLAGGED_AS_LEAD_TO_GOAL}: goal event {self.event_definition_id} cannot "
+                "have isLeadToGoal=true."
+            )
+        return self
 
 
 class DraftPlayerPresence(CamelCaseModel):

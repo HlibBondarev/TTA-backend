@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import sys
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -21,6 +22,12 @@ from video_analyzer.eval.full_match import (
     available_match_modes,
     evaluate_full_match,
     format_full_match_report,
+)
+from video_analyzer.eval.goal_link_replay import (
+    DraftGoalLinkReplay,
+    TruthGoalLinkReplay,
+    replay_draft_goal_links,
+    replay_truth_goal_links,
 )
 from video_analyzer.eval.orientation_replay import (
     OrientationReplay,
@@ -203,8 +210,37 @@ def build_parser() -> argparse.ArgumentParser:
     _add_replay_periods_parser(subparsers)
     _add_replay_anchors_parser(subparsers)
     _add_replay_orientation_parser(subparsers)
+    _add_replay_goal_links_parser(subparsers)
 
     return parser
+
+
+def _add_replay_goal_links_parser(subparsers: argparse._SubParsersAction) -> None:
+    replay_cmd = subparsers.add_parser(
+        "replay-goal-links",
+        help=(
+            "Re-derive isLeadToGoal on a draft whose periods are already chronological, and/or "
+            "on the ground-truth events and anchors (fully offline)."
+        ),
+    )
+    replay_cmd.add_argument("--draft", default=None, help=_DRAFT_HELP)
+    replay_cmd.add_argument(
+        "--draft-out", default=None, help="Path for the relinked draft JSON file (needs --draft)."
+    )
+    replay_cmd.add_argument(
+        "--labels",
+        default=None,
+        help="Full-match ground truth: replays the linker on its events and anchors.",
+    )
+    replay_cmd.add_argument(
+        "--debug-dir",
+        default=None,
+        help=(
+            "The draft run's --debug-dir: its verifier verdicts tell which StoppageStart anchors "
+            "were verified (without it every start is replayed as unverified)."
+        ),
+    )
+    replay_cmd.add_argument("--json-out", default=None, help=_REPLAY_SUMMARY_HELP)
 
 
 def _add_replay_orientation_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -319,29 +355,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.command == "evaluate":
-        # Offline scoring needs no settings, API keys, or .env file.
-        return _run_evaluate(args)
+    # Offline scoring and replays need no settings, API keys, or .env file.
+    offline_runner = _OFFLINE_COMMANDS.get(args.command)
+    if offline_runner is not None:
+        return offline_runner(args)
 
-    if args.command == "replay-periods":
-        return _run_replay_periods(args)
-
-    if args.command == "replay-anchors":
-        return _run_replay_anchors(args)
-
-    if args.command == "replay-orientation":
-        return _run_replay_orientation(args)
-
-    if args.env_file is not None:
-        raw_env = args.env_file.strip()
-        env_path = Path(raw_env)
-        if not raw_env or not env_path.is_file():
-            print(f"Error: env file not found: {args.env_file}", file=sys.stderr)
-            return 2
-        settings = Settings(_env_file=env_path)
-    else:
-        default_env = Path(".env")
-        settings = Settings(_env_file=default_env) if default_env.is_file() else Settings()
+    settings = _load_settings(args.env_file)
+    if settings is None:
+        return 2
 
     logging.basicConfig(
         level=getattr(logging, settings.log_level.upper(), logging.INFO),
@@ -365,6 +386,19 @@ def main(argv: list[str] | None = None) -> int:
 
     parser.print_help()
     return 1
+
+
+def _load_settings(env_file: str | None) -> Settings | None:
+    """Settings from ``--env-file`` (``None`` when it is missing), else from ``./.env``."""
+    if env_file is None:
+        default_env = Path(".env")
+        return Settings(_env_file=default_env) if default_env.is_file() else Settings()
+    raw_env = env_file.strip()
+    env_path = Path(raw_env)
+    if not raw_env or not env_path.is_file():
+        print(f"Error: env file not found: {env_file}", file=sys.stderr)
+        return None
+    return Settings(_env_file=env_path)
 
 
 def _run_evaluate(args: argparse.Namespace) -> int:
@@ -493,6 +527,89 @@ def _format_anchor_replay(replay: AnchorReplay) -> str:
     before, after = replay.mean_abs_error(after=False), replay.mean_abs_error(after=True)
     if after is not None:
         lines.append(f"  PeriodStart MAE vs first touch: {before:.2f}s -> {after:.2f}s")
+    return "\n".join(lines)
+
+
+def _replay_goal_links_inputs(args: argparse.Namespace) -> tuple[Path, ...] | str:
+    """Validated input paths, or an error message."""
+    if args.draft is None and args.labels is None:
+        return "replay-goal-links needs --draft, --labels or both."
+    if args.draft_out is not None and args.draft is None:
+        return "--draft-out needs --draft."
+    inputs = tuple(Path(path).resolve() for path in (args.draft, args.labels) if path)
+    missing = next((path for path in inputs if not path.is_file()), None)
+    if missing is not None:
+        return f"input file not found: {missing}"
+    if args.draft_out and args.json_out and _same_destination(args.draft_out, args.json_out):
+        return "--draft-out and --json-out must be different files."
+    return inputs
+
+
+def _run_replay_goal_links(args: argparse.Namespace) -> int:
+    inputs = _replay_goal_links_inputs(args)
+    if isinstance(inputs, str):
+        print(f"Error: {inputs}", file=sys.stderr)
+        return 2
+    try:
+        truth = _load_full_match_truth(Path(args.labels).resolve() if args.labels else None)
+        profile = _replay_profile(truth)
+        draft_replay = _replay_draft_goal_links(args, profile) if args.draft else None
+        truth_replay = replay_truth_goal_links(truth, profile) if truth is not None else None
+    except (KeyError, TypeError, ValueError) as exc:
+        print(f"Error: cannot replay the goal links: {exc}", file=sys.stderr)
+        return 2
+    print(_format_goal_link_replay(draft_replay, truth_replay))
+    if draft_replay is not None:
+        status = _write_json_report(args.draft_out, draft_replay.draft, inputs)
+        if status != 0:
+            return status
+    summary = {
+        "draft": draft_replay.to_dict() if draft_replay is not None else None,
+        "groundTruth": truth_replay.to_dict() if truth_replay is not None else None,
+    }
+    return _write_json_report(args.json_out, summary, inputs)
+
+
+def _replay_draft_goal_links(
+    args: argparse.Namespace, profile: SportProfile
+) -> DraftGoalLinkReplay:
+    """Relink ``--draft``; ``--debug-dir`` supplies which ``StoppageStart`` anchors were verified.
+
+    Raises:
+        ValueError: When the draft or the replay bundle cannot be read (``ReplayBundleError``).
+    """
+    # Imported here: importing the debug package first would close a debug <-> verifier cycle.
+    from video_analyzer.debug import load_replay_bundle
+
+    draft = json.loads(Path(args.draft).resolve().read_text(encoding="utf-8"))
+    verdicts = None
+    if args.debug_dir is not None:
+        verdicts = load_replay_bundle(Path(args.debug_dir)).verdicts
+        if verdicts is None:
+            print(
+                "Note: the debug directory has no verifier verdicts; every StoppageStart is "
+                "replayed as unverified.",
+                file=sys.stderr,
+            )
+    return replay_draft_goal_links(draft, profile, verdicts)
+
+
+def _format_goal_link_replay(
+    draft_replay: DraftGoalLinkReplay | None, truth_replay: TruthGoalLinkReplay | None
+) -> str:
+    lines = ["Goal link replay"]
+    if draft_replay is not None:
+        lines.append(
+            f"  Draft isLeadToGoal: {draft_replay.flagged_before} -> {draft_replay.flagged_after} "
+            f"(on goals {draft_replay.flagged_on_goals_before} -> "
+            f"{draft_replay.flagged_on_goals_after})"
+        )
+        lines.extend(f"    {link.render()}" for link in draft_replay.links)
+    if truth_replay is not None:
+        lines.append(f"  Ground truth precision: {truth_replay.precision.render()}")
+        lines.append(f"  Ground truth recall:    {truth_replay.recall.render()}")
+        lines.extend(f"    {link.render()}" for link in truth_replay.links)
+        lines.extend(f"    missed: {name} {sec:.1f}" for sec, name in truth_replay.missed_causes)
     return "\n".join(lines)
 
 
@@ -792,6 +909,16 @@ def _format_gemini_usage_summary(gemini_usage: GeminiUsageDiagnostics) -> str | 
         f"thoughts={thoughts_text}, total={total_text} tokens, "
         f"est_cost={cost_text}."
     )
+
+
+_OFFLINE_COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
+    "evaluate": _run_evaluate,
+    "replay-periods": _run_replay_periods,
+    "replay-anchors": _run_replay_anchors,
+    "replay-orientation": _run_replay_orientation,
+    "replay-goal-links": _run_replay_goal_links,
+}
+"""Commands that run fully offline, without settings, API keys or an ``.env`` file."""
 
 
 if __name__ == "__main__":

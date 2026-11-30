@@ -27,7 +27,6 @@ def _event_candidate(context: AnalysisContext, short_name: str = "G") -> Pass1Ev
         video_time_sec=55.0,
         definition=defn,
         period_number=1,
-        is_lead_to_goal=False,
         actor_bbox_normalized=[0.4, 0.4, 0.5, 0.6],
         pool_zone_hint="center",
         cap_color_hint="white",

@@ -45,7 +45,6 @@ def _candidate(context: AnalysisContext, name: str, positive: bool = True) -> Pa
         video_time_sec=55.0,
         definition=_definition(context, name, positive),
         period_number=1,
-        is_lead_to_goal=False,
         actor_bbox_normalized=[0.4, 0.4, 0.5, 0.6],
         pool_zone_hint=None,
         cap_color_hint=None,

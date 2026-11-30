@@ -82,7 +82,6 @@ def make_candidate(
         video_time_sec=time_sec,
         definition=find_definition(context, name, is_positive),
         period_number=1,
-        is_lead_to_goal=False,
         actor_bbox_normalized=bbox if bbox is not None else [0.4, 0.4, 0.6, 0.6],
         pool_zone_hint=pool_zone_hint,
         cap_color_hint=cap_color_hint,

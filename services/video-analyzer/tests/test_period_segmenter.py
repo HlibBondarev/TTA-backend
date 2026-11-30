@@ -83,7 +83,6 @@ def _event(context: AnalysisContext, time_sec: float, label: int = 1) -> Pass1Ev
         video_time_sec=time_sec,
         definition=definition,
         period_number=label,
-        is_lead_to_goal=False,
         actor_bbox_normalized=None,
         pool_zone_hint=None,
         cap_color_hint=None,

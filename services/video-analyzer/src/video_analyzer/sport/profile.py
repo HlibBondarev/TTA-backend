@@ -25,6 +25,12 @@ _WATER_POLO_MIN_STOPPAGE_SEC: float = 7.0
 _WATER_POLO_SUSPECT_STOPPAGE_SEC: float = 15.0
 # World Aquatics: teams change ends at half-time, i.e. after period 2.
 _WATER_POLO_ENDS_SWAP_AFTER_PERIOD: int = 2
+# isLeadToGoal windows in active play time (#178). The disciplinary window absorbs foul-call
+# delays, the 5 m penalty setup and Pass 1 timestamp jitter; a 4-minute red card keeps its
+# numerical advantage for the whole penalty time.
+_WATER_POLO_LIVE_PLAY_LEAD_SEC: float = 12.0
+_WATER_POLO_DISCIPLINARY_LEAD_SEC: float = 25.0
+_WATER_POLO_LONG_DISCIPLINARY_LEAD_SEC: float = 240.0
 
 
 class UnsupportedSnapshotError(ValueError):
@@ -74,6 +80,26 @@ class GoalSideRule:
 
     expected_goal: ExpectedGoal
     counterpart: EventDefinitionId | None
+
+
+@dataclass(frozen=True, slots=True)
+class LeadToGoalWindow:
+    """How far before a goal a cause event may be linked to it as ``isLeadToGoal``.
+
+    Attributes:
+        cause_class: Short label of the cause class, e.g. ``live_play``.
+        max_active_sec: Largest active play time (stoppages excluded) from cause to goal.
+        stoppage_allowed: Whether a stoppage between the cause and the goal keeps the link.
+    """
+
+    cause_class: str
+    max_active_sec: float
+    stoppage_allowed: bool
+
+
+LIVE_PLAY_CAUSE: str = "live_play"
+DISCIPLINARY_CAUSE: str = "disciplinary"
+LONG_DISCIPLINARY_CAUSE: str = "disciplinary_long"
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,6 +294,24 @@ class SportProfile(ABC):
         """Opposite-polarity pairs that cannot both happen at the same moment (goal twins)."""
         return ()
 
+    @property
+    def goal_event_ids(self) -> frozenset[EventDefinitionId]:
+        """Goal-role definitions (scored and conceded); never flagged ``isLeadToGoal``."""
+        return frozenset()
+
+    def event_polarity(self, event_definition_id: EventDefinitionId) -> bool | None:
+        """``isPositive`` of a system definition, or ``None`` when the profile does not know it."""
+        return None
+
+    @property
+    def lead_to_goal_windows(self) -> Mapping[EventDefinitionId, LeadToGoalWindow]:
+        """Definitions that can cause a goal, with their link window (empty: no linking).
+
+        A scored goal links only to a positive definition and a conceded goal only to a
+        negative one, so the polarity of each definition decides which goals it can cause.
+        """
+        return {}
+
     def goalkeeper_side_violation(
         self,
         event_definition_id: EventDefinitionId,
@@ -390,6 +434,33 @@ class WaterPoloProfile(SportProfile):
     _TWIN_PAIRS: tuple[tuple[EventDefinitionId, EventDefinitionId], ...] = (
         (wp.GOAL, wp.GOAL_CONCEDED),
     )
+    _LIVE_PLAY_WINDOW = LeadToGoalWindow(
+        LIVE_PLAY_CAUSE, _WATER_POLO_LIVE_PLAY_LEAD_SEC, stoppage_allowed=False
+    )
+    # Exclusion -> Timeout -> Goal is a standard 6v5 pattern, so a stoppage keeps the link.
+    _DISCIPLINARY_WINDOW = LeadToGoalWindow(
+        DISCIPLINARY_CAUSE, _WATER_POLO_DISCIPLINARY_LEAD_SEC, stoppage_allowed=True
+    )
+    _LONG_DISCIPLINARY_WINDOW = LeadToGoalWindow(
+        LONG_DISCIPLINARY_CAUSE, _WATER_POLO_LONG_DISCIPLINARY_LEAD_SEC, stoppage_allowed=True
+    )
+    _LEAD_TO_GOAL_WINDOWS: Mapping[EventDefinitionId, LeadToGoalWindow] = {
+        wp.PLAYER_BEATEN: _LIVE_PLAY_WINDOW,
+        wp.TURNOVER: _LIVE_PLAY_WINDOW,
+        wp.BAD_PASS: _LIVE_PLAY_WINDOW,
+        wp.BALL_UNDER: _LIVE_PLAY_WINDOW,
+        wp.GOALKEEPER_ERROR: _LIVE_PLAY_WINDOW,
+        wp.ASSIST: _LIVE_PLAY_WINDOW,
+        wp.KEY_PASS: _LIVE_PLAY_WINDOW,
+        wp.STEAL: _LIVE_PLAY_WINDOW,
+        wp.EXCLUSION: _DISCIPLINARY_WINDOW,
+        wp.EXCLUSION_EARNED: _DISCIPLINARY_WINDOW,
+        wp.PENALTY_COMMITTED: _DISCIPLINARY_WINDOW,
+        wp.PENALTY_EARNED: _DISCIPLINARY_WINDOW,
+        wp.RED_CARD_18S: _DISCIPLINARY_WINDOW,
+        wp.RED_CARD_PENALTY: _DISCIPLINARY_WINDOW,
+        wp.RED_CARD_4MIN: _LONG_DISCIPLINARY_WINDOW,
+    }
     _CONFUSABLE_SETS: tuple[frozenset[EventDefinitionId], ...] = (
         frozenset({wp.SHOT_ON_GOAL, wp.MISSED_SHOT}),
         frozenset({wp.STEAL, wp.SAVE}),
@@ -612,6 +683,21 @@ class WaterPoloProfile(SportProfile):
     @property
     def orientation_twin_pairs(self) -> tuple[tuple[EventDefinitionId, EventDefinitionId], ...]:
         return self._TWIN_PAIRS
+
+    @property
+    def goal_event_ids(self) -> frozenset[EventDefinitionId]:
+        return wp.GOAL_ROLE_EVENT_DEFINITION_IDS
+
+    def event_polarity(self, event_definition_id: EventDefinitionId) -> bool | None:
+        if event_definition_id in wp.POSITIVE_EVENT_DEFINITION_IDS:
+            return True
+        if event_definition_id in wp.NEGATIVE_EVENT_DEFINITION_IDS:
+            return False
+        return None
+
+    @property
+    def lead_to_goal_windows(self) -> Mapping[EventDefinitionId, LeadToGoalWindow]:
+        return self._LEAD_TO_GOAL_WINDOWS
 
     def goalkeeper_side_violation(
         self,

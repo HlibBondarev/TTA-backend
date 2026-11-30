@@ -99,7 +99,6 @@ def test_goalkeeper_fallback_ranking_depends_on_the_profile() -> None:
         video_time_sec=1.0,
         definition=save,
         period_number=1,
-        is_lead_to_goal=False,
         actor_bbox_normalized=None,
         pool_zone_hint=None,
         cap_color_hint=None,

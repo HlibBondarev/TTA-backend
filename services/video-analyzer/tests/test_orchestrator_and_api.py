@@ -117,7 +117,6 @@ class MockPass1Analyzer(BasePass1Analyzer):
                     time_sec=45.0,
                     prompt_code=CODE_GOAL,
                     period_number=1,
-                    is_lead_to_goal=True,
                     actor_bbox_normalized=[0.45, 0.35, 0.55, 0.65],
                     pool_zone_hint="center_5m",
                     confidence=0.93,
@@ -126,7 +125,6 @@ class MockPass1Analyzer(BasePass1Analyzer):
                     time_sec=110.0,
                     prompt_code=CODE_GOAL_CONCEDED,
                     period_number=1,
-                    is_lead_to_goal=True,
                     actor_bbox_normalized=[0.45, 0.35, 0.55, 0.65],
                     pool_zone_hint="home_goal",
                     confidence=0.86,
@@ -237,6 +235,60 @@ def test_orchestrator_end_to_end_draft_contract(
     assert len(events[1]["candidateLineupIds"]) == 2
     assert payload["diagnostics"]["resolvedActorCount"] == 1
     assert payload["diagnostics"]["unresolvedActorCount"] == 1
+    # Goals are never flagged, whatever Pass 1 reports.
+    assert events[0]["isLeadToGoal"] is False
+    assert events[1]["isLeadToGoal"] is False
+
+
+class _LeadToGoalPass1Analyzer(BasePass1Analyzer):
+    """A steal 5 s before a scored goal, then a conceded goal with no cause."""
+
+    def analyze_chunk(self, context: AnalysisContext, chunk: VideoChunk) -> Pass1ChunkResult:
+        return Pass1ChunkResult(
+            time_anchors=[
+                Pass1RawAnchor(
+                    time_sec=5.0, period_number=1, type=TimeAnchorType.PERIOD_START, confidence=0.95
+                ),
+                Pass1RawAnchor(
+                    time_sec=220.0, period_number=1, type=TimeAnchorType.PERIOD_END, confidence=0.96
+                ),
+            ],
+            period_events=[
+                Pass1RawEvent(
+                    time_sec=40.0,
+                    prompt_code=CODE_STEAL,
+                    period_number=1,
+                    acting_team="tracked",
+                    confidence=0.9,
+                ),
+                Pass1RawEvent(
+                    time_sec=45.0,
+                    prompt_code=CODE_GOAL,
+                    period_number=1,
+                    acting_team="tracked",
+                    confidence=0.93,
+                ),
+                Pass1RawEvent(
+                    time_sec=110.0,
+                    prompt_code=CODE_GOAL_CONCEDED,
+                    period_number=1,
+                    acting_team="opponent",
+                    confidence=0.86,
+                ),
+            ],
+        )
+
+
+def test_orchestrator_derives_is_lead_to_goal_deterministically(
+    sample_job_request: AnalyzeJobRequest,
+    tmp_path: Path,
+) -> None:
+    orchestrator = _orchestrator_with(tmp_path, pass1=_LeadToGoalPass1Analyzer())
+
+    draft = orchestrator.run(sample_job_request)
+
+    flags = {event.prompt_code: event.is_lead_to_goal for event in draft.events}
+    assert flags == {CODE_STEAL: True, CODE_GOAL: False, CODE_GOAL_CONCEDED: False}
 
 
 def test_fastapi_endpoints_auth_and_job_lifecycle(

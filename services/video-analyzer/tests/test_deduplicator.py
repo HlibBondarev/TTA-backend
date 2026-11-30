@@ -30,7 +30,6 @@ def test_deduplicator_preserves_positive_vs_negative_goal_uuids(
                 time_sec=25.0,
                 prompt_code=CODE_GOAL,
                 period_number=1,
-                is_lead_to_goal=True,
                 actor_bbox_normalized=[0.4, 0.4, 0.5, 0.6],
                 confidence=0.92,
             ),
@@ -38,7 +37,6 @@ def test_deduplicator_preserves_positive_vs_negative_goal_uuids(
                 time_sec=50.0,
                 prompt_code=CODE_GOAL_CONCEDED,
                 period_number=1,
-                is_lead_to_goal=True,
                 confidence=0.88,
             ),
         ]
@@ -98,7 +96,6 @@ def test_deduplicator_merges_overlapping_chunks_and_warns_on_unknown_code(
                 time_sec=7.8,  # abs = 112.8s (within 2.5s overlap window)
                 prompt_code=CODE_STEAL,
                 period_number=1,
-                is_lead_to_goal=True,
                 actor_bbox_normalized=[0.2, 0.3, 0.3, 0.5],
                 confidence=0.91,
             )
@@ -118,7 +115,6 @@ def test_deduplicator_merges_overlapping_chunks_and_warns_on_unknown_code(
     assert len(events) == 1
     assert events[0].confidence == 0.91
     assert events[0].video_time_sec == 112.8
-    assert events[0].is_lead_to_goal is True
     assert events[0].actor_bbox_normalized == [0.2, 0.3, 0.3, 0.5]
 
 

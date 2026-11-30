@@ -38,10 +38,6 @@ class Pass1RawEvent(BaseModel):
         ge=1,
         description="Match period number (1-indexed, e.g., 1..4 for quarters).",
     )
-    is_lead_to_goal: bool = Field(
-        default=False,
-        description="True if this action directly leads to or is part of a scoring possession.",
-    )
     actor_bbox_normalized: list[float] | None = Field(
         default=None,
         description="Approximate normalized [x1, y1, x2, y2] in [0, 1] for the acting player.",
@@ -105,7 +101,6 @@ class Pass1EventCandidate:
     video_time_sec: float
     definition: EventDefinition
     period_number: int
-    is_lead_to_goal: bool
     actor_bbox_normalized: list[float] | None
     pool_zone_hint: str | None
     cap_color_hint: str | None

@@ -39,7 +39,6 @@ def _build_pass1_response_schema(types_module: Any) -> Any:
             "time_sec": types_module.Schema(type=types_module.Type.NUMBER),
             "prompt_code": types_module.Schema(type=types_module.Type.STRING),
             "period_number": types_module.Schema(type=types_module.Type.INTEGER),
-            "is_lead_to_goal": types_module.Schema(type=types_module.Type.BOOLEAN),
             "actor_bbox_normalized": types_module.Schema(
                 type=types_module.Type.ARRAY,
                 items=types_module.Schema(type=types_module.Type.NUMBER),
@@ -63,7 +62,7 @@ def _build_pass1_response_schema(types_module: Any) -> Any:
                 nullable=True,
             ),
         },
-        required=["time_sec", "prompt_code", "period_number", "is_lead_to_goal", "confidence"],
+        required=["time_sec", "prompt_code", "period_number", "confidence"],
     )
     anchor_schema = types_module.Schema(
         type=types_module.Type.OBJECT,
