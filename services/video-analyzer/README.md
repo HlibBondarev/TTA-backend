@@ -144,6 +144,7 @@ All values are environment variables (see `.env.example`). Defaults target a sin
 | `VERIFIER_MAX_CONCURRENCY` (shares the Pass 1 RPM pacer; 2 overlaps clip cutting with network waits) | `2` | `1` |
 | `PASS2_PHASE_A_MAX_CONCURRENCY` / `PASS2_PHASE_B_MAX_CONCURRENCY` | `4` / `4` | `1` / `1` |
 | `PASS2_BATCH_SIZE` (events per Phase A -> Phase B batch) | `48` | `48` |
+| `PASS2_MIN_ACTOR_MARGIN` (optional `LOW_ACTOR_MARGIN` auto-confirm gate; empty = off) | off | `0.035` |
 | `DETECTOR_MAX_CONCURRENCY` (global semaphore across all Phase A tasks) | `4` | `1` |
 | `DETECTOR_INPUT_WIDTH` | `1280` | same |
 | `ROBOFLOW_MAX_RETRIES`, `ROBOFLOW_RETRY_BASE_SEC` | `3`, `1.0` | same |
@@ -289,6 +290,23 @@ tta-video-analyzer replay-goal-links --draft .\output\full_match_v3_anchors.json
 ```
 
 The draft does not record which `StoppageStart` anchors were verified, and the pipeline ignores an unverified trailing start. Pass the run's `--debug-dir` so the replay reads `verifier/verdicts.json`; without it, every trailing start is replayed as unverified. Ground-truth events without `isPositive` take the polarity of their system definition, and events whose polarity is still unknown are left out of the linking.
+
+### Pass 2 auto-confirm gates
+
+Spatial actor matching reads the cap of the chosen tracklet correctly but often chooses the wrong teammate. A cap reading therefore only auto-confirms a lineup entry when none of these gates blocks it; a blocked event keeps its ranked candidates and gets `needsReview = true` with the reason below:
+
+| Reason | Blocks when |
+|---|---|
+| `SHOT_ACTOR_AMBIGUOUS` | The snapshot definition has `isShot = true` |
+| `CONFLICTING_EVENT_NEARBY` | Another verified event lies within 1.0 s (both events go to review) |
+| `GOAL_SIDE_INCONSISTENT` | The event's absolute goal (`poolZoneHint`) contradicts the resolved match orientation; the per-chunk Pass 1 direction never decides |
+| `LOW_ACTOR_MARGIN` | Optional (`PASS2_MIN_ACTOR_MARGIN`, default off): the top-2 actor scores are closer than the threshold |
+
+Goalkeeper-role events (Save, Goal conceded, Goalkeeper error) bypass these gates; they keep the goalkeeper side and role checks. `replay-actor-gates` re-evaluates the gates on a draft's auto-confirms from its Pass 2 debug records and scores them against a full-match ground truth, fully offline:
+
+```powershell
+tta-video-analyzer replay-actor-gates --draft .\output\full_match_v3_draft.json --debug-dir .\debug\full_match_v3 --labels .\eval_labels\full_match_v3_ground_truth.json --oracle-orientation [--min-actor-margin 0.035]
+```
 
 ---
 

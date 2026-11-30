@@ -115,7 +115,7 @@ class MockPass1Analyzer(BasePass1Analyzer):
             period_events=[
                 Pass1RawEvent(
                     time_sec=45.0,
-                    prompt_code=CODE_GOAL,
+                    prompt_code=CODE_STEAL,
                     period_number=1,
                     actor_bbox_normalized=[0.45, 0.35, 0.55, 0.65],
                     pool_zone_hint="center_5m",
@@ -222,7 +222,7 @@ def test_orchestrator_end_to_end_draft_contract(
 
     events = payload["events"]
     assert len(events) == 2
-    assert events[0]["promptCode"] == CODE_GOAL
+    assert events[0]["promptCode"] == CODE_STEAL
     assert events[0]["isPositive"] is True
     assert events[0]["resolvedCapNumber"] == 7
     assert events[0]["matchLineupId"] is not None
@@ -804,7 +804,7 @@ _EVENT_TIMES_SEC = (20.0, 45.0, 70.0, 95.0, 120.0, 145.0)
 
 
 class _ManyEventsPass1Analyzer(BasePass1Analyzer):
-    """Returns one confident goal event per entry in ``_EVENT_TIMES_SEC`` (single chunk)."""
+    """Returns one confident steal (not a shot, #179) per ``_EVENT_TIMES_SEC`` entry (one chunk)."""
 
     def analyze_chunk(self, context: AnalysisContext, chunk: VideoChunk) -> Pass1ChunkResult:
         return Pass1ChunkResult(
@@ -812,7 +812,7 @@ class _ManyEventsPass1Analyzer(BasePass1Analyzer):
             period_events=[
                 Pass1RawEvent(
                     time_sec=time_sec,
-                    prompt_code=CODE_GOAL,
+                    prompt_code=CODE_STEAL,
                     period_number=1,
                     actor_bbox_normalized=[0.45, 0.35, 0.55, 0.65],
                     confidence=0.93,

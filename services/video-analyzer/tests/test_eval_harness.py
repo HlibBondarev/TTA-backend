@@ -20,6 +20,7 @@ DRAFT_FIXTURE = FIXTURES / "synthetic_draft.json"
 LABELS_FIXTURE = FIXTURES / "synthetic_labels.json"
 GOAL_ID = UUID("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f57")
 GOAL_CONCEDED_ID = UUID("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f72")
+STEAL_ID = UUID("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f51")
 SAMPLE_LABELS = SERVICE_ROOT / "eval_labels" / "sample_labels.example.json"
 
 
@@ -254,7 +255,7 @@ def test_evaluate_scores_a_real_draft_roundtrip(
         {
             "clipId": "roundtrip",
             "events": [
-                {"timeSec": 45.0, "eventDefinitionId": str(GOAL_ID), "capNumber": 7},
+                {"timeSec": 45.0, "eventDefinitionId": str(STEAL_ID), "capNumber": 7},
                 {"timeSec": 110.0, "eventDefinitionId": str(GOAL_CONCEDED_ID)},
             ],
             # The mock whistle at 5.0 s has no sprint event, so the first touch is estimated.

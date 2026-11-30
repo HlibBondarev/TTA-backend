@@ -120,6 +120,9 @@ class Settings(BaseSettings):
     pass2_phase_b_max_concurrency: int = Field(default=4, ge=1, le=16)
     # Events per Phase A -> Phase B batch; bounds how many crop bundles are alive at once.
     pass2_batch_size: int = Field(default=48, ge=1, le=1000)
+    # Optional LOW_ACTOR_MARGIN gate: review when the top-2 actor scores are closer than this.
+    # Off by default (None) because on v3 it also blocks a correct auto-confirm (0.035 tested).
+    pass2_min_actor_margin: float | None = Field(default=None, ge=0.0, le=1.0)
 
     # Pluggable Object Detector
     detector_provider: Literal["roboflow", "local_yolo", "onnx"] = Field(default="roboflow")
@@ -188,7 +191,12 @@ class Settings(BaseSettings):
             return None if stripped.lower() in _UNSET_TEXT_VALUES else stripped.upper()
         return value
 
-    @field_validator("gemini_max_calls_per_job", "gemini_max_estimated_cost_usd", mode="before")
+    @field_validator(
+        "gemini_max_calls_per_job",
+        "gemini_max_estimated_cost_usd",
+        "pass2_min_actor_margin",
+        mode="before",
+    )
     @classmethod
     def _empty_budget_means_unlimited(cls, value: Any) -> Any:
         if isinstance(value, str) and value.strip().lower() in _UNSET_TEXT_VALUES:

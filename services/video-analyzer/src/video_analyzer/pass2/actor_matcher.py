@@ -8,6 +8,7 @@ from math import hypot
 
 from video_analyzer.media.ffmpeg_client import ExtractedFrame
 from video_analyzer.pass1.models import Pass1EventCandidate
+from video_analyzer.pass2.auto_confirm_gates import runner_up_margin
 from video_analyzer.pass2.failure_reasons import Pass2FailureReason
 from video_analyzer.pass2.team_classifier import (
     TeamClass,
@@ -64,6 +65,8 @@ class MatchedTracklet:
     is_tied: bool = False
     team_class: TeamClass = TeamClass.UNKNOWN
     team_evidence: TeamEvidence | None = None
+    runner_up_margin: float | None = None
+    """Best minus second-best final score; ``None`` when no other tracklet was scored."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -379,6 +382,7 @@ class ActorMatcher:
             is_tied=is_tied,
             team_class=best.team_evidence.team_class,
             team_evidence=best.team_evidence,
+            runner_up_margin=runner_up_margin(b.final_score or 0.0 for b in scored),
         )
         return ActorMatchResult(
             matched=matched,

@@ -36,7 +36,7 @@ def _event_candidate(context: AnalysisContext, short_name: str = "G") -> Pass1Ev
 
 def test_lineup_matcher_resolves_high_confidence_cap(sample_context: AnalysisContext) -> None:
     matcher = LineupMatcher()
-    cand = _event_candidate(sample_context)
+    cand = _event_candidate(sample_context, "ST")  # not a shot (#179)
     cap_res = CapResolutionResult(
         resolved_cap_number=7,
         confidence=0.91,
