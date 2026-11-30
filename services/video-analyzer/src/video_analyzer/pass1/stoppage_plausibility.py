@@ -32,6 +32,9 @@ _INFERRED_END_CONFIDENCE: float = 0.5
 # An inferred end stays this far before the next anchor of its period.
 _INFERRED_END_GAP_SEC: float = 0.5
 _TIME_DECIMALS: int = 3
+_BOUNDARY_TYPES: frozenset[TimeAnchorType] = frozenset(
+    {TimeAnchorType.PERIOD_START, TimeAnchorType.PERIOD_END}
+)
 _STOPPAGE_TYPES: frozenset[TimeAnchorType] = frozenset(
     {TimeAnchorType.STOPPAGE_START, TimeAnchorType.STOPPAGE_END}
 )
@@ -221,13 +224,16 @@ def _inferred_end_sec(
     anchors: Sequence[Pass1AnchorCandidate],
     rules: StoppageRules,
 ) -> float | None:
+    """End time for ``start``, capped before the next anchor of its period and before the next
+    period boundary of any period (a missing ``PeriodEnd`` must not let it cross into the next
+    period); ``None`` when no plausible stoppage fits."""
     if rules.inferred_stoppage_sec <= 0.0:
         return None
     following = (
         anchor.video_time_sec
         for anchor in anchors
-        if anchor.period_number == start.period_number
-        and anchor.video_time_sec > start.video_time_sec
+        if anchor.video_time_sec > start.video_time_sec
+        and (anchor.period_number == start.period_number or anchor.type in _BOUNDARY_TYPES)
     )
     limit = min(following, default=float("inf")) - _INFERRED_END_GAP_SEC
     end_sec = round(min(start.video_time_sec + rules.inferred_stoppage_sec, limit), _TIME_DECIMALS)

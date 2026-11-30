@@ -255,6 +255,29 @@ def test_trailing_start_too_close_to_the_period_end_is_pruned() -> None:
     assert [a.type for a in kept] == [END]
 
 
+def test_inferred_end_is_capped_at_the_next_period_start_without_a_period_end() -> None:
+    start = _anchor(500.0, STOP, period=1)
+    anchors = [_anchor(9.0, START, period=1), start, _anchor(510.0, START, period=2)]
+    dropped = _anchor(504.0, RESUME, period=1)
+
+    kept, _ = close_orphaned_stoppage_starts(anchors, RULES, [dropped])
+
+    inferred = next(a for a in kept if a.type == RESUME)
+    assert inferred.video_time_sec == 509.5
+    assert inferred.period_number == 1
+
+
+def test_start_without_room_before_the_next_period_start_is_pruned() -> None:
+    start = _anchor(500.0, STOP, period=1)
+    anchors = [start, _anchor(505.0, START, period=2)]
+    dropped = _anchor(504.0, RESUME, period=1)
+
+    kept, _ = close_orphaned_stoppage_starts(anchors, RULES, [dropped])
+
+    assert start not in kept
+    assert [a.type for a in kept] == [START]
+
+
 def test_well_formed_pairs_get_no_inferred_end() -> None:
     anchors = [_anchor(100.0, STOP), _anchor(120.0, RESUME)]
 
