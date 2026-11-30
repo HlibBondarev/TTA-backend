@@ -71,10 +71,7 @@ def load_replay_bundle(debug_dir: Path) -> ReplayBundle:
     root = Path(debug_dir)
     if not root.is_dir():
         raise ReplayBundleError(f"Debug directory not found: {root}")
-    chunks = [
-        _load(path, Pass1ChunkRawArtifact)
-        for path in sorted((root / PASS1_DIRNAME).glob(CHUNK_RAW_GLOB))
-    ]
+    chunks = [_load(path, Pass1ChunkRawArtifact) for path in _chunk_paths(root)]
     bundle = ReplayBundle(
         debug_dir=root,
         chunks=sorted(chunks, key=lambda chunk: chunk.chunk_index),
@@ -91,6 +88,30 @@ def load_replay_bundle(debug_dir: Path) -> ReplayBundle:
     )
     _ensure_single_job(bundle)
     return bundle
+
+
+def replay_bundle_paths(debug_dir: Path) -> list[Path]:
+    """Every existing file :func:`load_replay_bundle` reads from ``debug_dir``.
+
+    Paths are as the loader opens them (through any symlinked directory); callers that must
+    never overwrite a consumed artifact compare their outputs against these files.
+    """
+    root = Path(debug_dir)
+    if not root.is_dir():
+        return []
+    optional = (
+        merged_candidates_path(root),
+        anchor_reconciliation_path(root),
+        verdicts_path(root),
+        period_segmentation_path(root),
+        goal_links_path(root),
+        stages_path(root),
+    )
+    return [*_chunk_paths(root), *(path for path in optional if path.is_file())]
+
+
+def _chunk_paths(root: Path) -> list[Path]:
+    return sorted((root / PASS1_DIRNAME).glob(CHUNK_RAW_GLOB))
 
 
 def _ensure_single_job(bundle: ReplayBundle) -> None:

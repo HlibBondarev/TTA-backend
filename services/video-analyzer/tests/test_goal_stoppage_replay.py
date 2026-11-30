@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -12,7 +13,12 @@ from uuid import uuid4
 import pytest
 
 from video_analyzer.cli import main as cli_main
-from video_analyzer.debug.models import VerdictsArtifact, verdicts_path
+from video_analyzer.debug.models import (
+    StagesArtifact,
+    VerdictsArtifact,
+    stages_path,
+    verdicts_path,
+)
 from video_analyzer.eval.goal_stoppage_replay import (
     SOURCE_DRAFT_WARNINGS,
     SOURCE_VERDICTS,
@@ -469,12 +475,63 @@ def test_cli_never_overwrites_the_draft_through_a_hard_link(
 
 
 def _debug_dir_with_bundle(tmp_path: Path) -> tuple[Path, Path]:
-    """A debug dir with verdicts and another artifact the bundle loader reads."""
+    """A valid debug dir with verdicts and the stages artifact the bundle loader also reads."""
     debug_dir = _debug_dir_with_verdicts(tmp_path)
-    other = debug_dir / "pipeline" / "stages.json"
+    verdicts = json.loads(verdicts_path(debug_dir).read_text(encoding="utf-8"))
+    stages = StagesArtifact(job_id=verdicts["jobId"])
+    other = stages_path(debug_dir)
     other.parent.mkdir(parents=True)
-    other.write_text("{}", encoding="utf-8")
+    _write(other, stages.model_dump(mode="json", by_alias=True))
     return debug_dir, other
+
+
+def test_debug_bundle_fixture_loads_so_the_output_check_is_what_fails(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    draft = _write(tmp_path / DRAFT_FILE, _draft())
+    debug_dir, _ = _debug_dir_with_bundle(tmp_path)
+    json_out = tmp_path / "summary.json"
+
+    status = cli_main(
+        [COMMAND, "--draft", str(draft), "--debug-dir", str(debug_dir), "--json-out", str(json_out)]
+    )
+
+    assert status == 0
+    assert json_out.is_file()
+
+
+def _link_directory(link: Path, target: Path) -> None:
+    """Symlink ``link`` to the directory ``target`` (a junction on Windows without privilege)."""
+    try:
+        link.symlink_to(target, target_is_directory=True)
+        return
+    except OSError:
+        if sys.platform != "win32":
+            pytest.skip("directory symlinks are not permitted on this system")
+    import _winapi
+
+    _winapi.CreateJunction(str(target), str(link))
+
+
+@pytest.mark.parametrize("flag", ["--json-out", "--draft-out"])
+def test_cli_protects_verdicts_read_through_a_symlinked_artifact_directory(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], flag: str
+) -> None:
+    draft = _write(tmp_path / DRAFT_FILE, _draft())
+    real = _debug_dir_with_verdicts(tmp_path / "real")
+    debug_dir = tmp_path / "debug"
+    debug_dir.mkdir()
+    _link_directory(verdicts_path(debug_dir).parent, verdicts_path(real).parent)
+    target = verdicts_path(real)
+    before = target.read_text(encoding="utf-8")
+
+    status = cli_main(
+        [COMMAND, "--draft", str(draft), "--debug-dir", str(debug_dir), flag, str(target)]
+    )
+
+    assert status == 2
+    assert target.read_text(encoding="utf-8") == before
+    assert "must not overwrite" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("flag", ["--json-out", "--draft-out"])
@@ -483,13 +540,15 @@ def test_cli_never_overwrites_any_artifact_in_the_debug_dir(
 ) -> None:
     draft = _write(tmp_path / DRAFT_FILE, _draft())
     debug_dir, other = _debug_dir_with_bundle(tmp_path)
+    before = other.read_text(encoding="utf-8")
 
     status = cli_main(
         [COMMAND, "--draft", str(draft), "--debug-dir", str(debug_dir), flag, str(other)]
     )
 
     assert status == 2
-    assert other.read_text(encoding="utf-8") == "{}"
+    assert other.read_text(encoding="utf-8") == before
+    assert "must not overwrite" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("flag", ["--json-out", "--draft-out"])
@@ -498,6 +557,7 @@ def test_cli_never_overwrites_a_debug_artifact_through_a_hard_link(
 ) -> None:
     draft = _write(tmp_path / DRAFT_FILE, _draft())
     debug_dir, other = _debug_dir_with_bundle(tmp_path)
+    before = other.read_text(encoding="utf-8")
     link = tmp_path / "stages_link.json"
     os.link(other, link)
 
@@ -506,4 +566,5 @@ def test_cli_never_overwrites_a_debug_artifact_through_a_hard_link(
     )
 
     assert status == 2
-    assert other.read_text(encoding="utf-8") == "{}"
+    assert other.read_text(encoding="utf-8") == before
+    assert "must not overwrite" in capsys.readouterr().err
