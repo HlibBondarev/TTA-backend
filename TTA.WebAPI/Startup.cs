@@ -1,6 +1,7 @@
 ﻿using Dapper;
 using DbUp;
 using FluentValidation;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.OpenApi.Models;
 using Npgsql;
@@ -155,7 +156,19 @@ public static class Startup
         {
             options.Authority = auth0Settings.Authority;
             options.Audience = auth0Settings.Audience;
-        });
+        }).AddScheme<AuthenticationSchemeOptions, InternalApiKeyAuthenticationHandler>(
+            InternalApiKeyConstants.SchemeName, _ => { });
+
+        // Internal service-to-service API key (fails closed when missing or blank)
+        services.AddOptions<InternalApiKeyOptions>()
+            .Bind(configuration.GetSection(InternalApiKeyOptions.SectionName))
+            .Configure(options =>
+            {
+                if (string.IsNullOrWhiteSpace(options.ApiKey))
+                {
+                    options.ApiKey = configuration[InternalApiKeyConstants.EnvironmentVariableName];
+                }
+            });
 
         // Registering the handler with Scoped lifetime (to resolve IAccessService correctly)
         builder.Services.AddScoped<IAuthorizationHandler, ScopePermissionHandler>();
@@ -192,6 +205,12 @@ public static class Startup
             {
                 policy.RequireAuthenticatedUser();
                 policy.Requirements.Add(new ScopePermissionRequirement(AppRole.FullControl, TargetScope.Team));
+            })
+            .AddPolicy(InternalApiKeyConstants.PolicyName, policy =>
+            {
+                // Authenticate only with the internal API key scheme, so a user JWT alone never satisfies this policy
+                policy.AddAuthenticationSchemes(InternalApiKeyConstants.SchemeName);
+                policy.RequireAuthenticatedUser();
             });
 
         // Registering HttpClient for CurrentUserService

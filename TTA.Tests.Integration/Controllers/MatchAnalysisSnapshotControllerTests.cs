@@ -1,8 +1,11 @@
 using FluentAssertions;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
 using System.Net;
 using System.Net.Http.Json;
 using TTA.BusinessLogic.Features.Matches.DTOs;
 using TTA.Tests.Integration.Infrastructure;
+using TTA.WebAPI.Authorization;
 using Xunit.Abstractions;
 
 namespace TTA.Tests.Integration.Controllers;
@@ -16,7 +19,7 @@ public class MatchAnalysisSnapshotControllerTests(DatabaseFixture fixture, ITest
     private const string BaseUrl = "/api/matches";
 
     /// <summary>
-    /// Verifies the full snapshot is returned anonymously and contains only domain data.
+    /// Verifies the full snapshot is returned to an internal caller without a user token and contains only domain data.
     /// </summary>
     [Fact]
     public async Task GetMatchAnalysisSnapshot_ShouldReturnOkWithFullSnapshot_WhenTeamParticipates()
@@ -26,7 +29,7 @@ public class MatchAnalysisSnapshotControllerTests(DatabaseFixture fixture, ITest
         var seeded = await MatchAnalysisSnapshotSeeder.SeedAsync(Fixture.ConnectionFactory, homeLineupCount: 2);
 
         // Act
-        var response = await Client.GetAsync($"{BaseUrl}/{seeded.MatchId}/teams/{seeded.HomeTeamId}/analysis-snapshot");
+        var response = await GetSnapshotAsync($"{BaseUrl}/{seeded.MatchId}/teams/{seeded.HomeTeamId}/analysis-snapshot");
 
         // Assert
         response.StatusCode.Should().Be(HttpStatusCode.OK);
@@ -60,7 +63,7 @@ public class MatchAnalysisSnapshotControllerTests(DatabaseFixture fixture, ITest
         var seeded = await MatchAnalysisSnapshotSeeder.SeedAsync(Fixture.ConnectionFactory);
 
         // Act
-        var response = await Client.GetAsync($"{BaseUrl}/{seeded.MatchId}/teams/{seeded.GuestTeamId}/analysis-snapshot");
+        var response = await GetSnapshotAsync($"{BaseUrl}/{seeded.MatchId}/teams/{seeded.GuestTeamId}/analysis-snapshot");
 
         // Assert
         response.StatusCode.Should().Be(HttpStatusCode.OK);
@@ -80,7 +83,7 @@ public class MatchAnalysisSnapshotControllerTests(DatabaseFixture fixture, ITest
         var seeded = await MatchAnalysisSnapshotSeeder.SeedAsync(Fixture.ConnectionFactory, homeLineupCount: 0);
 
         // Act
-        var response = await Client.GetAsync($"{BaseUrl}/{seeded.MatchId}/teams/{seeded.HomeTeamId}/analysis-snapshot");
+        var response = await GetSnapshotAsync($"{BaseUrl}/{seeded.MatchId}/teams/{seeded.HomeTeamId}/analysis-snapshot");
 
         // Assert
         response.StatusCode.Should().Be(HttpStatusCode.OK);
@@ -98,7 +101,7 @@ public class MatchAnalysisSnapshotControllerTests(DatabaseFixture fixture, ITest
         var seeded = await MatchAnalysisSnapshotSeeder.SeedAsync(Fixture.ConnectionFactory);
 
         // Act
-        var response = await Client.GetAsync($"{BaseUrl}/{Guid.NewGuid()}/teams/{seeded.HomeTeamId}/analysis-snapshot");
+        var response = await GetSnapshotAsync($"{BaseUrl}/{Guid.NewGuid()}/teams/{seeded.HomeTeamId}/analysis-snapshot");
 
         // Assert
         response.StatusCode.Should().Be(HttpStatusCode.NotFound);
@@ -114,7 +117,7 @@ public class MatchAnalysisSnapshotControllerTests(DatabaseFixture fixture, ITest
         var seeded = await MatchAnalysisSnapshotSeeder.SeedAsync(Fixture.ConnectionFactory);
 
         // Act
-        var response = await Client.GetAsync($"{BaseUrl}/{seeded.MatchId}/teams/{seeded.ExternalTeamId}/analysis-snapshot");
+        var response = await GetSnapshotAsync($"{BaseUrl}/{seeded.MatchId}/teams/{seeded.ExternalTeamId}/analysis-snapshot");
 
         // Assert
         response.StatusCode.Should().Be(HttpStatusCode.NotFound);
@@ -127,9 +130,155 @@ public class MatchAnalysisSnapshotControllerTests(DatabaseFixture fixture, ITest
     public async Task GetMatchAnalysisSnapshot_ShouldReturnBadRequest_WhenTeamIdIsEmpty()
     {
         // Act
-        var response = await Client.GetAsync($"{BaseUrl}/{Guid.NewGuid()}/teams/{Guid.Empty}/analysis-snapshot");
+        var response = await GetSnapshotAsync($"{BaseUrl}/{Guid.NewGuid()}/teams/{Guid.Empty}/analysis-snapshot");
 
         // Assert
         response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+    }
+
+    /// <summary>
+    /// Verifies HTTP 401 is returned when the internal API key header is missing, even for an authenticated user.
+    /// </summary>
+    [Fact]
+    public async Task GetMatchAnalysisSnapshot_ShouldReturnUnauthorized_WhenHeaderIsMissing()
+    {
+        // Arrange
+        var seeded = await MatchAnalysisSnapshotSeeder.SeedAsync(Fixture.ConnectionFactory);
+
+        // Act
+        var response = await Client.GetAsync(SnapshotUrl(seeded));
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+    }
+
+    /// <summary>
+    /// Verifies HTTP 401 is returned when the internal API key header is blank.
+    /// </summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    public async Task GetMatchAnalysisSnapshot_ShouldReturnUnauthorized_WhenHeaderIsBlank(string apiKey)
+    {
+        // Arrange
+        var seeded = await MatchAnalysisSnapshotSeeder.SeedAsync(Fixture.ConnectionFactory);
+
+        // Act
+        var response = await GetSnapshotAsync(SnapshotUrl(seeded), apiKey);
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+    }
+
+    /// <summary>
+    /// Verifies HTTP 401 is returned for a wrong key and that the key is not echoed in the response.
+    /// </summary>
+    [Fact]
+    public async Task GetMatchAnalysisSnapshot_ShouldReturnUnauthorized_WhenKeyIsWrong()
+    {
+        // Arrange
+        const string wrongKey = "integration-test-wrong-key";
+        var seeded = await MatchAnalysisSnapshotSeeder.SeedAsync(Fixture.ConnectionFactory);
+
+        // Act
+        var response = await GetSnapshotAsync(SnapshotUrl(seeded), wrongKey);
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        var body = await response.Content.ReadAsStringAsync();
+        body.Should().NotContain(wrongKey).And.NotContain(TestInternalApiKey);
+        response.Headers.ToString().Should().NotContain(wrongKey).And.NotContain(TestInternalApiKey);
+    }
+
+    /// <summary>
+    /// Verifies a user JWT alone (no internal key) does not grant access.
+    /// </summary>
+    [Fact]
+    public async Task GetMatchAnalysisSnapshot_ShouldReturnUnauthorized_WhenOnlyUserTokenIsPresent()
+    {
+        // Arrange
+        TestAuthHandler.IsEnabled = true;
+        var seeded = await MatchAnalysisSnapshotSeeder.SeedAsync(Fixture.ConnectionFactory);
+
+        // Act
+        var response = await GetSnapshotAsync(SnapshotUrl(seeded), apiKey: null);
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+    }
+
+    /// <summary>
+    /// Verifies the endpoint fails closed (HTTP 401) when the server has no internal API key configured,
+    /// even if the caller presents a value.
+    /// </summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public async Task GetMatchAnalysisSnapshot_ShouldReturnUnauthorized_WhenServerKeyIsNotConfigured(string? serverKey)
+    {
+        // Arrange
+        var seeded = await MatchAnalysisSnapshotSeeder.SeedAsync(Fixture.ConnectionFactory);
+        await using var unconfiguredFactory = Factory.WithWebHostBuilder(builder =>
+            builder.ConfigureTestServices(services =>
+                services.Configure<InternalApiKeyOptions>(options => options.ApiKey = serverKey)));
+        using var client = unconfiguredFactory.CreateClient();
+
+        // Act
+        var withTestKey = await SendSnapshotRequestAsync(client, SnapshotUrl(seeded), TestInternalApiKey);
+        var withServerValue = await SendSnapshotRequestAsync(client, SnapshotUrl(seeded), serverKey);
+
+        // Assert
+        withTestKey.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        withServerValue.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+    }
+
+    /// <summary>
+    /// Verifies the internal API key does not grant access to user-protected endpoints.
+    /// </summary>
+    [Fact]
+    public async Task UserProtectedEndpoint_ShouldReturnUnauthorized_WhenOnlyInternalKeyIsPresent()
+    {
+        // Arrange
+        TestAuthHandler.IsEnabled = false;
+
+        // Act
+        var response = await GetSnapshotAsync($"{BaseUrl}/catch");
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+    }
+
+    /// <summary>
+    /// Verifies unrelated anonymous endpoints keep working without the internal API key.
+    /// </summary>
+    [Fact]
+    public async Task AnonymousEndpoint_ShouldReturnOk_WithoutInternalKey()
+    {
+        // Arrange
+        TestAuthHandler.IsEnabled = false;
+        var seeded = await MatchAnalysisSnapshotSeeder.SeedAsync(Fixture.ConnectionFactory);
+
+        // Act
+        var response = await Client.GetAsync($"{BaseUrl}/{seeded.MatchId}/teams/{seeded.HomeTeamId}/lineup");
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+    }
+
+    private static string SnapshotUrl(SeededMatchAnalysis seeded) =>
+        $"{BaseUrl}/{seeded.MatchId}/teams/{seeded.HomeTeamId}/analysis-snapshot";
+
+    private Task<HttpResponseMessage> GetSnapshotAsync(string url, string? apiKey = TestInternalApiKey) =>
+        SendSnapshotRequestAsync(Client, url, apiKey);
+
+    private static async Task<HttpResponseMessage> SendSnapshotRequestAsync(HttpClient client, string url, string? apiKey)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        if (apiKey is not null)
+        {
+            request.Headers.TryAddWithoutValidation(InternalApiKeyConstants.HeaderName, apiKey);
+        }
+
+        return await client.SendAsync(request);
     }
 }
