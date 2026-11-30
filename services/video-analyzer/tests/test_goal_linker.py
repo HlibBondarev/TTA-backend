@@ -240,6 +240,22 @@ def test_stoppage_starting_more_than_one_second_before_the_goal_blocks_live_play
     assert result.decisions[0].outcome == GoalLinkOutcome.STOPPAGE_INTERVENED
 
 
+def test_stoppage_starting_exactly_one_second_before_the_goal_blocks_live_play() -> None:
+    events = [_event(wp.STEAL, 100.0), _event(wp.GOAL, 106.0)]
+
+    result = _link(events, _stoppage(105.0, 120.0))
+
+    assert result.decisions[0].outcome == GoalLinkOutcome.STOPPAGE_INTERVENED
+
+
+def test_stoppage_starting_less_than_one_second_before_the_goal_is_its_own() -> None:
+    events = [_event(wp.STEAL, 100.0), _event(wp.GOAL, 106.0)]
+
+    result = _link(events, _stoppage(105.5, 120.0))
+
+    assert result.cause_indices() == frozenset({0})
+
+
 def test_stoppages_of_other_periods_are_ignored() -> None:
     events = [_event(wp.STEAL, 100.0, period=2), _event(wp.GOAL, 106.0, period=2)]
 

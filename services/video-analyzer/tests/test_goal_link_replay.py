@@ -12,6 +12,7 @@ import pytest
 from pydantic import ValidationError
 
 from video_analyzer.cli import main as cli_main
+from video_analyzer.debug.models import VerdictsArtifact, verdicts_path
 from video_analyzer.eval.goal_link_replay import replay_draft_goal_links, replay_truth_goal_links
 from video_analyzer.eval.schema import FullMatchGroundTruth
 from video_analyzer.schemas.draft import GOAL_FLAGGED_AS_LEAD_TO_GOAL, DraftEvent
@@ -193,6 +194,116 @@ def test_draft_replay_rejects_a_non_draft_payload() -> None:
         replay_draft_goal_links([], PROFILE)  # type: ignore[arg-type]
 
 
+def _single_period_truth(events: list[dict[str, Any]]) -> FullMatchGroundTruth:
+    return FullMatchGroundTruth.model_validate(
+        {
+            "schemaVersion": "1.0-ground-truth",
+            "groundTruthEvents": [
+                {"source": f"e{index}", PERIOD_KEY: 1, **event}
+                for index, event in enumerate(events)
+            ],
+        }
+    )
+
+
+def test_ground_truth_replay_resolves_missing_polarity_from_the_profile() -> None:
+    truth = _single_period_truth(
+        [
+            {TIME_KEY: 100.0, "eventDefinitionId": str(wp.STEAL), LEAD_KEY: True},
+            {TIME_KEY: 102.0, "eventDefinitionId": str(wp.PLAYER_BEATEN)},
+            {TIME_KEY: 104.0, "eventDefinitionId": str(wp.GOAL)},
+        ]
+    )
+
+    replay = replay_truth_goal_links(truth, PROFILE)
+
+    assert [(link.cause_sec, link.goal_sec) for link in replay.links] == [(100.0, 104.0)]
+    assert replay.precision.value == pytest.approx(1.0)
+    assert replay.unknown_polarity == 0
+
+
+def test_ground_truth_replay_keeps_explicit_polarity_and_skips_unknown_polarity() -> None:
+    unknown = "00000000-0000-0000-0000-000000000001"
+    truth = _single_period_truth(
+        [
+            # Explicit False wins over the profile, so the steal cannot cause a scored goal.
+            {TIME_KEY: 100.0, "eventDefinitionId": str(wp.STEAL), "isPositive": False},
+            {TIME_KEY: 101.0, "eventDefinitionId": unknown, LEAD_KEY: True},
+            {TIME_KEY: 104.0, "eventDefinitionId": str(wp.GOAL), "isPositive": True},
+        ]
+    )
+
+    replay = replay_truth_goal_links(truth, PROFILE)
+
+    assert replay.links == []
+    assert replay.unknown_polarity == 1
+    assert replay.missed_causes == [(101.0, unknown)]
+
+
+def _trailing_start_draft() -> dict[str, Any]:
+    """A steal, then an open (trailing) StoppageStart, then the goal 5 s after the steal."""
+    return {
+        "timeAnchors": [
+            {PERIOD_KEY: 1, "type": "PeriodStart", TIME_KEY: 10.0},
+            {PERIOD_KEY: 1, "type": "StoppageStart", TIME_KEY: 42.0},
+        ],
+        "events": [
+            _draft_event(wp.STEAL, 40.0, flagged=False),
+            _draft_event(wp.GOAL, 45.0, flagged=False),
+        ],
+    }
+
+
+def _verdicts(*records: dict[str, Any]) -> VerdictsArtifact:
+    return VerdictsArtifact(job_id=uuid4(), verifier_enabled=True, verdicts=list(records))
+
+
+def _anchor_verdict(time_sec: float, verdict: str = "keep", **overrides: Any) -> dict[str, Any]:
+    return {
+        "item_id": 1,
+        "item_kind": "anchor",
+        "video_time_sec": time_sec,
+        "period_number": 1,
+        "label": "StoppageStart",
+        "clip_start_sec": time_sec - 2.0,
+        "clip_end_sec": time_sec + 2.0,
+        "fps": 2,
+        "status": "verdict",
+        "verdict": verdict,
+        "survived": True,
+        **overrides,
+    }
+
+
+def test_draft_replay_treats_a_trailing_start_without_verdicts_as_unverified() -> None:
+    replay = replay_draft_goal_links(_trailing_start_draft(), PROFILE)
+
+    assert [item[LEAD_KEY] for item in replay.draft["events"]] == [True, False]
+
+
+def test_draft_replay_counts_a_verified_trailing_start_as_a_stoppage() -> None:
+    verdicts = _verdicts(_anchor_verdict(42.0))
+
+    replay = replay_draft_goal_links(_trailing_start_draft(), PROFILE, verdicts)
+
+    assert [item[LEAD_KEY] for item in replay.draft["events"]] == [False, False]
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        _anchor_verdict(42.0, verdict="relabel"),
+        _anchor_verdict(42.0, status="missing", verdict=None),
+        _anchor_verdict(42.0, label="StoppageEnd"),
+        _anchor_verdict(43.0),
+    ],
+)
+def test_draft_replay_needs_a_matching_keep_verdict(record: dict[str, Any]) -> None:
+    replay = replay_draft_goal_links(_trailing_start_draft(), PROFILE, _verdicts(record))
+
+    assert replay.draft["events"][0][LEAD_KEY] is True
+
+
 # ----------------------------------------------------------------------------- draft invariant
 
 
@@ -224,6 +335,47 @@ def test_draft_accepts_unflagged_goals_and_flagged_causes() -> None:
 
 
 # ----------------------------------------------------------------------------- CLI
+
+
+def _write_verdicts(debug_dir: Path, artifact: VerdictsArtifact) -> None:
+    path = verdicts_path(debug_dir)
+    path.parent.mkdir(parents=True)
+    _write(path, artifact.model_dump(mode="json", by_alias=True))
+
+
+def test_cli_reads_stoppage_verification_from_the_debug_dir(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    draft = _write(tmp_path / DRAFT_FILE, _trailing_start_draft())
+    debug_dir = tmp_path / "debug"
+    _write_verdicts(debug_dir, _verdicts(_anchor_verdict(42.0)))
+
+    status = cli_main([COMMAND, "--draft", str(draft), "--debug-dir", str(debug_dir)])
+
+    assert status == 0
+    assert "Draft isLeadToGoal: 0 -> 0" in capsys.readouterr().out
+
+
+def test_cli_notes_a_debug_dir_without_verdicts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    draft = _write(tmp_path / DRAFT_FILE, _trailing_start_draft())
+    debug_dir = tmp_path / "debug"
+    debug_dir.mkdir()
+
+    assert cli_main([COMMAND, "--draft", str(draft), "--debug-dir", str(debug_dir)]) == 0
+    captured = capsys.readouterr()
+    assert "Draft isLeadToGoal: 0 -> 1" in captured.out
+    assert "no verifier verdicts" in captured.err
+
+
+def test_cli_rejects_a_missing_debug_dir(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    draft = _write(tmp_path / DRAFT_FILE, _trailing_start_draft())
+
+    assert cli_main([COMMAND, "--draft", str(draft), "--debug-dir", str(tmp_path / "x")]) == 2
+    assert "cannot replay the goal links" in capsys.readouterr().err
 
 
 def _write(path: Path, payload: object) -> Path:

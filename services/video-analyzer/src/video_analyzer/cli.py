@@ -232,6 +232,14 @@ def _add_replay_goal_links_parser(subparsers: argparse._SubParsersAction) -> Non
         default=None,
         help="Full-match ground truth: replays the linker on its events and anchors.",
     )
+    replay_cmd.add_argument(
+        "--debug-dir",
+        default=None,
+        help=(
+            "The draft run's --debug-dir: its verifier verdicts tell which StoppageStart anchors "
+            "were verified (without it every start is replayed as unverified)."
+        ),
+    )
     replay_cmd.add_argument("--json-out", default=None, help=_REPLAY_SUMMARY_HELP)
 
 
@@ -545,13 +553,7 @@ def _run_replay_goal_links(args: argparse.Namespace) -> int:
     try:
         truth = _load_full_match_truth(Path(args.labels).resolve() if args.labels else None)
         profile = _replay_profile(truth)
-        draft_replay = (
-            replay_draft_goal_links(
-                json.loads(Path(args.draft).resolve().read_text(encoding="utf-8")), profile
-            )
-            if args.draft
-            else None
-        )
+        draft_replay = _replay_draft_goal_links(args, profile) if args.draft else None
         truth_replay = replay_truth_goal_links(truth, profile) if truth is not None else None
     except (KeyError, TypeError, ValueError) as exc:
         print(f"Error: cannot replay the goal links: {exc}", file=sys.stderr)
@@ -566,6 +568,30 @@ def _run_replay_goal_links(args: argparse.Namespace) -> int:
         "groundTruth": truth_replay.to_dict() if truth_replay is not None else None,
     }
     return _write_json_report(args.json_out, summary, inputs)
+
+
+def _replay_draft_goal_links(
+    args: argparse.Namespace, profile: SportProfile
+) -> DraftGoalLinkReplay:
+    """Relink ``--draft``; ``--debug-dir`` supplies which ``StoppageStart`` anchors were verified.
+
+    Raises:
+        ValueError: When the draft or the replay bundle cannot be read (``ReplayBundleError``).
+    """
+    # Imported here: importing the debug package first would close a debug <-> verifier cycle.
+    from video_analyzer.debug import load_replay_bundle
+
+    draft = json.loads(Path(args.draft).resolve().read_text(encoding="utf-8"))
+    verdicts = None
+    if args.debug_dir is not None:
+        verdicts = load_replay_bundle(Path(args.debug_dir)).verdicts
+        if verdicts is None:
+            print(
+                "Note: the debug directory has no verifier verdicts; every StoppageStart is "
+                "replayed as unverified.",
+                file=sys.stderr,
+            )
+    return replay_draft_goal_links(draft, profile, verdicts)
 
 
 def _format_goal_link_replay(

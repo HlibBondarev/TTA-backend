@@ -288,6 +288,8 @@ A stoppage that starts less than 1 s before the goal, or after it, is the goal's
 tta-video-analyzer replay-goal-links --draft .\output\full_match_v3_anchors.json --labels .\eval_labels\full_match_v3_ground_truth.json --draft-out .\output\full_match_v3_linked.json
 ```
 
+The draft does not record which `StoppageStart` anchors were verified, and the pipeline ignores an unverified trailing start. Pass the run's `--debug-dir` so the replay reads `verifier/verdicts.json`; without it, every trailing start is replayed as unverified. Ground-truth events without `isPositive` take the polarity of their system definition, and events whose polarity is still unknown are left out of the linking.
+
 ---
 
 ## Zero-Code Provider & Model Switching

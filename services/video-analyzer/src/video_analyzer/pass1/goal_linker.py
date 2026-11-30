@@ -189,7 +189,7 @@ def _decide(
     intervening = [
         interval
         for interval in intervals
-        if interval[0] < goal_sec - rules.own_stoppage_lead_sec
+        if round(goal_sec - interval[0], _TIME_DECIMALS) >= rules.own_stoppage_lead_sec
         and _overlap(interval, cause_sec, goal_sec) > 0.0
     ]
     active = active_time_between(intervening, cause_sec, goal_sec)

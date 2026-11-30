@@ -299,6 +299,10 @@ class SportProfile(ABC):
         """Goal-role definitions (scored and conceded); never flagged ``isLeadToGoal``."""
         return frozenset()
 
+    def event_polarity(self, event_definition_id: EventDefinitionId) -> bool | None:
+        """``isPositive`` of a system definition, or ``None`` when the profile does not know it."""
+        return None
+
     @property
     def lead_to_goal_windows(self) -> Mapping[EventDefinitionId, LeadToGoalWindow]:
         """Definitions that can cause a goal, with their link window (empty: no linking).
@@ -683,6 +687,13 @@ class WaterPoloProfile(SportProfile):
     @property
     def goal_event_ids(self) -> frozenset[EventDefinitionId]:
         return wp.GOAL_ROLE_EVENT_DEFINITION_IDS
+
+    def event_polarity(self, event_definition_id: EventDefinitionId) -> bool | None:
+        if event_definition_id in wp.POSITIVE_EVENT_DEFINITION_IDS:
+            return True
+        if event_definition_id in wp.NEGATIVE_EVENT_DEFINITION_IDS:
+            return False
+        return None
 
     @property
     def lead_to_goal_windows(self) -> Mapping[EventDefinitionId, LeadToGoalWindow]:
