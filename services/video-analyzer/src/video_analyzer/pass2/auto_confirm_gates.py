@@ -20,7 +20,8 @@ SIMULATED_MIN_ACTOR_MARGIN: float = 0.035
 """Runner-up margin simulated on v3 for the optional ``LOW_ACTOR_MARGIN`` gate (default off)."""
 
 _SCORE_DECIMALS = 4
-_MS_PER_SEC = 1000
+# Absorbs float subtraction error only (about 1e-15 s); any real excess over the window is larger.
+_BOUNDARY_TOLERANCE_SEC = 1e-6
 _SIDES = ("left", "right")
 
 
@@ -30,16 +31,15 @@ def conflicting_event_indices(
     """Return the 0-based indices of events with another event within ``window_sec``.
 
     The input order does not matter: events are compared chronologically and every member of
-    a close pair is returned, so both events of a conflict go to review. Times are compared in
-    whole milliseconds, so an exact 1.0 s gap such as ``8.3 - 7.3`` stays inside the inclusive
-    window despite floating-point error, while a 1.001 s gap stays outside.
+    a close pair is returned, so both events of a conflict go to review. Gaps are compared
+    with a 1 microsecond tolerance, so an exact 1.0 s gap such as ``8.3 - 7.3`` stays inside the
+    inclusive window despite floating-point error, while 1.0004 s or 1.001 s gaps stay outside.
     """
-    times_ms = [round(time_sec * _MS_PER_SEC) for time_sec in times_sec]
-    window_ms = round(window_sec * _MS_PER_SEC)
-    order = sorted(range(len(times_ms)), key=lambda index: times_ms[index])
+    limit_sec = window_sec + _BOUNDARY_TOLERANCE_SEC
+    order = sorted(range(len(times_sec)), key=lambda index: times_sec[index])
     conflicts: set[int] = set()
     for earlier, later in zip(order, order[1:], strict=False):
-        if times_ms[later] - times_ms[earlier] <= window_ms:
+        if times_sec[later] - times_sec[earlier] <= limit_sec:
             conflicts.update((earlier, later))
     return frozenset(conflicts)
 

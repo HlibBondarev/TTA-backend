@@ -100,7 +100,7 @@ def test_events_just_outside_the_window_do_not_conflict() -> None:
 
 
 def test_float_subtraction_overshoots_one_second_for_these_timestamps() -> None:
-    assert 8.3 - 7.3 > CONFLICT_WINDOW_SEC  # 1.0000000000000009: the case the ms units fix
+    assert 8.3 - 7.3 > CONFLICT_WINDOW_SEC  # 1.0000000000000009: absorbed by the tolerance
 
 
 @pytest.mark.parametrize("pair", [(7.3, 8.3), (9.3, 10.3), (0.1, 1.1)])
@@ -110,6 +110,10 @@ def test_exact_one_second_gap_survives_floating_point_error(pair: tuple[float, f
 
 def test_a_one_millisecond_longer_gap_is_outside_the_window() -> None:
     assert conflicting_event_indices([10.0, 11.001]) == frozenset()
+
+
+def test_a_sub_millisecond_excess_over_the_window_is_outside() -> None:
+    assert conflicting_event_indices([10.0, 11.0004]) == frozenset()
 
 
 def _timed(time_sec: float, *reasons: str) -> Pass1EventCandidate:
