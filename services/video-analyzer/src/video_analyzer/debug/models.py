@@ -18,9 +18,9 @@ from pydantic import Field
 
 from video_analyzer.pass1.anchor_decisions import AnchorDecisionKind
 from video_analyzer.pass1.goal_linker import GoalLinkOutcome
-from video_analyzer.pass1.models import ActingTeam, AttackDirection, Pass1ChunkResult
+from video_analyzer.pass1.models import ActingTeam, AttackDirection, GoalSide, Pass1ChunkResult
 from video_analyzer.schemas.draft import CamelCaseModel, GeminiTokenUsage, TimeAnchorType
-from video_analyzer.verifier.models import VerdictKind, VerdictStatus
+from video_analyzer.verifier.models import GoalCauseStatus, VerdictKind, VerdictStatus
 
 ARTIFACT_SCHEMA_VERSION: int = 1
 
@@ -32,6 +32,7 @@ ANCHOR_RECONCILIATION_FILENAME = "anchor_reconciliation.json"
 VERDICTS_FILENAME = "verdicts.json"
 PERIOD_SEGMENTATION_FILENAME = "period_segmentation.json"
 GOAL_LINKS_FILENAME = "goal_links.json"
+GOAL_CAUSES_FILENAME = "goal_causes.json"
 STAGES_FILENAME = "stages.json"
 CHUNK_RAW_GLOB = "chunk_*_raw.json"
 
@@ -64,6 +65,11 @@ def goal_links_path(debug_dir: Path) -> Path:
 def verdicts_path(debug_dir: Path) -> Path:
     """Return ``verifier/verdicts.json``."""
     return debug_dir / VERIFIER_DIRNAME / VERDICTS_FILENAME
+
+
+def goal_causes_path(debug_dir: Path) -> Path:
+    """Return ``verifier/goal_causes.json``."""
+    return debug_dir / VERIFIER_DIRNAME / GOAL_CAUSES_FILENAME
 
 
 def stages_path(debug_dir: Path) -> Path:
@@ -119,6 +125,7 @@ class MergedCandidateRecord(CamelCaseModel):
     tracked_attack_direction: AttackDirection
     actor_bbox_normalized: list[float] | None = None
     pool_zone_hint: str | None = None
+    goal_side: GoalSide | None = None
     cap_color_hint: str | None = None
     confidence: float
     needs_review: bool
@@ -228,6 +235,31 @@ class VerdictsArtifact(_Artifact):
     verifier_enabled: bool
     model_name: str | None = None
     verdicts: list[VerdictArtifactRecord] = Field(default_factory=list)
+
+
+class GoalCauseArtifactRecord(CamelCaseModel):
+    """One goal back-tracking clip (#182) and what its answer changed."""
+
+    item_id: int
+    goal_id: str
+    goal_video_time_sec: float
+    goal_event_definition_id: UUID
+    clip_start_sec: float
+    clip_end_sec: float
+    status: GoalCauseStatus
+    cause_id: str | None = None
+    cause_prompt_code: str | None = None
+    cause_event_definition_id: UUID | None = None
+    cause_video_time_sec: float | None = None
+    confidence: float | None = None
+    rationale: str | None = None
+
+
+class GoalCausesArtifact(_Artifact):
+    """Every goal back-tracking outcome of the job (empty when none ran)."""
+
+    artifact_type: Literal["verifier_goal_causes"] = "verifier_goal_causes"
+    goal_causes: list[GoalCauseArtifactRecord] = Field(default_factory=list)
 
 
 # ----------------------------------------------------------------------------- Periods

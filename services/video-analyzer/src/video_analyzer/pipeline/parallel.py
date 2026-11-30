@@ -59,6 +59,80 @@ def ordered_parallel_map[T, R](
     return _collect_results(futures)
 
 
+def ordered_lagged_map[T, R](
+    fn: Callable[[T, list[R]], R],
+    items: Iterable[T],
+    max_workers: int,
+    lag: int,
+    before_task: Callable[[], None] | None = None,
+) -> list[R]:
+    """Like :func:`ordered_parallel_map`, but task ``i`` also receives the results of tasks
+    ``0 .. i - lag`` in item order, waiting for them when they are still running.
+
+    What a task sees depends only on ``lag``, never on thread scheduling, so the outcome is
+    deterministic for a given ``lag``. The pool starts tasks in item order, so a task only waits
+    on tasks that already started and the map cannot deadlock. A failed dependency fails its
+    dependants; the earliest real failure by item order is raised.
+    """
+    materialized = list(items)
+    step = max(1, lag)
+    if max_workers <= 1 or len(materialized) <= 1:
+        return _run_lagged_sequentially(fn, materialized, step, before_task)
+
+    futures: list[Future[R]] = []
+    done = [threading.Event() for _ in materialized]
+    submitted = threading.Event()
+    abort = threading.Event()
+
+    def task(index: int) -> R:
+        try:
+            submitted.wait()
+            if abort.is_set():
+                raise _AbortedError("Skipped because another task failed.")
+            if before_task is not None:
+                before_task()
+            visible = _visible_count(index, step)
+            for event in done[:visible]:
+                event.wait()
+            prior = [futures[position].result() for position in range(visible)]
+            return fn(materialized[index], prior)
+        except BaseException:
+            abort.set()
+            raise
+        finally:
+            done[index].set()
+
+    with ThreadPoolExecutor(
+        max_workers=min(max_workers, len(materialized)),
+        thread_name_prefix="va-parallel",
+    ) as pool:
+        for index in range(len(materialized)):
+            futures.append(pool.submit(contextvars.copy_context().run, task, index))
+        submitted.set()
+        wait(futures)
+
+    return _collect_results(futures)
+
+
+def _run_lagged_sequentially[T, R](
+    fn: Callable[[T, list[R]], R],
+    items: list[T],
+    lag: int,
+    before_task: Callable[[], None] | None,
+) -> list[R]:
+    results: list[R] = []
+    for index, item in enumerate(items):
+        if before_task is not None:
+            before_task()
+        results.append(fn(item, results[: _visible_count(index, lag)]))
+    return results
+
+
+def _visible_count(index: int, lag: int) -> int:
+    """Number of leading results task ``index`` may see: tasks ``0 .. index - lag``."""
+    return max(0, index - lag + 1)
+
+
 def _collect_results[R](futures: list[Future[R]]) -> list[R]:
     """Return results in item order, raising the earliest real (non-skip) failure."""
     for future in futures:

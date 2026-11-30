@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 
 from video_analyzer.pass1.models import UNVERIFIED_REASON, Pass1EventCandidate
-from video_analyzer.sport.profile import SportProfile, zone_side
+from video_analyzer.sport.profile import SportProfile
 
 CONFLICT_WINDOW_SEC: float = 1.0
 """Two verified events closer than this (inclusive) both go to review."""
@@ -71,7 +71,7 @@ def goal_side_inconsistent(candidate: Pass1EventCandidate, profile: SportProfile
 
     Only the match-level orientation (``orientation_defended_side``) is used; the noisy
     per-chunk Pass 1 direction never decides. Goalkeeper-role events are left to the
-    goalkeeper side gate, and events without a side rule, an absolute zone, or a resolved
+    goalkeeper side gate, and events without a side rule, an observed goal side, or a resolved
     orientation never block.
     """
     event_id = candidate.definition.event_definition_id
@@ -79,7 +79,7 @@ def goal_side_inconsistent(candidate: Pass1EventCandidate, profile: SportProfile
         return False
     rule = profile.goal_side_rules.get(event_id)
     defended = candidate.orientation_defended_side
-    observed = zone_side(candidate.pool_zone_hint)
+    observed = candidate.observed_goal_side()
     if rule is None or defended is None or observed is None:
         return False
     attacked = _SIDES[1] if defended == _SIDES[0] else _SIDES[0]

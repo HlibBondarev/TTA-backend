@@ -194,7 +194,7 @@ def attribute_goalkeeper(
     profile = context.profile
     event_id = candidate.definition.event_definition_id
     side_violation = profile.goalkeeper_side_violation(
-        event_id, candidate.effective_attack_direction(), candidate.pool_zone_hint
+        event_id, candidate.effective_attack_direction(), candidate.observed_goal_side()
     )
     if side_violation:
         _add_reason(reasons, REVIEW_OPPONENT_GOALKEEPER_SIDE)

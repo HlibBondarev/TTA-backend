@@ -198,6 +198,7 @@ class EventDeduplicator:
             evidence=raw.evidence,
             acting_team=raw.acting_team,
             tracked_attack_direction=attack_direction,
+            goal_side=raw.goal_side,
         )
 
     def _find_conflict_groups(
@@ -341,14 +342,7 @@ class EventDeduplicator:
         ):
             return False
 
-        prev_cap = _normalize_hint(prev.cap_color_hint)
-        cand_cap = _normalize_hint(candidate.cap_color_hint)
-        if prev_cap and cand_cap and prev_cap != cand_cap:
-            return False
-
-        prev_zone = _normalize_zone(prev.pool_zone_hint)
-        cand_zone = _normalize_zone(candidate.pool_zone_hint)
-        if prev_zone and cand_zone and prev_zone != cand_zone:
+        if not _hints_compatible(prev, candidate):
             return False
 
         if prev.actor_bbox_normalized is not None and candidate.actor_bbox_normalized is not None:
@@ -402,6 +396,8 @@ class EventDeduplicator:
             winner.cap_color_hint = loser.cap_color_hint
         if winner.tracked_attack_direction == ATTACK_DIRECTION_UNKNOWN:
             winner.tracked_attack_direction = loser.tracked_attack_direction
+        if winner.goal_side is None:
+            winner.goal_side = loser.goal_side
         # Optional Pass 1 hints cannot uniquely distinguish rapid back-to-back actions across
         # overlapping chunks, so any cross-chunk merge is flagged for Human-in-the-Loop review.
         winner.needs_review = True
@@ -450,6 +446,16 @@ def _provenance(entry: _MergedEntry, raw_keys: dict[int, RawEventKey]) -> MergeP
         if id(member) in raw_keys
     )
     return MergeProvenance(source_chunks=tuple(sorted(entry.source_chunks)), members=members)
+
+
+def _hints_compatible(first: Pass1EventCandidate, second: Pass1EventCandidate) -> bool:
+    """False when both candidates report a cap color, zone or goal side and these differ."""
+    pairs = (
+        (_normalize_hint(first.cap_color_hint), _normalize_hint(second.cap_color_hint)),
+        (_normalize_zone(first.pool_zone_hint), _normalize_zone(second.pool_zone_hint)),
+        (first.goal_side or "", second.goal_side or ""),
+    )
+    return all(not (left and right and left != right) for left, right in pairs)
 
 
 def _normalize_hint(value: str | None) -> str:

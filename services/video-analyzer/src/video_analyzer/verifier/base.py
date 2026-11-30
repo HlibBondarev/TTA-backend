@@ -13,6 +13,7 @@ from video_analyzer.pass1.models import (
     Pass1EventCandidate,
 )
 from video_analyzer.sport.context import AnalysisContext
+from video_analyzer.verifier.goal_backtrack import GoalBacktrackRequest, GoalBacktrackResponse
 from video_analyzer.verifier.models import VerificationResult
 
 
@@ -47,3 +48,18 @@ class BaseEventVerifier(ABC):
                 the video duration); ``None`` keeps the configured cap.
             duration_sec: Probed video duration; no anchor is re-timed past it.
         """
+
+    def backtrack_goals(
+        self,
+        context: AnalysisContext,
+        requests: Sequence[GoalBacktrackRequest],
+        mezzanine_path: Path,
+        work_dir: Path,
+        cancel_event: threading.Event | None = None,
+    ) -> GoalBacktrackResponse:
+        """Ask, for every goal clip in ``requests``, which tracked-team action caused it (#182).
+
+        Implementations must fail open: a clip without an answer changes nothing. The default
+        asks nothing (verifiers without back-tracking support).
+        """
+        return GoalBacktrackResponse()

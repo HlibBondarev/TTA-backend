@@ -30,7 +30,12 @@ from video_analyzer.debug.recorder import ReplayRecorder
 from video_analyzer.media.ffmpeg_client import FFmpegClient, VideoChunk
 from video_analyzer.pass1.anchor_decisions import AnchorDecisionKind
 from video_analyzer.pass1.anchor_reconciler import AnchorReconciler
-from video_analyzer.pass1.gemini_client import BasePass1Analyzer, GeminiPass1Analyzer
+from video_analyzer.pass1.chunk_context import ChunkPeriodHint, Pass1ChunkContext
+from video_analyzer.pass1.gemini_client import (
+    BasePass1Analyzer,
+    GeminiPass1Analyzer,
+    Pass1RequestInfo,
+)
 from video_analyzer.pass1.models import (
     Pass1AnchorCandidate,
     Pass1ChunkResult,
@@ -738,3 +743,94 @@ def test_filtered_unpaired_endpoint_is_attributed_to_its_matched_interval(
     assert decision.kind == AnchorDecisionKind.COLLAPSED
     # End 19 is closer, but the unpaired end 20 was matched to the interval ending at 22.
     assert decision.output_index == outputs.index((end, 22.0))
+
+
+# ----------------------------------------------------------------------------- #182
+
+
+class _ContextRecordingPass1(_ScriptedPass1):
+    """Scripted Pass 1 that records the chunk context the orchestrator hands each chunk."""
+
+    def __init__(self) -> None:
+        self.contexts: dict[int, Pass1ChunkContext | None] = {}
+
+    def analyze_chunk_in_context(self, context, chunk, chunk_context):
+        self.contexts[chunk.index] = chunk_context
+        return self.analyze_chunk(context, chunk)
+
+    def describe_request(self, context, chunk, chunk_context=None):
+        period = chunk_context.period if chunk_context and chunk_context.period else None
+        return Pass1RequestInfo(model_name="m", prompt_sha256=f"period={period}")
+
+
+@pytest.mark.parametrize(("concurrency", "expected"), [(1, ChunkPeriodHint(1, 130.0)), (2, None)])
+def test_each_chunk_gets_the_period_its_earlier_chunks_reveal(
+    named_request: AnalyzeJobRequest,
+    tmp_path: Path,
+    concurrency: int,
+    expected: ChunkPeriodHint | None,
+) -> None:
+    pass1 = _ContextRecordingPass1()
+    orchestrator = _orchestrator_with(
+        tmp_path, ffmpeg=_TwoChunkFFmpeg(), pass1=pass1, pass1_max_concurrency=concurrency
+    )
+    debug_dir = tmp_path / "debug"
+
+    orchestrator.run(named_request, debug_dir=debug_dir)
+
+    assert pass1.contexts[0] == Pass1ChunkContext(period=None)
+    assert pass1.contexts[1] == Pass1ChunkContext(period=expected)
+    # The recorded prompt digest is the one of the request actually sent.
+    recorded = load_replay_bundle(debug_dir).chunks[1].prompt_sha256
+    assert recorded == f"period={expected}"
+
+
+def test_goal_causes_artifact_records_every_backtracking_clip(
+    named_request: AnalyzeJobRequest, tmp_path: Path
+) -> None:
+    debug_dir = tmp_path / "debug"
+
+    _orchestrator(tmp_path).run(named_request, debug_dir=debug_dir)
+
+    payload = json.loads((debug_dir / "verifier/goal_causes.json").read_text(encoding="utf-8"))
+    assert payload["artifactType"] == "verifier_goal_causes"
+    causes = payload["goalCauses"]
+    assert causes
+    assert all(item["goalId"].startswith("cand") for item in causes)
+    # The fake model answers with verifier verdicts, i.e. without any cause.
+    assert {item["status"] for item in causes} == {"no_cause"}
+
+
+def test_created_goal_causes_get_stable_ids_in_the_verifier_stage(tmp_path: Path) -> None:
+    from tests.support import make_candidate, make_context
+    from video_analyzer.verifier.models import GoalCauseOutcome, GoalCauseStatus
+
+    context = make_context()
+    goal = make_candidate(context, "Goal", is_positive=False, time_sec=100.0)
+    cause = make_candidate(context, "Player Beaten", is_positive=False, time_sec=96.0)
+    recorder = ReplayRecorder(tmp_path, UUID(int=1))
+    outcome = GoalCauseOutcome(
+        item_id=1,
+        goal_video_time_sec=100.0,
+        goal_event_definition_id=goal.definition.event_definition_id,
+        clip_start_sec=90.0,
+        clip_end_sec=101.0,
+        status=GoalCauseStatus.CREATED,
+        cause_video_time_sec=96.0,
+        detail="beaten",
+        goal_object_id=id(goal),
+        cause_object_id=id(cause),
+    )
+    verification = VerificationResult(
+        events=[cause, goal], anchors=[], goal_causes=[outcome], goal_cause_candidates=[cause]
+    )
+
+    recorder.record_verification([goal], [], verification, True, "m")
+
+    payload = json.loads((tmp_path / "verifier/goal_causes.json").read_text(encoding="utf-8"))
+    record = payload["goalCauses"][0]
+    assert record["causeId"] == "goal_cause001"
+    assert record["goalId"] == "untracked"
+    assert record["rationale"] == "beaten"
+    stages = json.loads((tmp_path / "pipeline/stages.json").read_text(encoding="utf-8"))
+    assert stages["stages"][0]["outputIds"][0] == "goal_cause001"

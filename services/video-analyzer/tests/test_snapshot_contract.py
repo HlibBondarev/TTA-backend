@@ -196,8 +196,11 @@ def test_water_polo_prompt_keeps_baseline_wording(
         "- Active players per team in water: 7",
         "audio cues (referee whistles, period horn/buzzer, goal whistle, shot-clock horn) "
         "to pinpoint timestamps.",
-        "`PeriodStart` (sprint swim-off whistle), `PeriodEnd` (end-of-period buzzer/horn), "
-        "`StoppageStart` (timeout/goal/review pause), and `StoppageEnd` (play restart whistle).",
+        "`PeriodStart` (the period clock starts at the first ball touch after the sprint "
+        "swim-off whistle; report this anchor at the sprint swim-off WHISTLE, the pipeline "
+        "moves it to the first touch), `PeriodEnd` (end-of-period buzzer/horn), "
+        "`StoppageStart` (timeout/goal/review pause), and `StoppageEnd` (the restart whistle "
+        "that RESUMES play after the pause, NOT the first whistle after a goal).",
         "| polarity=POSITIVE | isShot=true | score=1 | foulImpact=None",
         "| foulImpact=PersonalFoul (18s)",
     ):
