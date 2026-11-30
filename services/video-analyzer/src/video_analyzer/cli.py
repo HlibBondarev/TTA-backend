@@ -794,7 +794,10 @@ def _format_goal_stoppage_replay(replay: GoalStoppageReplay) -> str:
             f"false goals: {scored['falseGoalsBefore']} -> {scored['falseGoalsAfter']}"
         )
     if replay.clip_budget is not None:
-        lines.append(f"  {replay.clip_budget.describe(replay.budget_limit_usd)}")
+        lines.append(
+            f"  Default settings (not the run's): "
+            f"{replay.clip_budget.describe(replay.budget_limit_usd)}"
+        )
     return "\n".join(lines)
 
 

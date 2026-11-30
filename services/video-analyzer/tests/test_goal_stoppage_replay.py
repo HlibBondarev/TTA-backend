@@ -286,7 +286,9 @@ def test_cli_replays_scores_and_writes_both_outputs(
     assert "Verifier clip budget:" in out
     assert _times(json.loads(draft_out.read_text(encoding="utf-8"))) == [229.0, 500.0]
     summary = json.loads(json_out.read_text(encoding="utf-8"))
-    assert summary["clipBudget"]["fitsBudget"] is True
+    assert summary["clipBudget"]["fitsDefaultBudget"] is True
+    assert summary["clipBudget"]["settingsSource"] == "defaults"
+    assert "Default settings (not the run's): Verifier clip budget:" in out
 
 
 @pytest.mark.parametrize("flag", ["--json-out", "--draft-out"])
@@ -568,3 +570,20 @@ def test_cli_never_overwrites_a_debug_artifact_through_a_hard_link(
     assert status == 2
     assert other.read_text(encoding="utf-8") == before
     assert "must not overwrite" in capsys.readouterr().err
+
+
+def test_goals_removed_by_the_cross_check_count_as_verified_events() -> None:
+    warnings = [
+        f"{GOAL_WITHOUT_STOPPAGE_REASON}: dropped goal 'Goal' at 60.5s; the verifier rejected "
+        "its StoppageEnd at 67.0s (confidence 0.90).",
+        f"{GOAL_WITHOUT_STOPPAGE_REASON}: flagged for review goal 'Goal' at 100.5s; the verifier "
+        "rejected its StoppageEnd at 108.0s (confidence 0.60).",
+    ]
+    draft = _draft(warnings=warnings)
+    draft["events"] = []
+
+    estimate, _ = replay_clip_budget(draft, PROFILE)
+
+    # The dropped goal was verified (15 s window); the flagged goal is still in the draft.
+    assert estimate.event_count == 1
+    assert estimate.clip_sec == 5.0 + 18.0 + 15.0

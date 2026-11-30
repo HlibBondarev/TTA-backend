@@ -53,6 +53,8 @@ if TYPE_CHECKING:
 DEFAULT_ASSUMED_DROP_CONFIDENCE: float = 1.0
 SOURCE_VERDICTS: str = "verdicts"
 SOURCE_DRAFT_WARNINGS: str = "draft_warnings"
+# The replay never reads the run's .env: limits, batch size and pricing are the defaults.
+DEFAULT_SETTINGS_SOURCE: str = "defaults"
 ACTION_KEPT: str = "kept"
 ACTION_DROPPED: str = "dropped"
 ACTION_FLAGGED: str = "flagged"
@@ -63,8 +65,12 @@ _DROPPED_ANCHOR = re.compile(
 _SUPERSEDED_START = re.compile(
     r"^Removed unpaired StoppageStart at (-?\d+(?:\.\d+)?)s .*superseded by a later start"
 )
+# Events the verifier received but that left the draft: dropped by a verdict, or a goal the
+# goal-stoppage cross-check removed after event verification.
 _DROPPED_EVENT = re.compile(
-    r"^Verifier dropped (?:opponent-team )?event '[^']*' at (-?\d+(?:\.\d+)?)s"
+    r"^(?:Verifier dropped (?:opponent-team )?event|"
+    + re.escape(GOAL_WITHOUT_STOPPAGE_REASON)
+    + r": dropped goal) '[^']*' at (-?\d+(?:\.\d+)?)s"
 )
 _STOPPAGE_TYPES = frozenset({TimeAnchorType.STOPPAGE_START, TimeAnchorType.STOPPAGE_END})
 _VERDICT_STATUS = "verdict"
@@ -144,8 +150,10 @@ class GoalStoppageReplay:
                 "promptTokens": self.clip_budget.prompt_tokens,
                 "outputTokens": self.clip_budget.output_tokens,
                 "estimatedCostUsd": self.clip_budget.cost_usd,
-                "budgetLimitUsd": self.budget_limit_usd,
-                "fitsBudget": self.clip_budget.fits(self.budget_limit_usd),
+                # Offline: the run's settings are not known, so the budget is the default one.
+                "settingsSource": DEFAULT_SETTINGS_SOURCE,
+                "defaultBudgetRemainingUsd": self.budget_limit_usd,
+                "fitsDefaultBudget": self.clip_budget.fits(self.budget_limit_usd),
             }
         return summary
 
@@ -349,8 +357,12 @@ def replay_clip_budget(
     """Estimate the verifier clip budget for the candidates the draft's verifier received.
 
     The candidates are the draft's events and anchors plus every event and anchor the verifier
-    dropped (from the warnings). A dropped event's definition is not recorded, so it is given the
-    longest event clip window of the profile (a conservative upper bound).
+    dropped, and every goal the goal-stoppage cross-check removed (from the warnings). A dropped
+    event's definition is not recorded, so it is given the longest event clip window of the
+    profile (a conservative upper bound).
+
+    Without ``settings`` the default settings are used (not the run's configuration), so the
+    result is a default-settings scenario, labeled as such in the replay reports.
 
     Returns:
         The estimate and what is left of the scaled per-job cost budget once the draft's Pass 1
