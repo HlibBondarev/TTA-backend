@@ -9,7 +9,7 @@ decisions can never change reconciliation results.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -87,6 +87,7 @@ def classify_anchor_decisions(
     inputs: Sequence[AnchorInput],
     reconciled: Sequence[Pass1AnchorCandidate],
     merge_window_sec: float,
+    absorbed_into: Mapping[int, Pass1AnchorCandidate] | None = None,
 ) -> list[AnchorDecision]:
     """Return one decision per input anchor, in input order.
 
@@ -94,10 +95,15 @@ def classify_anchor_decisions(
         inputs: Every raw anchor the reconciler received.
         reconciled: The reconciler output (same objects as ``inputs[*].candidate``).
         merge_window_sec: The reconciler's merge window, used to attribute dropped stoppage
-            endpoints to a nearby kept anchor of the same type.
+            endpoints to a nearby kept anchor of the same type when no membership is recorded.
+        absorbed_into: Recorded stoppage merge membership (absorbed anchor id to surviving
+            endpoint); it takes precedence over the proximity fallback.
     """
     output_index = {id(anchor): index for index, anchor in enumerate(reconciled)}
-    return [_classify(item, reconciled, output_index, merge_window_sec) for item in inputs]
+    absorbed = absorbed_into or {}
+    return [
+        _classify(item, reconciled, output_index, merge_window_sec, absorbed) for item in inputs
+    ]
 
 
 def _classify(
@@ -105,6 +111,7 @@ def _classify(
     reconciled: Sequence[Pass1AnchorCandidate],
     output_index: dict[int, int],
     merge_window_sec: float,
+    absorbed_into: Mapping[int, Pass1AnchorCandidate],
 ) -> AnchorDecision:
     if item.ignored is not None or item.candidate is None:
         return _ignored_decision(item)
@@ -113,7 +120,7 @@ def _classify(
         return _retained_decision(item, reconciled, index)
     if item.type in _PERIOD_TYPES:
         return _collapsed_period_boundary(item, reconciled, output_index)
-    return _dropped_stoppage(item, reconciled, output_index, merge_window_sec)
+    return _dropped_stoppage(item, reconciled, output_index, merge_window_sec, absorbed_into)
 
 
 def _ignored_decision(item: AnchorInput) -> AnchorDecision:
@@ -171,6 +178,7 @@ def _dropped_stoppage(
     reconciled: Sequence[Pass1AnchorCandidate],
     output_index: dict[int, int],
     merge_window_sec: float,
+    absorbed_into: Mapping[int, Pass1AnchorCandidate],
 ) -> AnchorDecision:
     bounds = _period_bounds(item.period_number, reconciled)
     if not bounds.contains(item.video_time_sec):
@@ -180,7 +188,12 @@ def _dropped_stoppage(
             f"outside period {item.period_number} bounds "
             f"({_format_bound(bounds.lower)}s..{_format_bound(bounds.upper)}s)",
         )
-    nearby = _find_same_type(item, reconciled, max_delta_sec=merge_window_sec)
+    survivor = absorbed_into.get(id(item.candidate))
+    nearby = (
+        survivor
+        if survivor is not None and id(survivor) in output_index
+        else _find_same_type(item, reconciled, max_delta_sec=merge_window_sec)
+    )
     if nearby is not None:
         return AnchorDecision(
             item.input_id,

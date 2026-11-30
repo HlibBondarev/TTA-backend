@@ -18,6 +18,8 @@ from uuid import UUID
 from pydantic import BaseModel
 
 from video_analyzer.debug.models import (
+    CHUNK_RAW_GLOB,
+    PASS1_DIRNAME,
     AnchorDecisionRecord,
     AnchorInputRecord,
     AnchorOutputRecord,
@@ -135,10 +137,14 @@ class ReplayRecorder:
     ) -> None:
         """Write ``pass1/chunk_NNN_raw.json`` for every chunk (pre-normalization payloads).
 
+        Replay artifacts left by an earlier job in a reused debug directory are removed first,
+        so the directory never mixes chunks of two runs. Pass 2 dumps are left untouched.
+
         Args:
             chunk_results: Chunks with the parsed Gemini response, as returned by the analyzer.
             describe: Returns the model name and prompt digest of a chunk's request.
         """
+        self._remove_stale_artifacts()
         for chunk, result in chunk_results:
             info = describe(chunk)
             artifact = Pass1ChunkRawArtifact(
@@ -332,6 +338,19 @@ class ReplayRecorder:
             final_event_definition_id=record.final_event_definition_id,
             survived=record.survived,
         )
+
+    def _remove_stale_artifacts(self) -> None:
+        """Delete replay artifacts of a previous run; an empty directory is left unchanged."""
+        root = self._root
+        stale = [
+            *(root / PASS1_DIRNAME).glob(CHUNK_RAW_GLOB),
+            merged_candidates_path(root),
+            anchor_reconciliation_path(root),
+            verdicts_path(root),
+            stages_path(root),
+        ]
+        for path in stale:
+            path.unlink(missing_ok=True)
 
     def _id_of(self, item: object) -> str:
         return self._ids.get(id(item), UNTRACKED_ID)

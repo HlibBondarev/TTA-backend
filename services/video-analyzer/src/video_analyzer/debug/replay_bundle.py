@@ -58,8 +58,9 @@ def load_replay_bundle(debug_dir: Path) -> ReplayBundle:
         The validated bundle; chunks are ordered by chunk index.
 
     Raises:
-        ReplayBundleError: When ``debug_dir`` is not a directory, an artifact is not valid JSON,
-            fails validation, or has an unsupported ``artifactSchemaVersion``.
+        ReplayBundleError: When ``debug_dir`` is not a directory, an artifact is not valid UTF-8
+            JSON, fails validation, has an unsupported ``artifactSchemaVersion``, or the
+            artifacts belong to more than one job.
     """
     root = Path(debug_dir)
     if not root.is_dir():
@@ -68,7 +69,7 @@ def load_replay_bundle(debug_dir: Path) -> ReplayBundle:
         _load(path, Pass1ChunkRawArtifact)
         for path in sorted((root / PASS1_DIRNAME).glob(CHUNK_RAW_GLOB))
     ]
-    return ReplayBundle(
+    bundle = ReplayBundle(
         debug_dir=root,
         chunks=sorted(chunks, key=lambda chunk: chunk.chunk_index),
         merged_candidates=_load_optional(merged_candidates_path(root), MergedCandidatesArtifact),
@@ -78,6 +79,24 @@ def load_replay_bundle(debug_dir: Path) -> ReplayBundle:
         verdicts=_load_optional(verdicts_path(root), VerdictsArtifact),
         stages=_load_optional(stages_path(root), StagesArtifact),
     )
+    _ensure_single_job(bundle)
+    return bundle
+
+
+def _ensure_single_job(bundle: ReplayBundle) -> None:
+    """Reject a bundle that mixes artifacts of different jobs (e.g. a reused debug dir)."""
+    artifacts = [
+        *bundle.chunks,
+        bundle.merged_candidates,
+        bundle.anchor_reconciliation,
+        bundle.verdicts,
+        bundle.stages,
+    ]
+    job_ids = {str(artifact.job_id) for artifact in artifacts if artifact is not None}
+    if len(job_ids) > 1:
+        raise ReplayBundleError(
+            f"Debug directory {bundle.debug_dir} mixes artifacts of jobs {sorted(job_ids)}."
+        )
 
 
 def _load_optional[T: BaseModel](path: Path, model: type[T]) -> T | None:
@@ -87,7 +106,7 @@ def _load_optional[T: BaseModel](path: Path, model: type[T]) -> T | None:
 def _load[T: BaseModel](path: Path, model: type[T]) -> T:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ReplayBundleError(f"Cannot read debug artifact {path}: {exc}") from exc
     if not isinstance(payload, dict):
         raise ReplayBundleError(f"Debug artifact {path} is not a JSON object.")

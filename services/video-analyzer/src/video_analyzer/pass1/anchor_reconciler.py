@@ -37,6 +37,8 @@ class _StoppageInterval:
     start: Pass1AnchorCandidate
     end: Pass1AnchorCandidate
     source_chunks: set[int] = field(default_factory=set)
+    # Endpoints of repeated observations folded into this interval by ``_dedupe_intervals``.
+    absorbed: list[Pass1AnchorCandidate] = field(default_factory=list)
 
     @property
     def combined_confidence(self) -> float:
@@ -86,12 +88,14 @@ class AnchorReconciler:
                 )
 
         by_period_reconciled: dict[int, list[Pass1AnchorCandidate]] = {}
+        absorbed_into: dict[int, Pass1AnchorCandidate] = {}
         for period_num in sorted(by_period):
             period_anchors = self._reconcile_period(
                 period_num=period_num,
                 indexed_anchors=by_period[period_num],
                 chunk_bounds=chunk_bounds,
                 warnings=warnings,
+                absorbed_into=absorbed_into,
             )
             if period_anchors:
                 by_period_reconciled[period_num] = period_anchors
@@ -106,7 +110,9 @@ class AnchorReconciler:
             anchors=reconciled,
             warnings=warnings,
             inputs=inputs,
-            decisions=classify_anchor_decisions(inputs, reconciled, self._merge_window_sec),
+            decisions=classify_anchor_decisions(
+                inputs, reconciled, self._merge_window_sec, absorbed_into
+            ),
         )
 
     @staticmethod
@@ -162,6 +168,7 @@ class AnchorReconciler:
         indexed_anchors: list[_IndexedAnchor],
         chunk_bounds: dict[int, tuple[float, float]],
         warnings: list[str],
+        absorbed_into: dict[int, Pass1AnchorCandidate] | None = None,
     ) -> list[Pass1AnchorCandidate]:
         starts = self._dedupe_cross_chunk_anchors(
             [item for item in indexed_anchors if item.anchor.type == TimeAnchorType.PERIOD_START],
@@ -214,6 +221,7 @@ class AnchorReconciler:
             upper_bound=upper_bound,
             chunk_bounds=chunk_bounds,
             warnings=warnings,
+            absorbed_into=absorbed_into,
         )
         result.extend(paired_stoppages)
 
@@ -320,7 +328,13 @@ class AnchorReconciler:
         upper_bound: float,
         chunk_bounds: dict[int, tuple[float, float]],
         warnings: list[str],
+        absorbed_into: dict[int, Pass1AnchorCandidate] | None = None,
     ) -> list[Pass1AnchorCandidate]:
+        """Pair, deduplicate and resolve the stoppage anchors of one period.
+
+        ``absorbed_into`` (when given) receives, for every endpoint folded into a deduplicated
+        interval, the surviving endpoint of the same type (keyed by the absorbed anchor's id).
+        """
         in_bounds = [
             item
             for item in stoppage_items
@@ -359,6 +373,8 @@ class AnchorReconciler:
             unpaired_ends.extend(left_ends)
 
         deduped_intervals = self._dedupe_intervals(chunk_intervals, chunk_bounds)
+        if absorbed_into is not None:
+            self._record_absorption(deduped_intervals, absorbed_into)
         resolved_intervals = self._select_non_overlapping_intervals(deduped_intervals)
 
         all_end_times = [
@@ -528,10 +544,25 @@ class AnchorReconciler:
                 continue
             match_target.source_chunks.update(iv.source_chunks)
             if iv.combined_confidence > match_target.combined_confidence:
+                match_target.absorbed.extend((match_target.start, match_target.end))
                 match_target.start = iv.start
                 match_target.end = iv.end
+            else:
+                match_target.absorbed.extend((iv.start, iv.end))
+            match_target.absorbed.extend(iv.absorbed)
 
         return merged
+
+    @staticmethod
+    def _record_absorption(
+        intervals: list[_StoppageInterval],
+        absorbed_into: dict[int, Pass1AnchorCandidate],
+    ) -> None:
+        """Map each absorbed endpoint to the surviving endpoint of the same type."""
+        for iv in intervals:
+            for anchor in iv.absorbed:
+                is_start = anchor.type == TimeAnchorType.STOPPAGE_START
+                absorbed_into[id(anchor)] = iv.start if is_start else iv.end
 
     def _find_interval_merge_target(
         self,

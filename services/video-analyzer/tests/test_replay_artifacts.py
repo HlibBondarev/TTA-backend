@@ -442,18 +442,27 @@ def test_reconcile_detailed_matches_reconcile_and_marks_trailing_start_kept(
     assert "trailing" in detailed.decisions[1].reason
 
 
-def test_redactor_replaces_whole_word_names_and_secrets_only() -> None:
-    redactor = ArtifactRedactor(names=["Ann", "Ann Lee", "X"], secrets=["s3cr3t-key"])
+def test_redactor_replaces_names_in_free_text_only_and_secrets_everywhere() -> None:
+    redactor = ArtifactRedactor(names=["Ann", "Ann Lee", "X", "\u738b"], secrets=["s3cr3t-key"])
 
     payload = redactor.redact(
-        {"a": "Ann Lee scored; Annual review, key=s3cr3t-key", "b": [1, "x ann"], "c": None}
+        {
+            "evidence": "Ann Lee scored; Annual review, x passes to \u738b, key=s3cr3t-key",
+            "rationale": ["x ann"],
+            "actingTeam": "Ann",
+            "modelName": "key=s3cr3t-key",
+            "c": None,
+        }
     )
 
-    assert payload == {
-        "a": "[redacted-name] scored; Annual review, key=[redacted-secret]",
-        "b": [1, "x [redacted-name]"],
-        "c": None,
-    }
+    assert payload["evidence"] == (
+        "[redacted-name] scored; Annual review, [redacted-name] passes to [redacted-name], "
+        "key=[redacted-secret]"
+    )
+    assert payload["rationale"] == ["[redacted-name] [redacted-name]"]
+    assert payload["actingTeam"] == "Ann"
+    assert payload["modelName"] == "key=[redacted-secret]"
+    assert payload["c"] is None
 
 
 def test_disabled_recorder_writes_nothing(tmp_path: Path) -> None:
@@ -488,3 +497,109 @@ def test_loader_returns_an_empty_bundle_for_a_debug_dir_without_artifacts(
     assert bundle.verdicts is None
     assert bundle.anchor_reconciliation is None
     assert bundle.stages is None
+
+
+# ----------------------------------------------------------------------------- review follow-ups
+
+
+class _LeftWingPass1(_ScriptedPass1):
+    """Scripted Pass 1 whose event evidence mentions the lineup surname "Left"."""
+
+    def analyze_chunk(self, context: AnalysisContext, chunk: VideoChunk) -> Pass1ChunkResult:
+        result = super().analyze_chunk(context, chunk)
+        for event in result.period_events:
+            event.evidence = "Left scores from the left wing"
+        return result
+
+
+def test_names_matching_enum_values_keep_typed_fields_and_the_bundle_loads(
+    named_request: AnalyzeJobRequest, tmp_path: Path
+) -> None:
+    snapshot = named_request.match_snapshot
+    lineup = list(snapshot.lineup)
+    lineup[0] = lineup[0].model_copy(update={"first_name": "Unknown", "last_name": "Left"})
+    request = named_request.model_copy(
+        update={"match_snapshot": snapshot.model_copy(update={"lineup": lineup})}
+    )
+    orchestrator = _orchestrator(tmp_path)
+    orchestrator._pass1 = _LeftWingPass1()  # noqa: SLF001 - swap the scripted analyzer
+    debug_dir = tmp_path / "debug"
+
+    orchestrator.run(request, debug_dir=debug_dir)
+
+    bundle = load_replay_bundle(debug_dir)
+    assert bundle.chunks[0].response.tracked_attack_direction == "left"
+    assert bundle.chunks[1].response.period_events[0].acting_team == "unknown"
+    assert bundle.merged_candidates is not None
+    goal = next(c for c in bundle.merged_candidates.candidates if c.prompt_code == CODE_GOAL)
+    assert goal.tracked_attack_direction == "left"
+    assert goal.evidence == "[redacted-name] scores from the [redacted-name] wing"
+
+
+def test_loader_wraps_invalid_utf8_in_replay_bundle_error(tmp_path: Path) -> None:
+    stage_file = stages_path(tmp_path)
+    stage_file.parent.mkdir(parents=True)
+    stage_file.write_bytes(b'{"artifactSchemaVersion": 1, "x": "\xff\xfe"}')
+
+    with pytest.raises(ReplayBundleError, match="Cannot read debug artifact"):
+        load_replay_bundle(tmp_path)
+
+
+def test_reused_debug_dir_holds_only_the_latest_job(
+    named_request: AnalyzeJobRequest, tmp_path: Path
+) -> None:
+    debug_dir = tmp_path / "debug"
+    _orchestrator(tmp_path).run(named_request, debug_dir=debug_dir)
+    second = named_request.model_copy(update={"job_id": UUID(int=42)})
+
+    _orchestrator_with(tmp_path).run(second, debug_dir=debug_dir)
+
+    bundle = load_replay_bundle(debug_dir)
+    assert [chunk.chunk_index for chunk in bundle.chunks] == [0]
+    assert bundle.chunks[0].job_id == second.job_id
+    assert bundle.stages is not None
+    assert bundle.stages.job_id == second.job_id
+
+
+def test_loader_rejects_artifacts_from_different_jobs(
+    named_request: AnalyzeJobRequest, tmp_path: Path
+) -> None:
+    debug_dir = tmp_path / "debug"
+    _orchestrator(tmp_path).run(named_request, debug_dir=debug_dir)
+    stale = json.loads(chunk_raw_path(debug_dir, 1).read_text(encoding="utf-8"))
+    stale["jobId"] = str(UUID(int=7))
+    chunk_raw_path(debug_dir, 1).write_text(json.dumps(stale), encoding="utf-8")
+
+    with pytest.raises(ReplayBundleError, match="mixes artifacts of jobs"):
+        load_replay_bundle(debug_dir)
+
+
+def test_chained_stoppage_merges_attribute_every_absorbed_input_exactly(tmp_path: Path) -> None:
+    bounds = ((0.0, 60.0), (20.0, 80.0), (25.0, 85.0))
+    pairs = ((30.0, 40.0, 0.6), (32.0, 42.0, 0.7), (34.0, 44.0, 0.8))
+    chunk_results = []
+    for index, ((start, end), (stop_start, stop_end, conf)) in enumerate(
+        zip(bounds, pairs, strict=True)
+    ):
+        chunk = VideoChunk(index=index, start_sec=start, end_sec=end, path=tmp_path / "c.mp4")
+        result = Pass1ChunkResult(
+            time_anchors=[
+                _anchor(stop_start - start, TimeAnchorType.STOPPAGE_START, conf),
+                _anchor(stop_end - start, TimeAnchorType.STOPPAGE_END, conf),
+            ]
+        )
+        chunk_results.append((chunk, result))
+
+    detailed = AnchorReconciler(merge_window_sec=3.0).reconcile_detailed(
+        chunk_results, total_duration_sec=100.0
+    )
+
+    assert [a.video_time_sec for a in detailed.anchors] == [34.0, 44.0]
+    by_time = {item.video_time_sec: item.input_id for item in detailed.inputs}
+    decisions = {d.input_id: d for d in detailed.decisions}
+    for time_sec, output_index in ((30.0, 0), (32.0, 0), (40.0, 1), (42.0, 1)):
+        decision = decisions[by_time[time_sec]]
+        assert decision.kind == AnchorDecisionKind.COLLAPSED
+        assert decision.output_index == output_index
+    assert decisions[by_time[34.0]].kind == AnchorDecisionKind.PAIRED
+    assert decisions[by_time[44.0]].kind == AnchorDecisionKind.PAIRED

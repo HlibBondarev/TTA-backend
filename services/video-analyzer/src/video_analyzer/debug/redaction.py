@@ -1,4 +1,9 @@
-"""Redaction of player names and secrets from JSON-ready debug artifact payloads."""
+"""Redaction of player names and secrets from JSON-ready debug artifact payloads.
+
+Secrets are replaced in every string. Lineup names are replaced only in free-text fields written
+by the models (evidence, rationale and hints), so a name such as "Left" can never corrupt typed
+values like ``tracked_attack_direction`` or ``acting_team``.
+"""
 
 from __future__ import annotations
 
@@ -11,18 +16,26 @@ from video_analyzer.schemas.request import LineupEntry
 
 REDACTED_NAME = "[redacted-name]"
 REDACTED_SECRET = "[redacted-secret]"
-# Shorter terms would also match unrelated words inside free text.
-_MIN_NAME_LENGTH = 2
 _MIN_SECRET_LENGTH = 4
+# Model-written prose fields, in both the snake_case Gemini payload and camelCase artifact form.
+FREE_TEXT_FIELDS: frozenset[str] = frozenset(
+    {
+        "evidence",
+        "rationale",
+        "pool_zone_hint",
+        "poolZoneHint",
+        "cap_color_hint",
+        "capColorHint",
+        "actorCapColor",
+    }
+)
 
 
 class ArtifactRedactor:
-    """Replaces lineup names and configured secrets inside every string of a payload."""
+    """Replaces configured secrets in every string and lineup names in free-text fields."""
 
     def __init__(self, names: Iterable[str] = (), secrets: Iterable[str] = ()) -> None:
-        self._name_pattern = _word_pattern(
-            name for name in names if len(name.strip()) >= _MIN_NAME_LENGTH
-        )
+        self._name_pattern = _word_pattern(names)
         self._secret_pattern = _literal_pattern(
             secret for secret in secrets if len(secret.strip()) >= _MIN_SECRET_LENGTH
         )
@@ -42,27 +55,36 @@ class ArtifactRedactor:
         )
         return cls(names=names, secrets=secrets)
 
-    def redact(self, payload: Any) -> Any:
-        """Return a copy of a JSON-ready ``payload`` with every string value redacted."""
+    def redact(self, payload: Any, *, free_text: bool = False) -> Any:
+        """Return a redacted copy of a JSON-ready ``payload``.
+
+        Args:
+            payload: JSON-ready value (dicts, lists, strings and scalars).
+            free_text: Treat strings at this level as free text (names are redacted too);
+                set automatically for values of :data:`FREE_TEXT_FIELDS` keys.
+        """
         if isinstance(payload, str):
-            return self._redact_text(payload)
+            return self._redact_text(payload, free_text)
         if isinstance(payload, dict):
-            return {key: self.redact(value) for key, value in payload.items()}
+            return {
+                key: self.redact(value, free_text=key in FREE_TEXT_FIELDS)
+                for key, value in payload.items()
+            }
         if isinstance(payload, list):
-            return [self.redact(value) for value in payload]
+            return [self.redact(value, free_text=free_text) for value in payload]
         return payload
 
-    def _redact_text(self, text: str) -> str:
+    def _redact_text(self, text: str, free_text: bool) -> str:
         if self._secret_pattern is not None:
             text = self._secret_pattern.sub(REDACTED_SECRET, text)
-        if self._name_pattern is not None:
+        if free_text and self._name_pattern is not None:
             text = self._name_pattern.sub(REDACTED_NAME, text)
         return text
 
 
 def _word_pattern(terms: Iterable[str]) -> re.Pattern[str] | None:
-    """Case-insensitive whole-word alternation, longest term first (full names win)."""
-    unique = sorted({term.strip() for term in terms}, key=len, reverse=True)
+    """Case-insensitive whole-word alternation of nonempty terms, longest first (full names win)."""
+    unique = sorted({term.strip() for term in terms} - {""}, key=len, reverse=True)
     if not unique:
         return None
     alternation = "|".join(re.escape(term) for term in unique)
