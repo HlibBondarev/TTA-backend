@@ -650,3 +650,17 @@ def test_inferred_period_end_uses_later_evidence_when_the_duration_is_unknown(
     assert result.periods[0].end.video_time_sec == 150.0
     assert event.period_number == 1
     assert event.needs_review is False
+
+
+def test_inferred_period_start_uses_the_first_evidence_when_the_duration_is_unknown(
+    sample_context: AnalysisContext,
+) -> None:
+    events = [_event(sample_context, 300.0), _event(sample_context, 400.0)]
+
+    result = _segment([], events, duration=0.0)
+
+    period = result.periods[0]
+    assert period.start_inferred is True
+    assert period.start.video_time_sec == 300.0
+    assert period.end.video_time_sec == 400.0
+    assert [event.period_number for event in events] == [1, 1]

@@ -464,7 +464,11 @@ class PeriodSegmenter:
         number: int,
         evidence: Sequence[float],
     ) -> Pass1AnchorCandidate:
-        upper = slot.end.video_time_sec if slot.end is not None else run.total_duration_sec
+        if slot.end is not None:
+            upper = slot.end.video_time_sec
+        else:
+            # Without a known duration every piece of evidence still counts.
+            upper = run.total_duration_sec if run.total_duration_sec > 0.0 else math.inf
         if previous is None:
             first = _first_between(evidence, -1.0, upper)
             time_sec = first if first is not None else 0.0
