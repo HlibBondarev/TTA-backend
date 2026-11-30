@@ -22,6 +22,8 @@ from video_analyzer.schemas.draft import GeminiTokenUsage
 RELABEL_REJECTED_REASON: str = "VERIFIER_RELABEL_REJECTED"
 LOW_VERIFIER_CONFIDENCE_REASON: str = "LOW_VERIFIER_CONFIDENCE"
 LOW_VERIFIER_CONFIDENCE_THRESHOLD: float = 0.6
+RETIME_REJECTED_REASON: str = "VERIFIER_RETIME_REJECTED"
+GOAL_WITHOUT_STOPPAGE_REASON: str = "GOAL_WITHOUT_STOPPAGE"
 
 
 class VerdictKind(StrEnum):
@@ -30,6 +32,7 @@ class VerdictKind(StrEnum):
     KEEP = "keep"
     DROP = "drop"
     RELABEL = "relabel"
+    RETIME = "retime"
 
 
 class VerifierVerdict(BaseModel):
@@ -40,6 +43,11 @@ class VerifierVerdict(BaseModel):
     relabel_prompt_code: str | None = Field(
         default=None,
         description="Allowed alternative promptCode; only meaningful when verdict is relabel.",
+    )
+    retime_offset_sec: float | None = Field(
+        default=None,
+        description="Seconds the anchor really happens after its claimed moment; only "
+        "meaningful when verdict is retime.",
     )
     acting_team: ActingTeam = Field(default=ACTING_TEAM_UNKNOWN)
     is_live_play: bool = Field(default=True)
@@ -84,6 +92,7 @@ class VerdictRecord:
     verdict: VerdictKind | None = None
     relabel_prompt_code: str | None = None
     relabel_event_definition_id: UUID | None = None
+    retime_offset_sec: float | None = None
     acting_team: ActingTeam | None = None
     is_live_play: bool | None = None
     actor_cap_color: str | None = None
@@ -91,6 +100,8 @@ class VerdictRecord:
     rationale: str | None = None
     final_label: str | None = None
     final_event_definition_id: UUID | None = None
+    # Time of the candidate after the verdict (differs from ``video_time_sec`` after a retime).
+    final_video_time_sec: float | None = None
     survived: bool = True
     # ``id()`` of the verified candidate object: links the record to upstream debug ids within
     # the running process only and is never persisted.

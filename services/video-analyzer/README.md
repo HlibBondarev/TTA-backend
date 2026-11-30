@@ -270,7 +270,25 @@ tta-video-analyzer replay-orientation --draft .\output\full_match_v3_draft.json 
 tta-video-analyzer replay-orientation --draft .\output\full_match_v3_oracle.json --period1-defended-side left --draft-out .\output\full_match_v3_oriented.json
 ```
 
-Pass `--snapshot <MatchSnapshot.json>` to take relabel targets from the full snapshot catalog, as the live pipeline does; without it only definitions already present in the draft can be relabel targets, and an event whose counterpart is missing is flagged `ORIENTATION_COUNTERPART_MISSING` instead. A relabel that changes the acting player (for example scored <-> conceded goal) clears the event's lineup attribution. Before verification every `PeriodStart` is still unverified, so an event only gets a resolved side in its verifier prompt when it is the same after dropping any subset of those starts and re-running the period segmentation (`PeriodEnd` anchors are kept: they pin the numbering; second-half events without such evidence rely on the post-segmentation repair); if the starts are closer than a nominal period (a likely false start), no side is given and line-ups are not read.
+Pass `--snapshot <MatchSnapshot.json>` to take relabel targets from the full snapshot catalog, as the live pipeline does; without it only definitions already present in the draft can be relabel targets, and an event whose counterpart is missing is flagged `ORIENTATION_COUNTERPART_MISSING` instead. A relabel that changes the acting player (for example scored <-> conceded goal) clears the event's lineup attribution. The anchors are verified before the events, so each event's verifier prompt states the resolved side of its period placed on the verified anchors (it is withheld only when keeping or dropping the candidate events as boundary evidence would change the period, or while the orientation is unresolved); the per-chunk Pass 1 direction is never stated. If the provisional starts are closer than a nominal period (a likely false start), line-ups are not read.
+
+### Verifier relabel policy, clip windows and goal-stoppage cross-check
+
+The clip verifier runs in two phases: the anchors first, then (after a period segmentation of the verified anchors) the events with the resolved side of their own period.
+
+* **Relabel over drop.** The prompt asks for `relabel` whenever an allowed confusable counterpart fits the clip, and a `drop` that still names an allowed target is applied as that relabel. Confusable pairs (UUID-keyed): `Shot on Goal` <-> `Missed Shot`, `Steal` <-> `Save`, `Goal` <-> `Goal` conceded, `Sprint Won` <-> `Sprint Lost`.
+* **Per-role clip windows** (sport profile constants): goals t-3..t+12 s (the centre restart is visible), Steal / Save / Turnover / Bad Pass / Ball Under / Counter-attack Stopped / Sprint Won / Sprint Lost t-3..t+4 s, other events t-3..t+2 s; `PeriodStart` t-2..t+12 s, `StoppageEnd` t-3..t+15 s, other anchors t-2..t+3 s.
+* **Anchor re-timing.** A `StoppageEnd` or `PeriodStart` may get a `retime` verdict with a forward `retime_offset_sec`: at most 30 s, inside the clip and 0.5 s before the next anchor. An out-of-bounds retime keeps the anchor at its time, unverified and flagged (`VERIFIER_RETIME_REJECTED`). Stoppage ends of pairs shorter than 15 s (`STOPPAGE_END_POSSIBLY_EARLY`) are always sent, even above `VERIFIER_MAX_CANDIDATES`.
+* **Goal-stoppage cross-check.** A goal's own stoppage starts within 1 s before to 5 s after the goal. When the verifier dropped that `StoppageStart` or its `StoppageEnd`, the goal is dropped (rejection confidence >= 0.8) or sent to review (`GOAL_WITHOUT_STOPPAGE`).
+* **Clip budget.** Before verification the expected clip seconds, tokens and cost are logged (`Verifier clip budget: ...`); a draft warning `VERIFIER_CLIP_BUDGET_EXCEEDED` is added only when the estimate exceeds the remaining job budget.
+
+`replay-goal-stoppages` applies the cross-check to an existing draft, estimates its clip budget and scores the goals against a full-match ground truth, fully offline:
+
+```powershell
+tta-video-analyzer replay-goal-stoppages --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_v3_ground_truth.json --tolerance-sec 5.0 --draft-out .\output\full_match_v3_goal_stoppages.json
+```
+
+With the run's `--debug-dir`, the judgements and their confidences come from `verifier/verdicts.json`. Older drafts have no verdict artifact, so the judgements are rebuilt from the draft's stoppage anchors and verifier warnings; a dropped anchor's confidence was not recorded there, so it is the explicit `--assumed-drop-confidence` (default `1.0`) and is reported in the summary.
 
 ### `isLeadToGoal` goal links
 

@@ -54,7 +54,6 @@ def _descriptor(**overrides: Any) -> ClipDescriptor:
         "period_number": 3,
         "candidate_offset_sec": 4.0,
         "clip_duration_sec": 7.0,
-        "tracked_attack_direction": "right",
     }
     values.update(overrides)
     return ClipDescriptor(**values)
@@ -71,11 +70,14 @@ def test_verifier_header_snapshot_states_the_resolved_side_of_the_period() -> No
     )
 
 
-def test_verifier_header_falls_back_to_pass1_when_unresolved() -> None:
+def test_verifier_header_states_no_side_when_unresolved() -> None:
     header = build_clip_header(_descriptor())
 
-    assert "Pass 1 reported that the tracked team attacks the RIGHT goal" in header
-    assert "Resolved match orientation" not in header
+    assert header == (
+        "Clip 3 (7.0s long): candidate EVENT `EVT_10_ASV_POS` (Save, POSITIVE), period 3, "
+        "claimed at 4.0s into this clip. No relabel targets are allowed for this clip (use "
+        "keep or drop)."
+    )
 
 
 def test_verifier_prompt_uses_the_orientation_period_and_side(

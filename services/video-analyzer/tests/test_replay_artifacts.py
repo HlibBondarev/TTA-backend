@@ -334,7 +334,7 @@ def test_every_verifier_verdict_is_recorded_with_its_clip_window(
     assert steal.verdict == "drop"
     assert steal.survived is False
     assert steal.subject_id == "cand002"
-    assert (steal.clip_start_sec, steal.clip_end_sec) == (112.0, 117.0)
+    assert (steal.clip_start_sec, steal.clip_end_sec) == (112.0, 119.0)
     goal = next(record for record in verdicts.verdicts if record.label == CODE_GOAL)
     assert goal.verdict == "keep"
     assert goal.survived is True

@@ -35,7 +35,7 @@ from video_analyzer.media.ffmpeg_client import (
 from video_analyzer.pass1.anchor_reconciler import AnchorReconciler
 from video_analyzer.pass1.chunk_time import normalize_chunk_result
 from video_analyzer.pass1.dead_time_filter import build_stoppage_intervals, filter_dead_time_events
-from video_analyzer.pass1.deduplicator import DeduplicationResult, EventDeduplicator
+from video_analyzer.pass1.deduplicator import EventDeduplicator
 from video_analyzer.pass1.gemini_client import BasePass1Analyzer
 from video_analyzer.pass1.goal_linker import GoalLinkRules, Interval, link_goals
 from video_analyzer.pass1.models import (
@@ -82,14 +82,14 @@ from video_analyzer.pass2.team_classifier import TeamClass
 from video_analyzer.pass2.tracker import BoTSortTracker, TrackingResult
 from video_analyzer.pipeline.anchor_refinement import refine_segmented_anchors
 from video_analyzer.pipeline.budget_scaling import ScaledJobLimits, scale_job_limits
-from video_analyzer.pipeline.orientation import annotate_events
-from video_analyzer.pipeline.orientation_stage import OrientationStage
+from video_analyzer.pipeline.orientation_stage import OrientationResolution, OrientationStage
 from video_analyzer.pipeline.parallel import ordered_parallel_map
 from video_analyzer.pipeline.timestamp_aligner import (
     resolve_video_start_utc,
     synthesize_closed_presences,
     to_utc_timestamp,
 )
+from video_analyzer.pipeline.verification_stage import VerificationJob, VerificationStage
 from video_analyzer.schemas.draft import (
     DraftEvent,
     DraftTimeAnchor,
@@ -102,7 +102,6 @@ from video_analyzer.schemas.draft import (
 from video_analyzer.schemas.request import AnalyzeJobRequest
 from video_analyzer.sport.context import AnalysisContext, build_analysis_context
 from video_analyzer.usage import build_gemini_usage_diagnostics
-from video_analyzer.verifier.apply import mark_anchor_unverified, mark_event_unverified
 from video_analyzer.verifier.base import BaseEventVerifier
 from video_analyzer.verifier.models import VerificationResult
 
@@ -439,23 +438,22 @@ class VideoAnalysisOrchestrator:
             )
             timings["orientation"] = round(time.monotonic() - t_orientation, 3)
             warnings.extend(resolution.warnings)
-            # The verifier is only told a resolved side that no verification outcome (dropped
-            # PeriodStart anchors, re-segmented) could change.
-            verifier_sides = self._orientation.verifier_sides(
-                resolution, anchor_cands, dedup.candidates, period_rules, probe.duration_sec
-            )
-            if verifier_sides is not None:
-                annotate_events(dedup.candidates, resolution.orientation, verifier_sides)
 
+            # Anchors are verified first, then events with the side of their verified period.
             verification, verifier_sec = self._run_verification(
-                analysis=analysis,
-                dedup=dedup,
-                anchors=anchor_cands,
-                mezzanine_path=mezzanine_path,
-                work_dir=work_dir,
-                cancel_event=cancel_event,
-                progress_callback=progress_callback,
-                max_candidates=limits.verifier_max_candidates,
+                VerificationJob(
+                    analysis=analysis,
+                    dedup=dedup,
+                    anchors=anchor_cands,
+                    mezzanine_path=mezzanine_path,
+                    work_dir=work_dir,
+                    period_rules=period_rules,
+                    duration_sec=probe.duration_sec,
+                    max_candidates=limits.verifier_max_candidates,
+                    cancel_event=cancel_event,
+                ),
+                resolution,
+                progress_callback,
             )
             timings["pass1Verification"] = verifier_sec
             warnings.extend(verification.warnings)
@@ -631,43 +629,18 @@ class VideoAnalysisOrchestrator:
 
     def _run_verification(
         self,
-        analysis: AnalysisContext,
-        dedup: DeduplicationResult,
-        anchors: list[Pass1AnchorCandidate],
-        mezzanine_path: Path,
-        work_dir: Path,
-        cancel_event: threading.Event | None,
+        job: VerificationJob,
+        resolution: OrientationResolution,
         progress_callback: Callable[[str, int], None] | None,
-        max_candidates: int | None = None,
     ) -> tuple[VerificationResult, float]:
-        """Run the clip verifier; any non-cancellation failure keeps candidates, flagged."""
-        unchanged = VerificationResult(events=list(dedup.candidates), anchors=list(anchors))
-        if self._verifier is None or not (dedup.candidates or anchors):
-            return unchanged, 0.0
+        """Run the two-phase clip verifier; each phase fails open on its own."""
+        stage = VerificationStage(self._verifier, self._settings)
+        if not stage.enabled or not (job.dedup.candidates or job.anchors):
+            return stage.run(job, resolution), 0.0
         self._report(progress_callback, "pass1_verification", _VERIFICATION_PROGRESS)
-        self._check_cancelled(cancel_event)
+        self._check_cancelled(job.cancel_event)
         started = time.monotonic()
-        try:
-            result = self._verifier.verify(
-                context=analysis,
-                events=dedup.candidates,
-                anchors=anchors,
-                mezzanine_path=mezzanine_path,
-                work_dir=work_dir,
-                conflict_groups=dedup.conflict_groups,
-                cancel_event=cancel_event,
-                max_candidates=max_candidates,
-            )
-        except FFmpegCancelledError:
-            raise
-        except Exception as exc:
-            logger.warning("Candidate verification failed; keeping candidates unverified: %s", exc)
-            for event in unchanged.events:
-                mark_event_unverified(event)
-            for anchor in unchanged.anchors:
-                mark_anchor_unverified(anchor)
-            unchanged.warnings.append(f"Candidate verification failed open: {exc}")
-            return unchanged, round(time.monotonic() - started, 3)
+        result = stage.run(job, resolution)
         return result, round(time.monotonic() - started, 3)
 
     def _apply_duration_scaled_limits(

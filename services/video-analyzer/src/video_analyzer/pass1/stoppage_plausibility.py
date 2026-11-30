@@ -101,6 +101,22 @@ def enforce_stoppage_plausibility(
     return result
 
 
+def possibly_early_stoppage_ends(
+    anchors: Sequence[Pass1AnchorCandidate], rules: StoppageRules
+) -> list[Pass1AnchorCandidate]:
+    """Ends of the pairs shorter than ``suspect_stoppage_sec`` (the ones #177 flags or drops).
+
+    The verifier always receives these ends, even above its candidate cap, so it can re-time
+    an end that fired early before the duration rules run.
+    """
+    return [
+        end
+        for start, end in _stoppage_pairs(anchors)
+        if round(end.video_time_sec - start.video_time_sec, _TIME_DECIMALS)
+        < rules.suspect_stoppage_sec
+    ]
+
+
 def _stoppage_pairs(
     anchors: Sequence[Pass1AnchorCandidate],
 ) -> Iterator[tuple[Pass1AnchorCandidate, Pass1AnchorCandidate]]:

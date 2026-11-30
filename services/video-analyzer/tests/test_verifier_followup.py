@@ -185,21 +185,25 @@ def test_chunk_attack_direction_is_carried_onto_candidates_and_survives_merging(
     assert events[0].tracked_attack_direction == "left"
 
 
-def test_attack_direction_and_polarity_rules_reach_the_verifier_prompt(
+def test_resolved_side_and_polarity_rules_reach_the_verifier_prompt(
     sample_context: AnalysisContext, tmp_path: Path
 ) -> None:
     verifier, models, _ = _verifier()
-    left = _event(sample_context, "Goal", 208.5)
-    left.tracked_attack_direction = "left"
-    unknown = _event(sample_context, "Steal", 100.0)
+    resolved = _event(sample_context, "Goal", 208.5)
+    resolved.tracked_attack_direction = "right"  # per-chunk Pass 1 value is never stated
+    resolved.orientation_period_number = 1
+    resolved.orientation_defended_side = "right"
+    unresolved = _event(sample_context, "Steal", 100.0)
+    unresolved.tracked_attack_direction = "left"
 
-    _run(verifier, sample_context, [left, unknown], tmp_path=tmp_path)
+    _run(verifier, sample_context, [resolved, unresolved], tmp_path=tmp_path)
 
     request = models.requests[0]
     headers = [c for c in request if isinstance(c, str) and c.startswith("Clip ")]
     assert "attacks the LEFT goal" in headers[0]
     assert "defends the RIGHT goal" in headers[0]
-    assert "attacks the" not in headers[1]  # unknown direction adds no claim
+    assert "attacks the" not in headers[1]  # no resolved side adds no claim
+    assert "Pass 1 reported" not in headers[1]
     prompt = request[-1]
     assert "### Goal Polarity Check" in prompt
     assert "DEFENDING goal" in prompt
@@ -283,4 +287,7 @@ def test_default_profile_has_no_verifier_rules_and_water_polo_defines_them() -> 
     from video_analyzer.sport import DefaultProfile
 
     assert DefaultProfile().verifier_rules == ()
-    assert [block.title for block in WaterPoloProfile().verifier_rules] == ["Goal Polarity Check"]
+    assert [block.title for block in WaterPoloProfile().verifier_rules] == [
+        "Goal Polarity Check",
+        "Sprint Swim-Off Check",
+    ]

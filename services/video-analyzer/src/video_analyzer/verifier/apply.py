@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
 from video_analyzer.pass1.models import (
     ACTING_TEAM_OPPONENT,
@@ -17,10 +18,13 @@ from video_analyzer.verifier.models import (
     LOW_VERIFIER_CONFIDENCE_REASON,
     LOW_VERIFIER_CONFIDENCE_THRESHOLD,
     RELABEL_REJECTED_REASON,
+    RETIME_REJECTED_REASON,
     UNVERIFIED_REASON,
     VerdictKind,
     VerifierVerdict,
 )
+
+_TIME_DECIMALS: int = 3
 
 
 def _add_reason(candidate: Pass1EventCandidate, reason: str) -> None:
@@ -38,6 +42,27 @@ def mark_anchor_unverified(anchor: Pass1AnchorCandidate) -> None:
     """Fail open: keep the anchor but flag it for review."""
     anchor.needs_review = True
     anchor.verified = False
+
+
+def prefer_relabel_over_drop(
+    candidate: Pass1EventCandidate,
+    verdict: VerifierVerdict,
+    catalog: Mapping[str, EventDefinition],
+    profile: SportProfile,
+) -> VerifierVerdict:
+    """Turn a ``drop`` that names an allowed relabel target into that ``relabel``.
+
+    The prompt asks for ``relabel`` whenever a confusable counterpart fits the clip; a ``drop``
+    that still names such a counterpart is read the same way, so a real event is not lost.
+    """
+    if verdict.verdict != VerdictKind.DROP:
+        return verdict
+    target = catalog.get(verdict.relabel_prompt_code or "")
+    if target is None or not profile.are_confusable(
+        candidate.definition.event_definition_id, target.event_definition_id
+    ):
+        return verdict
+    return verdict.model_copy(update={"verdict": VerdictKind.RELABEL})
 
 
 def _resolve_relabel(
@@ -103,6 +128,11 @@ def apply_event_verdict(
         warning describing a drop.
     """
     label = f"'{candidate.definition.short_name}' at {candidate.video_time_sec}s"
+    verdict = prefer_relabel_over_drop(candidate, verdict, catalog, profile)
+    if verdict.verdict == VerdictKind.RETIME:
+        # Events cannot be re-timed: the verdict does not confirm the event, so it fails open.
+        mark_event_unverified(candidate)
+        return candidate, None
     if verdict.verdict == VerdictKind.DROP:
         return None, f"Verifier dropped event {label}: {verdict.reason or 'not confirmed'}."
 
@@ -131,28 +161,72 @@ def apply_event_verdict(
     return candidate, None
 
 
-def apply_anchor_verdict(
-    anchor: Pass1AnchorCandidate, verdict: VerifierVerdict
-) -> tuple[Pass1AnchorCandidate | None, str | None]:
-    """Apply one verdict to an anchor (anchors can only be kept or dropped).
+@dataclass(frozen=True, slots=True)
+class RetimeBounds:
+    """Latest time a ``retime`` verdict may move an anchor to (forward only)."""
 
-    Only an explicit ``KEEP`` verdict marks the anchor as verified. ``DROP`` removes it; any other
-    verdict (for example ``RELABEL``, which anchors do not support) keeps the anchor but leaves it
-    unverified and flagged for review.
+    latest_sec: float
+
+
+RETIMED_NOTE: str = "VERIFIER_RETIMED"
+
+
+def apply_anchor_verdict(
+    anchor: Pass1AnchorCandidate,
+    verdict: VerifierVerdict,
+    retime_bounds: RetimeBounds | None = None,
+) -> tuple[Pass1AnchorCandidate | None, str | None]:
+    """Apply one verdict to an anchor (``keep``, ``drop`` or a bounded forward ``retime``).
+
+    Only ``KEEP`` and an accepted ``RETIME`` mark the anchor as verified. ``DROP`` removes it.
+    A ``RETIME`` is accepted only when ``retime_bounds`` is given (the anchor type may be
+    re-timed) and the new time lies strictly after the claimed moment and at or before
+    ``retime_bounds.latest_sec``; a rejected retime keeps the anchor at its time, unverified and
+    flagged for review. Any other verdict (``RELABEL``) keeps the anchor unverified and flagged.
     """
     if verdict.verdict == VerdictKind.DROP:
         return None, (
             f"Verifier dropped anchor {anchor.type.value} at {anchor.video_time_sec}s: "
             f"{verdict.reason or 'not confirmed'}."
         )
+    if verdict.verdict == VerdictKind.RETIME:
+        return _apply_retime(anchor, verdict, retime_bounds)
     if verdict.verdict != VerdictKind.KEEP:
         mark_anchor_unverified(anchor)
         return anchor, None
+    _confirm_anchor(anchor, verdict)
+    return anchor, None
+
+
+def _confirm_anchor(anchor: Pass1AnchorCandidate, verdict: VerifierVerdict) -> None:
     anchor.verified = True
     anchor.confidence = round(verdict.confidence, 4)
     if verdict.confidence < LOW_VERIFIER_CONFIDENCE_THRESHOLD:
         anchor.needs_review = True
-    return anchor, None
+
+
+def _apply_retime(
+    anchor: Pass1AnchorCandidate,
+    verdict: VerifierVerdict,
+    bounds: RetimeBounds | None,
+) -> tuple[Pass1AnchorCandidate, str | None]:
+    offset = verdict.retime_offset_sec
+    claimed = anchor.video_time_sec
+    target = None if offset is None else round(claimed + offset, _TIME_DECIMALS)
+    if bounds is None or target is None or not claimed < target <= bounds.latest_sec:
+        mark_anchor_unverified(anchor)
+        anchor.add_evidence_note(f"{RETIME_REJECTED_REASON}: offset {offset}s out of bounds.")
+        return anchor, (
+            f"{RETIME_REJECTED_REASON}: kept {anchor.type.value} at {claimed}s; the retime "
+            f"offset {offset}s is not allowed."
+        )
+    anchor.video_time_sec = target
+    _confirm_anchor(anchor, verdict)
+    anchor.add_evidence_note(f"{RETIMED_NOTE}: moved from {claimed}s to {target}s.")
+    return anchor, (
+        f"Verifier re-timed anchor {anchor.type.value} from {claimed}s to {target}s: "
+        f"{verdict.reason or 'later restart'}."
+    )
 
 
 def settle_conflict_groups(

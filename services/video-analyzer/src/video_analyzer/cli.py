@@ -10,6 +10,7 @@ import sys
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
 import uvicorn
@@ -35,6 +36,13 @@ from video_analyzer.eval.goal_link_replay import (
     TruthGoalLinkReplay,
     replay_draft_goal_links,
     replay_truth_goal_links,
+)
+from video_analyzer.eval.goal_stoppage_replay import (
+    ACTION_KEPT,
+    DEFAULT_ASSUMED_DROP_CONFIDENCE,
+    GoalStoppageReplay,
+    replay_clip_budget,
+    replay_goal_stoppages,
 )
 from video_analyzer.eval.goalkeeper_replay import GoalkeeperReplay, replay_goalkeepers
 from video_analyzer.eval.orientation_replay import (
@@ -74,6 +82,10 @@ from video_analyzer.sport.profile import (
     WaterPoloProfile,
     resolve_sport_profile,
 )
+
+if TYPE_CHECKING:
+    # Type-only: importing the debug package first would close a debug <-> verifier cycle.
+    from video_analyzer.debug.models import VerdictsArtifact
 
 _GOAL_SIDES: tuple[str, ...] = ("left", "right")
 _DRAFT_HELP = "Path to a generated draft JSON file."
@@ -233,8 +245,51 @@ def build_parser() -> argparse.ArgumentParser:
     _add_replay_goal_links_parser(subparsers)
     _add_replay_actor_gates_parser(subparsers)
     _add_replay_goalkeepers_parser(subparsers)
+    _add_replay_goal_stoppages_parser(subparsers)
 
     return parser
+
+
+def _add_replay_goal_stoppages_parser(subparsers: argparse._SubParsersAction) -> None:
+    replay_cmd = subparsers.add_parser(
+        "replay-goal-stoppages",
+        help=(
+            "Drop or flag a draft's goals whose own stoppage the verifier rejected, estimate "
+            "the verifier clip budget, and score the goals against a full-match ground truth "
+            "(fully offline)."
+        ),
+    )
+    replay_cmd.add_argument("--draft", required=True, help=_DRAFT_HELP)
+    replay_cmd.add_argument(
+        "--debug-dir",
+        default=None,
+        help=(
+            "The draft run's --debug-dir: its verifier verdicts supply the stoppage judgements "
+            "(without it they are rebuilt from the draft's anchors and warnings)."
+        ),
+    )
+    replay_cmd.add_argument(
+        "--assumed-drop-confidence",
+        type=float,
+        default=DEFAULT_ASSUMED_DROP_CONFIDENCE,
+        help=(
+            "Confidence given to a stoppage drop rebuilt from a draft warning, which does not "
+            f"record it (default {DEFAULT_ASSUMED_DROP_CONFIDENCE})."
+        ),
+    )
+    replay_cmd.add_argument(
+        "--labels", default=None, help="Full-match ground truth used to score the goals."
+    )
+    replay_cmd.add_argument(
+        "--tolerance-sec",
+        type=float,
+        default=DEFAULT_TOLERANCE_SEC,
+        help=f"Time tolerance against the labels (default {DEFAULT_TOLERANCE_SEC}).",
+    )
+    replay_cmd.add_argument(
+        "--draft-out", default=None, help="Optional path for the cross-checked draft."
+    )
+    replay_cmd.add_argument("--json-out", default=None, help=_REPLAY_SUMMARY_HELP)
 
 
 def _add_replay_goalkeepers_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -631,6 +686,101 @@ def _format_anchor_replay(replay: AnchorReplay) -> str:
     before, after = replay.mean_abs_error(after=False), replay.mean_abs_error(after=True)
     if after is not None:
         lines.append(f"  PeriodStart MAE vs first touch: {before:.2f}s -> {after:.2f}s")
+    return "\n".join(lines)
+
+
+def _replay_goal_stoppages_inputs(args: argparse.Namespace) -> tuple[Path, ...] | str:
+    """Validated input paths, or an error message."""
+    if not math.isfinite(args.tolerance_sec) or args.tolerance_sec < 0:
+        return "--tolerance-sec must be a finite non-negative number."
+    if not 0.0 <= args.assumed_drop_confidence <= 1.0:
+        return "--assumed-drop-confidence must be between 0 and 1."
+    inputs = tuple(Path(path).resolve() for path in (args.draft, args.labels) if path)
+    missing = next((path for path in inputs if not path.is_file()), None)
+    if missing is not None:
+        return f"input file not found: {missing}"
+    if args.draft_out and args.json_out and _same_destination(args.draft_out, args.json_out):
+        return _DISTINCT_OUTPUTS_ERROR
+    return inputs
+
+
+def _run_replay_goal_stoppages(args: argparse.Namespace) -> int:
+    inputs = _replay_goal_stoppages_inputs(args)
+    if isinstance(inputs, str):
+        print(f"Error: {inputs}", file=sys.stderr)
+        return 2
+    try:
+        draft = json.loads(inputs[0].read_text(encoding="utf-8"))
+        truth = _load_full_match_truth(inputs[1] if len(inputs) > 1 else None)
+        profile = _replay_profile(truth)
+        replay = replay_goal_stoppages(
+            draft,
+            profile,
+            verdicts=_replay_verdicts(args.debug_dir),
+            truth=truth,
+            tolerance_sec=args.tolerance_sec,
+            assumed_drop_confidence=args.assumed_drop_confidence,
+        )
+        replay.clip_budget, replay.budget_limit_usd = replay_clip_budget(draft, profile)
+    except (KeyError, TypeError, ValueError) as exc:
+        print(f"Error: cannot replay the goal-stoppage cross-check: {exc}", file=sys.stderr)
+        return 2
+    print(_format_goal_stoppage_replay(replay))
+    status = _write_json_report(args.draft_out, replay.draft, inputs)
+    if status != 0:
+        return status
+    return _write_json_report(args.json_out, replay.to_dict(), inputs)
+
+
+def _replay_verdicts(debug_dir: str | None) -> VerdictsArtifact | None:
+    """The run's verifier verdicts, or ``None`` without a debug directory or verdicts in it.
+
+    Raises:
+        ValueError: When the replay bundle cannot be read (``ReplayBundleError``).
+    """
+    if debug_dir is None:
+        return None
+    # Imported here: importing the debug package first would close a debug <-> verifier cycle.
+    from video_analyzer.debug import load_replay_bundle
+
+    verdicts = load_replay_bundle(Path(debug_dir)).verdicts
+    if verdicts is None:
+        print(
+            "Note: the debug directory has no verifier verdicts; the judgements are rebuilt "
+            "from the draft.",
+            file=sys.stderr,
+        )
+    return verdicts
+
+
+def _format_goal_stoppage_replay(replay: GoalStoppageReplay) -> str:
+    summary = replay.to_dict()
+    assumed = (
+        f", assumed drop confidence {replay.assumed_drop_confidence}"
+        if replay.assumed_drop_confidence is not None
+        else ""
+    )
+    lines = [
+        f"Goal-stoppage cross-check replay (judgements from {replay.source}{assumed})",
+        f"  Goals dropped: {summary['dropped']}, flagged for review: {summary['flagged']}",
+    ]
+    for goal in replay.goals:
+        if goal.action == ACTION_KEPT:
+            continue
+        truth = "" if goal.real_goal is None else (" (real goal)" if goal.real_goal else " (false)")
+        name = f"{goal.debug_id} " if goal.debug_id else ""
+        lines.append(
+            f"  {goal.action} {name}goal at {goal.video_time_sec:.1f}s: rejected "
+            f"{goal.rejected_anchor}{truth}"
+        )
+    if "groundTruth" in summary:
+        scored = summary["groundTruth"]
+        lines.append(
+            f"  Real goals: {scored['realGoalsBefore']} -> {scored['realGoalsAfter']}; "
+            f"false goals: {scored['falseGoalsBefore']} -> {scored['falseGoalsAfter']}"
+        )
+    if replay.clip_budget is not None:
+        lines.append(f"  {replay.clip_budget.describe(replay.budget_limit_usd)}")
     return "\n".join(lines)
 
 
@@ -1163,6 +1313,7 @@ _OFFLINE_COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "replay-goal-links": _run_replay_goal_links,
     "replay-actor-gates": _run_replay_actor_gates,
     "replay-goalkeepers": _run_replay_goalkeepers,
+    "replay-goal-stoppages": _run_replay_goal_stoppages,
 }
 """Commands that run fully offline, without settings, API keys or an ``.env`` file."""
 
