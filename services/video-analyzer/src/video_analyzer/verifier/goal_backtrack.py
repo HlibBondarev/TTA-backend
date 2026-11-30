@@ -18,6 +18,7 @@ low-confidence and missing answers change nothing.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
@@ -47,6 +48,9 @@ class GoalBacktrackRequest:
     goal: Pass1EventCandidate
     window: ClipWindow
     eligible: tuple[EventDefinition, ...]
+    # Time of the previous goal of the same period: the #178 linker never links a cause at or
+    # before it, so no such candidate is confirmed (``None``: no earlier goal).
+    previous_goal_sec: float | None = None
 
     @property
     def goal_time_sec(self) -> float:
@@ -112,10 +116,15 @@ def build_backtrack_requests(
         key=lambda event: event.video_time_sec,
     )
     requests: list[GoalBacktrackRequest] = []
+    previous_by_period: dict[int, float] = {}
     for goal in goals:
         eligible = eligible_causes(profile, catalog, goal.definition)
+        previous = previous_by_period.get(goal.period_number)
+        previous_by_period[goal.period_number] = goal.video_time_sec
         if eligible:
-            requests.append(GoalBacktrackRequest(len(requests) + 1, goal, window, eligible))
+            requests.append(
+                GoalBacktrackRequest(len(requests) + 1, goal, window, eligible, previous)
+            )
     return requests
 
 
@@ -138,7 +147,7 @@ def apply_goal_causes(
     """Confirm or create the cause of every goal (``events`` objects are never removed)."""
     result = GoalBacktrackResult(events=list(events))
     for request in requests:
-        outcome = _settle(request, verdicts.get(request.item_id), result, profile)
+        outcome = _settle(request, verdicts.get(request.item_id), result)
         if outcome.status == GoalCauseStatus.CREATED:
             _insert_created(result, request, outcome, profile, tracked_cap_color_hint)
         if outcome.status == GoalCauseStatus.REJECTED:
@@ -154,7 +163,6 @@ def _settle(
     request: GoalBacktrackRequest,
     verdict: GoalCauseVerdict | None,
     result: GoalBacktrackResult,
-    profile: SportProfile,
 ) -> GoalCauseOutcome:
     """Decide what one answer does; a ``CREATED`` outcome is applied by the caller."""
     outcome = GoalCauseOutcome(
@@ -185,7 +193,7 @@ def _settle(
     if verdict.confidence < LOW_VERIFIER_CONFIDENCE_THRESHOLD:
         outcome.status = GoalCauseStatus.LOW_CONFIDENCE
         return outcome
-    match = _matching_event(result.events, definition, time_sec, request.goal_time_sec)
+    match = _matching_event(result.events, definition, time_sec, request)
     if match is not None:
         outcome.status = GoalCauseStatus.CONFIRMED
         outcome.cause_object_id = id(match)
@@ -207,6 +215,9 @@ def _validated_cause(
     time_sec = round(request.clip_start_sec + verdict.cause_offset_sec, _TIME_DECIMALS)
     if time_sec >= request.goal_time_sec:
         return f"the cause at {time_sec}s is not before the goal"
+    if request.previous_goal_sec is not None and time_sec <= request.previous_goal_sec:
+        # The #178 linker never links a cause at or before the previous goal of the period.
+        return f"the cause at {time_sec}s is not after the previous goal"
     return definition, time_sec
 
 
@@ -214,14 +225,18 @@ def _matching_event(
     events: Sequence[Pass1EventCandidate],
     definition: EventDefinition,
     time_sec: float,
-    goal_time_sec: float,
+    request: GoalBacktrackRequest,
 ) -> Pass1EventCandidate | None:
-    """The closest candidate with ``definition`` near ``time_sec`` and before the goal."""
+    """The closest candidate with ``definition`` near ``time_sec`` that the linker can accept.
+
+    It lies before the goal and strictly after the previous goal of the same period.
+    """
+    floor_sec = -math.inf if request.previous_goal_sec is None else request.previous_goal_sec
     matches = [
         event
         for event in events
         if event.definition.event_definition_id == definition.event_definition_id
-        and event.video_time_sec < goal_time_sec
+        and floor_sec < event.video_time_sec < request.goal_time_sec
         and abs(event.video_time_sec - time_sec) <= CONFIRM_TOLERANCE_SEC
     ]
     return min(matches, key=lambda event: abs(event.video_time_sec - time_sec), default=None)

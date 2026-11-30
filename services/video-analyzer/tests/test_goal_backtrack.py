@@ -225,19 +225,22 @@ def test_existing_candidate_with_another_label_is_not_confirmed(context: Analysi
     assert result.outcomes[0].status == GoalCauseStatus.CREATED
 
 
-def test_second_goal_confirms_the_cause_created_for_the_first(context: AnalysisContext) -> None:
-    first, second = _goal(context, time_sec=100.0), _goal(context, time_sec=101.0)
+@pytest.mark.parametrize(("offset", "accepted"), [(4.0, False), (5.0, False), (5.001, True)])
+def test_second_goal_cause_must_follow_the_previous_goal(
+    context: AnalysisContext, offset: float, accepted: bool
+) -> None:
+    first, second = _goal(context, time_sec=100.0), _goal(context, time_sec=105.0)
     requests = build_backtrack_requests(PROFILE, context.event_catalog, [first, second])
     code = _code(context, "Exclusion", False)
-    answers = {1: _answer(1, code, offset=5.0), 2: _answer(2, code, offset=4.0)}
+    # The first goal's cause sits at 95.0 s; the second goal's clip starts at 95.0 s.
+    answers = {1: _answer(1, code, offset=5.0), 2: _answer(2, code, offset=offset)}
 
     result = apply_goal_causes(requests, answers, [first, second], PROFILE)
 
-    assert len(result.created) == 1
-    assert [o.status for o in result.outcomes] == [
-        GoalCauseStatus.CREATED,
-        GoalCauseStatus.CONFIRMED,
-    ]
+    assert result.outcomes[0].status == GoalCauseStatus.CREATED
+    expected = GoalCauseStatus.CREATED if accepted else GoalCauseStatus.REJECTED
+    assert result.outcomes[1].status == expected
+    assert len(result.created) == (2 if accepted else 1)
 
 
 @pytest.mark.parametrize(
@@ -384,10 +387,12 @@ def test_backtracking_cancellation_propagates(context: AnalysisContext, tmp_path
         def backtrack_goals(self, *args: Any, **kwargs: Any) -> GoalBacktrackResponse:
             raise FFmpegCancelledError("cancelled")
 
+    stage = VerificationStage(_Cancelled({}), _settings())
+    job = _job([_goal(context)], [], tmp_path)
+    resolution = _resolution()
+
     with pytest.raises(FFmpegCancelledError):
-        VerificationStage(_Cancelled({}), _settings()).run(
-            _job([_goal(context)], [], tmp_path), _resolution()
-        )
+        stage.run(job, resolution)
 
 
 # ------------------------------------------------------------------ budget
@@ -512,7 +517,7 @@ def test_gemini_verifier_backtracking_fails_open_on_malformed_output(
     class _Broken(FakeModels):
         def generate_content(self, model, contents, config):
             response = super().generate_content(model, contents, config)
-            response.text = json.dumps({"verdicts": [{"item_id": 1}]})
+            response.text = json.dumps({"answers": [{"item_id": 1, "confidence": 0.9}]})
             return response
 
     verifier, _, _ = _verifier()
@@ -555,3 +560,135 @@ def test_backtracking_schema_never_asks_for_is_lead_to_goal() -> None:
         "reason",
     }
     assert answer.required == ["item_id", "confidence"]
+
+
+# ------------------------------------------------------------------ review follow-ups (PR #198)
+
+
+def test_requests_carry_the_previous_goal_of_the_same_period(context: AnalysisContext) -> None:
+    first, second = _goal(context, time_sec=91.0), _goal(context, time_sec=100.0)
+    other_period = _goal(context, time_sec=95.0)
+    other_period.period_number = 2
+
+    requests = build_backtrack_requests(
+        PROFILE, context.event_catalog, [second, other_period, first]
+    )
+
+    by_goal = {id(request.goal): request.previous_goal_sec for request in requests}
+    assert by_goal[id(first)] is None
+    assert by_goal[id(other_period)] is None
+    assert by_goal[id(second)] == 91.0
+
+
+@pytest.mark.parametrize(
+    ("existing_sec", "status"),
+    [
+        (90.0, GoalCauseStatus.CREATED),  # before the previous goal: the linker cannot use it
+        (91.0, GoalCauseStatus.CREATED),  # at the previous goal: still excluded
+        (91.5, GoalCauseStatus.CONFIRMED),  # after the previous goal, within the tolerance
+    ],
+)
+def test_only_candidates_after_the_previous_goal_are_confirmed(
+    context: AnalysisContext, existing_sec: float, status: GoalCauseStatus
+) -> None:
+    first, second = _goal(context, time_sec=91.0), _goal(context, time_sec=100.0)
+    existing = make_candidate(context, "Player Beaten", False, time_sec=existing_sec)
+    requests = build_backtrack_requests(PROFILE, context.event_catalog, [first, second])
+    code = _code(context, "Player Beaten", False)
+    # Answer for the second goal at 92.0 s (clip starts at 90.0 s).
+    answers = {2: _answer(2, code, offset=2.0)}
+
+    result = apply_goal_causes(requests, answers, [existing, first, second], PROFILE)
+
+    assert result.outcomes[1].status == status
+
+
+def test_created_cause_after_the_previous_goal_is_linked(context: AnalysisContext) -> None:
+    first, second = _goal(context, time_sec=91.0), _goal(context, time_sec=100.0)
+    stale = make_candidate(context, "Player Beaten", False, time_sec=90.0)
+    requests = build_backtrack_requests(PROFILE, context.event_catalog, [first, second])
+    code = _code(context, "Player Beaten", False)
+
+    result = apply_goal_causes(
+        requests, {2: _answer(2, code, offset=2.0)}, [stale, first, second], PROFILE
+    )
+    links = link_goals(result.events, [], GoalLinkRules.for_profile(PROFILE))
+
+    cause = result.created[0]
+    decision = next(d for d in links.decisions if result.events[d.goal_index] is second)
+    assert decision.outcome == GoalLinkOutcome.LINKED
+    assert result.events[decision.cause_index or 0] is cause
+
+
+def _partial_payload(code: str) -> dict[str, Any]:
+    return {
+        "verdicts": [
+            {"item_id": 1, "cause_prompt_code": code, "cause_offset_sec": 5.0, "confidence": 0.8},
+            {"item_id": 2, "cause_prompt_code": code, "confidence": 1.1},
+            {"item_id": 3, "cause_offset_sec": -1.0, "confidence": 0.5},
+            "not an object",
+        ]
+    }
+
+
+@pytest.mark.parametrize("path", ["parsed_dict", "json_text"])
+def test_invalid_answers_are_dropped_one_by_one(
+    context: AnalysisContext, caplog: pytest.LogCaptureFixture, path: str
+) -> None:
+    from types import SimpleNamespace
+
+    from video_analyzer.verifier.gemini_verifier import GeminiClipVerifier
+
+    payload = _partial_payload(_code(context, "Player Beaten", False))
+    response = (
+        SimpleNamespace(parsed=payload, text=None)
+        if path == "parsed_dict"
+        else SimpleNamespace(parsed=None, text=json.dumps(payload))
+    )
+
+    with caplog.at_level(logging.WARNING, logger="video_analyzer.verifier.gemini_verifier"):
+        answers = GeminiClipVerifier._parse_backtrack_response(response)
+
+    assert sorted(answers) == [1]
+    assert answers[1].cause_offset_sec == 5.0
+    rejected = [r for r in caplog.records if "Ignored invalid goal back-tracking" in r.message]
+    assert len(rejected) == 3
+
+
+@pytest.mark.parametrize(
+    "text", ["", "{not json", "[1, 2]", json.dumps({"answers": []}), json.dumps({"verdicts": 1})]
+)
+def test_unreadable_envelope_still_raises_for_a_retry(text: str) -> None:
+    from types import SimpleNamespace
+
+    from video_analyzer.verifier.gemini_verifier import GeminiClipVerifier
+
+    response = SimpleNamespace(parsed=None, text=text)
+
+    with pytest.raises(RuntimeError):
+        GeminiClipVerifier._parse_backtrack_response(response)
+
+
+def test_partial_answers_survive_the_gemini_batch(context: AnalysisContext, tmp_path: Path) -> None:
+    code = _code(context, "Player Beaten", False)
+
+    def respond(ids: list[int], contents: list[Any]) -> list[Any]:
+        return [
+            {
+                "item_id": ids[0],
+                "cause_prompt_code": code,
+                "cause_offset_sec": 4.0,
+                "confidence": 0.9,
+            },
+            {"item_id": ids[1], "cause_prompt_code": code, "confidence": 7.0},
+        ]
+
+    verifier, models, _ = _verifier(respond, batch_size=2)
+    goals = [_goal(context, time_sec=100.0), _goal(context, time_sec=200.0)]
+    requests = build_backtrack_requests(PROFILE, context.event_catalog, goals)
+
+    response = verifier.backtrack_goals(context, requests, tmp_path / "m.mp4", tmp_path)
+
+    assert sorted(response.verdicts) == [1]
+    assert len(models.requests) == 1
+    assert not any("failed open" in warning for warning in response.warnings)

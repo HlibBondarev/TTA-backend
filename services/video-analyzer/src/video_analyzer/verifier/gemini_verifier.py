@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -84,6 +85,20 @@ class _BatchOutcome:
     verdicts: dict[int, VerifierVerdict] = field(default_factory=dict)
     usages: list[GeminiTokenUsage] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+
+
+def _backtrack_envelope(response: Any) -> dict[str, Any]:
+    """The JSON object of a text response; ``RuntimeError`` when it is empty or unreadable."""
+    raw_text = getattr(response, "text", None)
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        raise RuntimeError("Gemini goal back-tracking returned an empty response.")
+    try:
+        envelope = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Gemini goal back-tracking returned invalid JSON: {exc}") from exc
+    if not isinstance(envelope, dict):
+        raise RuntimeError("Gemini goal back-tracking returned a non-object JSON payload.")
+    return envelope
 
 
 @dataclass(frozen=True, slots=True)
@@ -311,17 +326,31 @@ class GeminiClipVerifier(BaseEventVerifier):
 
     @staticmethod
     def _parse_backtrack_response(response: Any) -> dict[int, GoalCauseVerdict]:
+        """Valid answers by item id; each answer is validated on its own.
+
+        An invalid answer is skipped with a warning so the other answers of the batch survive;
+        an unreadable envelope raises ``RuntimeError`` and the batch is retried.
+        """
         parsed = getattr(response, "parsed", None)
         if isinstance(parsed, GoalCauseBatchResponse):
-            payload = parsed
-        elif isinstance(parsed, dict):
-            payload = GoalCauseBatchResponse.model_validate(parsed)
-        else:
-            raw_text = getattr(response, "text", None)
-            if not isinstance(raw_text, str) or not raw_text.strip():
-                raise RuntimeError("Gemini goal back-tracking returned an empty response.")
-            payload = GoalCauseBatchResponse.model_validate_json(raw_text)
-        return {answer.item_id: answer for answer in payload.verdicts}
+            return {answer.item_id: answer for answer in parsed.verdicts}
+        envelope = parsed if isinstance(parsed, dict) else _backtrack_envelope(response)
+        raw_answers = envelope.get("verdicts")
+        if not isinstance(raw_answers, list):
+            raise RuntimeError("Gemini goal back-tracking returned no `verdicts` list.")
+        answers: dict[int, GoalCauseVerdict] = {}
+        for position, raw in enumerate(raw_answers):
+            try:
+                answer = GoalCauseVerdict.model_validate(raw)
+            except ValidationError as exc:
+                logger.warning(
+                    "Ignored invalid goal back-tracking answer at position %d: %s",
+                    position,
+                    exc.errors(include_url=False),
+                )
+                continue
+            answers[answer.item_id] = answer
+        return answers
 
     # ------------------------------------------------------------------ batching
 

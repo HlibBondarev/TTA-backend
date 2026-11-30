@@ -449,11 +449,15 @@ def _provenance(entry: _MergedEntry, raw_keys: dict[int, RawEventKey]) -> MergeP
 
 
 def _hints_compatible(first: Pass1EventCandidate, second: Pass1EventCandidate) -> bool:
-    """False when both candidates report a cap color, zone or goal side and these differ."""
+    """False when both candidates report a cap color, zone or observed goal side that differ.
+
+    The observed side covers both representations (``goal_side`` and an absolute zone), so a
+    ``left_goal`` zone never merges with a ``goal_side`` of ``right``.
+    """
     pairs = (
         (_normalize_hint(first.cap_color_hint), _normalize_hint(second.cap_color_hint)),
         (_normalize_zone(first.pool_zone_hint), _normalize_zone(second.pool_zone_hint)),
-        (first.goal_side or "", second.goal_side or ""),
+        (first.observed_goal_side() or "", second.observed_goal_side() or ""),
     )
     return all(not (left and right and left != right) for left, right in pairs)
 

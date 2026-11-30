@@ -542,3 +542,102 @@ def test_goalkeeper_side_gate_uses_goal_side() -> None:
         save.effective_attack_direction(),
         save.observed_goal_side(),
     )
+
+
+# ------------------------------------------------------------------ review follow-ups (PR #198)
+
+
+def test_deduplicator_never_merges_a_zone_side_with_a_conflicting_goal_side() -> None:
+    first, second = _chunk(0, 0.0, 120.0), _chunk(1, 100.0, 220.0)
+
+    result = _dedup(
+        (first, [_raw(CODE_SAVE, 110.0, None, zone="left_goal")]),
+        (second, [_raw(CODE_SAVE, 10.5, "right")]),
+    )
+
+    assert [c.observed_goal_side() for c in result.candidates] == ["left", "right"]
+
+
+@pytest.mark.parametrize(
+    ("first_side", "first_zone", "second_side", "second_zone"),
+    [
+        (None, "left_goal", "left", None),  # same side, different representations
+        (None, "tracked_goal_area", "right", None),  # relative zone observes no side
+        (None, None, None, None),  # no observation at all
+    ],
+)
+def test_deduplicator_merges_matching_or_missing_goal_sides(
+    first_side: str | None,
+    first_zone: str | None,
+    second_side: str | None,
+    second_zone: str | None,
+) -> None:
+    first, second = _chunk(0, 0.0, 120.0), _chunk(1, 100.0, 220.0)
+
+    result = _dedup(
+        (first, [_raw(CODE_SAVE, 110.0, first_side, zone=first_zone)]),
+        (second, [_raw(CODE_SAVE, 10.5, second_side, zone=second_zone)]),
+    )
+
+    assert len(result.candidates) == 1
+
+
+def test_lagged_map_submit_failure_releases_waiting_workers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    import video_analyzer.pipeline.parallel as parallel
+
+    class _FailingExecutor(ThreadPoolExecutor):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            self.submits = 0
+
+        def submit(self, *args, **kwargs):
+            self.submits += 1
+            if self.submits == 3:
+                raise RuntimeError("cannot start thread")
+            return super().submit(*args, **kwargs)
+
+    monkeypatch.setattr(parallel, "ThreadPoolExecutor", _FailingExecutor)
+    started: list[int] = []
+    outcome: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            ordered_lagged_map(lambda item, prior: started.append(item), range(5), 3, lag=1)
+        except BaseException as exc:  # noqa: BLE001 - recorded for the assertion below
+            outcome.append(exc)
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(timeout=10.0)
+
+    assert not worker.is_alive()
+    assert [str(exc) for exc in outcome] == ["cannot start thread"]
+    assert started == []
+
+
+def test_lagged_map_does_not_start_a_task_cancelled_while_waiting() -> None:
+    cancelled = threading.Event()
+    started: list[int] = []
+
+    class _Cancelled(RuntimeError):
+        pass
+
+    def before_task() -> None:
+        if cancelled.is_set():
+            raise _Cancelled("job cancelled")
+
+    def task(item: int, prior: list[int]) -> int:
+        started.append(item)
+        if item == 0:
+            time.sleep(0.05)  # task 1 is already waiting for this result
+            cancelled.set()
+        return item
+
+    with pytest.raises(_Cancelled):
+        ordered_lagged_map(task, range(2), 2, lag=1, before_task=before_task)
+
+    assert started == [0]
