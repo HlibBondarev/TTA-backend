@@ -33,6 +33,11 @@ public abstract class BaseApiTest : BaseIntegrationTest
     protected readonly WebApplicationFactory<Program> Factory;
     public const string TestUserId = "auth0|test-user";
 
+    /// <summary>
+    /// The internal API key configured for the test host (sent in the <c>X-Internal-Api-Key</c> header).
+    /// </summary>
+    public const string TestInternalApiKey = "integration-test-internal-api-key";
+
     static BaseApiTest()
     {
         Environment.SetEnvironmentVariable("DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE", "false");
@@ -48,7 +53,8 @@ public abstract class BaseApiTest : BaseIntegrationTest
                 ["Auth0:Authority"] = "https://test.auth0.com/",
                 ["Auth0:ClientId"] = "test-client",
                 ["Auth0:Audience"] = "test-api",
-                ["Auth0:Namespace"] = "https://tta-api.com/"
+                ["Auth0:Namespace"] = "https://tta-api.com/",
+                ["InternalApi:ApiKey"] = TestInternalApiKey
             })
             .Build();
 
