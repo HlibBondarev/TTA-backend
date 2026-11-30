@@ -1423,3 +1423,48 @@ def test_libx264_is_never_discarded_even_when_its_chunks_needed_a_recut(
         "Pass 1 chunk(s) needed an accurate re-cut with encoder 'libx264'" in r.getMessage()
         for r in caplog.records
     )
+
+
+def test_extract_frame_at_seeks_accurately_and_reads_exactly_one_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, list[str]] = {}
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        return _FakeStreamProcess(_raw_frames(2, 32, 18))
+
+    monkeypatch.setattr("video_analyzer.media.ffmpeg_client.subprocess.Popen", fake_popen)
+
+    frame = FFmpegClient(hwaccel="none").extract_frame_at(
+        Path("mezzanine.mp4"), 563.5, frame_width=32, frame_height=18, video_stream_index=0
+    )
+
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("-ss") + 1] == "563.500"
+    assert cmd.index("-ss") < cmd.index("-i")  # input seek: decodes to the exact frame
+    assert cmd[cmd.index("-frames:v") + 1] == "1"
+    assert "-vf" not in cmd  # no fps filter that would pick a mid-interval frame
+    assert frame is not None
+    assert frame.shape == (18, 32, 3)
+    assert int(frame.mean()) == 10
+
+
+def test_extract_frame_at_returns_none_past_the_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "video_analyzer.media.ffmpeg_client.subprocess.Popen",
+        lambda cmd, **kwargs: _FakeStreamProcess(b""),
+    )
+
+    frame = FFmpegClient(hwaccel="none").extract_frame_at(
+        Path("mezzanine.mp4"), 9999.0, frame_width=32, frame_height=18
+    )
+
+    assert frame is None
+
+
+def test_extract_frame_at_rejects_degenerate_frame_sizes() -> None:
+    with pytest.raises(ValueError, match="at least 2 pixels"):
+        FFmpegClient(hwaccel="none").extract_frame_at(
+            Path("mezzanine.mp4"), 1.0, frame_width=1, frame_height=18
+        )

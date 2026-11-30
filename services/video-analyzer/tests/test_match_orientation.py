@@ -268,16 +268,29 @@ def test_pass1_observations_map_chunk_directions_to_defended_sides() -> None:
     ]
 
 
-def test_annotate_events_uses_the_timeline_before_segmentation() -> None:
+def test_annotate_events_gives_the_verifier_a_side_no_dropped_start_can_change() -> None:
     context = make_context()
-    event = make_candidate(context, "Save", time_sec=1300.0)
+    event = make_candidate(context, "Save", time_sec=2000.0)  # period 4
     orientation = resolve_match_orientation(ends_swap_after_period=2, hint="left")
 
     annotate_events([event], orientation, _timeline())
 
-    assert event.orientation_period_number == 3
+    assert event.orientation_period_number == 4
     assert event.orientation_defended_side == "right"
     assert event.effective_attack_direction() == "left"
+
+
+def test_annotate_events_withholds_a_side_that_hinges_on_one_unverified_start() -> None:
+    context = make_context()
+    event = make_candidate(context, "Save", time_sec=1300.0, attack_direction="right")
+    orientation = resolve_match_orientation(ends_swap_after_period=2, hint="left")
+
+    annotate_events([event], orientation, _timeline())
+
+    # Dropping the 1163.5 s start would put the Save in period 2 (defends LEFT).
+    assert event.orientation_defended_side is None
+    assert event.orientation_period_number is None
+    assert event.effective_attack_direction() == "right"
 
 
 def test_annotate_events_uses_the_segmented_period_afterwards() -> None:
@@ -352,3 +365,40 @@ def test_plausible_timeline_is_handed_to_the_verifier() -> None:
 
     assert resolution.timeline is not None
     assert resolution.timeline.period_at(600.0) == 2
+
+
+# ------------------------------------------------------------------ plausible false start
+
+
+def _plausible_false_start_timeline() -> PeriodTimeline:
+    """Starts at 10/550/1100 s pass the spacing check, but 1100 s is a false start."""
+    return PeriodTimeline.from_anchors([_start(10.0, 1), _start(550.0, 2), _start(1100.0, 3)])
+
+
+def test_plausible_false_start_passes_the_spacing_check() -> None:
+    assert _plausible_false_start_timeline().is_plausible(480.0) is True
+
+
+def test_side_near_a_plausible_false_start_is_withheld_from_the_verifier() -> None:
+    orientation = resolve_match_orientation(ends_swap_after_period=2, hint="left")
+
+    side = _plausible_false_start_timeline().stable_defended_side(1120.0, orientation)
+
+    assert side is None
+
+
+def test_side_matches_the_segmentation_after_the_false_start_is_dropped() -> None:
+    orientation = resolve_match_orientation(ends_swap_after_period=2, hint="left")
+    timeline = _plausible_false_start_timeline()
+    verified = timeline.without_start(2)  # verification drops the 1100 s start
+
+    given = timeline.stable_defended_side(600.0, orientation)
+
+    assert given == orientation.defended_side(verified.period_at(600.0) or 0)
+    assert given == "left"
+
+
+def test_without_start_renumbers_the_later_periods() -> None:
+    timeline = _plausible_false_start_timeline().without_start(1)
+
+    assert timeline.starts == ((10.0, 1), (1100.0, 2))

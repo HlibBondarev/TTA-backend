@@ -449,16 +449,17 @@ class VideoAnalysisOrchestrator:
             warnings.extend(segmentation.warnings)
             recorder.record_period_segmentation(verification.anchors, segmentation)
 
-            oriented = self._orientation.finalize(
-                analysis, segmentation.events, resolution.orientation, segmentation.anchors
-            )
-            warnings.extend(oriented.warnings)
-
-            events_cand, dead_time_warnings = filter_dead_time_events(
-                oriented.events, segmentation.anchors
+            live_events, dead_time_warnings = filter_dead_time_events(
+                segmentation.events, segmentation.anchors
             )
             warnings.extend(dead_time_warnings)
-            recorder.record_dead_time(oriented.events, events_cand)
+            recorder.record_dead_time(segmentation.events, live_events)
+
+            # Dead time is judged on the verified labels first: its grace depends on the event
+            # type, so a polarity relabel must never be what pushes a live goal into dead time.
+            oriented = self._orientation.finalize(analysis, live_events, resolution.orientation)
+            warnings.extend(oriented.warnings)
+            events_cand = oriented.events
             draft_anchors = self._to_draft_anchors(segmentation.anchors, video_start_utc)
 
             pass2 = self._run_pass2(

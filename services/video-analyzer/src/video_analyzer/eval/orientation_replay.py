@@ -93,8 +93,8 @@ def replay_orientation(
 ) -> OrientationReplay:
     """Apply ``orientation`` to a copy of ``draft`` (left unchanged).
 
-    The draft's events already passed the live dead-time filter, so every event is treated as
-    live when goal twins are settled.
+    The draft's events already passed the dead-time filter, which runs before the repair in the
+    live pipeline as well.
 
     Args:
         catalog: Full event catalog of the match snapshot (the live stage's relabel targets).

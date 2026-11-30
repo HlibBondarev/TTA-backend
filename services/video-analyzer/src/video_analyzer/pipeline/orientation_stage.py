@@ -13,7 +13,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from video_analyzer.media.ffmpeg_client import FFmpegCancelledError, FFmpegClient, VideoChunk
-from video_analyzer.pass1.dead_time_filter import is_dead_time_event
 from video_analyzer.pass1.models import (
     Pass1AnchorCandidate,
     Pass1ChunkResult,
@@ -139,13 +138,8 @@ class OrientationStage:
         analysis: AnalysisContext,
         events: Sequence[Pass1EventCandidate],
         orientation: MatchOrientation,
-        anchors: Sequence[Pass1AnchorCandidate] = (),
     ) -> OrientationFinalization:
-        """Apply the orientation to segmented events (periods are final at this point).
-
-        Args:
-            anchors: Segmented anchors; a goal twin is only dropped in favour of a live twin.
-        """
+        """Apply the orientation to segmented, live events (dead time is already filtered)."""
         return apply_orientation(
             events,
             orientation,
@@ -153,7 +147,6 @@ class OrientationStage:
             analysis.event_catalog,
             periods_count=analysis.snapshot.sport_configuration.periods_count,
             tracked_cap_color_hint=analysis.hints.tracked_cap_color_hint,
-            anchors=anchors,
         )
 
 
@@ -165,7 +158,6 @@ def apply_orientation(
     *,
     periods_count: int,
     tracked_cap_color_hint: str | None = None,
-    anchors: Sequence[Pass1AnchorCandidate] = (),
 ) -> OrientationFinalization:
     """Annotate segmented events, then repair them (resolved) or flag them (unresolved).
 
@@ -182,10 +174,7 @@ def apply_orientation(
         )
         diagnostics = _diagnostics(orientation, periods_count, PolarityRepairResult([]), flagged)
         return OrientationFinalization(list(events), diagnostics, [warning])
-    repairer = PolarityRepairer(profile, catalog, tracked_cap_color_hint)
-    result = repairer.repair(
-        events, orientation, is_live=lambda event: not is_dead_time_event(event, anchors)
-    )
+    result = PolarityRepairer(profile, catalog, tracked_cap_color_hint).repair(events, orientation)
     diagnostics = _diagnostics(orientation, periods_count, result, 0)
     return OrientationFinalization(result.events, diagnostics, list(result.warnings))
 

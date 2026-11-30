@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-
 import pytest
 
 from tests.support import make_candidate, make_context
-from video_analyzer.pass1.dead_time_filter import is_dead_time_event
-from video_analyzer.pass1.models import Pass1AnchorCandidate, Pass1EventCandidate
+from video_analyzer.pass1.models import Pass1EventCandidate
 from video_analyzer.pipeline.orientation import (
     ORIENTATION_UNRESOLVED,
     MatchOrientation,
@@ -24,7 +21,6 @@ from video_analyzer.pipeline.polarity_repair import (
     PolarityRepairer,
     flag_side_dependent_events,
 )
-from video_analyzer.schemas.draft import TimeAnchorType
 from video_analyzer.sport import AnalysisContext
 from video_analyzer.sport.profile import DefaultProfile
 
@@ -301,60 +297,3 @@ def test_apply_orientation_is_a_no_op_for_profiles_without_side_rules(
 
     assert finalization.diagnostics is None
     assert _code(finalization.events[0]) == "G"
-
-
-# ------------------------------------------------------------------ twins and dead time
-
-
-def test_twin_is_not_dropped_for_a_twin_lost_in_dead_time(context: AnalysisContext) -> None:
-    scored = _event(context, "G", "left_goal", period=2, time_sec=745.0)  # contradicts, live
-    conceded = _event(context, "GC", "tracked_goal", period=2, time_sec=745.5)  # dead time
-
-    result = _repairer(context).repair(
-        [scored, conceded], FIRST_HALF_LEFT, is_live=lambda event: event is scored
-    )
-
-    # The live twin survives and is relabelled to the polarity the orientation implies.
-    assert scored in result.events
-    assert _code(scored) == "GC"
-    assert [r.reason for r in result.repairs] == [RELABEL_REASON]
-
-
-def test_twin_resolution_between_two_live_twins_is_unchanged(context: AnalysisContext) -> None:
-    conceded = _event(context, "GC", "tracked_goal", period=2, time_sec=745.0)
-    scored = _event(context, "G", "left_goal", period=2, time_sec=745.0)
-
-    result = _repairer(context).repair([conceded, scored], FIRST_HALF_LEFT, is_live=lambda _e: True)
-
-    assert result.events == [conceded]
-
-
-def test_apply_orientation_checks_twin_liveness_against_the_stoppages(
-    context: AnalysisContext,
-) -> None:
-    scored = _event(context, "G", "left_goal", period=1, time_sec=100.0)
-    conceded = _event(context, "GC", "tracked_goal", period=1, time_sec=101.0)
-    stoppage = [
-        Pass1AnchorCandidate(99.5, 1, TimeAnchorType.STOPPAGE_START, 0.9, verified=True),
-        Pass1AnchorCandidate(130.0, 1, TimeAnchorType.STOPPAGE_END, 0.9, verified=True),
-    ]
-    conceded.definition = replace(conceded.definition, score=0)  # 1.5 s grace: dead at 101.0
-
-    finalization = apply_orientation(
-        [scored, conceded],
-        FIRST_HALF_LEFT,
-        context.profile,
-        context.event_catalog,
-        periods_count=4,
-        anchors=[stoppage[0], stoppage[1]],
-    )
-
-    assert scored in finalization.events
-
-
-def test_dead_time_probe_has_no_side_effects(context: AnalysisContext) -> None:
-    event = _event(context, "ST", "center", time_sec=200.0)
-    trailing = [Pass1AnchorCandidate(150.0, 1, TimeAnchorType.STOPPAGE_START, 0.9)]
-
-    assert is_dead_time_event(event, trailing) is False
-    assert event.review_reasons == []

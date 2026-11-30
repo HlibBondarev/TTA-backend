@@ -15,9 +15,12 @@ large same-color objects). Each period therefore only votes with its score as we
 orientation combines all periods under the end-swap rule.
 
 Calibration (FULL_MATCH.mp4, 720p 4 fps mezzanine, white vs navy caps, frames at +3/+5/+7 s
-after the sprint whistles at 9.0/560.5/1163.5/1799.0 s): scores +0.67, -0.49, -0.76, -0.54.
-Period 2 reads the wrong side (true: LEFT), the other three are right; the weighted
-match-level vote resolves period 1 = LEFT with confidence 0.60.
+after the sprint whistles at 9.0/560.5/1163.5/1799.0 s, read by accurate seek): scores +0.89,
+-0.79, -0.91, -0.28. Period 2 reads the wrong side (true: LEFT): at +3 s no swimmer is in view
+yet and white clutter on the right decides it. In this dim footage the water also falls inside
+the navy HSV range, so the opponent channel is excluded as one large blob and the score rests
+on the tracked caps alone. The weighted match-level vote still resolves period 1 = LEFT
+(confidence 0.45).
 """
 
 from __future__ import annotations
@@ -255,54 +258,31 @@ class SprintLineupDetector:
         return observations, warnings
 
 
-@dataclass(frozen=True, slots=True)
-class SamplingWindow:
-    """An ``extract_window_frames`` window whose frame grid hits the sample offsets."""
-
-    center_sec: float
-    half_window_sec: float
-    sample_fps: float
-
-    @property
-    def start_sec(self) -> float:
-        return self.center_sec - self.half_window_sec
-
-
-def sampling_window(time_sec: float, sample_offsets_sec: Sequence[float]) -> SamplingWindow:
-    """Window starting exactly at the first offset after ``time_sec``.
-
-    ``extract_window_frames`` samples from the window start at ``sample_fps``, so the window must
-    start at the first offset. One extra sampling step keeps the last offset inside it.
-    """
-    first, last = min(sample_offsets_sec), max(sample_offsets_sec)
-    count = len(sample_offsets_sec)
-    step = (last - first) / (count - 1) if count > 1 and last > first else 1.0
-    half_window = (last - first + step) / 2.0
-    return SamplingWindow(time_sec + first + half_window, half_window, 1.0 / step)
-
-
 def mezzanine_frame_grabber(
     ffmpeg: FFmpegClient,
     mezzanine_path: Path,
     sample_offsets_sec: Sequence[float] = DEFAULT_SAMPLE_OFFSETS_SEC,
     cancel_event: threading.Event | None = None,
 ) -> FrameGrabber:
-    """Frame grabber reading the sampled seconds after a start from the local mezzanine."""
+    """Frame grabber reading the frame at every sampled second after a start (accurate seek).
+
+    One single-frame read per offset: an ffmpeg ``fps`` down-sampling filter would pick
+    mid-interval frames, and a raw frame pipe carries no timestamps to correct that afterwards.
+    """
     probe = ffmpeg.probe(mezzanine_path, cancel_event=cancel_event)
 
     def grab(time_sec: float) -> list[np.ndarray]:
-        window = sampling_window(time_sec, sample_offsets_sec)
-        frames = ffmpeg.extract_window_frames(
-            video_path=mezzanine_path,
-            center_sec=window.center_sec,
-            half_window_sec=window.half_window_sec,
-            total_duration_sec=probe.duration_sec,
-            sample_fps=window.sample_fps,
-            frame_width=probe.width,
-            frame_height=probe.height,
-            cancel_event=cancel_event,
-            video_stream_index=probe.video_stream_index,
+        frames = (
+            ffmpeg.extract_frame_at(
+                mezzanine_path,
+                time_sec + offset,
+                frame_width=probe.width,
+                frame_height=probe.height,
+                cancel_event=cancel_event,
+                video_stream_index=probe.video_stream_index,
+            )
+            for offset in sample_offsets_sec
         )
-        return [frame.image_bgr for frame in frames]
+        return [frame for frame in frames if frame is not None]
 
     return grab

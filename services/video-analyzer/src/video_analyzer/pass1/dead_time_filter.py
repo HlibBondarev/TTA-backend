@@ -79,19 +79,6 @@ def _is_dead_time(
     return any(start + grace <= event.video_time_sec < end for start, end in intervals)
 
 
-def is_dead_time_event(
-    event: Pass1EventCandidate,
-    anchors: Sequence[Pass1AnchorCandidate],
-    stoppage_grace_sec: float = DEFAULT_STOPPAGE_GRACE_SEC,
-    post_goal_grace_sec: float = DEFAULT_POST_GOAL_GRACE_SEC,
-) -> bool:
-    """True when :func:`filter_dead_time_events` would drop ``event`` (no side effects)."""
-    strict = build_stoppage_intervals(anchors, include_unverified_trailing=False)
-    return _is_dead_time(
-        event, strict.get(event.period_number, ()), stoppage_grace_sec, post_goal_grace_sec
-    )
-
-
 def filter_dead_time_events(
     events: Sequence[Pass1EventCandidate],
     anchors: Sequence[Pass1AnchorCandidate],

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from types import SimpleNamespace
+
 import cv2
 import numpy as np
 import pytest
@@ -15,7 +18,7 @@ from video_analyzer.pipeline.sprint_lineup import (
     SprintLineupDetector,
     decide_lineup,
     measure_lineup_frame,
-    sampling_window,
+    mezzanine_frame_grabber,
 )
 
 HEIGHT, WIDTH = 720, 1280
@@ -183,15 +186,35 @@ def test_exclusion_covers_the_full_configured_margin() -> None:
     assert measurement.tracked.right == pytest.approx(cap_area)
 
 
-def test_sampling_window_starts_at_the_first_offset_and_keeps_the_last() -> None:
-    window = sampling_window(100.0, (3.0, 5.0, 7.0))
+class _SeekingFFmpeg:
+    """Records accurate single-frame seeks; returns no frame past ``end_sec``."""
 
-    assert window.start_sec == pytest.approx(103.0)
-    assert window.sample_fps == pytest.approx(0.5)
-    assert window.start_sec + 2 / window.sample_fps < window.center_sec + window.half_window_sec
+    def __init__(self, end_sec: float = 1e9) -> None:
+        self.times: list[float] = []
+        self._end_sec = end_sec
+
+    def probe(self, _path, cancel_event=None):
+        return SimpleNamespace(width=64, height=36, duration_sec=60.0, video_stream_index=0)
+
+    def extract_frame_at(self, _path, time_sec, frame_width, frame_height, **_kwargs):
+        self.times.append(time_sec)
+        if time_sec > self._end_sec:
+            return None
+        return np.zeros((frame_height, frame_width, 3), dtype=np.uint8)
 
 
-def test_sampling_window_with_one_offset_samples_that_offset() -> None:
-    window = sampling_window(10.0, (5.0,))
+def test_grabber_reads_exactly_the_configured_offsets_after_the_start() -> None:
+    ffmpeg = _SeekingFFmpeg()
 
-    assert window.start_sec == pytest.approx(15.0)
+    frames = mezzanine_frame_grabber(ffmpeg, Path("mezzanine.mp4"))(560.5)  # type: ignore[arg-type]
+
+    assert ffmpeg.times == [563.5, 565.5, 567.5]
+    assert len(frames) == 3
+
+
+def test_grabber_skips_offsets_past_the_end_of_the_video() -> None:
+    ffmpeg = _SeekingFFmpeg(end_sec=12.0)
+
+    frames = mezzanine_frame_grabber(ffmpeg, Path("mezzanine.mp4"))(6.0)  # type: ignore[arg-type]
+
+    assert len(frames) == 2

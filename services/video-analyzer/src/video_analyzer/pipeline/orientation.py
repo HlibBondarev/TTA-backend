@@ -228,6 +228,30 @@ class PeriodTimeline:
             for (earlier_sec, earlier_number), (later_sec, later_number) in pairwise(self.starts)
         )
 
+    def without_start(self, index: int) -> PeriodTimeline:
+        """The timeline if verification dropped start ``index``: later periods move down one."""
+        kept = [
+            (start_sec, number if position < index else number - 1)
+            for position, (start_sec, number) in enumerate(self.starts)
+            if position != index
+        ]
+        return PeriodTimeline(starts=tuple(kept), lead_sec=self.lead_sec)
+
+    def stable_defended_side(
+        self, time_sec: float, orientation: MatchOrientation
+    ) -> GoalSide | None:
+        """The defended side at ``time_sec`` if dropping any single start cannot change it.
+
+        Every provisional start is still unverified, so a side is only given out when it is
+        the same on this timeline and on each timeline with one start removed.
+        """
+        timelines = [self, *(self.without_start(i) for i in range(len(self.starts)))]
+        sides = {
+            orientation.defended_side(period) if period is not None else None
+            for period in (timeline.period_at(time_sec) for timeline in timelines)
+        }
+        return sides.pop() if len(sides) == 1 else None
+
     def period_at(self, time_sec: float) -> int | None:
         """Period of the latest start at or before ``time_sec`` (lead included).
 
@@ -265,13 +289,16 @@ def annotate_events(
     """Store the resolved defended side (and its period) on every event.
 
     Args:
-        period_of: Timeline placing each event before the final segmentation; ``None`` uses
-            the event's own (already segmented) ``period_number``.
+        period_of: Provisional timeline placing each event before the final segmentation; an
+            event only gets a side that no single dropped start could change. ``None`` uses the
+            event's own (already segmented) ``period_number``.
     """
     for event in events:
-        period = (
-            event.period_number if period_of is None else period_of.period_at(event.video_time_sec)
-        )
-        side = orientation.defended_side(period) if period is not None else None
+        if period_of is None:
+            period: int | None = event.period_number
+            side = orientation.defended_side(event.period_number)
+        else:
+            period = period_of.period_at(event.video_time_sec)
+            side = period_of.stable_defended_side(event.video_time_sec, orientation)
         event.orientation_defended_side = side
         event.orientation_period_number = period if side is not None else None

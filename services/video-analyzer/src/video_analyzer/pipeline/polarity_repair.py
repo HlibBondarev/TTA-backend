@@ -11,7 +11,7 @@ consistent with the orientation is kept. Relative hints (``tracked_goal``) never
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -31,12 +31,6 @@ TWIN_REASON: str = "GOAL_TWIN_CONTRADICTS_ORIENTATION"
 COUNTERPART_MISSING_REASON: str = "ORIENTATION_COUNTERPART_MISSING"
 
 RepairAction = Literal["relabel", "drop"]
-LivenessCheck = Callable[[Pass1EventCandidate], bool]
-"""Returns True when an event survives the dead-time filter."""
-
-
-def _always_live(_event: Pass1EventCandidate) -> bool:
-    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,22 +150,17 @@ class PolarityRepairer:
         self._twin_window_sec = twin_window_sec
 
     def repair(
-        self,
-        events: Sequence[Pass1EventCandidate],
-        orientation: MatchOrientation,
-        is_live: LivenessCheck | None = None,
+        self, events: Sequence[Pass1EventCandidate], orientation: MatchOrientation
     ) -> PolarityRepairResult:
         """Repair ``events`` (mutated in place) and return the survivors.
 
-        Args:
-            is_live: Tells whether an event survives the later dead-time filter. A twin is only
-                dropped when the twin kept in its place is live; otherwise it stays and is
-                relabelled by the single-event rule, so the goal itself is never lost.
+        ``events`` must already have passed the dead-time filter: the repair never decides
+        liveness, and relabelling a live event can never make the pipeline drop it afterwards.
         """
         result = PolarityRepairResult(events=list(events))
         if not orientation.is_resolved or not self._rules:
             return result
-        dropped = self._drop_contradicting_twins(result, orientation, is_live or _always_live)
+        dropped = self._drop_contradicting_twins(result, orientation)
         for event in result.events:
             if id(event) not in dropped:
                 self._repair_event(event, orientation, result, dropped)
@@ -188,17 +177,14 @@ class PolarityRepairer:
         )
 
     def _drop_contradicting_twins(
-        self,
-        result: PolarityRepairResult,
-        orientation: MatchOrientation,
-        is_live: LivenessCheck,
+        self, result: PolarityRepairResult, orientation: MatchOrientation
     ) -> set[int]:
         dropped: set[int] = set()
         events = result.events
         for index, first in enumerate(events):
             for second in events[index + 1 :]:
                 if id(first) not in dropped and id(second) not in dropped:
-                    self._settle_twin(first, second, orientation, is_live, result, dropped)
+                    self._settle_twin(first, second, orientation, result, dropped)
         return dropped
 
     def _settle_twin(
@@ -206,7 +192,6 @@ class PolarityRepairer:
         first: Pass1EventCandidate,
         second: Pass1EventCandidate,
         orientation: MatchOrientation,
-        is_live: LivenessCheck,
         result: PolarityRepairResult,
         dropped: set[int],
     ) -> None:
@@ -216,13 +201,6 @@ class PolarityRepairer:
         if loser is None:
             return
         event, check = loser
-        keeper = second if event is first else first
-        if not is_live(keeper):
-            result.warnings.append(
-                f"Orientation kept goal twin {_label(event)}: the twin consistent with the "
-                "orientation lies in dead time."
-            )
-            return
         dropped.add(id(event))
         result.repairs.append(_record(event, check, "drop", TWIN_REASON))
         result.warnings.append(

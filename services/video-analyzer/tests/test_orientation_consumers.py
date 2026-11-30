@@ -8,7 +8,13 @@ from typing import Any
 
 import pytest
 
-from tests.support import CODE_GOAL, SAMPLE_SNAPSHOT_PATH, make_candidate, make_context
+from tests.support import (
+    CODE_GOAL,
+    CODE_GOAL_CONCEDED,
+    SAMPLE_SNAPSHOT_PATH,
+    make_candidate,
+    make_context,
+)
 from tests.test_orchestrator_and_api import MockFFmpegClient, _orchestrator_with
 from tests.test_replay_artifacts import _deterministic_draft_bytes, named_request  # noqa: F401
 from tests.test_verifier import _event, _run, _verifier
@@ -148,6 +154,10 @@ class _CountingFFmpeg(MockFFmpegClient):
         if Path(video_path).name == PASS1_MEZZANINE_FILENAME:
             self.mezzanine_reads += 1
         return super().extract_window_frames(video_path, center_sec, **kwargs)
+
+    def extract_frame_at(self, video_path, time_sec, frame_width, frame_height, **kwargs):
+        self.mezzanine_reads += 1
+        return super().extract_frame_at(video_path, time_sec, frame_width, frame_height)
 
 
 def _with_hint(request: AnalyzeJobRequest, side: str | None) -> AnalyzeJobRequest:
@@ -474,3 +484,61 @@ def test_cli_replay_orientation_reports_an_unreadable_snapshot(tmp_path: Path) -
     )
 
     assert status == 2
+
+
+# ------------------------------------------------------------------ dead time before repair
+
+
+class _GoalTwinsInStoppagePass1(BasePass1Analyzer):
+    """A scored goal at the LEFT (defended) goal 2 s after a stoppage whistle, plus a conceded
+    twin 0.5 s later. Only the scored goal is live: it gets the 6 s post-goal grace."""
+
+    def analyze_chunk(self, context: AnalysisContext, chunk: VideoChunk) -> Pass1ChunkResult:
+        def anchor(time_sec: float, kind: TimeAnchorType) -> Pass1RawAnchor:
+            return Pass1RawAnchor(time_sec=time_sec, period_number=1, type=kind, confidence=0.95)
+
+        def goal(time_sec: float, code: str, zone: str) -> Pass1RawEvent:
+            return Pass1RawEvent(
+                time_sec=time_sec,
+                prompt_code=code,
+                period_number=1,
+                pool_zone_hint=zone,
+                confidence=0.93,
+            )
+
+        return Pass1ChunkResult(
+            time_anchors=[
+                anchor(5.0, TimeAnchorType.PERIOD_START),
+                anchor(100.0, TimeAnchorType.STOPPAGE_START),
+                anchor(130.0, TimeAnchorType.STOPPAGE_END),
+                anchor(220.0, TimeAnchorType.PERIOD_END),
+            ],
+            period_events=[
+                goal(102.0, CODE_GOAL, "left_goal"),
+                goal(102.5, CODE_GOAL_CONCEDED, "tracked_goal"),
+            ],
+        )
+
+
+def _with_conceded_goal_score(request: AnalyzeJobRequest, score: int) -> AnalyzeJobRequest:
+    snapshot = request.match_snapshot
+    definitions = [
+        item.model_copy(update={"score": score}) if str(item.id) == GOAL_CONCEDED_ID else item
+        for item in snapshot.event_definitions
+    ]
+    updated = snapshot.model_copy(update={"event_definitions": definitions})
+    return request.model_copy(update={"match_snapshot": updated})
+
+
+def test_score_zero_conceded_goal_twin_never_costs_the_live_goal(
+    sample_job_request: AnalyzeJobRequest, tmp_path: Path
+) -> None:
+    request = _with_conceded_goal_score(_with_hint(sample_job_request, "left"), 0)
+    orchestrator = _orchestrator_with(tmp_path, pass1=_GoalTwinsInStoppagePass1())
+
+    draft = orchestrator.run(request)
+
+    # The conceded twin is dead time (1.5 s grace); the live scored goal survives the dead-time
+    # filter on its verified label and is then relabelled to the conceded goal it really is.
+    assert [event.video_time_sec for event in draft.events] == [102.0]
+    assert str(draft.events[0].event_definition_id) == GOAL_CONCEDED_ID

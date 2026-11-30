@@ -80,6 +80,9 @@ class MockFFmpegClient:
         out_path.write_bytes(b"clip")
         return out_path
 
+    def extract_frame_at(self, video_path, time_sec, frame_width, frame_height, **kwargs):
+        return np.zeros((720, 1280, 3), dtype=np.uint8)
+
     def extract_window_frames(self, video_path, center_sec, **kwargs):
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)
         cv2.putText(frame, "7", (630, 310), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (255, 255, 255), 3)
