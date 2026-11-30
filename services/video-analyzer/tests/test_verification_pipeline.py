@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from tests.support import CODE_GOAL, CODE_GOAL_CONCEDED, CODE_STEAL
+from tests.support import CODE_GOAL_CONCEDED, CODE_STEAL
 from tests.test_orchestrator_and_api import (
     MockCapResolver,
     MockFFmpegClient,
@@ -111,7 +111,7 @@ def test_verifier_receives_deduplicated_candidates_anchors_and_the_mezzanine(
 
     assert len(verifier.calls) == 1
     call = verifier.calls[0]
-    assert [e.definition.prompt_code for e in call["events"]] == [CODE_GOAL, CODE_GOAL_CONCEDED]
+    assert [e.definition.prompt_code for e in call["events"]] == [CODE_STEAL, CODE_GOAL_CONCEDED]
     assert [a.type for a in call["anchors"]] == [
         TimeAnchorType.PERIOD_START,
         TimeAnchorType.PERIOD_END,

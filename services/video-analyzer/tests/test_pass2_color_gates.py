@@ -18,8 +18,11 @@ from video_analyzer.pass2.cap_resolver import (
 )
 from video_analyzer.pass2.failure_reasons import (
     REVIEW_ACTOR_TEAM_UNVERIFIED,
+    REVIEW_CONFLICTING_EVENT_NEARBY,
+    REVIEW_GOAL_SIDE_INCONSISTENT,
     REVIEW_OCR_CAP_COLOR_MISMATCH,
     REVIEW_OPPONENT_GOALKEEPER_SIDE,
+    REVIEW_SHOT_ACTOR_AMBIGUOUS,
     REVIEW_WEAK_ACTOR_MATCH,
 )
 from video_analyzer.pass2.lineup_matcher import (
@@ -257,7 +260,7 @@ def test_guard_reports_both_hint_and_ocr_color_mismatches() -> None:
 # -------------------------------------------------------------------- lineup auto-confirm gates
 
 
-def _resolve(context, evidence, name="Goal", is_positive=True, number=7, **candidate_kwargs):
+def _resolve(context, evidence, name="Steal", is_positive=True, number=7, **candidate_kwargs):
     candidate = make_candidate(context, name, is_positive, **candidate_kwargs)
     cap_result = CapResolutionResult(
         resolved_cap_number=number, confidence=0.95, candidate_scores={number: 0.95}
@@ -280,6 +283,9 @@ def test_strong_tracked_actor_still_auto_confirms() -> None:
         REVIEW_WEAK_ACTOR_MATCH: False,
         REVIEW_ACTOR_TEAM_UNVERIFIED: False,
         REVIEW_OPPONENT_GOALKEEPER_SIDE: False,
+        REVIEW_SHOT_ACTOR_AMBIGUOUS: False,
+        REVIEW_CONFLICTING_EVENT_NEARBY: False,
+        REVIEW_GOAL_SIDE_INCONSISTENT: False,
     }
 
 

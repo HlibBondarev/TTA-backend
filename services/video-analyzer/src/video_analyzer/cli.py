@@ -16,6 +16,13 @@ import uvicorn
 from pydantic import ValidationError
 
 from video_analyzer.config import Settings
+from video_analyzer.eval.actor_gate_replay import (
+    PASS2_RECORD_GLOB,
+    ActorGateReplay,
+    gated_draft,
+    load_pass2_records,
+    replay_actor_gates,
+)
 from video_analyzer.eval.anchor_replay import AnchorReplay, replay_anchor_refinement
 from video_analyzer.eval.full_match import (
     MatchMode,
@@ -69,6 +76,7 @@ from video_analyzer.sport.profile import (
 _GOAL_SIDES: tuple[str, ...] = ("left", "right")
 _DRAFT_HELP = "Path to a generated draft JSON file."
 _REPLAY_SUMMARY_HELP = "Optional path to write the replay summary JSON."
+_DISTINCT_OUTPUTS_ERROR = "--draft-out and --json-out must be different files."
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -211,6 +219,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_replay_anchors_parser(subparsers)
     _add_replay_orientation_parser(subparsers)
     _add_replay_goal_links_parser(subparsers)
+    _add_replay_actor_gates_parser(subparsers)
 
     return parser
 
@@ -239,6 +248,55 @@ def _add_replay_goal_links_parser(subparsers: argparse._SubParsersAction) -> Non
             "The draft run's --debug-dir: its verifier verdicts tell which StoppageStart anchors "
             "were verified (without it every start is replayed as unverified)."
         ),
+    )
+    replay_cmd.add_argument("--json-out", default=None, help=_REPLAY_SUMMARY_HELP)
+
+
+def _add_replay_actor_gates_parser(subparsers: argparse._SubParsersAction) -> None:
+    replay_cmd = subparsers.add_parser(
+        "replay-actor-gates",
+        help=(
+            "Re-evaluate the Pass 2 auto-confirm gates on a draft's auto-confirms from its "
+            "Pass 2 debug JSON, and score them against a full-match ground truth (fully offline)."
+        ),
+    )
+    replay_cmd.add_argument("--draft", required=True, help=_DRAFT_HELP)
+    replay_cmd.add_argument(
+        "--draft-out",
+        default=None,
+        help="Optional path for the gated draft (blocked auto-confirms sent to review).",
+    )
+    replay_cmd.add_argument(
+        "--debug-dir",
+        required=True,
+        help="The draft run's --debug-dir holding the event_NNN_pass2.json records.",
+    )
+    replay_cmd.add_argument(
+        "--labels", default=None, help="Full-match ground truth used to judge each auto-confirm."
+    )
+    replay_cmd.add_argument(
+        "--tolerance-sec",
+        type=float,
+        default=DEFAULT_TOLERANCE_SEC,
+        help=f"Time tolerance against the labels (default {DEFAULT_TOLERANCE_SEC}).",
+    )
+    replay_cmd.add_argument(
+        "--min-actor-margin",
+        type=float,
+        default=None,
+        help="Enable the optional LOW_ACTOR_MARGIN gate with this threshold (default off).",
+    )
+    side = replay_cmd.add_mutually_exclusive_group()
+    side.add_argument(
+        "--period1-defended-side",
+        choices=("left", "right"),
+        default=None,
+        help="Goal the tracked team defends in period 1, for the goal-side gate.",
+    )
+    side.add_argument(
+        "--oracle-orientation",
+        action="store_true",
+        help="Take the period-1 defended side from --labels.",
     )
     replay_cmd.add_argument("--json-out", default=None, help=_REPLAY_SUMMARY_HELP)
 
@@ -471,7 +529,7 @@ def _run_replay_periods(args: argparse.Namespace) -> int:
             print(f"Error: input file not found: {path}", file=sys.stderr)
             return 2
     if args.json_out is not None and _same_destination(args.draft_out, args.json_out):
-        print("Error: --draft-out and --json-out must be different files.", file=sys.stderr)
+        print(f"Error: {_DISTINCT_OUTPUTS_ERROR}", file=sys.stderr)
         return 2
     try:
         draft = json.loads(draft_path.read_text(encoding="utf-8"))
@@ -496,7 +554,7 @@ def _run_replay_anchors(args: argparse.Namespace) -> int:
         print(f"Error: input file not found: {missing}", file=sys.stderr)
         return 2
     if args.json_out is not None and _same_destination(args.draft_out, args.json_out):
-        print("Error: --draft-out and --json-out must be different files.", file=sys.stderr)
+        print(f"Error: {_DISTINCT_OUTPUTS_ERROR}", file=sys.stderr)
         return 2
     try:
         draft = json.loads(inputs[0].read_text(encoding="utf-8"))
@@ -541,7 +599,7 @@ def _replay_goal_links_inputs(args: argparse.Namespace) -> tuple[Path, ...] | st
     if missing is not None:
         return f"input file not found: {missing}"
     if args.draft_out and args.json_out and _same_destination(args.draft_out, args.json_out):
-        return "--draft-out and --json-out must be different files."
+        return _DISTINCT_OUTPUTS_ERROR
     return inputs
 
 
@@ -613,6 +671,92 @@ def _format_goal_link_replay(
     return "\n".join(lines)
 
 
+def _replay_actor_gates_inputs(args: argparse.Namespace) -> tuple[Path, ...] | str:
+    """Validated input paths, or an error message."""
+    if args.oracle_orientation and not args.labels:
+        return "--oracle-orientation needs --labels."
+    if not math.isfinite(args.tolerance_sec) or args.tolerance_sec < 0:
+        return "--tolerance-sec must be a non-negative number."
+    margin = args.min_actor_margin
+    if margin is not None and (not math.isfinite(margin) or not 0.0 <= margin <= 1.0):
+        return "--min-actor-margin must be between 0 and 1."
+    inputs = tuple(Path(path).resolve() for path in (args.draft, args.labels) if path)
+    missing = next((path for path in inputs if not path.is_file()), None)
+    if missing is not None:
+        return f"input file not found: {missing}"
+    # The consumed Pass 2 records are inputs too: no output may overwrite them.
+    records = sorted(Path(args.debug_dir).resolve().glob(PASS2_RECORD_GLOB))
+    inputs += tuple(path.resolve() for path in records)
+    if args.draft_out and args.json_out and _same_destination(args.draft_out, args.json_out):
+        return _DISTINCT_OUTPUTS_ERROR
+    return inputs
+
+
+def _run_replay_actor_gates(args: argparse.Namespace) -> int:
+    inputs = _replay_actor_gates_inputs(args)
+    if isinstance(inputs, str):
+        print(f"Error: {inputs}", file=sys.stderr)
+        return 2
+    try:
+        draft = json.loads(Path(args.draft).resolve().read_text(encoding="utf-8"))
+        replay = _replay_actor_gates(args, draft)
+    except (KeyError, TypeError, ValueError) as exc:
+        print(f"Error: cannot replay the actor gates: {exc}", file=sys.stderr)
+        return 2
+    print(_format_actor_gate_replay(replay))
+    if not replay.complete:
+        print(
+            "Warning: the debug directory has no Pass 2 record for "
+            f"{len(replay.missing_record_rows)} auto-confirm(s); the replay is incomplete.",
+            file=sys.stderr,
+        )
+    if args.draft_out is not None:
+        status = _write_json_report(args.draft_out, gated_draft(draft, replay), inputs)
+        if status != 0:
+            return status
+    return _write_json_report(args.json_out, replay.to_dict(), inputs)
+
+
+def _replay_actor_gates(args: argparse.Namespace, draft: dict) -> ActorGateReplay:
+    truth = _load_full_match_truth(Path(args.labels).resolve() if args.labels else None)
+    profile = _replay_profile(truth)
+    side = (
+        oracle_period1_defended_side(truth)
+        if args.oracle_orientation and truth is not None
+        else args.period1_defended_side
+    )
+    return replay_actor_gates(
+        draft,
+        load_pass2_records(Path(args.debug_dir)),
+        profile,
+        orientation=hinted_orientation(profile, side) if side else None,
+        min_actor_margin=args.min_actor_margin,
+        truth=truth,
+        tolerance_sec=args.tolerance_sec,
+    )
+
+
+def _format_actor_gate_replay(replay: ActorGateReplay) -> str:
+    margin = "off" if replay.min_actor_margin is None else f"{replay.min_actor_margin}"
+    lines = [
+        "Actor gate replay",
+        f"  Auto-confirms: {len(replay.rows)} -> {len(replay.kept_rows)} "
+        f"(LOW_ACTOR_MARGIN {margin}, orientation "
+        f"{'resolved' if replay.orientation_resolved else 'unresolved'})",
+    ]
+    if replay.scored:
+        lines.append(
+            f"  Precision: {replay.precision_before.render()} -> {replay.precision_after.render()}"
+        )
+        lost = ", ".join(f"e{row.event_index:02d}" for row in replay.lost_correct) or "none"
+        lines.append(f"  Correct auto-confirms lost: {lost}")
+    if not replay.complete:
+        missing = ", ".join(f"e{row.event_index:02d}" for row in replay.missing_record_rows)
+        lines.append(f"  Not evaluated (Pass 2 record missing): {missing}")
+    lines.extend(f"    {row.render()}" for row in replay.rows)
+    return "\n".join(lines)
+
+
 def _replay_orientation_inputs(args: argparse.Namespace) -> tuple[Path, ...] | str:
     """Validated input paths, or an error message."""
     needs_labels = args.oracle_orientation or args.oracle_periods
@@ -626,7 +770,7 @@ def _replay_orientation_inputs(args: argparse.Namespace) -> tuple[Path, ...] | s
     if missing is not None:
         return f"input file not found: {missing}"
     if args.json_out is not None and _same_destination(args.draft_out, args.json_out):
-        return "--draft-out and --json-out must be different files."
+        return _DISTINCT_OUTPUTS_ERROR
     return inputs
 
 
@@ -917,6 +1061,7 @@ _OFFLINE_COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "replay-anchors": _run_replay_anchors,
     "replay-orientation": _run_replay_orientation,
     "replay-goal-links": _run_replay_goal_links,
+    "replay-actor-gates": _run_replay_actor_gates,
 }
 """Commands that run fully offline, without settings, API keys or an ``.env`` file."""
 

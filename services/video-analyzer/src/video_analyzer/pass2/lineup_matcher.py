@@ -7,11 +7,16 @@ from dataclasses import dataclass, field
 from uuid import UUID
 
 from video_analyzer.pass1.models import Pass1EventCandidate
+from video_analyzer.pass2.auto_confirm_gates import goal_side_inconsistent, low_actor_margin
 from video_analyzer.pass2.cap_resolver import CapResolutionResult
 from video_analyzer.pass2.failure_reasons import (
     REVIEW_ACTOR_TEAM_UNVERIFIED,
+    REVIEW_CONFLICTING_EVENT_NEARBY,
+    REVIEW_GOAL_SIDE_INCONSISTENT,
     REVIEW_GOALKEEPER_ACTOR_ON_FIELD_ONLY_EVENT,
+    REVIEW_LOW_ACTOR_MARGIN,
     REVIEW_OPPONENT_GOALKEEPER_SIDE,
+    REVIEW_SHOT_ACTOR_AMBIGUOUS,
     REVIEW_WEAK_ACTOR_MATCH,
 )
 from video_analyzer.pass2.team_classifier import TeamClass
@@ -43,6 +48,18 @@ class ActorEvidence:
 
     match_score: float
     team_class: TeamClass
+    runner_up_margin: float | None = None
+    """Best minus second-best actor score; ``None`` when no other tracklet was scored."""
+
+
+@dataclass(frozen=True, slots=True)
+class GateSignals:
+    """Event-level auto-confirm signals that are independent of the chosen tracklet."""
+
+    conflicting_event_nearby: bool = False
+    """Another verified event lies within ``CONFLICT_WINDOW_SEC`` of this one."""
+    min_actor_margin: float | None = None
+    """Optional ``LOW_ACTOR_MARGIN`` threshold (``None`` keeps the gate off)."""
 
 
 def _add_reason(review_reasons: list[str], reason: str) -> None:
@@ -83,8 +100,71 @@ def _needs_review_outcome(
     )
 
 
+def evaluate_gates(
+    candidate: Pass1EventCandidate,
+    profile: SportProfile,
+    actor_evidence: ActorEvidence | None,
+    signals: GateSignals | None = None,
+) -> dict[str, bool]:
+    """Evaluate the auto-confirm gates (``True`` means the gate blocks).
+
+    The goalkeeper side check and the event-level gates of #179 (shot, nearby conflict, goal
+    side) are review-only and run without actor evidence. The score and team gates run only
+    when the caller supplies evidence about the tracked actor. Goalkeeper-role events bypass
+    the #179 gates: their actor comes from the goalkeeper role (#180), not from telling
+    teammates apart. Shared by the pipeline and the offline ``replay-actor-gates`` command.
+    """
+    signals = signals or GateSignals()
+    outcomes: dict[str, bool] = {}
+    if actor_evidence is not None:
+        outcomes[REVIEW_WEAK_ACTOR_MATCH] = (
+            actor_evidence.match_score < MIN_AUTO_CONFIRM_MATCH_SCORE
+        )
+        outcomes[REVIEW_ACTOR_TEAM_UNVERIFIED] = (
+            actor_evidence.team_class not in _VERIFIED_TEAM_CLASSES
+        )
+    event_id = candidate.definition.event_definition_id
+    outcomes[REVIEW_OPPONENT_GOALKEEPER_SIDE] = profile.goalkeeper_side_violation(
+        event_id, candidate.effective_attack_direction(), candidate.pool_zone_hint
+    )
+    if not profile.is_goalkeeper_event(event_id):
+        outcomes.update(_ambiguity_gates(candidate, profile, actor_evidence, signals))
+    return outcomes
+
+
+def _ambiguity_gates(
+    candidate: Pass1EventCandidate,
+    profile: SportProfile,
+    actor_evidence: ActorEvidence | None,
+    signals: GateSignals,
+) -> dict[str, bool]:
+    """Gates for events where spatial matching cannot tell the right teammate apart (#179).
+
+    Candidates stay ranked; these gates only stop the auto-confirmation.
+    """
+    outcomes = {
+        REVIEW_SHOT_ACTOR_AMBIGUOUS: candidate.definition.is_shot,
+        REVIEW_CONFLICTING_EVENT_NEARBY: signals.conflicting_event_nearby,
+        REVIEW_GOAL_SIDE_INCONSISTENT: goal_side_inconsistent(candidate, profile),
+    }
+    if actor_evidence is not None and signals.min_actor_margin is not None:
+        outcomes[REVIEW_LOW_ACTOR_MARGIN] = low_actor_margin(
+            actor_evidence.runner_up_margin, signals.min_actor_margin
+        )
+    return outcomes
+
+
 class LineupMatcher:
     """Resolves cap predictions to matchLineupId strictly within the tracked team's lineup."""
+
+    def __init__(self, min_actor_margin: float | None = None) -> None:
+        """Create a matcher.
+
+        Args:
+            min_actor_margin: Threshold of the optional ``LOW_ACTOR_MARGIN`` gate. ``None``
+                (the default) keeps it off: on v3 it would also block a correct auto-confirm.
+        """
+        self._min_actor_margin = min_actor_margin
 
     def resolve(
         self,
@@ -98,6 +178,7 @@ class LineupMatcher:
         cap_ambiguous: bool = False,
         pass2_failure_reason: str | None = None,
         actor_evidence: ActorEvidence | None = None,
+        conflicting_event_nearby: bool = False,
     ) -> LineupMatchOutcome:
         """Resolve a candidate to a lineup entry, or explain why it stays unresolved.
 
@@ -108,6 +189,8 @@ class LineupMatcher:
             pass2_failure_reason: Specific reason Pass 2 produced no cap reading (see
                 ``Pass2FailureReason``). When omitted and ``cap_result`` is None, the legacy
                 ``NO_PLAYER_TRACKLET_MATCHED`` reason is used.
+            conflicting_event_nearby: Another verified event lies within 1.0 s of this one;
+                spatial matching cannot tell the two actors apart, so both go to review.
         """
         team_lineup = list(context.lineup)
         by_number: dict[int, list[LineupEntry]] = defaultdict(list)
@@ -137,7 +220,10 @@ class LineupMatcher:
         )
         if missing_spatial_hint:
             _add_reason(review_reasons, _MISSING_SPATIAL_HINT_REASON)
-        gate_outcomes = self._apply_gates(candidate, context, actor_evidence, review_reasons)
+        signals = GateSignals(conflicting_event_nearby, self._min_actor_margin)
+        gate_outcomes = self._apply_gates(
+            candidate, context, actor_evidence, review_reasons, signals
+        )
 
         resolved_num = cap_result.resolved_cap_number
         matching_entries = by_number.get(resolved_num, []) if resolved_num is not None else []
@@ -187,9 +273,10 @@ class LineupMatcher:
         context: AnalysisContext,
         actor_evidence: ActorEvidence | None,
         review_reasons: list[str],
+        signals: GateSignals,
     ) -> dict[str, bool]:
         """Evaluate the gates and append the reason of every blocking gate."""
-        outcomes = cls._evaluate_gates(candidate, context, actor_evidence)
+        outcomes = cls._evaluate_gates(candidate, context, actor_evidence, signals)
         for gate_reason in (reason for reason, blocked in outcomes.items() if blocked):
             _add_reason(review_reasons, gate_reason)
         return outcomes
@@ -199,26 +286,10 @@ class LineupMatcher:
         candidate: Pass1EventCandidate,
         context: AnalysisContext,
         actor_evidence: ActorEvidence | None,
+        signals: GateSignals | None = None,
     ) -> dict[str, bool]:
-        """Evaluate the actor-quality auto-confirm gates (``True`` means the gate blocks).
-
-        The side check is review-only and runs without actor evidence. The score and team
-        gates run only when the caller supplies evidence about the tracked actor.
-        """
-        outcomes: dict[str, bool] = {}
-        if actor_evidence is not None:
-            outcomes[REVIEW_WEAK_ACTOR_MATCH] = (
-                actor_evidence.match_score < MIN_AUTO_CONFIRM_MATCH_SCORE
-            )
-            outcomes[REVIEW_ACTOR_TEAM_UNVERIFIED] = (
-                actor_evidence.team_class not in _VERIFIED_TEAM_CLASSES
-            )
-        outcomes[REVIEW_OPPONENT_GOALKEEPER_SIDE] = context.profile.goalkeeper_side_violation(
-            candidate.definition.event_definition_id,
-            candidate.effective_attack_direction(),
-            candidate.pool_zone_hint,
-        )
-        return outcomes
+        """Evaluate the auto-confirm gates for ``context`` (see :func:`evaluate_gates`)."""
+        return evaluate_gates(candidate, context.profile, actor_evidence, signals)
 
     @classmethod
     def _role_mismatch_reason(

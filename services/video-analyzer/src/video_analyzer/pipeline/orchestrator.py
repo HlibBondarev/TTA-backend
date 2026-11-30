@@ -50,6 +50,7 @@ from video_analyzer.pass2.actor_matcher import (
     ActorMatchResult,
     MatchedTracklet,
 )
+from video_analyzer.pass2.auto_confirm_gates import verified_conflict_indices
 from video_analyzer.pass2.cap_resolver import BaseCapResolver, CapResolutionResult
 from video_analyzer.pass2.color_constants import colors_match, normalize_color_name
 from video_analyzer.pass2.crop_filters import CropSelectionContext
@@ -151,6 +152,7 @@ class _PreparedEvent:
     tracking: TrackingResult | None = None
     actor_match_score: float | None = None
     actor_team_class: TeamClass | None = None
+    actor_runner_up_margin: float | None = None
     match_result: ActorMatchResult | None = None
     matched_summary: dict[str, object] | None = None
     crop_report: list[dict[str, object]] = field(default_factory=list)
@@ -183,6 +185,8 @@ class _Pass2Context:
     debug_dir: Path | None
     # 1-based Pass 2 event indices of the candidates that lead to a goal.
     lead_to_goal_indices: frozenset[int] = frozenset()
+    # 1-based indices of verified Pass 2 events with another verified event within 1.0 s.
+    conflict_indices: frozenset[int] = frozenset()
 
 
 @dataclass(slots=True)
@@ -289,7 +293,7 @@ class VideoAnalysisOrchestrator:
         self._tracker = tracker or BoTSortTracker()
         self._actor_matcher = actor_matcher or ActorMatcher()
         self._crop_selector = crop_selector or CropSelector()
-        self._lineup_matcher = lineup_matcher or LineupMatcher()
+        self._lineup_matcher = lineup_matcher or LineupMatcher(settings.pass2_min_actor_margin)
         self._orientation = OrientationStage(ffmpeg_client)
         # One semaphore for ALL Phase A tasks: bounds simultaneous 4K ffmpeg decoders (RAM/CPU).
         self._extraction_slots = threading.BoundedSemaphore(
@@ -780,6 +784,9 @@ class VideoAnalysisOrchestrator:
             cancel_event=cancel_event,
             debug_dir=debug_dir,
             lead_to_goal_indices=frozenset(index + 1 for index in lead_to_goal_causes),
+            conflict_indices=frozenset(
+                index + 1 for index in verified_conflict_indices(candidates)
+            ),
         )
         result = _Pass2Result()
         if request.analysis_options.skip_pass2:
@@ -983,11 +990,13 @@ class VideoAnalysisOrchestrator:
             prepared.actor_match_tied = matched.is_tied
             prepared.actor_match_score = matched.match_score
             prepared.actor_team_class = matched.team_class
+            prepared.actor_runner_up_margin = matched.runner_up_margin
             prepared.matched_summary = {
                 "trackId": matched.tracklet.track_id,
                 "matchScore": matched.match_score,
                 "teamClass": str(matched.team_class),
                 "isTied": matched.is_tied,
+                "runnerUpMargin": matched.runner_up_margin,
             }
         return matched
 
@@ -1216,7 +1225,11 @@ class VideoAnalysisOrchestrator:
         cand = item.candidate
         failure = item.failure_reason or outcome.failure_reason
         evidence = (
-            ActorEvidence(item.actor_match_score, item.actor_team_class or TeamClass.UNKNOWN)
+            ActorEvidence(
+                item.actor_match_score,
+                item.actor_team_class or TeamClass.UNKNOWN,
+                item.actor_runner_up_margin,
+            )
             if item.actor_match_score is not None
             else None
         )
@@ -1230,6 +1243,7 @@ class VideoAnalysisOrchestrator:
             cap_ambiguous=item.cap_ambiguous,
             pass2_failure_reason=str(failure) if failure is not None else None,
             actor_evidence=evidence,
+            conflicting_event_nearby=item.event_index in ctx.conflict_indices,
         )
         cap_result = outcome.cap_result
         return self._apply_cap_color_guard(
