@@ -48,6 +48,14 @@ _INFERRED_CONFIDENCE: float = 0.5
 _BOUNDARY_TYPES: frozenset[TimeAnchorType] = frozenset(
     {TimeAnchorType.PERIOD_START, TimeAnchorType.PERIOD_END}
 )
+# Tie order at equal timestamps. The SQL normalizer orders by timestamp only, so ties are
+# arbitrary there; putting active-play openers first never overstates active time.
+_TIE_RANK: dict[TimeAnchorType, int] = {
+    TimeAnchorType.PERIOD_START: 0,
+    TimeAnchorType.STOPPAGE_END: 1,
+    TimeAnchorType.STOPPAGE_START: 2,
+    TimeAnchorType.PERIOD_END: 3,
+}
 # Segments that open with these anchors count as active play in the SQL normalizer.
 _ACTIVE_OPENERS: frozenset[TimeAnchorType] = frozenset(
     {TimeAnchorType.PERIOD_START, TimeAnchorType.STOPPAGE_END}
@@ -164,7 +172,8 @@ def _joins(slot: PeriodSlot, anchor: Pass1AnchorCandidate, window_sec: float) ->
         return anchor.video_time_sec - slot.start.video_time_sec < window_sec
     if slot.end is None:
         return True
-    return anchor.video_time_sec - slot.end.video_time_sec < window_sec
+    first_end = min(m.video_time_sec for m in slot.members if m.type == TimeAnchorType.PERIOD_END)
+    return anchor.video_time_sec - first_end < window_sec
 
 
 def _attach(slot: PeriodSlot, anchor: Pass1AnchorCandidate) -> None:
@@ -247,13 +256,19 @@ def provisional_period_numbers(
 # ------------------------------------------------------------------------------------------
 
 
+def anchor_order_key(anchor: Pass1AnchorCandidate) -> tuple[float, int]:
+    """Time order of anchors with a deterministic tie order (active-play openers first)."""
+    return anchor.video_time_sec, _TIE_RANK[anchor.type]
+
+
 def clean_active_seconds(anchors: Iterable[Pass1AnchorCandidate]) -> float:
     """Active play seconds of one period exactly as ``normalize_match_events_time`` sums them.
 
     The anchors are ordered by time; every gap that opens with a ``PeriodStart`` or a
-    ``StoppageEnd`` counts as active play until the next anchor.
+    ``StoppageEnd`` counts as active play until the next anchor. Equal timestamps use
+    :func:`anchor_order_key`, which never overstates active time.
     """
-    ordered = sorted(anchors, key=lambda a: a.video_time_sec)
+    ordered = sorted(anchors, key=anchor_order_key)
     return sum(
         nxt.video_time_sec - cur.video_time_sec
         for cur, nxt in pairwise(ordered)
@@ -382,7 +397,7 @@ class PeriodSegmenter:
         self._finalize_anchors(run, periods)
         self._enforce_active_time(run, periods)
         self._check_period_count(run, periods)
-        run.anchors.sort(key=lambda a: (a.period_number, a.video_time_sec, a.type.value))
+        run.anchors.sort(key=lambda a: (a.period_number, *anchor_order_key(a)))
         return PeriodSegmentationResult(
             anchors=run.anchors,
             events=run.events,
@@ -485,6 +500,9 @@ class PeriodSegmenter:
             time_sec = min(time_sec, upper - _INFERRED_GAP_SEC)
             detail = f"before period start at {upper}s"
         time_sec = max(time_sec, lower + _INFERRED_GAP_SEC)
+        if run.total_duration_sec > 0.0:
+            # A span that no longer fits is left to the zero-active-time fallback.
+            time_sec = min(time_sec, run.total_duration_sec)
         return self._inferred(run, TimeAnchorType.PERIOD_END, time_sec, number, detail)
 
     @staticmethod
@@ -530,7 +548,7 @@ class PeriodSegmenter:
             time_sec = event.video_time_sec
             period = _containing(periods, time_sec) or _led_by(periods, time_sec, lead)
             if period is None:
-                period = min(periods, key=lambda p: p.distance_to(time_sec))
+                period = _nearest(periods, time_sec)
                 _flag_event(event, OUTSIDE_PERIOD_REASON)
                 run.warnings.append(
                     f"Event '{event.definition.short_name}' at {time_sec}s lies outside every "
@@ -543,10 +561,20 @@ class PeriodSegmenter:
         for period in periods:
             period.start.period_number = period.period_number
             period.end.period_number = period.period_number
-        run.anchors, superseded = prune_superseded_stoppage_starts(run.anchors)
-        run.anchors, orphans = prune_orphan_stoppage_ends(run.anchors)
-        run.warnings.extend(superseded)
-        run.warnings.extend(orphans)
+        for prune, reason in (
+            (
+                prune_superseded_stoppage_starts,
+                "unpaired StoppageStart superseded by a later start",
+            ),
+            (prune_orphan_stoppage_ends, "orphan StoppageEnd without a preceding start"),
+        ):
+            kept, warnings = prune(run.anchors)
+            kept_ids = {id(anchor) for anchor in kept}
+            for anchor in run.anchors:
+                if id(anchor) not in kept_ids:
+                    run.discard(anchor, reason)
+            run.anchors = kept
+            run.warnings.extend(warnings)
 
     # -------------------------------------------------------------------- safety
 
@@ -613,6 +641,12 @@ def _last_between(times: Sequence[float], lower: float, upper: float) -> float |
 
 def _containing(periods: Sequence[SegmentedPeriod], time_sec: float) -> SegmentedPeriod | None:
     return next((p for p in periods if p.contains(time_sec)), None)
+
+
+def _nearest(periods: Sequence[SegmentedPeriod], time_sec: float) -> SegmentedPeriod:
+    """Period closest to ``time_sec`` (the earlier one on a tie)."""
+    distances = [period.distance_to(time_sec) for period in periods]
+    return periods[distances.index(min(distances))]
 
 
 def _led_by(

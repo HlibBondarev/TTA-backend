@@ -336,6 +336,9 @@ def _run_replay_periods(args: argparse.Namespace) -> int:
         if not path.is_file():
             print(f"Error: input file not found: {path}", file=sys.stderr)
             return 2
+    if args.json_out is not None and _same_destination(args.draft_out, args.json_out):
+        print("Error: --draft-out and --json-out must be different files.", file=sys.stderr)
+        return 2
     try:
         draft = json.loads(draft_path.read_text(encoding="utf-8"))
         truth = _load_full_match_truth(labels_path)
@@ -350,6 +353,12 @@ def _run_replay_periods(args: argparse.Namespace) -> int:
     if status != 0:
         return status
     return _write_json_report(args.json_out, replay.to_dict(), inputs)
+
+
+def _same_destination(first: str, second: str) -> bool:
+    """True when two output paths name the same file (also through symlinks or hard links)."""
+    first_path, second_path = Path(first).resolve(), Path(second).resolve()
+    return first_path == second_path or _is_same_file(first_path, (second_path,))
 
 
 def _load_full_match_truth(labels_path: Path | None) -> FullMatchGroundTruth | None:

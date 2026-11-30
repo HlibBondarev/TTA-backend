@@ -686,3 +686,32 @@ def test_leftover_start_after_every_completed_interval_is_kept_and_flagged() -> 
     assert trailing == [late_start]
     assert late_start.needs_review is True
     assert "kept trailing unpaired StoppageStart" in warnings[0]
+
+
+def test_stoppages_after_a_provisional_period_end_survive_to_verification(
+    tmp_path: Path,
+) -> None:
+    # Verification may still drop the 630 s start, so the 620-625 s stoppage is kept until
+    # chronological segmentation knows the final period bounds.
+    chunk0 = VideoChunk(index=0, start_sec=0.0, end_sec=1300.0, path=tmp_path / "c0.mp4")
+    res0 = Pass1ChunkResult(
+        time_anchors=[
+            Pass1RawAnchor(time_sec=t, period_number=1, type=kind, confidence=0.95)
+            for t, kind in (
+                (10.0, TimeAnchorType.PERIOD_START),
+                (600.0, TimeAnchorType.PERIOD_END),
+                (620.0, TimeAnchorType.STOPPAGE_START),
+                (625.0, TimeAnchorType.STOPPAGE_END),
+                (630.0, TimeAnchorType.PERIOD_START),
+                (1250.0, TimeAnchorType.PERIOD_END),
+            )
+        ]
+    )
+
+    reconciled, warnings = AnchorReconciler().reconcile(
+        chunk_results=[(chunk0, res0)],
+        total_duration_sec=1300.0,
+    )
+
+    assert [a.video_time_sec for a in reconciled] == [10.0, 600.0, 620.0, 625.0, 630.0, 1250.0]
+    assert not any("outside period bounds" in w for w in warnings)

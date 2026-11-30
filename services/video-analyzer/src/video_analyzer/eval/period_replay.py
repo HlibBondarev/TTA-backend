@@ -18,6 +18,7 @@ from uuid import UUID, uuid4
 from video_analyzer.eval.schema import FullMatchGroundTruth
 from video_analyzer.pass1.models import Pass1AnchorCandidate, Pass1EventCandidate
 from video_analyzer.pass1.period_segmenter import (
+    PERIOD_BOUNDARY_INFERRED,
     PeriodRules,
     PeriodSegmentationResult,
     PeriodSegmenter,
@@ -125,22 +126,46 @@ def replay_period_segmentation(
         draft: A ``VideoAnalysisDraft`` JSON payload (left unchanged).
         rules: Period constraints of the match.
         anchors: Replacement anchors (oracle mode); the draft's own anchors when ``None``.
+
+    Raises:
+        ValueError: When ``draft`` is not a draft-shaped JSON object.
     """
+    _validate_draft(draft)
     replayed = copy.deepcopy(draft)
     source_anchors = list(anchors) if anchors is not None else _draft_anchors(replayed)
     events = [_draft_event(item) for item in replayed.get("events", [])]
-    duration = float(replayed.get("videoMetadata", {}).get("durationSec") or 0.0)
+    duration = float((replayed.get("videoMetadata") or {}).get("durationSec") or 0.0)
     result = PeriodSegmenter(rules).segment(source_anchors, events, duration)
     _write_events(replayed, events)
     replayed["timeAnchors"] = [_anchor_payload(anchor) for anchor in result.anchors]
+    summaries = _summaries(result, rules)
+    inferred = sum(int(p.start_inferred) + int(p.end_inferred) for p in summaries)
     return PeriodReplay(
         draft=replayed,
-        periods=_summaries(result, rules),
-        observed_boundaries=result.observed_boundary_count,
-        inferred_boundaries=result.inferred_boundary_count,
+        periods=summaries,
+        observed_boundaries=2 * len(summaries) - inferred,
+        inferred_boundaries=inferred,
         discarded_anchors=len(result.discarded),
         warnings=list(result.warnings),
     )
+
+
+def _validate_draft(draft: object) -> None:
+    """Reject payloads whose root, ``events`` or ``timeAnchors`` do not have a draft shape."""
+    if not isinstance(draft, dict):
+        raise ValueError("the draft must be a JSON object.")
+    metadata = draft.get("videoMetadata", {})
+    if metadata is not None and not isinstance(metadata, dict):
+        raise ValueError("'videoMetadata' must be a JSON object.")
+    for key in ("events", "timeAnchors"):
+        items = draft.get(key, [])
+        if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+            raise ValueError(f"'{key}' must be a list of JSON objects.")
+
+
+def _was_inferred(anchor: Pass1AnchorCandidate) -> bool:
+    """True for a boundary an earlier segmentation run inferred (kept in its evidence)."""
+    return (anchor.evidence or "").startswith(PERIOD_BOUNDARY_INFERRED)
 
 
 def _draft_anchors(draft: dict[str, Any]) -> list[Pass1AnchorCandidate]:
@@ -215,8 +240,8 @@ def _summaries(result: PeriodSegmentationResult, rules: PeriodRules) -> list[Per
                 period_number=period.period_number,
                 start_sec=period.start.video_time_sec,
                 end_sec=period.end.video_time_sec,
-                start_inferred=period.start_inferred,
-                end_inferred=period.end_inferred,
+                start_inferred=period.start_inferred or _was_inferred(period.start),
+                end_inferred=period.end_inferred or _was_inferred(period.end),
                 active_sec=active,
                 clean_time_factor=rules.nominal_period_sec / active if active > 0.0 else None,
             )

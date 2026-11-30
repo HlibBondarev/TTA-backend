@@ -24,6 +24,7 @@ from video_analyzer.pass1.period_segmenter import (
     PeriodRules,
     PeriodSegmenter,
     clean_active_seconds,
+    group_period_boundaries,
     number_periods,
 )
 from video_analyzer.schemas.draft import TimeAnchorType
@@ -509,3 +510,107 @@ def test_replay_periods_cli_never_overwrites_the_input_draft(tmp_path: Path) -> 
 
     assert status == 2
     assert draft.read_text(encoding="utf-8") == original
+
+
+# ----------------------------------------------------------------------------- review fixes
+
+
+def test_a_chain_of_nearby_end_detections_cannot_absorb_a_separate_period_end() -> None:
+    anchors = [_anchor(10.0, START), *(_anchor(t, END) for t in (500.0, 665.0, 830.0, 1000.0))]
+
+    slots = group_period_boundaries(anchors, WATER_POLO_RULES.duplicate_window_sec)
+
+    assert len(slots) == 2
+    assert [m.video_time_sec for m in slots[0].members] == [10.0, 500.0, 665.0]
+    assert [m.video_time_sec for m in slots[1].members] == [830.0, 1000.0]
+
+
+def test_stoppage_spanning_the_whole_period_is_dropped_with_a_deterministic_tie_order() -> None:
+    # The inferred PeriodStart shares 10 s with the StoppageStart: openers sort first, so the
+    # replica sees zero active time (as the exported list does) and drops the stoppage.
+    anchors = [_anchor(10.0, STOP), _anchor(100.0, RESUME), _anchor(100.0, END)]
+
+    result = _segment(anchors, duration=200.0)
+
+    assert result.periods[0].start.video_time_sec == 10.0
+    assert result.periods[0].active_sec == pytest.approx(90.0)
+    assert [a.type for a in result.anchors] == [START, END]
+
+
+def test_stoppage_leaving_live_play_is_kept_with_the_same_tie_order() -> None:
+    anchors = [_anchor(10.0, STOP), _anchor(90.0, RESUME), _anchor(100.0, END)]
+
+    result = _segment(anchors, duration=200.0)
+
+    assert result.periods[0].active_sec == pytest.approx(10.0)
+    assert [a.type for a in result.anchors] == [START, STOP, RESUME, END]
+
+
+def test_inferred_period_end_never_exceeds_the_footage() -> None:
+    fits = _segment([_anchor(99.0, START)], duration=100.0)
+    too_late = _segment([_anchor(100.0, START)], duration=100.0)
+
+    assert fits.periods[0].end.video_time_sec == 100.0
+    assert fits.periods[0].active_sec == pytest.approx(1.0)
+    assert too_late.periods[0].anchored is False
+    assert too_late.anchors == []
+
+
+def test_endpoints_removed_by_final_pruning_are_recorded_as_discarded() -> None:
+    anchors = [
+        *_boundaries(((10.0, 100.0), (110.0, 400.0))),
+        _anchor(95.0, STOP),
+        _anchor(125.0, RESUME),
+    ]
+
+    result = _segment(anchors, duration=500.0)
+
+    discarded = {item.anchor.video_time_sec: item.reason for item in result.discarded}
+    assert discarded == {125.0: "orphan StoppageEnd without a preceding start"}
+    assert [a.video_time_sec for a in _by_period(result.anchors, 1)] == [10.0, 95.0, 100.0]
+
+
+def test_replay_reports_boundaries_inferred_by_an_earlier_run_as_inferred(tmp_path: Path) -> None:
+    draft = {
+        "videoMetadata": {"durationSec": 600.0},
+        "timeAnchors": [
+            {"type": "PeriodStart", "videoTimeSec": 10.0, "periodNumber": 1},
+            {
+                "type": "PeriodEnd",
+                "videoTimeSec": 500.0,
+                "periodNumber": 1,
+                "evidence": f"{PERIOD_BOUNDARY_INFERRED}: inferred from the end of footage.",
+            },
+        ],
+        "events": [],
+    }
+
+    replay = replay_period_segmentation(draft, WATER_POLO_RULES)
+
+    assert replay.observed_boundaries == 1
+    assert replay.inferred_boundaries == 1
+    assert replay.periods[0].end_inferred is True
+
+
+@pytest.mark.parametrize("payload", ["[]", "null", '{"events": [1]}', '{"timeAnchors": {}}'])
+def test_replay_periods_cli_rejects_a_draft_that_is_not_draft_shaped(
+    tmp_path: Path, payload: str
+) -> None:
+    draft = tmp_path / "draft.json"
+    draft.write_text(payload, encoding="utf-8")
+
+    status = cli_main(
+        ["replay-periods", "--draft", str(draft), "--draft-out", str(tmp_path / "out.json")]
+    )
+
+    assert status == 2
+
+
+def test_replay_periods_cli_rejects_one_file_for_both_outputs(tmp_path: Path) -> None:
+    out = tmp_path / "out.json"
+    args = ["replay-periods", "--draft", str(SYNTHETIC_DRAFT), "--draft-out", str(out)]
+
+    status = cli_main([*args, "--json-out", str(tmp_path / "." / "out.json")])
+
+    assert status == 2
+    assert not out.exists()

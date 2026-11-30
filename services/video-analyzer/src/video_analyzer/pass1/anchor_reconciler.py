@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -215,8 +214,6 @@ class AnchorReconciler:
         if selected_start:
             result.append(selected_start)
 
-        lower_bound = selected_start.video_time_sec if selected_start else 0.0
-        upper_bound = selected_end.video_time_sec if selected_end else float("inf")
         stoppage_items = [
             item
             for item in indexed_anchors
@@ -225,8 +222,7 @@ class AnchorReconciler:
         paired_stoppages = self._reconcile_period_stoppages(
             period_num=period_num,
             stoppage_items=stoppage_items,
-            lower_bound=lower_bound,
-            upper_bound=upper_bound,
+            keep_trailing_start=selected_end is None,
             chunk_bounds=chunk_bounds,
             warnings=warnings,
             absorbed_into=absorbed_into,
@@ -332,8 +328,7 @@ class AnchorReconciler:
         self,
         period_num: int,
         stoppage_items: list[_IndexedAnchor],
-        lower_bound: float,
-        upper_bound: float,
+        keep_trailing_start: bool,
         chunk_bounds: dict[int, tuple[float, float]],
         warnings: list[str],
         absorbed_into: dict[int, Pass1AnchorCandidate] | None = None,
@@ -342,23 +337,16 @@ class AnchorReconciler:
 
         ``absorbed_into`` (when given) receives, for every endpoint folded into a deduplicated
         interval, the surviving endpoint of the same type (keyed by the absorbed anchor's id).
+
+        Stoppages are never discarded against these provisional period bounds: verification can
+        still drop or move a boundary, so only chronological segmentation after verification
+        discards stoppages that fall outside every final period.
         """
-        in_bounds = [
-            item
-            for item in stoppage_items
-            if lower_bound < item.anchor.video_time_sec < upper_bound
-        ]
-        dropped_out_of_bounds = len(stoppage_items) - len(in_bounds)
-        if dropped_out_of_bounds > 0:
-            warnings.append(
-                f"Period {period_num}: ignored {dropped_out_of_bounds} stoppage anchor(s) "
-                "outside period bounds."
-            )
 
         by_chunk: dict[int, list[Pass1AnchorCandidate]] = defaultdict(list)
         raw_start_times: list[float] = []
         raw_end_times: list[float] = []
-        for item in in_bounds:
+        for item in stoppage_items:
             by_chunk[item.chunk_index].append(item.anchor)
             if item.anchor.type == TimeAnchorType.STOPPAGE_START:
                 raw_start_times.append(item.anchor.video_time_sec)
@@ -430,7 +418,7 @@ class AnchorReconciler:
             ends=deduped_ends,
             existing_intervals=resolved_intervals,
             warnings=warnings,
-            keep_trailing_start=math.isinf(upper_bound),
+            keep_trailing_start=keep_trailing_start,
         )
         all_intervals = sorted(
             [*resolved_intervals, *cross_chunk_intervals],

@@ -2,7 +2,7 @@
 
 The reconciler itself stays decision-agnostic: it only returns the reconciled anchors. The
 decision of every input anchor is derived afterwards from object identity (reconciled anchors
-are the very objects created for the inputs) plus the period bounds of the output, so recording
+are the very objects created for the inputs) and the recorded stoppage membership, so recording
 decisions can never change reconciliation results.
 """
 
@@ -27,6 +27,8 @@ class AnchorDecisionKind(StrEnum):
     KEPT = "kept"
     PAIRED = "paired"
     COLLAPSED = "collapsed"
+    # No longer produced: stoppages are only discarded after chronological segmentation.
+    # Kept so replay artifacts written by earlier versions still load.
     IGNORED_OUT_OF_BOUNDS = "ignored_out_of_bounds"
     IGNORED_OUT_OF_RANGE = "ignored_out_of_range"
     IGNORED_LOW_CONFIDENCE = "ignored_low_confidence"
@@ -72,15 +74,6 @@ class AnchorReconciliationResult:
     warnings: list[str]
     inputs: list[AnchorInput] = field(default_factory=list)
     decisions: list[AnchorDecision] = field(default_factory=list)
-
-
-@dataclass(frozen=True, slots=True)
-class _PeriodBounds:
-    lower: float
-    upper: float
-
-    def contains(self, time_sec: float) -> bool:
-        return self.lower < time_sec < self.upper
 
 
 def classify_anchor_decisions(
@@ -181,15 +174,6 @@ def _dropped_stoppage(
     merge_window_sec: float,
     absorbed_into: Mapping[int, Pass1AnchorCandidate],
 ) -> AnchorDecision:
-    period = _period_of(item)
-    bounds = _period_bounds(period, reconciled)
-    if not bounds.contains(item.video_time_sec):
-        return AnchorDecision(
-            item.input_id,
-            AnchorDecisionKind.IGNORED_OUT_OF_BOUNDS,
-            f"outside period {period} bounds "
-            f"({_format_bound(bounds.lower)}s..{_format_bound(bounds.upper)}s)",
-        )
     survivor = absorbed_into.get(id(item.candidate))
     if survivor is not None:
         return _absorbed_stoppage(item, survivor, output_index)
@@ -243,20 +227,3 @@ def _find_same_type(
 def _period_of(item: AnchorInput) -> int:
     """Chronological period the reconciler grouped ``item`` into (raw label as fallback)."""
     return item.candidate.period_number if item.candidate is not None else item.period_number
-
-
-def _period_bounds(period_number: int, reconciled: Sequence[Pass1AnchorCandidate]) -> _PeriodBounds:
-    """Mirror the reconciler's stoppage bounds: selected PeriodStart/PeriodEnd, else open."""
-    lower, upper = 0.0, math.inf
-    for anchor in reconciled:
-        if anchor.period_number != period_number:
-            continue
-        if anchor.type == TimeAnchorType.PERIOD_START:
-            lower = anchor.video_time_sec
-        elif anchor.type == TimeAnchorType.PERIOD_END:
-            upper = anchor.video_time_sec
-    return _PeriodBounds(lower=lower, upper=upper)
-
-
-def _format_bound(value: float) -> str:
-    return "inf" if math.isinf(value) else f"{value:g}"

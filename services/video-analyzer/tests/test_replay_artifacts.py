@@ -297,7 +297,8 @@ def test_every_input_anchor_has_a_decision_with_time_type_and_reason(
         ("StoppageEnd", 240.0): AnchorDecisionKind.IGNORED_OUT_OF_RANGE,
         ("StoppageEnd", 120.0): AnchorDecisionKind.ORPHANED,
         ("PeriodEnd", 220.0): AnchorDecisionKind.KEPT,
-        ("StoppageStart", 228.0): AnchorDecisionKind.IGNORED_OUT_OF_BOUNDS,
+        # Not discarded against the provisional period bounds; dropped as an unpaired start.
+        ("StoppageStart", 228.0): AnchorDecisionKind.ORPHANED,
     }
     assert all(decision.reason for decision in recon.decisions)
     collapsed = next(d for d in recon.decisions if d.decision == AnchorDecisionKind.COLLAPSED)
