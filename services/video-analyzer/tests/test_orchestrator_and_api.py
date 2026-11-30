@@ -20,6 +20,7 @@ from tests.support import (  # noqa: I001
     CODE_GOAL,
     CODE_GOAL_CONCEDED,
     CODE_STEAL,
+    CODE_TURNOVER,
 )
 from video_analyzer.api.app import create_app
 from video_analyzer.cli import main as cli_main
@@ -94,6 +95,10 @@ class MockFFmpegClient:
 
 
 class MockPass1Analyzer(BasePass1Analyzer):
+    # The second event is a conceded goal: since #180 it is attributed from the goalkeeper role
+    # and never reaches tracking or cap OCR.
+    second_event_code = CODE_GOAL_CONCEDED
+
     def analyze_chunk(self, context: AnalysisContext, chunk: VideoChunk) -> Pass1ChunkResult:
         return Pass1ChunkResult(
             time_anchors=[
@@ -123,7 +128,7 @@ class MockPass1Analyzer(BasePass1Analyzer):
                 ),
                 Pass1RawEvent(
                     time_sec=110.0,
-                    prompt_code=CODE_GOAL_CONCEDED,
+                    prompt_code=self.second_event_code,
                     period_number=1,
                     actor_bbox_normalized=[0.45, 0.35, 0.55, 0.65],
                     pool_zone_hint="home_goal",
@@ -175,6 +180,12 @@ class MockCapResolver(BaseCapResolver):
             candidate_scores={1: 0.45, 13: 0.38},
             reasoning="Splash obscured cap number",
         )
+
+
+class FieldPlayerPass1Analyzer(MockPass1Analyzer):
+    """Both events go through Pass 2 tracking and cap OCR."""
+
+    second_event_code = CODE_TURNOVER
 
 
 def _build_mock_orchestrator(work_dir: Path | None = None) -> VideoAnalysisOrchestrator:
@@ -439,12 +450,15 @@ def test_orchestrator_streams_pass2_frames_without_temp_dirs_and_propagates_tied
     )
 
     draft = orchestrator.run(sample_job_request)
-    assert len(extract_kwargs) == 2
+    # The conceded goal is attributed from the goalkeeper role: no Pass 2 window is read.
+    assert len(extract_kwargs) == 1
     assert all("work_dir" not in kwargs for kwargs in extract_kwargs)
     assert leaked_dirs == []
     assert all(evt.match_lineup_id is None for evt in draft.events)
     assert all(evt.needs_review is True for evt in draft.events)
-    assert all("TIED_ACTOR_TRACKLET_MATCH" in evt.review_reasons for evt in draft.events)
+    assert "TIED_ACTOR_TRACKLET_MATCH" in draft.events[0].review_reasons
+    assert draft.events[1].review_reasons == ["MULTIPLE_GOALKEEPERS_IN_LINEUP"]
+    assert draft.diagnostics.pass2_windows_processed == 1
 
 
 def test_build_mock_orchestrator_ignores_operator_env_and_work_dir(
@@ -617,7 +631,7 @@ def test_orchestrator_aggregates_gemini_usage_and_cost_in_diagnostics_and_cli(
     sample_job_request: AnalyzeJobRequest,
     tmp_path: Path,
 ) -> None:
-    class UsagePass1Analyzer(MockPass1Analyzer):
+    class UsagePass1Analyzer(FieldPlayerPass1Analyzer):
         def analyze_chunk(self, context: AnalysisContext, chunk: VideoChunk) -> Pass1ChunkResult:
             base = super().analyze_chunk(context, chunk)
             return base.model_copy(
@@ -745,7 +759,7 @@ def test_orchestrator_records_pass2_usage_once_on_recovered_parse_failure(
                         total_tokens=52_000,
                     ),
                 )
-            # The second event is a conceded goal (goalkeeper-only), so #1 (the GK) can confirm.
+            # The second event is a field-player Turnover; goalkeeper #1 may still commit one.
             return CapResolutionResult(
                 resolved_cap_number=1,
                 confidence=0.95,
@@ -772,7 +786,7 @@ def test_orchestrator_records_pass2_usage_once_on_recovered_parse_failure(
     orchestrator = VideoAnalysisOrchestrator(
         settings=settings,
         ffmpeg_client=MockFFmpegClient(),  # type: ignore[arg-type]
-        pass1_analyzer=MockPass1Analyzer(),
+        pass1_analyzer=FieldPlayerPass1Analyzer(),
         detector=MockDetector(),
         cap_resolver=FailingParseCapResolver(),
     )

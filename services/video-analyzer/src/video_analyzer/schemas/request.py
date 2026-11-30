@@ -164,6 +164,10 @@ class RuntimeHints(CamelCaseModel):
     # Goal the tracked team defends in period 1. When provided it is authoritative for the
     # match orientation; the sport's end-swap rule derives every later period from it.
     period1_defended_side: Literal["left", "right"] | None = None
+    # Cap number of the goalkeeper who starts the match. It only ranks that goalkeeper first
+    # among the candidates of conceded goals and saves; with several goalkeepers in the lineup
+    # those events still need review. Must match a goalkeeper lineup entry.
+    starting_goalkeeper_cap_number: int | None = Field(default=None, ge=0)
 
 
 class AnalysisOptions(CamelCaseModel):
@@ -216,6 +220,15 @@ class AnalyzeJobRequest(CamelCaseModel):
         from video_analyzer.sport.context import ensure_system_snapshot
 
         ensure_system_snapshot(self.match_snapshot)
+        return self
+
+    @model_validator(mode="after")
+    def _validate_starting_goalkeeper_hint(self) -> AnalyzeJobRequest:
+        """Reject a starting-goalkeeper cap that matches no goalkeeper lineup entry."""
+        # Imported lazily: the sport context module depends on these request schemas.
+        from video_analyzer.sport.context import ensure_starting_goalkeeper_hint
+
+        ensure_starting_goalkeeper_hint(self.match_snapshot, self.runtime_hints)
         return self
 
     @model_validator(mode="after")

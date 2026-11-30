@@ -89,6 +89,7 @@ When `INTERNAL_API_KEY` is set it is sent as the `X-Internal-Api-Key` header, on
 Useful optional flags:
 - `--tracked-cap-color white` / `--opponent-cap-color blue`: Optional cap-color runtime hints (not part of the snapshot).
 - `--period1-defended-side left|right`: Optional runtime hint (`runtimeHints.period1DefendedSide` in the job payload): the goal the tracked team defends in period 1. It is authoritative for the match orientation; see [Match orientation](#match-orientation-and-polarity-repair).
+- `--starting-gk-cap 13`: Optional runtime hint (`runtimeHints.startingGoalkeeperCapNumber`): the cap of the goalkeeper who starts the match. It only ranks that goalkeeper first among the candidates of conceded goals and saves; see [Goalkeeper attribution](#goalkeeper-attribution). A cap that matches no goalkeeper lineup entry is rejected.
 - `--video-start-utc "2026-11-23T15:00:00Z"`: Align timestamps to a known recording start UTC time. If omitted, the pipeline automatically selects a safe past `T0` so `T0 + duration <= UtcNow`.
 - `--skip-pass2`: Quickly validate Pass 1 Gemini event detection and time anchors only.
 - `--generate-presences`: Opt in to emitting closed (`timeOut > timeIn`) player presence intervals for resolved players (disabled by default: `playerPresences: []`).
@@ -309,6 +310,24 @@ tta-video-analyzer replay-actor-gates --draft .\output\full_match_v3_draft.json 
 ```
 
 To enable the `LOW_ACTOR_MARGIN` gate, append `--min-actor-margin 0.035`; the option is off by default. An auto-confirm whose `event_NNN_pass2.json` record is missing is reported as not evaluated, and the replay warns that it is incomplete.
+
+### Goalkeeper attribution
+
+A conceded goal and a save are always credited to the tracked team's goalkeeper (the rare goal-line save by a field player is ignored). `pass2/goalkeeper_attribution.py` attributes them from the lineup role (`positionId` of the goalkeeper position), after every other event of the job, so they skip frame extraction, tracking, crops, cap OCR and the auto-confirm gates. Goalkeeper Error keeps the spatial matcher.
+
+| Goalkeepers in the lineup | Result |
+|---|---|
+| One | Auto-confirmed to that goalkeeper, unless an Exclusion, Red Card (18s) or Red Card (4 Min) attributed to that goalkeeper lies within 20 s of active play time before the event (verified stoppages subtracted, same period): `needsReview = true`, `GOALKEEPER_RECENTLY_EXCLUDED` |
+| Two or more | Goalkeeper-only candidates in lineup order, `needsReview = true`, `MULTIPLE_GOALKEEPERS_IN_LINEUP`. `--starting-gk-cap` ranks that goalkeeper first and never confirms it |
+| None | `needsReview = true`, `NO_GOALKEEPER_IN_LINEUP`, no candidates |
+
+No cap number is ever assumed: the lineup has no starter flag and goalkeepers may rotate. Event-level review reasons (low event confidence, verifier notes) and the `OPPONENT_GOALKEEPER_SIDE` check still apply. The per-event debug JSON carries the decision under `goalkeeperAttribution`.
+
+`replay-goalkeepers` re-attributes the conceded goals and saves of an existing draft with the snapshot lineup, fully offline, and reports for every labelled goalkeeper event whether the paired row ranks the labelled cap first (coach mapping and ±5.0 s time pairing):
+
+```powershell
+tta-video-analyzer replay-goalkeepers --draft .\output\full_match_v3_oriented.json --snapshot .\sample_snapshots\waterpolo_default_snapshot.json --labels .\eval_labels\full_match_v3_ground_truth.json --starting-gk-cap 1 --draft-out .\output\full_match_v3_goalkeepers.json
+```
 
 ---
 

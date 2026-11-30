@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from tests.support import CODE_GOAL_CONCEDED, CODE_STEAL
+from tests.support import CODE_GOAL_CONCEDED, CODE_GOALKEEPER_ERROR, CODE_STEAL
 from tests.test_orchestrator_and_api import (
     MockCapResolver,
     MockFFmpegClient,
@@ -312,11 +312,12 @@ def test_global_timeline_offsets_are_normalized_before_dedup_and_anchors(
 def test_goalkeeper_event_uses_the_goalkeeper_cap_color_for_hints_and_guard(
     sample_job_request: AnalyzeJobRequest, tmp_path: Path
 ) -> None:
+    # Goalkeeper Error still goes through cap OCR; conceded goals and saves do not (#180).
     pass1 = _SingleChunkPass1(
         Pass1ChunkResult(
             period_events=[
                 _raw_event(
-                    CODE_GOAL_CONCEDED,
+                    CODE_GOALKEEPER_ERROR,
                     60.0,
                     cap_color_hint="red",
                     actor_bbox_normalized=[0.45, 0.35, 0.55, 0.65],

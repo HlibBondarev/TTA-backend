@@ -10,11 +10,13 @@ import pytest
 from tests.support import load_sample_snapshot, make_context
 from video_analyzer.pass1.models import Pass1EventCandidate
 from video_analyzer.pass2.lineup_matcher import LineupMatcher
+from video_analyzer.schemas.draft import CandidateLineup
 from video_analyzer.schemas.request import EventDefinitionSnapshot, LineupEntry
 from video_analyzer.sport import (
     DefaultProfile,
     PositionId,
     SportId,
+    SportProfile,
     UnsupportedSnapshotError,
     WaterPoloProfile,
     build_event_catalog,
@@ -92,29 +94,39 @@ def test_water_polo_profile_identifies_goalkeeper_events() -> None:
     assert not DefaultProfile().is_goalkeeper_event(by_name["Save"])
 
 
-def test_goalkeeper_fallback_ranking_depends_on_the_profile() -> None:
+def _unresolved_fallback(name: str, profile: SportProfile) -> list[CandidateLineup]:
     snapshot = load_sample_snapshot()
-    save = next(d for d in make_context(snapshot).event_catalog if d.name == "Save")
+    definition = next(d for d in make_context(snapshot).event_catalog if d.name == name)
     candidate = Pass1EventCandidate(
         video_time_sec=1.0,
-        definition=save,
+        definition=definition,
         period_number=1,
         actor_bbox_normalized=None,
         pool_zone_hint=None,
         cap_color_hint=None,
         confidence=0.9,
     )
+    outcome = LineupMatcher().resolve(candidate, None, make_context(snapshot, profile=profile), 0.8)
+    return outcome.candidate_lineup_ids
 
-    water_polo = LineupMatcher().resolve(
-        candidate, None, make_context(snapshot, profile=WaterPoloProfile()), 0.8
-    )
-    neutral = LineupMatcher().resolve(
-        candidate, None, make_context(snapshot, profile=DefaultProfile()), 0.8
-    )
 
-    assert water_polo.candidate_lineup_ids[0].cap_number in (1, 13)
-    assert water_polo.candidate_lineup_ids[0].reason == "Goalkeeper role heuristic"
-    assert {c.reason for c in neutral.candidate_lineup_ids} == {"Team lineup candidate"}
+def test_goalkeeper_fallback_ranking_depends_on_the_profile() -> None:
+    goalkeeper_error = _unresolved_fallback("Goalkeeper Error", WaterPoloProfile())
+    neutral = _unresolved_fallback("Save", DefaultProfile())
+
+    # Goalkeeper Error keeps the role heuristic: goalkeepers first, then the field players.
+    assert [c.cap_number for c in goalkeeper_error[:2]] == [1, 13]
+    assert goalkeeper_error[0].reason == "Goalkeeper role heuristic"
+    assert goalkeeper_error[2].reason == "Roster fallback"
+    assert {c.reason for c in neutral} == {"Team lineup candidate"}
+
+
+def test_strict_goalkeeper_fallback_lists_goalkeepers_only() -> None:
+    candidates = _unresolved_fallback("Save", WaterPoloProfile())
+
+    # No field player and no fixed 0.45 heuristic score for a save (#180).
+    assert [c.cap_number for c in candidates] == [1, 13]
+    assert {c.reason for c in candidates} == {"Goalkeeper in lineup"}
 
 
 def test_prompt_codes_are_unique_deterministic_and_bijective_with_ids() -> None:

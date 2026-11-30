@@ -36,6 +36,7 @@ from video_analyzer.eval.goal_link_replay import (
     replay_draft_goal_links,
     replay_truth_goal_links,
 )
+from video_analyzer.eval.goalkeeper_replay import GoalkeeperReplay, replay_goalkeepers
 from video_analyzer.eval.orientation_replay import (
     OrientationReplay,
     hinted_orientation,
@@ -66,6 +67,7 @@ from video_analyzer.schemas.request import (
     VideoSource,
 )
 from video_analyzer.snapshot_source import SnapshotSourceError, fetch_snapshot, load_snapshot_file
+from video_analyzer.sport.context import ensure_starting_goalkeeper_hint
 from video_analyzer.sport.profile import (
     SportProfile,
     UnsupportedSnapshotError,
@@ -134,6 +136,16 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Optional runtime hint: goal the tracked team defends in period 1. Authoritative for "
             "the match orientation; later periods follow the sport's end-swap rule."
+        ),
+    )
+    analyze_cmd.add_argument(
+        "--starting-gk-cap",
+        type=int,
+        default=None,
+        help=(
+            "Optional runtime hint: cap number of the starting goalkeeper. It only ranks that "
+            "goalkeeper first for conceded goals and saves; it must match a goalkeeper lineup "
+            "entry."
         ),
     )
     analyze_cmd.add_argument(
@@ -220,8 +232,42 @@ def build_parser() -> argparse.ArgumentParser:
     _add_replay_orientation_parser(subparsers)
     _add_replay_goal_links_parser(subparsers)
     _add_replay_actor_gates_parser(subparsers)
+    _add_replay_goalkeepers_parser(subparsers)
 
     return parser
+
+
+def _add_replay_goalkeepers_parser(subparsers: argparse._SubParsersAction) -> None:
+    replay_cmd = subparsers.add_parser(
+        "replay-goalkeepers",
+        help=(
+            "Re-attribute a draft's conceded goals and saves from the goalkeeper role and score "
+            "them against a full-match ground truth (fully offline)."
+        ),
+    )
+    replay_cmd.add_argument("--draft", required=True, help=_DRAFT_HELP)
+    replay_cmd.add_argument(
+        "--snapshot", required=True, help="MatchSnapshot JSON whose lineup supplies the roles."
+    )
+    replay_cmd.add_argument(
+        "--starting-gk-cap",
+        type=int,
+        default=None,
+        help="Starting goalkeeper cap, ranked first (must match a goalkeeper lineup entry).",
+    )
+    replay_cmd.add_argument(
+        "--labels", default=None, help="Full-match ground truth used to score the rows."
+    )
+    replay_cmd.add_argument(
+        "--tolerance-sec",
+        type=float,
+        default=DEFAULT_TOLERANCE_SEC,
+        help=f"Time tolerance against the labels (default {DEFAULT_TOLERANCE_SEC}).",
+    )
+    replay_cmd.add_argument(
+        "--draft-out", default=None, help="Optional path for the re-attributed draft."
+    )
+    replay_cmd.add_argument("--json-out", default=None, help=_REPLAY_SUMMARY_HELP)
 
 
 def _add_replay_goal_links_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -717,6 +763,59 @@ def _run_replay_actor_gates(args: argparse.Namespace) -> int:
     return _write_json_report(args.json_out, replay.to_dict(), inputs)
 
 
+def _replay_goalkeepers_inputs(args: argparse.Namespace) -> tuple[Path, ...] | str:
+    """Validated input paths, or an error message."""
+    if not math.isfinite(args.tolerance_sec) or args.tolerance_sec < 0:
+        return "--tolerance-sec must be a non-negative number."
+    paths = (args.draft, args.snapshot, args.labels)
+    inputs = tuple(Path(path).resolve() for path in paths if path)
+    missing = next((path for path in inputs if not path.is_file()), None)
+    if missing is not None:
+        return f"input file not found: {missing}"
+    if args.draft_out and args.json_out and _same_destination(args.draft_out, args.json_out):
+        return _DISTINCT_OUTPUTS_ERROR
+    return inputs
+
+
+def _run_replay_goalkeepers(args: argparse.Namespace) -> int:
+    inputs = _replay_goalkeepers_inputs(args)
+    if isinstance(inputs, str):
+        print(f"Error: {inputs}", file=sys.stderr)
+        return 2
+    try:
+        replay = _replay_goalkeepers(args)
+    except (KeyError, TypeError, ValueError, SnapshotSourceError) as exc:
+        print(f"Error: cannot replay the goalkeeper attribution: {exc}", file=sys.stderr)
+        return 2
+    print("\n".join(replay.render_lines()))
+    if args.draft_out is not None:
+        status = _write_json_report(args.draft_out, replay.draft, inputs)
+        if status != 0:
+            return status
+    return _write_json_report(args.json_out, replay.to_dict(), inputs)
+
+
+def _replay_goalkeepers(args: argparse.Namespace) -> GoalkeeperReplay:
+    """Replay ``--draft`` with the lineup and sport of ``--snapshot``.
+
+    Raises:
+        ValueError: When an input cannot be read or the hint matches no goalkeeper entry.
+    """
+    snapshot = load_snapshot_file(Path(args.snapshot))
+    hints = RuntimeHints(starting_goalkeeper_cap_number=args.starting_gk_cap)
+    ensure_starting_goalkeeper_hint(snapshot, hints)
+    draft = json.loads(Path(args.draft).resolve().read_text(encoding="utf-8"))
+    truth = _load_full_match_truth(Path(args.labels).resolve() if args.labels else None)
+    return replay_goalkeepers(
+        draft,
+        snapshot.lineup,
+        resolve_sport_profile(snapshot.sport.id),
+        starting_goalkeeper_cap=args.starting_gk_cap,
+        truth=truth,
+        tolerance_sec=args.tolerance_sec,
+    )
+
+
 def _replay_actor_gates(args: argparse.Namespace, draft: dict) -> ActorGateReplay:
     truth = _load_full_match_truth(Path(args.labels).resolve() if args.labels else None)
     profile = _replay_profile(truth)
@@ -969,6 +1068,7 @@ def _build_analyze_request(
             tracked_cap_color_hint=args.tracked_cap_color,
             opponent_cap_color_hint=args.opponent_cap_color,
             period1_defended_side=args.period1_defended_side,
+            starting_goalkeeper_cap_number=args.starting_gk_cap,
         ),
         analysis_options=AnalysisOptions(
             generate_player_presences=args.generate_presences,
@@ -1062,6 +1162,7 @@ _OFFLINE_COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "replay-orientation": _run_replay_orientation,
     "replay-goal-links": _run_replay_goal_links,
     "replay-actor-gates": _run_replay_actor_gates,
+    "replay-goalkeepers": _run_replay_goalkeepers,
 }
 """Commands that run fully offline, without settings, API keys or an ``.env`` file."""
 

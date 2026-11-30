@@ -78,6 +78,28 @@ def ensure_system_snapshot(snapshot: MatchSnapshot) -> SportProfile:
     return profile
 
 
+def ensure_starting_goalkeeper_hint(snapshot: MatchSnapshot, hints: RuntimeHints) -> None:
+    """Validate ``hints.starting_goalkeeper_cap_number`` against the goalkeeper lineup entries.
+
+    Raises:
+        UnsupportedSnapshotError: See :func:`ensure_system_snapshot`.
+        ValueError: When the hinted cap matches no goalkeeper lineup entry.
+    """
+    cap_number = hints.starting_goalkeeper_cap_number
+    if cap_number is None:
+        return
+    profile = ensure_system_snapshot(snapshot)
+    goalkeeper_caps = sorted(
+        {entry.number for entry in snapshot.lineup if profile.is_goalkeeper(entry.position_id)}
+    )
+    if cap_number not in goalkeeper_caps:
+        listed = ", ".join(f"#{cap}" for cap in goalkeeper_caps) or "none"
+        raise ValueError(
+            f"runtimeHints.startingGoalkeeperCapNumber {cap_number} does not match a goalkeeper "
+            f"lineup entry (goalkeepers: {listed})."
+        )
+
+
 def build_analysis_context(
     snapshot: MatchSnapshot,
     hints: RuntimeHints | None = None,
@@ -93,12 +115,15 @@ def build_analysis_context(
 
     Raises:
         UnsupportedSnapshotError: See :func:`ensure_system_snapshot`.
+        ValueError: See :func:`ensure_starting_goalkeeper_hint`.
     """
     system_profile = ensure_system_snapshot(snapshot)
     resolved = profile or system_profile
+    resolved_hints = hints or RuntimeHints()
+    ensure_starting_goalkeeper_hint(snapshot, resolved_hints)
     return AnalysisContext(
         snapshot=snapshot,
         profile=resolved,
         event_catalog=tuple(resolved.build_event_catalog(snapshot.event_definitions)),
-        hints=hints or RuntimeHints(),
+        hints=resolved_hints,
     )

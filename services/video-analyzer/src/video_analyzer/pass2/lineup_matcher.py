@@ -19,13 +19,17 @@ from video_analyzer.pass2.failure_reasons import (
     REVIEW_SHOT_ACTOR_AMBIGUOUS,
     REVIEW_WEAK_ACTOR_MATCH,
 )
+from video_analyzer.pass2.goalkeeper_attribution import (
+    event_review_reasons,
+    goalkeeper_entries,
+    ranked_goalkeeper_candidates,
+)
 from video_analyzer.pass2.team_classifier import TeamClass
 from video_analyzer.schemas.draft import CandidateLineup
 from video_analyzer.schemas.request import LineupEntry
 from video_analyzer.sport.context import AnalysisContext
 from video_analyzer.sport.profile import SportProfile
 
-_LOW_EVENT_CONFIDENCE_THRESHOLD = 0.80
 _MISSING_SPATIAL_HINT_REASON = "MISSING_ACTOR_SPATIAL_HINT"
 _GOALKEEPER_EVENT_NON_GOALKEEPER_REASON = "GOALKEEPER_EVENT_NON_GOALKEEPER_ACTOR"
 
@@ -361,9 +365,7 @@ class LineupMatcher:
         cap_ambiguous: bool,
     ) -> list[str]:
         """Seed review reasons from Pass 1 plus the Pass 2 tracking/ambiguity signals."""
-        review_reasons: list[str] = list(dict.fromkeys(candidate.review_reasons))
-        if candidate.confidence < _LOW_EVENT_CONFIDENCE_THRESHOLD:
-            _add_reason(review_reasons, "LOW_EVENT_CONFIDENCE")
+        review_reasons = event_review_reasons(candidate)
         if actor_match_tied:
             _add_reason(review_reasons, "TIED_ACTOR_TRACKLET_MATCH")
         if cap_ambiguous:
@@ -410,7 +412,16 @@ class LineupMatcher:
         max_candidates: int,
         profile: SportProfile,
     ) -> list[CandidateLineup]:
-        if profile.is_goalkeeper_event(candidate.definition.event_definition_id):
+        """Candidates for review when no cap reading ranks the lineup.
+
+        Strict goalkeeper events (#180) list the goalkeepers only, never a field player. The
+        pipeline attributes them before actor matching; this keeps direct callers consistent.
+        """
+        event_id = candidate.definition.event_definition_id
+        if profile.is_strict_goalkeeper_event(event_id):
+            goalkeepers = goalkeeper_entries(team_lineup, profile)
+            return ranked_goalkeeper_candidates(goalkeepers, None)[:max_candidates]
+        if profile.is_goalkeeper_event(event_id):
             gks = [e for e in team_lineup if profile.is_goalkeeper(e.position_id)]
             others = [e for e in team_lineup if not profile.is_goalkeeper(e.position_id)]
             ordered = gks + others

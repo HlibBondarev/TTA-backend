@@ -146,13 +146,15 @@ class Pass2DebugRecord:
     opponent_cap_color: str | None
     gate_outcomes: dict[str, bool]
     review_reasons: list[str]
+    goalkeeper_attribution: dict[str, object] | None = None
+    """Role-based goalkeeper decision (#180); only strict goalkeeper events carry one."""
 
 
 def build_event_payload(record: Pass2DebugRecord) -> dict[str, Any]:
     """Build the JSON-serializable per-event Pass 2 breakdown."""
     match = record.match_result
     cap = record.cap_result
-    return {
+    payload: dict[str, Any] = {
         "eventIndex": record.event_index,
         "videoTimeSec": record.video_time_sec,
         "eventName": record.event_name,
@@ -177,6 +179,9 @@ def build_event_payload(record: Pass2DebugRecord) -> dict[str, Any]:
         "gates": record.gate_outcomes,
         "reviewReasons": record.review_reasons,
     }
+    if record.goalkeeper_attribution is not None:
+        payload["goalkeeperAttribution"] = record.goalkeeper_attribution
+    return payload
 
 
 def write_event_json(debug_dir: Path, event_idx: int, payload: dict[str, Any]) -> Path:
