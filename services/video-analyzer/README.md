@@ -88,6 +88,7 @@ When `INTERNAL_API_KEY` is set it is sent as the `X-Internal-Api-Key` header, on
 
 Useful optional flags:
 - `--tracked-cap-color white` / `--opponent-cap-color blue`: Optional cap-color runtime hints (not part of the snapshot).
+- `--period1-defended-side left|right`: Optional runtime hint (`runtimeHints.period1DefendedSide` in the job payload): the goal the tracked team defends in period 1. It is authoritative for the match orientation; see [Match orientation](#match-orientation-and-polarity-repair).
 - `--video-start-utc "2026-11-23T15:00:00Z"`: Align timestamps to a known recording start UTC time. If omitted, the pipeline automatically selects a safe past `T0` so `T0 + duration <= UtcNow`.
 - `--skip-pass2`: Quickly validate Pass 1 Gemini event detection and time anchors only.
 - `--generate-presences`: Opt in to emitting closed (`timeOut > timeIn`) player presence intervals for resolved players (disabled by default: `playerPresences: []`).
@@ -247,6 +248,27 @@ tta-video-analyzer replay-periods --draft .\output\full_match_v3_draft.json --la
 ```
 
 It prints observed versus inferred boundaries and each period's active time and clean-time factor `K` (`--json-out` writes the summary). Score the written draft with `evaluate`. `--periods-count` (default `4`) and `--period-minutes` (default `8`) describe the match.
+
+### Match orientation and polarity repair
+
+Teams change ends at half-time (water polo: `endsSwapAfterPeriod = 2`), so the analyzer resolves ONE match-level bit, the goal the tracked team defends in period 1, and derives every period from it. Resolution order:
+
+1. The runtime hint `period1DefendedSide` (`--period1-defended-side`), authoritative and free.
+2. Sprint line-up detection: the frames at +3/+5/+7 s after every `PeriodStart` are read from the local mezzanine by accurate seek (ffmpeg, no API call); tracked versus opponent cap-color pixel mass in the left and right water strips gives a score per period, and the periods are combined under the swap rule, weighted by score.
+3. Per-chunk Pass 1 directions break a line-up tie only; they never decide alone (a label vote picks the wrong side on v3).
+
+The verifier prompt states the resolved defended and attacked goal for each event's period, and the Pass 2 goalkeeper side gate uses it. After verification, period segmentation and the dead-time filter (which judges the verified labels, since its grace depends on the event type), an event whose absolute `poolZoneHint` (`left_goal`, `right_attack_zone`) contradicts the orientation is repaired: `Save` <-> `Shot on Goal`, `Goal` <-> `Goal` conceded, and a `Missed Shot` at the tracked team's own goal is dropped. Opposite-polarity goal twins within 1 s keep the twin consistent with the orientation. Each repair is listed in `diagnostics.orientation.repairs` and the repaired event carries `ORIENTATION_POLARITY_REPAIRED`. Without a resolved orientation, the draft warns `ORIENTATION_UNRESOLVED`, side-dependent logic keeps the Pass 1 behaviour and side-dependent events with an absolute zone are flagged for review.
+
+`replay-orientation` re-applies the orientation to an existing draft, fully offline:
+
+```powershell
+# Oracle: labelled periods, then the labelled period-1 side.
+tta-video-analyzer replay-orientation --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_v3_ground_truth.json --oracle-periods --oracle-orientation --draft-out .\output\full_match_v3_oriented.json
+# A known side, on a draft whose periods are already chronological.
+tta-video-analyzer replay-orientation --draft .\output\full_match_v3_oracle.json --period1-defended-side left --draft-out .\output\full_match_v3_oriented.json
+```
+
+Pass `--snapshot <MatchSnapshot.json>` to take relabel targets from the full snapshot catalog, as the live pipeline does; without it only definitions already present in the draft can be relabel targets, and an event whose counterpart is missing is flagged `ORIENTATION_COUNTERPART_MISSING` instead. A relabel that changes the acting player (for example scored <-> conceded goal) clears the event's lineup attribution. Before verification every `PeriodStart` is still unverified, so an event only gets a resolved side in its verifier prompt when it is the same after dropping any subset of those starts and re-running the period segmentation (`PeriodEnd` anchors are kept: they pin the numbering; second-half events without such evidence rely on the post-segmentation repair); if the starts are closer than a nominal period (a likely false start), no side is given and line-ups are not read.
 
 ---
 

@@ -17,6 +17,7 @@ ACTING_TEAM_TRACKED: ActingTeam = "tracked"
 ACTING_TEAM_OPPONENT: ActingTeam = "opponent"
 ACTING_TEAM_UNKNOWN: ActingTeam = "unknown"
 ATTACK_DIRECTION_UNKNOWN: AttackDirection = "unknown"
+GoalSide = Literal["left", "right"]
 
 
 class Pass1RawEvent(BaseModel):
@@ -113,6 +114,16 @@ class Pass1EventCandidate:
     acting_team: ActingTeam = ACTING_TEAM_UNKNOWN
     # Goal side the tracked team attacks, as reported for the chunk the event came from.
     tracked_attack_direction: AttackDirection = ATTACK_DIRECTION_UNKNOWN
+    # Goal the tracked team defends at this event according to the resolved match orientation,
+    # and the period it was resolved for; ``None`` while the orientation is unresolved.
+    orientation_defended_side: GoalSide | None = None
+    orientation_period_number: int | None = None
+
+    def effective_attack_direction(self) -> AttackDirection:
+        """Goal the tracked team attacks: the resolved orientation first, else Pass 1's report."""
+        if self.orientation_defended_side is None:
+            return self.tracked_attack_direction
+        return "right" if self.orientation_defended_side == "left" else "left"
 
 
 @dataclass(slots=True)

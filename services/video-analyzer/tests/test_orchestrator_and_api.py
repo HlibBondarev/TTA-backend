@@ -31,6 +31,7 @@ from video_analyzer.gemini.resilience import (
     GeminiResilience,
 )
 from video_analyzer.media.ffmpeg_client import (
+    PASS1_MEZZANINE_FILENAME,
     ExtractedFrame,
     FFmpegClient,
     VideoChunk,
@@ -78,6 +79,9 @@ class MockFFmpegClient:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(b"clip")
         return out_path
+
+    def extract_frame_at(self, video_path, time_sec, frame_width, frame_height, **kwargs):
+        return np.zeros((720, 1280, 3), dtype=np.uint8)
 
     def extract_window_frames(self, video_path, center_sec, **kwargs):
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)
@@ -351,7 +355,9 @@ def test_orchestrator_streams_pass2_frames_without_temp_dirs_and_propagates_tied
 
     class StreamingFFmpeg(MockFFmpegClient):
         def extract_window_frames(self, video_path, center_sec, **kwargs):
-            extract_kwargs.append(kwargs)
+            # The sprint line-up detector also reads mezzanine frames; count Pass 2 reads only.
+            if Path(video_path).name != PASS1_MEZZANINE_FILENAME:
+                extract_kwargs.append(kwargs)
             leaked_dirs.extend(work_root.rglob("pass2_win_*"))
             return super().extract_window_frames(video_path, center_sec, **kwargs)
 

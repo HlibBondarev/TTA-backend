@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from video_analyzer.sport import water_polo_ids as wp
 from video_analyzer.sport.events import EventDefinition, build_event_catalog
@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 _DEFAULT_PERIOD_BREAK_SEC: float = 120.0
 _WATER_POLO_HALF_TIME_BREAK_SEC: float = 180.0
 _WATER_POLO_SWIM_OFF_LEAD_SEC: float = 15.0
+# World Aquatics: teams change ends at half-time, i.e. after period 2.
+_WATER_POLO_ENDS_SWAP_AFTER_PERIOD: int = 2
 
 
 class UnsupportedSnapshotError(ValueError):
@@ -47,8 +49,26 @@ WATER_POLO_CAP_ZONE_GEOMETRY = CapZoneGeometry(
 )
 """Head-and-shoulders safe zone: water polo caps sit low in the detector box."""
 
-_SIDE_LEFT = "left"
-_SIDE_RIGHT = "right"
+_SIDE_LEFT: Literal["left"] = "left"
+_SIDE_RIGHT: Literal["right"] = "right"
+
+ExpectedGoal = Literal["attacked", "defended"]
+"""Goal of the tracked team an event is expected at: the one it attacks or the one it defends."""
+
+
+@dataclass(frozen=True, slots=True)
+class GoalSideRule:
+    """Where an event must happen relative to the tracked team's goals.
+
+    Attributes:
+        expected_goal: The tracked-team goal the event belongs to.
+        counterpart: Event definition that replaces the event when it is observed at the other
+            goal, or ``None`` when such an observation cannot be a tracked-team event at all
+            (the event is dropped).
+    """
+
+    expected_goal: ExpectedGoal
+    counterpart: EventDefinitionId | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,6 +214,25 @@ class SportProfile(ABC):
         """
         return _DEFAULT_PERIOD_BREAK_SEC
 
+    @property
+    def ends_swap_after_period(self) -> int | None:
+        """Last period before the teams change ends, or ``None`` when ends never change.
+
+        Periods up to and including this number share the period-1 orientation; every later
+        period uses the opposite one.
+        """
+        return None
+
+    @property
+    def goal_side_rules(self) -> Mapping[EventDefinitionId, GoalSideRule]:
+        """Side-dependent events and the goal each must happen at (see :class:`GoalSideRule`)."""
+        return {}
+
+    @property
+    def orientation_twin_pairs(self) -> tuple[tuple[EventDefinitionId, EventDefinitionId], ...]:
+        """Opposite-polarity pairs that cannot both happen at the same moment (goal twins)."""
+        return ()
+
     def goalkeeper_side_violation(
         self,
         event_definition_id: EventDefinitionId,
@@ -299,6 +338,19 @@ class WaterPoloProfile(SportProfile):
     _CONCEDED_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.GOAL_CONCEDED})
     # Goalkeepers never contest the period-start swim-off.
     _FIELD_ONLY_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.SPRINT_WON, wp.SPRINT_LOST})
+    # A save or a conceded goal happens at the goal the tracked team defends; a shot on goal,
+    # a scored goal or a missed shot at the goal it attacks. A missed shot at the tracked team's
+    # own goal is an opponent shot and is dropped.
+    _GOAL_SIDE_RULES: Mapping[EventDefinitionId, GoalSideRule] = {
+        wp.SAVE: GoalSideRule("defended", wp.SHOT_ON_GOAL),
+        wp.SHOT_ON_GOAL: GoalSideRule("attacked", wp.SAVE),
+        wp.GOAL_CONCEDED: GoalSideRule("defended", wp.GOAL),
+        wp.GOAL: GoalSideRule("attacked", wp.GOAL_CONCEDED),
+        wp.MISSED_SHOT: GoalSideRule("attacked", None),
+    }
+    _TWIN_PAIRS: tuple[tuple[EventDefinitionId, EventDefinitionId], ...] = (
+        (wp.GOAL, wp.GOAL_CONCEDED),
+    )
     _CONFUSABLE_SETS: tuple[frozenset[EventDefinitionId], ...] = (
         frozenset({wp.SHOT_ON_GOAL, wp.MISSED_SHOT}),
         frozenset({wp.STEAL, wp.SAVE}),
@@ -485,6 +537,18 @@ class WaterPoloProfile(SportProfile):
         is_half_time = periods_count % 2 == 0 and period_number == periods_count // 2
         return _WATER_POLO_HALF_TIME_BREAK_SEC if is_half_time else _DEFAULT_PERIOD_BREAK_SEC
 
+    @property
+    def ends_swap_after_period(self) -> int | None:
+        return _WATER_POLO_ENDS_SWAP_AFTER_PERIOD
+
+    @property
+    def goal_side_rules(self) -> Mapping[EventDefinitionId, GoalSideRule]:
+        return self._GOAL_SIDE_RULES
+
+    @property
+    def orientation_twin_pairs(self) -> tuple[tuple[EventDefinitionId, EventDefinitionId], ...]:
+        return self._TWIN_PAIRS
+
     def goalkeeper_side_violation(
         self,
         event_definition_id: EventDefinitionId,
@@ -501,11 +565,15 @@ class WaterPoloProfile(SportProfile):
         attack_side = (tracked_attack_direction or "").strip().casefold()
         if attack_side not in (_SIDE_LEFT, _SIDE_RIGHT):
             return False
-        return _zone_side(pool_zone_hint) == attack_side
+        return zone_side(pool_zone_hint) == attack_side
 
 
-def _zone_side(pool_zone_hint: str | None) -> str | None:
-    """Return ``left``/``right`` when the zone hint names exactly one side, else ``None``."""
+def zone_side(pool_zone_hint: str | None) -> Literal["left", "right"] | None:
+    """Return ``left``/``right`` when the zone hint names exactly one side, else ``None``.
+
+    Only absolute hints (``left_goal``, ``right_attack_zone``) name a side; relative hints such
+    as ``tracked_goal`` or ``opponent_goal_area`` return ``None``.
+    """
     hint = (pool_zone_hint or "").casefold()
     has_left, has_right = _SIDE_LEFT in hint, _SIDE_RIGHT in hint
     if has_left == has_right:

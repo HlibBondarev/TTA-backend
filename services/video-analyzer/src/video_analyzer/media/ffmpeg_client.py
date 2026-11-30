@@ -1219,6 +1219,39 @@ class FFmpegClient:
             stream.finish()
         return extracted
 
+    def extract_frame_at(
+        self,
+        video_path: Path,
+        time_sec: float,
+        frame_width: int,
+        frame_height: int,
+        cancel_event: threading.Event | None = None,
+        video_stream_index: int | None = None,
+    ) -> np.ndarray | None:
+        """Decode the first frame at or after ``time_sec`` (accurate seek) as a BGR array.
+
+        Unlike :meth:`extract_window_frames` no ``fps`` filter is involved, so the frame is
+        exactly the one shown at ``time_sec``. Returns ``None`` past the end of the video.
+        """
+        if frame_width < 2 or frame_height < 2:
+            raise ValueError("frame_width and frame_height must be at least 2 pixels.")
+        cmd = [self._ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin"]
+        cmd += ["-ss", f"{max(0.0, time_sec):.3f}", "-i", str(video_path)]
+        cmd += [*self._video_map_args(video_stream_index), "-an", "-sn", "-frames:v", "1"]
+        cmd += ["-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"]
+        with _RawFrameStream(
+            cmd,
+            frame_bytes=frame_width * frame_height * 3,
+            stage_name="ffmpeg single frame extraction",
+            timeout_sec=self._ffmpeg_timeout_sec,
+            cancel_event=cancel_event,
+        ) as stream:
+            raw = stream.read_frame()
+            stream.finish()
+        if raw is None:
+            return None
+        return np.frombuffer(raw, dtype=np.uint8).reshape(frame_height, frame_width, 3).copy()
+
     @staticmethod
     def _to_extracted_frame(
         index: int,

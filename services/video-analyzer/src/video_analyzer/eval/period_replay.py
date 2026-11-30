@@ -130,10 +130,10 @@ def replay_period_segmentation(
     Raises:
         ValueError: When ``draft`` is not a draft-shaped JSON object.
     """
-    _validate_draft(draft)
+    validate_draft(draft)
     replayed = copy.deepcopy(draft)
     source_anchors = list(anchors) if anchors is not None else _draft_anchors(replayed)
-    events = [_draft_event(item) for item in replayed.get("events", [])]
+    events = [draft_event_candidate(item) for item in replayed.get("events", [])]
     duration = float((replayed.get("videoMetadata") or {}).get("durationSec") or 0.0)
     result = PeriodSegmenter(rules).segment(source_anchors, events, duration)
     _write_events(replayed, events)
@@ -150,7 +150,7 @@ def replay_period_segmentation(
     )
 
 
-def _validate_draft(draft: object) -> None:
+def validate_draft(draft: object) -> None:
     """Reject payloads whose root, ``events`` or ``timeAnchors`` do not have a draft shape."""
     if not isinstance(draft, dict):
         raise ValueError("the draft must be a JSON object.")
@@ -183,7 +183,8 @@ def _draft_anchors(draft: dict[str, Any]) -> list[Pass1AnchorCandidate]:
     ]
 
 
-def _draft_event(item: dict[str, Any]) -> Pass1EventCandidate:
+def draft_event_candidate(item: dict[str, Any]) -> Pass1EventCandidate:
+    """Rebuild a Pass 1-style event candidate from a draft event payload."""
     name = str(item.get("eventName") or item.get("promptCode") or "event")
     definition = EventDefinition(
         prompt_code=str(item.get("promptCode") or ""),
@@ -201,8 +202,8 @@ def _draft_event(item: dict[str, Any]) -> Pass1EventCandidate:
         definition=definition,
         period_number=int(item.get("periodNumber") or 1),
         is_lead_to_goal=bool(item.get("isLeadToGoal")),
-        actor_bbox_normalized=None,
-        pool_zone_hint=None,
+        actor_bbox_normalized=item.get("actorBboxNormalized"),
+        pool_zone_hint=item.get("poolZoneHint"),
         cap_color_hint=None,
         confidence=float(item.get("eventConfidence") or 0.0),
         needs_review=bool(item.get("needsReview")),

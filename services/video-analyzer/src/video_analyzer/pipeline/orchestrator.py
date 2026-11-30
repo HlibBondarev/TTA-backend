@@ -72,6 +72,8 @@ from video_analyzer.pass2.lineup_matcher import ActorEvidence, LineupMatcher, Li
 from video_analyzer.pass2.team_classifier import TeamClass
 from video_analyzer.pass2.tracker import BoTSortTracker, TrackingResult
 from video_analyzer.pipeline.budget_scaling import ScaledJobLimits, scale_job_limits
+from video_analyzer.pipeline.orientation import annotate_events
+from video_analyzer.pipeline.orientation_stage import OrientationStage
 from video_analyzer.pipeline.parallel import ordered_parallel_map
 from video_analyzer.pipeline.timestamp_aligner import (
     resolve_video_start_utc,
@@ -284,6 +286,7 @@ class VideoAnalysisOrchestrator:
         self._actor_matcher = actor_matcher or ActorMatcher()
         self._crop_selector = crop_selector or CropSelector()
         self._lineup_matcher = lineup_matcher or LineupMatcher()
+        self._orientation = OrientationStage(ffmpeg_client)
         # One semaphore for ALL Phase A tasks: bounds simultaneous 4K ffmpeg decoders (RAM/CPU).
         self._extraction_slots = threading.BoundedSemaphore(
             settings.ffmpeg_extraction_max_concurrency
@@ -406,11 +409,26 @@ class VideoAnalysisOrchestrator:
             warnings.extend(reconciliation.warnings)
             recorder.record_anchor_reconciliation(reconciliation)
 
+            mezzanine_path = FFmpegClient.mezzanine_path(work_dir / _PASS1_CHUNKS_DIRNAME)
+            t_orientation = time.monotonic()
+            resolution = self._orientation.resolve(
+                analysis, chunk_results, anchor_cands, mezzanine_path, period_rules, cancel_event
+            )
+            timings["orientation"] = round(time.monotonic() - t_orientation, 3)
+            warnings.extend(resolution.warnings)
+            # The verifier is only told a resolved side that no verification outcome (dropped
+            # PeriodStart anchors, re-segmented) could change.
+            verifier_sides = self._orientation.verifier_sides(
+                resolution, anchor_cands, dedup.candidates, period_rules, probe.duration_sec
+            )
+            if verifier_sides is not None:
+                annotate_events(dedup.candidates, resolution.orientation, verifier_sides)
+
             verification, verifier_sec = self._run_verification(
                 analysis=analysis,
                 dedup=dedup,
                 anchors=anchor_cands,
-                mezzanine_path=FFmpegClient.mezzanine_path(work_dir / _PASS1_CHUNKS_DIRNAME),
+                mezzanine_path=mezzanine_path,
                 work_dir=work_dir,
                 cancel_event=cancel_event,
                 progress_callback=progress_callback,
@@ -434,11 +452,17 @@ class VideoAnalysisOrchestrator:
             warnings.extend(segmentation.warnings)
             recorder.record_period_segmentation(verification.anchors, segmentation)
 
-            events_cand, dead_time_warnings = filter_dead_time_events(
+            live_events, dead_time_warnings = filter_dead_time_events(
                 segmentation.events, segmentation.anchors
             )
             warnings.extend(dead_time_warnings)
-            recorder.record_dead_time(segmentation.events, events_cand)
+            recorder.record_dead_time(segmentation.events, live_events)
+
+            # Dead time is judged on the verified labels first: its grace depends on the event
+            # type, so a polarity relabel must never be what pushes a live goal into dead time.
+            oriented = self._orientation.finalize(analysis, live_events, resolution.orientation)
+            warnings.extend(oriented.warnings)
+            events_cand = oriented.events
             draft_anchors = self._to_draft_anchors(segmentation.anchors, video_start_utc)
 
             pass2 = self._run_pass2(
@@ -507,6 +531,7 @@ class VideoAnalysisOrchestrator:
                     warnings=warnings,
                     timings_sec=timings,
                     gemini_usage=gemini_usage,
+                    orientation=oriented.diagnostics,
                 ),
             )
 

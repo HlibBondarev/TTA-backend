@@ -248,6 +248,7 @@ def test_pipeline_diagnostics_schema_is_unchanged() -> None:
         "warnings",
         "timings_sec",
         "gemini_usage",
+        "orientation",
     }
 
 

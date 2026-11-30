@@ -665,6 +665,24 @@ def _last_between(times: Sequence[float], lower: float, upper: float) -> float |
     return next((t for t in reversed(times) if lower < t < upper), None)
 
 
+def period_number_at(
+    periods: Sequence[SegmentedPeriod], time_sec: float, lead_sec: float = 0.0
+) -> int | None:
+    """Period an event at ``time_sec`` is assigned to (``None`` without any period).
+
+    Same rule as :meth:`PeriodSegmenter.segment`: the containing period, else the period whose
+    start follows within ``lead_sec``, else the nearest period.
+    """
+    if not periods:
+        return None
+    period = (
+        _containing(periods, time_sec)
+        or _led_by(periods, time_sec, lead_sec)
+        or _nearest(periods, time_sec)
+    )
+    return period.period_number
+
+
 def _containing(periods: Sequence[SegmentedPeriod], time_sec: float) -> SegmentedPeriod | None:
     return next((p for p in periods if p.contains(time_sec)), None)
 
