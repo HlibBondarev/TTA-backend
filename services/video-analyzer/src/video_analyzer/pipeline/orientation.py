@@ -19,7 +19,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from itertools import pairwise
-from typing import Any
+from typing import Any, Protocol
 
 from video_analyzer.pass1.models import (
     AttackDirection,
@@ -228,30 +228,6 @@ class PeriodTimeline:
             for (earlier_sec, earlier_number), (later_sec, later_number) in pairwise(self.starts)
         )
 
-    def without_start(self, index: int) -> PeriodTimeline:
-        """The timeline if verification dropped start ``index``: later periods move down one."""
-        kept = [
-            (start_sec, number if position < index else number - 1)
-            for position, (start_sec, number) in enumerate(self.starts)
-            if position != index
-        ]
-        return PeriodTimeline(starts=tuple(kept), lead_sec=self.lead_sec)
-
-    def stable_defended_side(
-        self, time_sec: float, orientation: MatchOrientation
-    ) -> GoalSide | None:
-        """The defended side at ``time_sec`` if dropping any single start cannot change it.
-
-        Every provisional start is still unverified, so a side is only given out when it is
-        the same on this timeline and on each timeline with one start removed.
-        """
-        timelines = [self, *(self.without_start(i) for i in range(len(self.starts)))]
-        sides = {
-            orientation.defended_side(period) if period is not None else None
-            for period in (timeline.period_at(time_sec) for timeline in timelines)
-        }
-        return sides.pop() if len(sides) == 1 else None
-
     def period_at(self, time_sec: float) -> int | None:
         """Period of the latest start at or before ``time_sec`` (lead included).
 
@@ -281,17 +257,27 @@ def pass1_observations(
     return observations
 
 
+class PeriodPlacement(Protocol):
+    """Places a moment in a period before the final segmentation."""
+
+    def period_at(self, time_sec: float) -> int | None: ...
+
+    def stable_defended_side(
+        self, time_sec: float, orientation: MatchOrientation
+    ) -> GoalSide | None: ...
+
+
 def annotate_events(
     events: Iterable[Pass1EventCandidate],
     orientation: MatchOrientation,
-    period_of: PeriodTimeline | None = None,
+    period_of: PeriodPlacement | None = None,
 ) -> None:
     """Store the resolved defended side (and its period) on every event.
 
     Args:
-        period_of: Provisional timeline placing each event before the final segmentation; an
-            event only gets a side that no single dropped start could change. ``None`` uses the
-            event's own (already segmented) ``period_number``.
+        period_of: Placement of each event before the final segmentation; an event only gets
+            a side that no verification outcome could change. ``None`` uses the event's own
+            (already segmented) ``period_number``.
     """
     for event in events:
         if period_of is None:

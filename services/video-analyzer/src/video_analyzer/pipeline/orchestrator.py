@@ -416,10 +416,13 @@ class VideoAnalysisOrchestrator:
             )
             timings["orientation"] = round(time.monotonic() - t_orientation, 3)
             warnings.extend(resolution.warnings)
-            # The verifier is told the resolved side for the period each event falls in by time,
-            # but only when the provisional period starts cannot be renumbered by verification.
-            if resolution.timeline is not None:
-                annotate_events(dedup.candidates, resolution.orientation, resolution.timeline)
+            # The verifier is only told a resolved side that no verification outcome (dropped
+            # PeriodStart anchors, re-segmented) could change.
+            verifier_sides = self._orientation.verifier_sides(
+                resolution, anchor_cands, dedup.candidates, period_rules, probe.duration_sec
+            )
+            if verifier_sides is not None:
+                annotate_events(dedup.candidates, resolution.orientation, verifier_sides)
 
             verification, verifier_sec = self._run_verification(
                 analysis=analysis,

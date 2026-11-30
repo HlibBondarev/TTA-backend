@@ -34,6 +34,7 @@ from video_analyzer.pipeline.polarity_repair import (
     flag_side_dependent_events,
 )
 from video_analyzer.pipeline.sprint_lineup import SprintLineupDetector, mezzanine_frame_grabber
+from video_analyzer.pipeline.verifier_sides import VerifierSides
 from video_analyzer.schemas.draft import OrientationDiagnostics, OrientationRepairDiagnostics
 from video_analyzer.sport.context import AnalysisContext
 from video_analyzer.sport.events import EventDefinition
@@ -132,6 +133,19 @@ class OrientationStage:
             analysis.hints.tracked_cap_color_hint,
             analysis.hints.opponent_cap_color_hint,
         )
+
+    @staticmethod
+    def verifier_sides(
+        resolution: OrientationResolution,
+        anchors: Sequence[Pass1AnchorCandidate],
+        events: Sequence[Pass1EventCandidate],
+        rules: PeriodRules,
+        duration_sec: float,
+    ) -> VerifierSides | None:
+        """Sides the verifier may be told, or ``None`` when none can be given safely."""
+        if resolution.timeline is None or not resolution.orientation.is_resolved:
+            return None
+        return VerifierSides.build(anchors, events, rules, duration_sec)
 
     @staticmethod
     def finalize(
