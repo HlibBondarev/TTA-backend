@@ -120,8 +120,10 @@ def test_fetch_snapshot_network_failure_does_not_leak_the_key(
     def refuse(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("connection refused", request=request)
 
+    refusing = _client(refuse)
+
     with pytest.raises(SnapshotSourceError) as exc_info:
-        fetch_snapshot(BASE_URL, MATCH_ID, TEAM_ID, client=_client(refuse), api_key=SECRET_KEY)
+        fetch_snapshot(BASE_URL, MATCH_ID, TEAM_ID, client=refusing, api_key=SECRET_KEY)
 
     assert SECRET_KEY not in str(exc_info.value)
     assert SECRET_KEY not in caplog.text
@@ -130,11 +132,10 @@ def test_fetch_snapshot_network_failure_does_not_leak_the_key(
 @pytest.mark.parametrize("bad_key", ["key\nInjected: 1", "kéy", "two words"])
 def test_fetch_snapshot_rejects_header_unsafe_keys_without_echoing_them(bad_key: str) -> None:
     captured: list[httpx.Request] = []
+    client = _client(_ok_handler(captured))
 
     with pytest.raises(SnapshotSourceError, match="not allowed in an HTTP header") as exc_info:
-        fetch_snapshot(
-            BASE_URL, MATCH_ID, TEAM_ID, client=_client(_ok_handler(captured)), api_key=bad_key
-        )
+        fetch_snapshot(BASE_URL, MATCH_ID, TEAM_ID, client=client, api_key=bad_key)
 
     assert bad_key not in str(exc_info.value)
     assert captured == []
