@@ -328,7 +328,12 @@ def _resolve_snapshot(args: argparse.Namespace, settings: Settings) -> MatchSnap
             "--api-base-url (or TTA_API_BASE_URL) is required with --match-id/--team-id."
         )
     return fetch_snapshot(
-        base_url, args.match_id, args.team_id, timeout_sec=settings.tta_api_timeout_sec
+        base_url,
+        args.match_id,
+        args.team_id,
+        timeout_sec=settings.tta_api_timeout_sec,
+        api_key=settings.internal_api_key.strip() or None,
+        allow_insecure_http=settings.tta_api_allow_insecure_http,
     )
 
 

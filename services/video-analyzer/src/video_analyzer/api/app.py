@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 
 from video_analyzer import __version__
 from video_analyzer.api.job_store import JobSnapshot, JobStore
-from video_analyzer.config import Settings
+from video_analyzer.config import INTERNAL_API_KEY_HEADER, Settings
 from video_analyzer.logging_utils import configure_safe_http_logging
 from video_analyzer.pipeline.factory import build_default_orchestrator
 from video_analyzer.pipeline.orchestrator import VideoAnalysisOrchestrator
@@ -53,12 +53,12 @@ def create_app(
     application.state.job_store = job_store
 
     def verify_internal_api_key(
-        x_internal_api_key: str | None = Header(default=None, alias="X-Internal-Api-Key"),
+        x_internal_api_key: str | None = Header(default=None, alias=INTERNAL_API_KEY_HEADER),
     ) -> None:
         if not x_internal_api_key or not hmac.compare_digest(x_internal_api_key, internal_api_key):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid or missing X-Internal-Api-Key.",
+                detail=f"Invalid or missing {INTERNAL_API_KEY_HEADER}.",
             )
 
     @application.get("/health")

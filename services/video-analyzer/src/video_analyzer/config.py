@@ -14,6 +14,8 @@ from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 INSECURE_PLACEHOLDER_API_KEYS: frozenset[str] = frozenset({"change-me-local-dev-key"})
+# HTTP header carrying the shared internal service-to-service API key (both directions).
+INTERNAL_API_KEY_HEADER = "X-Internal-Api-Key"
 
 DEFAULT_GEMINI_MODEL: str = "gemini-4-hydrogen"
 DEFAULT_GEMINI_PASS2_MODEL: str = "gemini-3.5-flash-lite"
@@ -68,6 +70,8 @@ class Settings(BaseSettings):
     # TTA .NET API used by the CLI to fetch the analysis-snapshot (optional)
     tta_api_base_url: str = Field(default="")
     tta_api_timeout_sec: float = Field(default=30.0, gt=0)
+    # Explicit opt-in to send INTERNAL_API_KEY over plain HTTP to a non-loopback host.
+    tta_api_allow_insecure_http: bool = Field(default=False)
 
     # Gemini API
     gemini_api_key: str = Field(default="")
@@ -351,7 +355,7 @@ def validate_roboflow_api_url(
     if scheme == "https":
         return stripped.rstrip("/")
     if scheme == "http":
-        if allow_insecure_local_http and _is_loopback_host(hostname):
+        if allow_insecure_local_http and is_loopback_host(hostname):
             return stripped.rstrip("/")
         raise ValueError(
             "ROBOFLOW_API_URL must use https:// "
@@ -361,7 +365,8 @@ def validate_roboflow_api_url(
     raise ValueError(f"Unsupported ROBOFLOW_API_URL scheme '{parsed.scheme}'; expected https.")
 
 
-def _is_loopback_host(hostname: str) -> bool:
+def is_loopback_host(hostname: str) -> bool:
+    """Return whether ``hostname`` is ``localhost`` or a loopback IP literal."""
     normalized = hostname.strip().lower()
     if normalized == "localhost":
         return True
