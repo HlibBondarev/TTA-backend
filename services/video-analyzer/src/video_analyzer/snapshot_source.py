@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from urllib.parse import urlparse
 from uuid import UUID
@@ -10,6 +11,7 @@ from uuid import UUID
 import httpx
 from pydantic import ValidationError
 
+from video_analyzer.config import INTERNAL_API_KEY_HEADER
 from video_analyzer.schemas.request import MatchSnapshot
 from video_analyzer.sport.context import ensure_system_snapshot
 from video_analyzer.sport.profile import UnsupportedSnapshotError
@@ -17,6 +19,11 @@ from video_analyzer.sport.profile import UnsupportedSnapshotError
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
 _SNAPSHOT_PATH_TEMPLATE = "api/matches/{match_id}/teams/{team_id}/analysis-snapshot"
 _ERROR_DETAIL_MAX_CHARS = 200
+_AUTH_REJECTED_STATUSES = frozenset({httpx.codes.UNAUTHORIZED, httpx.codes.FORBIDDEN})
+_PRINTABLE_ASCII_MIN = 0x21
+_PRINTABLE_ASCII_MAX = 0x7E
+
+logger = logging.getLogger(__name__)
 
 
 class SnapshotSourceError(Exception):
@@ -81,25 +88,32 @@ def fetch_snapshot(
     team_id: UUID | str,
     timeout_sec: float = 30.0,
     client: httpx.Client | None = None,
+    api_key: str | None = None,
 ) -> MatchSnapshot:
     """Fetch and validate ``GET api/matches/{matchId}/teams/{teamId}/analysis-snapshot``.
 
-    Redirects are never followed. Inputs are validated before any request is issued.
+    Redirects are never followed, so the internal API key header is never forwarded to
+    another host. Inputs are validated before any request is issued. The key value is never
+    logged or included in an exception message.
 
     Args:
         client: Optional preconfigured client (used by tests with a mocked transport).
+        api_key: Internal API key sent as the ``X-Internal-Api-Key`` header. When empty or
+            ``None`` the request is sent without it and one warning is logged.
 
     Raises:
-        SnapshotSourceError: On an invalid URL or id, HTTP error status, network failure,
-            malformed JSON, or a payload that does not match the snapshot contract.
+        SnapshotSourceError: On an invalid URL, id or API key, HTTP error status, rejected
+            credentials, network failure, malformed JSON, or a payload that does not match
+            the snapshot contract.
     """
     url = build_snapshot_url(base_url, match_id, team_id)
+    headers = _build_auth_headers(api_key)
     try:
         if client is not None:
-            response = client.get(url, timeout=timeout_sec, follow_redirects=False)
+            response = client.get(url, headers=headers, timeout=timeout_sec, follow_redirects=False)
         else:
             with httpx.Client(timeout=timeout_sec, follow_redirects=False) as owned_client:
-                response = owned_client.get(url)
+                response = owned_client.get(url, headers=headers)
     except httpx.InvalidURL as exc:
         raise SnapshotSourceError(f"API base URL is invalid: {exc}") from exc
     except httpx.HTTPError as exc:
@@ -116,7 +130,29 @@ def fetch_snapshot(
     return _validate_snapshot(raw, origin="snapshot API response")
 
 
+def _build_auth_headers(api_key: str | None) -> dict[str, str]:
+    """Return the internal API key header, or no headers (with a warning) when unset."""
+    key = (api_key or "").strip()
+    if not key:
+        logger.warning(
+            "INTERNAL_API_KEY is not configured; sending the analysis-snapshot request without "
+            "%s, which the API may reject.",
+            INTERNAL_API_KEY_HEADER,
+        )
+        return {}
+    if not all(_PRINTABLE_ASCII_MIN <= ord(char) <= _PRINTABLE_ASCII_MAX for char in key):
+        raise SnapshotSourceError(
+            "INTERNAL_API_KEY contains characters that are not allowed in an HTTP header."
+        )
+    return {INTERNAL_API_KEY_HEADER: key}
+
+
 def _describe_http_error(response: httpx.Response) -> str:
+    if response.status_code in _AUTH_REJECTED_STATUSES:
+        return (
+            f"analysis-snapshot rejected the internal API key (HTTP {response.status_code}); "
+            "check INTERNAL_API_KEY."
+        )
     detail = response.text.strip()[:_ERROR_DETAIL_MAX_CHARS]
     suffix = f": {detail}" if detail else ""
     return f"snapshot API returned HTTP {response.status_code}{suffix}"

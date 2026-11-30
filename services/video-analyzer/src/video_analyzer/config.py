@@ -14,6 +14,8 @@ from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 INSECURE_PLACEHOLDER_API_KEYS: frozenset[str] = frozenset({"change-me-local-dev-key"})
+# HTTP header carrying the shared internal service-to-service API key (both directions).
+INTERNAL_API_KEY_HEADER = "X-Internal-Api-Key"
 
 DEFAULT_GEMINI_MODEL: str = "gemini-4-hydrogen"
 DEFAULT_GEMINI_PASS2_MODEL: str = "gemini-3.5-flash-lite"
