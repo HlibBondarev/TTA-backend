@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 
-from video_analyzer.pass1.models import Pass1EventCandidate
+from video_analyzer.pass1.models import UNVERIFIED_REASON, Pass1EventCandidate
 from video_analyzer.sport.profile import SportProfile, zone_side
 
 CONFLICT_WINDOW_SEC: float = 1.0
@@ -20,6 +20,7 @@ SIMULATED_MIN_ACTOR_MARGIN: float = 0.035
 """Runner-up margin simulated on v3 for the optional ``LOW_ACTOR_MARGIN`` gate (default off)."""
 
 _SCORE_DECIMALS = 4
+_MS_PER_SEC = 1000
 _SIDES = ("left", "right")
 
 
@@ -29,14 +30,31 @@ def conflicting_event_indices(
     """Return the 0-based indices of events with another event within ``window_sec``.
 
     The input order does not matter: events are compared chronologically and every member of
-    a close pair is returned, so both events of a conflict go to review.
+    a close pair is returned, so both events of a conflict go to review. Times are compared in
+    whole milliseconds, so an exact 1.0 s gap such as ``8.3 - 7.3`` stays inside the inclusive
+    window despite floating-point error, while a 1.001 s gap stays outside.
     """
-    order = sorted(range(len(times_sec)), key=lambda index: times_sec[index])
+    times_ms = [round(time_sec * _MS_PER_SEC) for time_sec in times_sec]
+    window_ms = round(window_sec * _MS_PER_SEC)
+    order = sorted(range(len(times_ms)), key=lambda index: times_ms[index])
     conflicts: set[int] = set()
     for earlier, later in zip(order, order[1:], strict=False):
-        if times_sec[later] - times_sec[earlier] <= window_sec:
+        if times_ms[later] - times_ms[earlier] <= window_ms:
             conflicts.update((earlier, later))
     return frozenset(conflicts)
+
+
+def verified_conflict_indices(events: Sequence[Pass1EventCandidate]) -> frozenset[int]:
+    """Return the 0-based indices of verified events with another verified event nearby.
+
+    Events the verifier left ``UNVERIFIED`` (skipped by the budget or failed open) neither
+    conflict nor cause a conflict; the result indexes the original ``events`` sequence.
+    """
+    verified = [
+        index for index, event in enumerate(events) if UNVERIFIED_REASON not in event.review_reasons
+    ]
+    times = [events[index].video_time_sec for index in verified]
+    return frozenset(verified[position] for position in conflicting_event_indices(times))
 
 
 def runner_up_margin(scores: Iterable[float]) -> float | None:

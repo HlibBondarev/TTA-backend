@@ -50,7 +50,7 @@ from video_analyzer.pass2.actor_matcher import (
     ActorMatchResult,
     MatchedTracklet,
 )
-from video_analyzer.pass2.auto_confirm_gates import conflicting_event_indices
+from video_analyzer.pass2.auto_confirm_gates import verified_conflict_indices
 from video_analyzer.pass2.cap_resolver import BaseCapResolver, CapResolutionResult
 from video_analyzer.pass2.color_constants import colors_match, normalize_color_name
 from video_analyzer.pass2.crop_filters import CropSelectionContext
@@ -185,7 +185,7 @@ class _Pass2Context:
     debug_dir: Path | None
     # 1-based Pass 2 event indices of the candidates that lead to a goal.
     lead_to_goal_indices: frozenset[int] = frozenset()
-    # 1-based Pass 2 event indices with another verified event within 1.0 s (#179).
+    # 1-based indices of verified Pass 2 events with another verified event within 1.0 s.
     conflict_indices: frozenset[int] = frozenset()
 
 
@@ -785,8 +785,7 @@ class VideoAnalysisOrchestrator:
             debug_dir=debug_dir,
             lead_to_goal_indices=frozenset(index + 1 for index in lead_to_goal_causes),
             conflict_indices=frozenset(
-                index + 1
-                for index in conflicting_event_indices([cand.video_time_sec for cand in candidates])
+                index + 1 for index in verified_conflict_indices(candidates)
             ),
         )
         result = _Pass2Result()

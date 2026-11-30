@@ -17,6 +17,7 @@ from pydantic import ValidationError
 
 from video_analyzer.config import Settings
 from video_analyzer.eval.actor_gate_replay import (
+    PASS2_RECORD_GLOB,
     ActorGateReplay,
     gated_draft,
     load_pass2_records,
@@ -75,6 +76,7 @@ from video_analyzer.sport.profile import (
 _GOAL_SIDES: tuple[str, ...] = ("left", "right")
 _DRAFT_HELP = "Path to a generated draft JSON file."
 _REPLAY_SUMMARY_HELP = "Optional path to write the replay summary JSON."
+_DISTINCT_OUTPUTS_ERROR = "--draft-out and --json-out must be different files."
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -527,7 +529,7 @@ def _run_replay_periods(args: argparse.Namespace) -> int:
             print(f"Error: input file not found: {path}", file=sys.stderr)
             return 2
     if args.json_out is not None and _same_destination(args.draft_out, args.json_out):
-        print("Error: --draft-out and --json-out must be different files.", file=sys.stderr)
+        print(f"Error: {_DISTINCT_OUTPUTS_ERROR}", file=sys.stderr)
         return 2
     try:
         draft = json.loads(draft_path.read_text(encoding="utf-8"))
@@ -552,7 +554,7 @@ def _run_replay_anchors(args: argparse.Namespace) -> int:
         print(f"Error: input file not found: {missing}", file=sys.stderr)
         return 2
     if args.json_out is not None and _same_destination(args.draft_out, args.json_out):
-        print("Error: --draft-out and --json-out must be different files.", file=sys.stderr)
+        print(f"Error: {_DISTINCT_OUTPUTS_ERROR}", file=sys.stderr)
         return 2
     try:
         draft = json.loads(inputs[0].read_text(encoding="utf-8"))
@@ -597,7 +599,7 @@ def _replay_goal_links_inputs(args: argparse.Namespace) -> tuple[Path, ...] | st
     if missing is not None:
         return f"input file not found: {missing}"
     if args.draft_out and args.json_out and _same_destination(args.draft_out, args.json_out):
-        return "--draft-out and --json-out must be different files."
+        return _DISTINCT_OUTPUTS_ERROR
     return inputs
 
 
@@ -682,8 +684,11 @@ def _replay_actor_gates_inputs(args: argparse.Namespace) -> tuple[Path, ...] | s
     missing = next((path for path in inputs if not path.is_file()), None)
     if missing is not None:
         return f"input file not found: {missing}"
+    # The consumed Pass 2 records are inputs too: no output may overwrite them.
+    records = sorted(Path(args.debug_dir).resolve().glob(PASS2_RECORD_GLOB))
+    inputs += tuple(path.resolve() for path in records)
     if args.draft_out and args.json_out and _same_destination(args.draft_out, args.json_out):
-        return "--draft-out and --json-out must be different files."
+        return _DISTINCT_OUTPUTS_ERROR
     return inputs
 
 
@@ -699,6 +704,12 @@ def _run_replay_actor_gates(args: argparse.Namespace) -> int:
         print(f"Error: cannot replay the actor gates: {exc}", file=sys.stderr)
         return 2
     print(_format_actor_gate_replay(replay))
+    if not replay.complete:
+        print(
+            "Warning: the debug directory has no Pass 2 record for "
+            f"{len(replay.missing_record_rows)} auto-confirm(s); the replay is incomplete.",
+            file=sys.stderr,
+        )
     if args.draft_out is not None:
         status = _write_json_report(args.draft_out, gated_draft(draft, replay), inputs)
         if status != 0:
@@ -739,6 +750,9 @@ def _format_actor_gate_replay(replay: ActorGateReplay) -> str:
         )
         lost = ", ".join(f"e{row.event_index:02d}" for row in replay.lost_correct) or "none"
         lines.append(f"  Correct auto-confirms lost: {lost}")
+    if not replay.complete:
+        missing = ", ".join(f"e{row.event_index:02d}" for row in replay.missing_record_rows)
+        lines.append(f"  Not evaluated (Pass 2 record missing): {missing}")
     lines.extend(f"    {row.render()}" for row in replay.rows)
     return "\n".join(lines)
 
@@ -756,7 +770,7 @@ def _replay_orientation_inputs(args: argparse.Namespace) -> tuple[Path, ...] | s
     if missing is not None:
         return f"input file not found: {missing}"
     if args.json_out is not None and _same_destination(args.draft_out, args.json_out):
-        return "--draft-out and --json-out must be different files."
+        return _DISTINCT_OUTPUTS_ERROR
     return inputs
 
 

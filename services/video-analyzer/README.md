@@ -305,8 +305,10 @@ Spatial actor matching reads the cap of the chosen tracklet correctly but often 
 Goalkeeper-role events (Save, Goal conceded, Goalkeeper error) bypass these gates; they keep the goalkeeper side and role checks. `replay-actor-gates` re-evaluates the gates on a draft's auto-confirms from its Pass 2 debug records and scores them against a full-match ground truth, fully offline:
 
 ```powershell
-tta-video-analyzer replay-actor-gates --draft .\output\full_match_v3_draft.json --debug-dir .\debug\full_match_v3 --labels .\eval_labels\full_match_v3_ground_truth.json --oracle-orientation [--min-actor-margin 0.035]
+tta-video-analyzer replay-actor-gates --draft .\output\full_match_v3_draft.json --debug-dir .\debug\full_match_v3 --labels .\eval_labels\full_match_v3_ground_truth.json --oracle-orientation
 ```
+
+To enable the `LOW_ACTOR_MARGIN` gate, append `--min-actor-margin 0.035`; the option is off by default. An auto-confirm whose `event_NNN_pass2.json` record is missing is reported as not evaluated, and the replay warns that it is incomplete.
 
 ---
 

@@ -6,7 +6,10 @@ which auto-confirms the gates send to review. With a full-match ground truth it 
 precision of the auto-confirms before and after the gates.
 
 The gates only ever add review: an event that was already in review is never promoted, so the
-replay starts from the draft's auto-confirms.
+replay starts from the draft's auto-confirms. Only those auto-confirms need a Pass 2 record. An
+auto-confirm whose record is absent from the debug directory is reported as not evaluated (the
+replay is then incomplete); a record without a matched tracklet is evaluated without actor
+evidence, as the pipeline does.
 """
 
 from __future__ import annotations
@@ -23,7 +26,7 @@ from video_analyzer.eval.full_match import Ratio
 from video_analyzer.eval.period_replay import draft_event_candidate, validate_draft
 from video_analyzer.eval.schema import FullMatchGroundTruth, GroundTruthEvent
 from video_analyzer.pass1.models import Pass1EventCandidate
-from video_analyzer.pass2.auto_confirm_gates import conflicting_event_indices, runner_up_margin
+from video_analyzer.pass2.auto_confirm_gates import runner_up_margin, verified_conflict_indices
 from video_analyzer.pass2.lineup_matcher import ActorEvidence, GateSignals, evaluate_gates
 from video_analyzer.pass2.team_classifier import TeamClass
 from video_analyzer.pipeline.orientation import MatchOrientation
@@ -48,14 +51,18 @@ class GateReplayRow:
     runner_up_margin: float | None
     blocked_by: tuple[str, ...]
     correct: bool | None
+    record_missing: bool = False
+    """The Pass 2 debug record is absent, so the row was not evaluated."""
 
     @property
     def kept(self) -> bool:
-        return not self.blocked_by
+        return not self.record_missing and not self.blocked_by
 
     def render(self) -> str:
         verdict = {True: "correct", False: "wrong", None: "unlabelled"}[self.correct]
         outcome = "kept" if self.kept else "review: " + ", ".join(self.blocked_by)
+        if self.record_missing:
+            outcome = "not evaluated: Pass 2 record missing"
         margin = "n/a" if self.runner_up_margin is None else f"{self.runner_up_margin:.4f}"
         return (
             f"e{self.event_index:02d} {self.event_name} {self.video_time_sec:.1f}s "
@@ -71,6 +78,7 @@ class GateReplayRow:
             "runnerUpMargin": self.runner_up_margin,
             "blockedBy": list(self.blocked_by),
             "correct": self.correct,
+            "recordMissing": self.record_missing,
         }
 
 
@@ -97,12 +105,23 @@ class ActorGateReplay:
 
     @property
     def lost_correct(self) -> list[GateReplayRow]:
-        """Correct auto-confirms the gates send to review."""
-        return [row for row in self.rows if row.correct and not row.kept]
+        """Correct auto-confirms the gates send to review (unevaluated rows excluded)."""
+        return [row for row in self.rows if row.correct and row.blocked_by]
+
+    @property
+    def missing_record_rows(self) -> list[GateReplayRow]:
+        """Auto-confirms that could not be evaluated because their Pass 2 record is absent."""
+        return [row for row in self.rows if row.record_missing]
+
+    @property
+    def complete(self) -> bool:
+        return not self.missing_record_rows
 
     def to_dict(self) -> dict[str, Any]:
         before, after = self.precision_before, self.precision_after
         return {
+            "complete": self.complete,
+            "missingRecordEventIndices": [row.event_index for row in self.missing_record_rows],
             "minActorMargin": self.min_actor_margin,
             "orientationResolved": self.orientation_resolved,
             "autoConfirmsBefore": len(self.rows),
@@ -165,7 +184,7 @@ def replay_actor_gates(
     items: list[dict[str, Any]] = draft.get("events", [])
     events = [draft_event_candidate(item) for item in items]
     _annotate_orientation(events, orientation)
-    conflicts = conflicting_event_indices([event.video_time_sec for event in events])
+    conflicts = verified_conflict_indices(events)
     replay = ActorGateReplay(
         min_actor_margin=min_actor_margin,
         orientation_resolved=orientation is not None and orientation.is_resolved,
@@ -175,10 +194,10 @@ def replay_actor_gates(
     for position, (item, event) in enumerate(zip(items, events, strict=True)):
         if not _is_auto_confirm(item):
             continue
-        record = records.get(position + 1, {})
-        evidence = _actor_evidence(record)
+        record = records.get(position + 1)
+        evidence = _actor_evidence(record) if record is not None else None
         signals = GateSignals(position in conflicts, min_actor_margin)
-        outcomes = evaluate_gates(event, profile, evidence, signals)
+        outcomes = {} if record is None else evaluate_gates(event, profile, evidence, signals)
         cap = item.get("resolvedCapNumber")
         replay.rows.append(
             GateReplayRow(
@@ -189,6 +208,7 @@ def replay_actor_gates(
                 runner_up_margin=evidence.runner_up_margin if evidence else None,
                 blocked_by=tuple(reason for reason, blocked in outcomes.items() if blocked),
                 correct=_is_correct(event, cap, labels, tolerance_sec) if truth else None,
+                record_missing=record is None,
             )
         )
     return replay
@@ -198,12 +218,13 @@ def gated_draft(draft: dict[str, Any], replay: ActorGateReplay) -> dict[str, Any
     """Return a copy of ``draft`` where every blocked auto-confirm is sent to review.
 
     The blocked event keeps its ranked ``candidateLineupIds``, loses ``matchLineupId`` and
-    ``resolvedCapNumber`` as the pipeline does, and gets the gate reasons. ``draft`` is unchanged.
+    ``resolvedCapNumber`` as the pipeline does, and gets the gate reasons. An auto-confirm whose
+    Pass 2 record is missing was not evaluated and stays as it is. ``draft`` is unchanged.
     """
     gated = copy.deepcopy(draft)
     items: list[dict[str, Any]] = gated.get("events", [])
     for row in replay.rows:
-        if row.kept:
+        if not row.blocked_by:
             continue
         item = items[row.event_index - 1]
         reasons = list(item.get(_REVIEW_REASONS_KEY) or [])

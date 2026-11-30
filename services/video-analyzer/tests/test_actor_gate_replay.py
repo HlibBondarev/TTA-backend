@@ -18,6 +18,7 @@ from video_analyzer.eval.actor_gate_replay import (
 )
 from video_analyzer.eval.orientation_replay import hinted_orientation
 from video_analyzer.eval.schema import FullMatchGroundTruth
+from video_analyzer.pass1.models import UNVERIFIED_REASON
 from video_analyzer.pass2.auto_confirm_gates import SIMULATED_MIN_ACTOR_MARGIN
 from video_analyzer.pass2.failure_reasons import (
     REVIEW_CONFLICTING_EVENT_NEARBY,
@@ -312,6 +313,66 @@ def test_gated_draft_keeps_existing_review_reasons_once() -> None:
     assert gated["events"][1]["reviewReasons"] == [REVIEW_SHOT_ACTOR_AMBIGUOUS]
 
 
+def test_missing_record_is_reported_as_not_evaluated() -> None:
+    records = v3_records()
+    del records[62]
+
+    replay = replay_actor_gates(
+        v3_draft(), records, PROFILE, min_actor_margin=SIMULATED_MIN_ACTOR_MARGIN, truth=v3_truth()
+    )
+
+    row = _row(replay, 62)
+    assert row.record_missing is True
+    assert row.kept is False
+    assert row.blocked_by == ()
+    assert replay.complete is False
+    assert [r.event_index for r in replay.missing_record_rows] == [62]
+    assert [r.event_index for r in replay.kept_rows] == MARGIN_KEPT
+    assert replay.lost_correct == []
+    assert replay.to_dict()["missingRecordEventIndices"] == [62]
+
+
+def test_gated_draft_leaves_an_unevaluated_auto_confirm_unchanged() -> None:
+    records = v3_records()
+    del records[62]
+    draft = v3_draft()
+
+    gated = gated_draft(draft, replay_actor_gates(draft, records, PROFILE))
+
+    assert gated["events"][61] == draft["events"][61]
+
+
+def test_record_without_a_matched_tracklet_is_evaluated_without_actor_evidence() -> None:
+    records = v3_records()
+    records[62] = {"eventIndex": 62, "matchedTracklet": None, "candidates": []}
+
+    replay = replay_actor_gates(
+        v3_draft(), records, PROFILE, min_actor_margin=SIMULATED_MIN_ACTOR_MARGIN
+    )
+
+    row = _row(replay, 62)
+    assert row.record_missing is False
+    assert row.runner_up_margin is None
+    assert row.kept is True
+    assert replay.complete is True
+
+
+def test_complete_v3_replay_has_no_missing_records() -> None:
+    replay = _replay()
+
+    assert replay.complete is True
+    assert replay.to_dict()["missingRecordEventIndices"] == []
+
+
+def test_unverified_neighbour_does_not_send_an_event_to_review() -> None:
+    draft = v3_draft()
+    draft["events"][17]["reviewReasons"].append(UNVERIFIED_REASON)  # e18, twin of e19
+
+    replay = replay_actor_gates(draft, v3_records(), PROFILE)
+
+    assert REVIEW_CONFLICTING_EVENT_NEARBY not in _row(replay, 19).blocked_by
+
+
 def test_replay_rejects_a_non_draft_payload() -> None:
     with pytest.raises(ValueError, match="events"):
         replay_actor_gates({"events": "nope"}, {}, PROFILE)
@@ -426,6 +487,37 @@ def test_cli_rejects_invalid_arguments(
 
     assert status == 2
     assert message in capsys.readouterr().err
+
+
+def test_cli_warns_when_a_pass2_record_is_missing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    draft, debug_dir, _ = _write_inputs(tmp_path)
+    (debug_dir / "event_062_pass2.json").unlink()
+
+    status = cli_main([COMMAND, "--draft", str(draft), "--debug-dir", str(debug_dir)])
+
+    assert status == 0
+    captured = capsys.readouterr()
+    assert "Not evaluated (Pass 2 record missing): e62" in captured.out
+    assert "the replay is incomplete" in captured.err
+
+
+@pytest.mark.parametrize("flag", ["--json-out", "--draft-out"])
+def test_cli_never_overwrites_a_consumed_pass2_record(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], flag: str
+) -> None:
+    draft, debug_dir, _ = _write_inputs(tmp_path)
+    record = debug_dir / "event_026_pass2.json"
+    before = record.read_text("utf-8")
+
+    status = cli_main(
+        [COMMAND, "--draft", str(draft), "--debug-dir", str(debug_dir), flag, str(record)]
+    )
+
+    assert status == 2
+    assert "must not overwrite" in capsys.readouterr().err
+    assert record.read_text("utf-8") == before
 
 
 def test_cli_reports_a_missing_debug_dir(

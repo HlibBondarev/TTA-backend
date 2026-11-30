@@ -14,7 +14,12 @@ from tests.test_orchestrator_and_api import (
 from video_analyzer.config import Settings
 from video_analyzer.media.ffmpeg_client import VideoChunk
 from video_analyzer.pass1.gemini_client import BasePass1Analyzer
-from video_analyzer.pass1.models import Pass1ChunkResult, Pass1EventCandidate, Pass1RawEvent
+from video_analyzer.pass1.models import (
+    UNVERIFIED_REASON,
+    Pass1ChunkResult,
+    Pass1EventCandidate,
+    Pass1RawEvent,
+)
 from video_analyzer.pass2.auto_confirm_gates import (
     CONFLICT_WINDOW_SEC,
     SIMULATED_MIN_ACTOR_MARGIN,
@@ -22,6 +27,7 @@ from video_analyzer.pass2.auto_confirm_gates import (
     goal_side_inconsistent,
     low_actor_margin,
     runner_up_margin,
+    verified_conflict_indices,
 )
 from video_analyzer.pass2.cap_resolver import CapResolutionResult
 from video_analyzer.pass2.failure_reasons import (
@@ -91,6 +97,44 @@ def test_conflict_window_is_inclusive_at_one_second() -> None:
 
 def test_events_just_outside_the_window_do_not_conflict() -> None:
     assert conflicting_event_indices([10.0, 11.01]) == frozenset()
+
+
+def test_float_subtraction_overshoots_one_second_for_these_timestamps() -> None:
+    assert 8.3 - 7.3 > CONFLICT_WINDOW_SEC  # 1.0000000000000009: the case the ms units fix
+
+
+@pytest.mark.parametrize("pair", [(7.3, 8.3), (9.3, 10.3), (0.1, 1.1)])
+def test_exact_one_second_gap_survives_floating_point_error(pair: tuple[float, float]) -> None:
+    assert conflicting_event_indices(list(pair)) == frozenset({0, 1})
+
+
+def test_a_one_millisecond_longer_gap_is_outside_the_window() -> None:
+    assert conflicting_event_indices([10.0, 11.001]) == frozenset()
+
+
+def _timed(time_sec: float, *reasons: str) -> Pass1EventCandidate:
+    candidate = _candidate("Steal", time_sec=time_sec)
+    candidate.review_reasons.extend(reasons)
+    return candidate
+
+
+def test_unverified_events_neither_conflict_nor_cause_a_conflict() -> None:
+    events = [_timed(10.0), _timed(10.5, UNVERIFIED_REASON), _timed(30.0)]
+
+    assert verified_conflict_indices(events) == frozenset()
+
+
+def test_verified_conflicts_map_back_to_the_original_indices() -> None:
+    events = [_timed(5.0, UNVERIFIED_REASON), _timed(10.0), _timed(10.4, UNVERIFIED_REASON)]
+    events.append(_timed(10.8))
+
+    assert verified_conflict_indices(events) == frozenset({1, 3})
+
+
+def test_other_review_reasons_do_not_exclude_an_event_from_conflicts() -> None:
+    events = [_timed(10.0, "LOW_EVENT_CONFIDENCE"), _timed(10.5)]
+
+    assert verified_conflict_indices(events) == frozenset({0, 1})
 
 
 def test_identical_times_conflict() -> None:
