@@ -20,7 +20,8 @@ SIMULATED_MIN_ACTOR_MARGIN: float = 0.035
 """Runner-up margin simulated on v3 for the optional ``LOW_ACTOR_MARGIN`` gate (default off)."""
 
 _SCORE_DECIMALS = 4
-# Absorbs float subtraction error only (about 1e-15 s); any real excess over the window is larger.
+# Absorbs float subtraction error (about 1e-15 s). It also admits real gaps up to
+# window + 1e-6 s, which is accepted: Pass 1 timestamps carry at most millisecond precision.
 _BOUNDARY_TOLERANCE_SEC = 1e-6
 _SIDES = ("left", "right")
 
