@@ -84,6 +84,7 @@ tta-video-analyzer analyze `
 ```
 
 `--api-base-url` defaults to `TTA_API_BASE_URL` (timeout `TTA_API_TIMEOUT_SEC`). HTTP and contract errors exit with code `2` and a one-line message.
+When `INTERNAL_API_KEY` is set it is sent as the `X-Internal-Api-Key` header, only over HTTPS or to a loopback host; set `TTA_API_ALLOW_INSECURE_HTTP=true` to opt in to plain HTTP for another host during development.
 
 Useful optional flags:
 - `--tracked-cap-color white` / `--opponent-cap-color blue`: Optional cap-color runtime hints (not part of the snapshot).

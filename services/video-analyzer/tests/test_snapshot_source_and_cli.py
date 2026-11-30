@@ -26,6 +26,7 @@ BASE_URL = "http://tta.test"
 MATCH_ID = UUID("30000000-0000-0000-0000-000000000001")
 TEAM_ID = UUID("aaaaaaaa-bbbb-cccc-dddd-000000000001")
 EXPECTED_PATH = f"/api/matches/{MATCH_ID}/teams/{TEAM_ID}/analysis-snapshot"
+SECURE_BASE_URL = "https://tta.test"
 SECRET_KEY = "test-internal-key-185-do-not-leak"
 
 
@@ -67,7 +68,11 @@ def test_fetch_snapshot_sends_exactly_one_internal_api_key_header_when_configure
     caplog.set_level(logging.DEBUG)
 
     fetch_snapshot(
-        BASE_URL, MATCH_ID, TEAM_ID, client=_client(_ok_handler(captured)), api_key=SECRET_KEY
+        SECURE_BASE_URL,
+        MATCH_ID,
+        TEAM_ID,
+        client=_client(_ok_handler(captured)),
+        api_key=SECRET_KEY,
     )
 
     assert captured[0].headers.get_list(INTERNAL_API_KEY_HEADER) == [SECRET_KEY]
@@ -102,7 +107,7 @@ def test_fetch_snapshot_maps_auth_rejections_without_leaking_the_key(
     client = _client(lambda request: httpx.Response(status, text=f"bad key {SECRET_KEY}"))
 
     with pytest.raises(SnapshotSourceError) as exc_info:
-        fetch_snapshot(BASE_URL, MATCH_ID, TEAM_ID, client=client, api_key=SECRET_KEY)
+        fetch_snapshot(SECURE_BASE_URL, MATCH_ID, TEAM_ID, client=client, api_key=SECRET_KEY)
 
     message = str(exc_info.value)
     assert "rejected the internal API key" in message
@@ -123,7 +128,7 @@ def test_fetch_snapshot_network_failure_does_not_leak_the_key(
     refusing = _client(refuse)
 
     with pytest.raises(SnapshotSourceError) as exc_info:
-        fetch_snapshot(BASE_URL, MATCH_ID, TEAM_ID, client=refusing, api_key=SECRET_KEY)
+        fetch_snapshot(SECURE_BASE_URL, MATCH_ID, TEAM_ID, client=refusing, api_key=SECRET_KEY)
 
     assert SECRET_KEY not in str(exc_info.value)
     assert SECRET_KEY not in caplog.text
@@ -150,9 +155,68 @@ def test_fetch_snapshot_does_not_forward_the_key_on_redirect() -> None:
 
     redirecting = httpx.Client(transport=httpx.MockTransport(redirect), follow_redirects=True)
     with pytest.raises(SnapshotSourceError, match="HTTP 302"):
-        fetch_snapshot(BASE_URL, MATCH_ID, TEAM_ID, client=redirecting, api_key=SECRET_KEY)
+        fetch_snapshot(SECURE_BASE_URL, MATCH_ID, TEAM_ID, client=redirecting, api_key=SECRET_KEY)
 
     assert [r.url.host for r in captured] == ["tta.test"]
+
+
+@pytest.mark.parametrize("status", [400, 404, 500])
+def test_fetch_snapshot_redacts_an_echoed_key_for_every_error_status(status: int) -> None:
+    client = _client(lambda request: httpx.Response(status, text=f"{SECRET_KEY} is wrong"))
+
+    with pytest.raises(SnapshotSourceError, match=f"HTTP {status}") as exc_info:
+        fetch_snapshot(SECURE_BASE_URL, MATCH_ID, TEAM_ID, client=client, api_key=SECRET_KEY)
+
+    message = str(exc_info.value)
+    assert SECRET_KEY not in message
+    assert "[REDACTED] is wrong" in message
+
+
+def test_fetch_snapshot_refuses_to_send_the_key_over_http_to_a_remote_host() -> None:
+    captured: list[httpx.Request] = []
+    client = _client(_ok_handler(captured))
+
+    with pytest.raises(SnapshotSourceError, match="plain HTTP") as exc_info:
+        fetch_snapshot(BASE_URL, MATCH_ID, TEAM_ID, client=client, api_key=SECRET_KEY)
+
+    assert SECRET_KEY not in str(exc_info.value)
+    assert captured == []
+
+
+@pytest.mark.parametrize(
+    "base_url", ["http://localhost:5000", "http://127.0.0.1:5000", "http://[::1]:5000"]
+)
+def test_fetch_snapshot_allows_the_key_over_http_to_loopback_hosts(base_url: str) -> None:
+    captured: list[httpx.Request] = []
+
+    fetch_snapshot(
+        base_url, MATCH_ID, TEAM_ID, client=_client(_ok_handler(captured)), api_key=SECRET_KEY
+    )
+
+    assert captured[0].headers.get_list(INTERNAL_API_KEY_HEADER) == [SECRET_KEY]
+
+
+def test_fetch_snapshot_sends_the_key_over_http_only_with_explicit_opt_in() -> None:
+    captured: list[httpx.Request] = []
+
+    fetch_snapshot(
+        BASE_URL,
+        MATCH_ID,
+        TEAM_ID,
+        client=_client(_ok_handler(captured)),
+        api_key=SECRET_KEY,
+        allow_insecure_http=True,
+    )
+
+    assert captured[0].headers.get_list(INTERNAL_API_KEY_HEADER) == [SECRET_KEY]
+
+
+def test_fetch_snapshot_without_a_key_still_allows_plain_http_to_remote_hosts() -> None:
+    captured: list[httpx.Request] = []
+
+    fetch_snapshot(BASE_URL, MATCH_ID, TEAM_ID, client=_client(_ok_handler(captured)))
+
+    assert INTERNAL_API_KEY_HEADER not in captured[0].headers
 
 
 @pytest.mark.parametrize(
@@ -304,6 +368,7 @@ def cli_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, object
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("TTA_API_BASE_URL", raising=False)
     monkeypatch.delenv("INTERNAL_API_KEY", raising=False)
+    monkeypatch.delenv("TTA_API_ALLOW_INSECURE_HTTP", raising=False)
     video = tmp_path / "match.mp4"
     video.write_bytes(b"video")
     built: list[AnalyzeJobRequest] = []
@@ -331,7 +396,7 @@ def test_cli_fetches_snapshot_over_mocked_http_and_passes_runtime_hints(
 ) -> None:
     captured: list[httpx.Request] = []
 
-    def fake_fetch(base_url, match_id, team_id, timeout_sec=30.0, client=None, api_key=None):
+    def fake_fetch(base_url, match_id, team_id, timeout_sec=30.0, client=None, **kwargs):
         assert client is None
         return fetch_snapshot(
             base_url,
@@ -374,7 +439,7 @@ def test_cli_uses_api_base_url_from_environment_settings(
 ) -> None:
     seen: list[str] = []
 
-    def fake_fetch(base_url, match_id, team_id, timeout_sec=30.0, client=None, api_key=None):
+    def fake_fetch(base_url, match_id, team_id, timeout_sec=30.0, client=None, **kwargs):
         seen.append(base_url)
         return load_snapshot_file(SAMPLE_SNAPSHOT_PATH)
 
@@ -389,6 +454,36 @@ def test_cli_uses_api_base_url_from_environment_settings(
     assert seen == ["http://env.tta.test"]
 
 
+def test_cli_refuses_to_send_the_key_over_http_to_a_remote_host(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    cli_env: dict[str, object],
+) -> None:
+    captured: list[httpx.Request] = []
+
+    def fake_fetch(base_url, match_id, team_id, timeout_sec=30.0, client=None, **kwargs):
+        return fetch_snapshot(
+            base_url,
+            match_id,
+            team_id,
+            timeout_sec,
+            client=_client(_ok_handler(captured)),
+            **kwargs,
+        )
+
+    monkeypatch.setattr("video_analyzer.cli.fetch_snapshot", fake_fetch)
+    monkeypatch.setenv("INTERNAL_API_KEY", SECRET_KEY)
+    args = ["--match-id", str(MATCH_ID), "--team-id", str(TEAM_ID), "--api-base-url", BASE_URL]
+
+    exit_code = cli_main(_analyze_args(cli_env, *args))
+
+    err = capsys.readouterr().err
+    assert exit_code == 2
+    assert "TTA_API_ALLOW_INSECURE_HTTP" in err
+    assert SECRET_KEY not in err
+    assert captured == []
+
+
 def test_cli_sends_configured_internal_api_key_without_leaking_it(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -398,14 +493,14 @@ def test_cli_sends_configured_internal_api_key_without_leaking_it(
     captured: list[httpx.Request] = []
     caplog.set_level(logging.DEBUG)
 
-    def fake_fetch(base_url, match_id, team_id, timeout_sec=30.0, client=None, api_key=None):
+    def fake_fetch(base_url, match_id, team_id, timeout_sec=30.0, client=None, **kwargs):
         return fetch_snapshot(
             base_url,
             match_id,
             team_id,
             timeout_sec,
             client=_client(_ok_handler(captured)),
-            api_key=api_key,
+            **kwargs,
         )
 
     monkeypatch.setattr("video_analyzer.cli.fetch_snapshot", fake_fetch)
@@ -420,7 +515,7 @@ def test_cli_sends_configured_internal_api_key_without_leaking_it(
             "--team-id",
             str(TEAM_ID),
             "--api-base-url",
-            BASE_URL,
+            SECURE_BASE_URL,
             "--debug-dir",
             str(debug_dir),
         )
@@ -467,7 +562,7 @@ def test_cli_reports_http_failures_without_stack_trace(
     capsys: pytest.CaptureFixture[str],
     cli_env: dict[str, object],
 ) -> None:
-    def fake_fetch(base_url, match_id, team_id, timeout_sec=30.0, client=None, api_key=None):
+    def fake_fetch(base_url, match_id, team_id, timeout_sec=30.0, client=None, **kwargs):
         return fetch_snapshot(
             base_url,
             match_id,
