@@ -17,6 +17,8 @@ ACTING_TEAM_TRACKED: ActingTeam = "tracked"
 ACTING_TEAM_OPPONENT: ActingTeam = "opponent"
 ACTING_TEAM_UNKNOWN: ActingTeam = "unknown"
 ATTACK_DIRECTION_UNKNOWN: AttackDirection = "unknown"
+# Review reason of a candidate kept although the verifier never confirmed it (fail open).
+UNVERIFIED_REASON: str = "UNVERIFIED"
 GoalSide = Literal["left", "right"]
 
 
@@ -138,6 +140,13 @@ class Pass1AnchorCandidate:
     evidence: str | None = None
     # True only after the clip verifier explicitly confirmed this anchor (keep verdict).
     verified: bool = False
+
+    def add_evidence_note(self, note: str) -> None:
+        """Append a diagnostic ``note`` to ``evidence`` (once), keeping the original text first."""
+        current = self.evidence or ""
+        if note in current:
+            return
+        self.evidence = f"{current} | {note}" if current else note
 
 
 @dataclass(slots=True)

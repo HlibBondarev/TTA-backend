@@ -55,6 +55,8 @@ class _RecordingVerifier(BaseEventVerifier):
             {
                 "events": list(events),
                 "anchors": list(anchors),
+                # Later stages re-time anchors in place (first-touch PeriodStart).
+                "anchor_times": [anchor.video_time_sec for anchor in anchors],
                 "mezzanine_exists": Path(mezzanine_path).exists(),
                 "mezzanine_name": Path(mezzanine_path).name,
                 "conflict_groups": list(conflict_groups),
@@ -303,7 +305,7 @@ def test_global_timeline_offsets_are_normalized_before_dedup_and_anchors(
     ).run(sample_job_request)
 
     assert [e.video_time_sec for e in verifier.calls[0]["events"]] == [190.0, 235.0]
-    assert [a.video_time_sec for a in verifier.calls[0]["anchors"]] == [130.0]
+    assert verifier.calls[0]["anchor_times"] == [130.0]
     assert any("normalized 3 Pass 1 offset(s)" in w for w in draft.diagnostics.warnings)
 
 

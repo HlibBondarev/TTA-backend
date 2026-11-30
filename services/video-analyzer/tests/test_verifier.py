@@ -854,7 +854,7 @@ def test_prune_superseded_stoppage_starts_keeps_well_formed_pairs() -> None:
     assert warnings == []
 
 
-def test_dropped_stoppage_end_does_not_leave_a_start_bridging_to_the_next_stoppage(
+def test_dropped_stoppage_end_closes_the_start_instead_of_bridging_to_the_next_stoppage(
     sample_context: AnalysisContext, tmp_path: Path
 ) -> None:
     def responder(ids, contents):
@@ -871,8 +871,62 @@ def test_dropped_stoppage_end_does_not_leave_a_start_bridging_to_the_next_stoppa
 
     result = _run(verifier, sample_context, [], anchors, tmp_path=tmp_path)
 
-    assert [(a.type, a.video_time_sec) for a in result.anchors] == [
+    ordered = sorted(result.anchors, key=lambda a: a.video_time_sec)
+    assert [(a.type, a.video_time_sec) for a in ordered] == [
+        (TimeAnchorType.STOPPAGE_START, 10.0),
+        (TimeAnchorType.STOPPAGE_END, 25.0),
         (TimeAnchorType.STOPPAGE_START, 50.0),
         (TimeAnchorType.STOPPAGE_END, 60.0),
     ]
-    assert any("superseded by a later start" in w for w in result.warnings)
+    assert ordered[0].needs_review is True
+    assert ordered[1].needs_review is True
+    assert any("STOPPAGE_END_INFERRED" in w for w in result.warnings)
+
+
+def test_dropped_end_of_the_last_stoppage_closes_the_trailing_start(
+    sample_context: AnalysisContext, tmp_path: Path
+) -> None:
+    def responder(ids, contents):
+        # Items follow the input order: 1=Start1, 2=End1, 3=Start2, 4=End2 (dropped).
+        return [_verdict(i, verdict="drop" if i == 4 else "keep") for i in ids]
+
+    verifier, _, _ = _verifier(responder)
+    anchors = [
+        _anchor(10.0, TimeAnchorType.STOPPAGE_START),
+        _anchor(30.0, TimeAnchorType.STOPPAGE_END),
+        _anchor(100.0, TimeAnchorType.STOPPAGE_START),
+        _anchor(104.0, TimeAnchorType.STOPPAGE_END),
+    ]
+
+    result = _run(verifier, sample_context, [], anchors, tmp_path=tmp_path)
+
+    ordered = sorted(result.anchors, key=lambda a: a.video_time_sec)
+    assert [(a.type, a.video_time_sec) for a in ordered] == [
+        (TimeAnchorType.STOPPAGE_START, 10.0),
+        (TimeAnchorType.STOPPAGE_END, 30.0),
+        (TimeAnchorType.STOPPAGE_START, 100.0),
+        (TimeAnchorType.STOPPAGE_END, 115.0),
+    ]
+
+
+def test_dropped_stoppage_end_prunes_a_start_with_no_room_for_a_stoppage(
+    sample_context: AnalysisContext, tmp_path: Path
+) -> None:
+    def responder(ids, contents):
+        return [_verdict(i, verdict="drop" if i == 2 else "keep") for i in ids]
+
+    verifier, _, _ = _verifier(responder)
+    anchors = [
+        _anchor(10.0, TimeAnchorType.STOPPAGE_START),
+        _anchor(12.0, TimeAnchorType.STOPPAGE_END),
+        _anchor(14.0, TimeAnchorType.STOPPAGE_START),
+        _anchor(40.0, TimeAnchorType.STOPPAGE_END),
+    ]
+
+    result = _run(verifier, sample_context, [], anchors, tmp_path=tmp_path)
+
+    assert [(a.type, a.video_time_sec) for a in result.anchors] == [
+        (TimeAnchorType.STOPPAGE_START, 14.0),
+        (TimeAnchorType.STOPPAGE_END, 40.0),
+    ]
+    assert any("no plausible stoppage fits" in w for w in result.warnings)

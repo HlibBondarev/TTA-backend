@@ -18,6 +18,11 @@ if TYPE_CHECKING:
 _DEFAULT_PERIOD_BREAK_SEC: float = 120.0
 _WATER_POLO_HALF_TIME_BREAK_SEC: float = 180.0
 _WATER_POLO_SWIM_OFF_LEAD_SEC: float = 15.0
+# The period clock starts on the first ball touch, about 7-8 s after the sprint whistle.
+_WATER_POLO_FIRST_TOUCH_OFFSET_SEC: float = 7.5
+# v3 ground truth: real stoppages last at least 15.5 s; fake Pass 1 pairs lasted 5-6 s.
+_WATER_POLO_MIN_STOPPAGE_SEC: float = 7.0
+_WATER_POLO_SUSPECT_STOPPAGE_SEC: float = 15.0
 # World Aquatics: teams change ends at half-time, i.e. after period 2.
 _WATER_POLO_ENDS_SWAP_AFTER_PERIOD: int = 2
 
@@ -207,6 +212,36 @@ class SportProfile(ABC):
         """
         return 0.0
 
+    @property
+    def first_touch_event_ids(self) -> frozenset[EventDefinitionId]:
+        """Events that mark the first ball touch after a period-start whistle (none: disabled)."""
+        return frozenset()
+
+    @property
+    def first_touch_window_sec(self) -> float:
+        """Seconds after a ``PeriodStart`` whistle searched for a first-touch event."""
+        return 0.0
+
+    @property
+    def first_touch_offset_sec(self) -> float:
+        """Estimated delay from the whistle to the first ball touch when no event marks it."""
+        return 0.0
+
+    @property
+    def min_stoppage_sec(self) -> float:
+        """Stoppage pairs shorter than this are implausible and dropped (0 disables)."""
+        return 0.0
+
+    @property
+    def suspect_stoppage_sec(self) -> float:
+        """Stoppage pairs shorter than this have a possibly early end and are flagged."""
+        return 0.0
+
+    @property
+    def inferred_stoppage_sec(self) -> float:
+        """Duration given to a stoppage whose end was dropped (0 prunes such a start instead)."""
+        return 0.0
+
     def break_after_period_sec(self, period_number: int, periods_count: int) -> float:
         """Nominal break in seconds that follows ``period_number`` of ``periods_count``.
 
@@ -338,6 +373,10 @@ class WaterPoloProfile(SportProfile):
     _CONCEDED_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.GOAL_CONCEDED})
     # Goalkeepers never contest the period-start swim-off.
     _FIELD_ONLY_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.SPRINT_WON, wp.SPRINT_LOST})
+    # Whoever wins the swim-off makes the first ball touch that starts the period clock.
+    _FIRST_TOUCH_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
+        {wp.SPRINT_WON, wp.SPRINT_LOST}
+    )
     # A save or a conceded goal happens at the goal the tracked team defends; a shot on goal,
     # a scored goal or a missed shot at the goal it attacks. A missed shot at the tracked team's
     # own goal is an opponent shot and is dropped.
@@ -531,6 +570,31 @@ class WaterPoloProfile(SportProfile):
         # The sprint swim-off is contested between the start whistle and the first ball touch
         # (about 7-8 s); a PeriodStart anchored on the first touch must still own the sprint.
         return _WATER_POLO_SWIM_OFF_LEAD_SEC
+
+    @property
+    def first_touch_event_ids(self) -> frozenset[EventDefinitionId]:
+        return self._FIRST_TOUCH_EVENT_IDS
+
+    @property
+    def first_touch_window_sec(self) -> float:
+        return _WATER_POLO_SWIM_OFF_LEAD_SEC
+
+    @property
+    def first_touch_offset_sec(self) -> float:
+        return _WATER_POLO_FIRST_TOUCH_OFFSET_SEC
+
+    @property
+    def min_stoppage_sec(self) -> float:
+        return _WATER_POLO_MIN_STOPPAGE_SEC
+
+    @property
+    def suspect_stoppage_sec(self) -> float:
+        return _WATER_POLO_SUSPECT_STOPPAGE_SEC
+
+    @property
+    def inferred_stoppage_sec(self) -> float:
+        # A stoppage that lost its end is closed at the shortest plausible real duration.
+        return _WATER_POLO_SUSPECT_STOPPAGE_SEC
 
     def break_after_period_sec(self, period_number: int, periods_count: int) -> float:
         # World Aquatics: a short interval between periods and a longer half-time break.

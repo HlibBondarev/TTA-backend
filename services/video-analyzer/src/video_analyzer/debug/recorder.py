@@ -68,6 +68,7 @@ STAGE_RECONCILE = "anchor_reconcile"
 STAGE_VERIFIER_EVENTS = "verifier_events"
 STAGE_VERIFIER_ANCHORS = "verifier_anchors"
 STAGE_PERIOD_SEGMENTATION = "period_segmentation"
+STAGE_ANCHOR_REFINEMENT = "anchor_refinement"
 STAGE_DEAD_TIME = "dead_time_filter"
 STAGE_PASS2 = "pass2"
 UNTRACKED_ID = "untracked"
@@ -113,7 +114,7 @@ def anchor_id(index: int) -> str:
 
 
 def inferred_anchor_id(index: int) -> str:
-    """Stable id of the ``index``-th (1-based) inferred period boundary."""
+    """Stable id of the ``index``-th (1-based) anchor inferred by a stage (not by Pass 1)."""
     return f"inferred{index:03d}"
 
 
@@ -261,6 +262,8 @@ class ReplayRecorder:
             verdicts=[self._verdict_record(record) for record in verification.verdicts],
         )
         self._write(verdicts_path(self._root), artifact)
+        # Stoppage ends inferred for starts whose end was dropped are new anchors.
+        self._register_inferred(verification.anchors)
         self._add_stage(
             STAGE_VERIFIER_EVENTS, self._ids_of(events_in), self._ids_of(verification.events)
         )
@@ -278,10 +281,7 @@ class ReplayRecorder:
     ) -> None:
         """Write ``pipeline/period_segmentation.json`` and the segmentation stage."""
         boundaries = [a for period in segmentation.periods for a in (period.start, period.end)]
-        for anchor in [*segmentation.anchors, *boundaries]:
-            if id(anchor) not in self._ids:
-                self._inferred_count += 1
-                self._ids[id(anchor)] = inferred_anchor_id(self._inferred_count)
+        self._register_inferred([*segmentation.anchors, *boundaries])
         artifact = PeriodSegmentationArtifact(
             job_id=self._job_id,
             observed_boundaries=segmentation.observed_boundary_count,
@@ -331,7 +331,25 @@ class ReplayRecorder:
             review_reasons=list(subject.review_reasons) if is_event else [],
         )
 
+    def _register_inferred(self, anchors: Sequence[Pass1AnchorCandidate]) -> None:
+        """Give anchors created by a stage (not by Pass 1) a stable inferred id."""
+        for anchor in anchors:
+            if id(anchor) not in self._ids:
+                self._inferred_count += 1
+                self._ids[id(anchor)] = inferred_anchor_id(self._inferred_count)
+
     # ------------------------------------------------------------------ later stages
+
+    @_guarded
+    def record_anchor_refinement(
+        self,
+        anchors_in: Sequence[Pass1AnchorCandidate],
+        anchors_out: Sequence[Pass1AnchorCandidate],
+    ) -> None:
+        """Record the stoppage-plausibility and first-touch refinement stage."""
+        self._add_stage(
+            STAGE_ANCHOR_REFINEMENT, self._ids_of(anchors_in), self._ids_of(anchors_out)
+        )
 
     @_guarded
     def record_dead_time(

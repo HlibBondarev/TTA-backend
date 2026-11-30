@@ -26,12 +26,13 @@ from video_analyzer.pass1.models import (
     Pass1AnchorCandidate,
     Pass1EventCandidate,
 )
-from video_analyzer.pass1.stoppage_pruning import (
-    prune_orphan_stoppage_ends,
-    prune_superseded_stoppage_starts,
+from video_analyzer.pass1.stoppage_plausibility import (
+    StoppageRules,
+    close_orphaned_stoppage_starts,
 )
+from video_analyzer.pass1.stoppage_pruning import prune_orphan_stoppage_ends
 from video_analyzer.pipeline.parallel import ordered_parallel_map
-from video_analyzer.schemas.draft import GeminiTokenUsage
+from video_analyzer.schemas.draft import GeminiTokenUsage, TimeAnchorType
 from video_analyzer.sport.context import AnalysisContext
 from video_analyzer.usage import extract_usage_or_unknown
 from video_analyzer.verifier.apply import (
@@ -480,7 +481,12 @@ class GeminiClipVerifier(BaseEventVerifier):
                     events.append(kept_event)
 
         events, settle_warnings = settle_conflict_groups(events, conflict_groups)
-        anchors, superseded_warnings = prune_superseded_stoppage_starts(anchors)
+        # A start whose end was dropped is kept with an inferred end unless it is contradicted.
+        anchors, superseded_warnings = close_orphaned_stoppage_starts(
+            anchors,
+            StoppageRules.for_profile(context.profile),
+            GeminiClipVerifier._dropped_stoppage_ends(items, anchors),
+        )
         anchors, orphan_warnings = prune_orphan_stoppage_ends(anchors)
         warnings.extend(settle_warnings)
         warnings.extend(superseded_warnings)
@@ -491,6 +497,20 @@ class GeminiClipVerifier(BaseEventVerifier):
         return VerificationResult(
             events=events, anchors=anchors, usages=usages, warnings=warnings, verdicts=records
         )
+
+    @staticmethod
+    def _dropped_stoppage_ends(
+        items: Sequence[_Item], kept: Sequence[Pass1AnchorCandidate]
+    ) -> list[Pass1AnchorCandidate]:
+        """``StoppageEnd`` anchors the verifier removed."""
+        kept_ids = {id(anchor) for anchor in kept}
+        return [
+            item.anchor
+            for item in items
+            if item.anchor is not None
+            and item.anchor.type == TimeAnchorType.STOPPAGE_END
+            and id(item.anchor) not in kept_ids
+        ]
 
     @staticmethod
     def _new_record(

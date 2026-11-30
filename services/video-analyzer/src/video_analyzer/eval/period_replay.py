@@ -132,12 +132,12 @@ def replay_period_segmentation(
     """
     validate_draft(draft)
     replayed = copy.deepcopy(draft)
-    source_anchors = list(anchors) if anchors is not None else _draft_anchors(replayed)
+    source_anchors = list(anchors) if anchors is not None else draft_anchor_candidates(replayed)
     events = [draft_event_candidate(item) for item in replayed.get("events", [])]
     duration = float((replayed.get("videoMetadata") or {}).get("durationSec") or 0.0)
     result = PeriodSegmenter(rules).segment(source_anchors, events, duration)
     _write_events(replayed, events)
-    replayed["timeAnchors"] = [_anchor_payload(anchor) for anchor in result.anchors]
+    replayed["timeAnchors"] = [anchor_payload(anchor) for anchor in result.anchors]
     summaries = _summaries(result, rules)
     inferred = sum(int(p.start_inferred) + int(p.end_inferred) for p in summaries)
     return PeriodReplay(
@@ -168,7 +168,8 @@ def _was_inferred(anchor: Pass1AnchorCandidate) -> bool:
     return (anchor.evidence or "").startswith(PERIOD_BOUNDARY_INFERRED)
 
 
-def _draft_anchors(draft: dict[str, Any]) -> list[Pass1AnchorCandidate]:
+def draft_anchor_candidates(draft: dict[str, Any]) -> list[Pass1AnchorCandidate]:
+    """Rebuild verified Pass 1-style anchors from a draft's ``timeAnchors``."""
     return [
         Pass1AnchorCandidate(
             video_time_sec=float(item["videoTimeSec"]),
@@ -218,7 +219,8 @@ def _write_events(draft: dict[str, Any], events: Sequence[Pass1EventCandidate]) 
         item["reviewReasons"] = list(event.review_reasons)
 
 
-def _anchor_payload(anchor: Pass1AnchorCandidate) -> dict[str, Any]:
+def anchor_payload(anchor: Pass1AnchorCandidate) -> dict[str, Any]:
+    """Draft ``timeAnchors`` entry of ``anchor`` (with a fresh id)."""
     return {
         "id": str(uuid4()),
         "periodNumber": anchor.period_number,

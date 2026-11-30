@@ -44,14 +44,13 @@ def prune_orphan_stoppage_ends(
     return [anchor for anchor in anchors if id(anchor) not in orphans], warnings
 
 
-def prune_superseded_stoppage_starts(
+def superseded_stoppage_starts(
     anchors: Sequence[Pass1AnchorCandidate],
-) -> tuple[list[Pass1AnchorCandidate], list[str]]:
-    """Remove ``StoppageStart`` anchors left unpaired before a later ``StoppageStart``.
+) -> list[Pass1AnchorCandidate]:
+    """``StoppageStart`` anchors directly followed by another start of the same period.
 
-    Reconciliation emits alternating start/end pairs, so a start directly followed by another
-    start (same period, no end between) lost its end during verification. Keeping it would let it
-    bridge live play up to the later stoppage's end, so it is removed.
+    Reconciliation emits alternating start/end pairs, so such a start lost its end (typically
+    because verification dropped it). Returned in input order.
     """
     by_period: dict[int, list[Pass1AnchorCandidate]] = defaultdict(list)
     for anchor in anchors:
@@ -68,7 +67,18 @@ def prune_superseded_stoppage_starts(
                 previous_start = anchor
             else:
                 previous_start = None
+    return [anchor for anchor in anchors if id(anchor) in superseded]
 
+
+def prune_superseded_stoppage_starts(
+    anchors: Sequence[Pass1AnchorCandidate],
+) -> tuple[list[Pass1AnchorCandidate], list[str]]:
+    """Remove ``StoppageStart`` anchors left unpaired before a later ``StoppageStart``.
+
+    Keeping such a start would let it bridge live play up to the later stoppage's end, so it is
+    removed (see :func:`superseded_stoppage_starts`).
+    """
+    superseded = {id(anchor) for anchor in superseded_stoppage_starts(anchors)}
     warnings = [
         f"Removed unpaired StoppageStart at {anchor.video_time_sec}s (period "
         f"{anchor.period_number}) superseded by a later start after verification."
