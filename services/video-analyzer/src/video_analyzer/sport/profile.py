@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from video_analyzer.schemas.draft import TimeAnchorType
 from video_analyzer.sport import water_polo_ids as wp
 from video_analyzer.sport.events import EventDefinition, build_event_catalog
 from video_analyzer.sport.ids import EventDefinitionId, PositionId, SportId
@@ -34,6 +35,29 @@ _WATER_POLO_LONG_DISCIPLINARY_LEAD_SEC: float = 240.0
 # An excluded player sits out 20 s of active play; a goalkeeper excluded that recently is not
 # the one guarding the goal, so its conceded goals and saves go to review (#180).
 _WATER_POLO_EXCLUSION_LOOKBACK_SEC: float = 20.0
+# Verifier clip windows (#181). Generic clips: events are judged mostly by what led up to them,
+# anchors by what follows.
+_DEFAULT_EVENT_PRE_SEC: float = 3.0
+_DEFAULT_EVENT_POST_SEC: float = 2.0
+_DEFAULT_ANCHOR_PRE_SEC: float = 2.0
+_DEFAULT_ANCHOR_POST_SEC: float = 3.0
+# A goal clip runs on to the centre restart, which reveals who conceded.
+_WATER_POLO_GOAL_CLIP_POST_SEC: float = 12.0
+# Steal, save and other possession changes: who controls the ball afterwards decides the label.
+_WATER_POLO_POSSESSION_CLIP_POST_SEC: float = 4.0
+# PeriodStart: from the sprint whistle to the first ball touch.
+_WATER_POLO_PERIOD_START_CLIP_POST_SEC: float = 12.0
+# StoppageEnd: long enough to see a restart that Pass 1 timed too early.
+_WATER_POLO_STOPPAGE_END_CLIP_PRE_SEC: float = 3.0
+_WATER_POLO_STOPPAGE_END_CLIP_POST_SEC: float = 15.0
+# Largest forward re-timing of an anchor by the verifier.
+_DEFAULT_MAX_RETIME_SEC: float = 30.0
+# A goal's own stoppage starts within this window around the goal (the goal whistle).
+_WATER_POLO_GOAL_STOPPAGE_PRE_SEC: float = 1.0
+_WATER_POLO_GOAL_STOPPAGE_POST_SEC: float = 5.0
+# A goal whose stoppage the verifier rejected at or above this confidence is dropped; a weaker
+# rejection only sends the goal to review.
+_WATER_POLO_GOAL_STOPPAGE_DROP_CONFIDENCE: float = 0.8
 
 
 class UnsupportedSnapshotError(ValueError):
@@ -98,6 +122,38 @@ class LeadToGoalWindow:
     cause_class: str
     max_active_sec: float
     stoppage_allowed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ClipWindow:
+    """Seconds of video the verifier sees before and after a candidate's claimed moment."""
+
+    pre_sec: float
+    post_sec: float
+
+
+DEFAULT_EVENT_CLIP_WINDOW = ClipWindow(_DEFAULT_EVENT_PRE_SEC, _DEFAULT_EVENT_POST_SEC)
+DEFAULT_ANCHOR_CLIP_WINDOW = ClipWindow(_DEFAULT_ANCHOR_PRE_SEC, _DEFAULT_ANCHOR_POST_SEC)
+
+
+def _clip_length(window: ClipWindow) -> float:
+    return window.pre_sec + window.post_sec
+
+
+@dataclass(frozen=True, slots=True)
+class GoalStoppageRules:
+    """How a goal is tied to its own stoppage for the goal-stoppage cross-check (#181).
+
+    Attributes:
+        pre_sec: Seconds before the goal a ``StoppageStart`` may sit and still be its whistle.
+        post_sec: Seconds after the goal its ``StoppageStart`` may sit.
+        drop_confidence: Smallest verifier confidence of the stoppage rejection that drops the
+            goal; a weaker rejection only sends it to review.
+    """
+
+    pre_sec: float
+    post_sec: float
+    drop_confidence: float
 
 
 LIVE_PLAY_CAUSE: str = "live_play"
@@ -321,6 +377,45 @@ class SportProfile(ABC):
         """Goal-role definitions (scored and conceded); never flagged ``isLeadToGoal``."""
         return frozenset()
 
+    def verifier_event_window(self, event_definition_id: EventDefinitionId) -> ClipWindow:
+        """Verifier clip window of an event definition."""
+        return DEFAULT_EVENT_CLIP_WINDOW
+
+    @property
+    def verifier_event_windows(self) -> Mapping[EventDefinitionId, ClipWindow]:
+        """Event definitions with a window other than the default (empty: all default)."""
+        return {}
+
+    def longest_verifier_event_window(self) -> tuple[EventDefinitionId | None, ClipWindow]:
+        """The longest event clip window of the profile and a definition that uses it.
+
+        ``None`` as the definition means the default window is the longest.
+        """
+        longest: tuple[EventDefinitionId | None, ClipWindow] = (None, DEFAULT_EVENT_CLIP_WINDOW)
+        for definition_id, window in self.verifier_event_windows.items():
+            if _clip_length(window) > _clip_length(longest[1]):
+                longest = (definition_id, window)
+        return longest
+
+    def verifier_anchor_window(self, anchor_type: TimeAnchorType) -> ClipWindow:
+        """Verifier clip window of a time anchor type."""
+        return DEFAULT_ANCHOR_CLIP_WINDOW
+
+    @property
+    def verifier_retime_anchor_types(self) -> frozenset[TimeAnchorType]:
+        """Anchor types the verifier may move forward in time (``retime`` verdict)."""
+        return frozenset({TimeAnchorType.STOPPAGE_END, TimeAnchorType.PERIOD_START})
+
+    @property
+    def verifier_max_retime_sec(self) -> float:
+        """Largest forward offset of a ``retime`` verdict."""
+        return _DEFAULT_MAX_RETIME_SEC
+
+    @property
+    def goal_stoppage_rules(self) -> GoalStoppageRules | None:
+        """Goal-stoppage cross-check rules, or ``None`` to disable the cross-check."""
+        return None
+
     def event_polarity(self, event_definition_id: EventDefinitionId) -> bool | None:
         """``isPositive`` of a system definition, or ``None`` when the profile does not know it."""
         return None
@@ -498,6 +593,36 @@ class WaterPoloProfile(SportProfile):
         frozenset({wp.SHOT_ON_GOAL, wp.MISSED_SHOT}),
         frozenset({wp.STEAL, wp.SAVE}),
         frozenset({wp.GOAL, wp.GOAL_CONCEDED}),
+        frozenset({wp.SPRINT_WON, wp.SPRINT_LOST}),
+    )
+    _GOAL_CLIP_WINDOW = ClipWindow(_DEFAULT_EVENT_PRE_SEC, _WATER_POLO_GOAL_CLIP_POST_SEC)
+    _POSSESSION_CLIP_WINDOW = ClipWindow(
+        _DEFAULT_EVENT_PRE_SEC, _WATER_POLO_POSSESSION_CLIP_POST_SEC
+    )
+    _EVENT_CLIP_WINDOWS: Mapping[EventDefinitionId, ClipWindow] = {
+        wp.GOAL: _GOAL_CLIP_WINDOW,
+        wp.GOAL_CONCEDED: _GOAL_CLIP_WINDOW,
+        wp.STEAL: _POSSESSION_CLIP_WINDOW,
+        wp.SAVE: _POSSESSION_CLIP_WINDOW,
+        wp.TURNOVER: _POSSESSION_CLIP_WINDOW,
+        wp.BAD_PASS: _POSSESSION_CLIP_WINDOW,
+        wp.BALL_UNDER: _POSSESSION_CLIP_WINDOW,
+        wp.COUNTER_ATTACK_STOPPED: _POSSESSION_CLIP_WINDOW,
+        wp.SPRINT_WON: _POSSESSION_CLIP_WINDOW,
+        wp.SPRINT_LOST: _POSSESSION_CLIP_WINDOW,
+    }
+    _ANCHOR_CLIP_WINDOWS: Mapping[TimeAnchorType, ClipWindow] = {
+        TimeAnchorType.PERIOD_START: ClipWindow(
+            _DEFAULT_ANCHOR_PRE_SEC, _WATER_POLO_PERIOD_START_CLIP_POST_SEC
+        ),
+        TimeAnchorType.STOPPAGE_END: ClipWindow(
+            _WATER_POLO_STOPPAGE_END_CLIP_PRE_SEC, _WATER_POLO_STOPPAGE_END_CLIP_POST_SEC
+        ),
+    }
+    _GOAL_STOPPAGE_RULES = GoalStoppageRules(
+        pre_sec=_WATER_POLO_GOAL_STOPPAGE_PRE_SEC,
+        post_sec=_WATER_POLO_GOAL_STOPPAGE_POST_SEC,
+        drop_confidence=_WATER_POLO_GOAL_STOPPAGE_DROP_CONFIDENCE,
     )
     _PASS1_RULES: tuple[PromptRuleBlock, ...] = (
         PromptRuleBlock(
@@ -571,9 +696,9 @@ class WaterPoloProfile(SportProfile):
             title="Goal Polarity Check",
             rules=(
                 "Goalkeepers of BOTH teams wear RED caps; use the position of the red-cap "
-                "goalkeeper to find which goal the tracked team defends. Use the tracked-team "
-                "attack direction given for each clip: the tracked team attacks that goal and "
-                "defends the opposite one.",
+                "goalkeeper to find which goal the tracked team defends. When a clip states the "
+                "resolved match orientation of its period, trust it: the tracked team defends "
+                "that goal and attacks the opposite one.",
                 "A goal scored into the tracked team's DEFENDING goal (where its red-cap "
                 "goalkeeper stands) MUST be the NEGATIVE `Goal` (conceded goal), NEVER the "
                 "POSITIVE `Goal`. If a clip is labeled with the POSITIVE `Goal` but the ball "
@@ -586,6 +711,22 @@ class WaterPoloProfile(SportProfile):
                 "(POSITIVE) `Goal`.",
                 "For a conceded goal the scorer belongs to the opponent (`acting_team` "
                 "`opponent`) and the actor cap color is the tracked goalkeeper's red.",
+                "Goal clips run on past the goal so the centre restart is visible; judge the "
+                "goal from the whole clip, including that restart.",
+            ),
+        ),
+        PromptRuleBlock(
+            title="Sprint Swim-Off Check",
+            rules=(
+                "`Sprint Won` vs `Sprint Lost`: the team whose swimmer gains control of the "
+                "ball wins the sprint.",
+                "A candidate labeled `Sprint Won` whose sprint the opponent's swimmer won is "
+                "wrongly labeled: the tracked team LOST the sprint, so answer `relabel` with "
+                "`Sprint Lost` (`acting_team` `tracked`, the tracked-team swimmer), never "
+                "`drop`.",
+                "A candidate labeled `Sprint Lost` whose sprint the opponent's swimmer won is "
+                "correct: answer `keep`. Relabel a sprint only to a target listed in the clip's "
+                "allowed relabel targets.",
             ),
         ),
     )
@@ -732,6 +873,20 @@ class WaterPoloProfile(SportProfile):
     @property
     def goal_event_ids(self) -> frozenset[EventDefinitionId]:
         return wp.GOAL_ROLE_EVENT_DEFINITION_IDS
+
+    def verifier_event_window(self, event_definition_id: EventDefinitionId) -> ClipWindow:
+        return self._EVENT_CLIP_WINDOWS.get(event_definition_id, DEFAULT_EVENT_CLIP_WINDOW)
+
+    @property
+    def verifier_event_windows(self) -> Mapping[EventDefinitionId, ClipWindow]:
+        return self._EVENT_CLIP_WINDOWS
+
+    def verifier_anchor_window(self, anchor_type: TimeAnchorType) -> ClipWindow:
+        return self._ANCHOR_CLIP_WINDOWS.get(anchor_type, DEFAULT_ANCHOR_CLIP_WINDOW)
+
+    @property
+    def goal_stoppage_rules(self) -> GoalStoppageRules | None:
+        return self._GOAL_STOPPAGE_RULES
 
     def event_polarity(self, event_definition_id: EventDefinitionId) -> bool | None:
         if event_definition_id in wp.POSITIVE_EVENT_DEFINITION_IDS:

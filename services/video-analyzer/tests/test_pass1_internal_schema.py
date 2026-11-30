@@ -74,6 +74,7 @@ def test_verifier_response_schema_restricts_verdicts_and_teams() -> None:
     schema = build_verifier_response_schema(types)
 
     verdict_props = schema.properties["verdicts"].items.properties
-    assert set(verdict_props["verdict"].enum) == {"keep", "drop", "relabel"}
+    assert set(verdict_props["verdict"].enum) == {"keep", "drop", "relabel", "retime"}
+    assert verdict_props["retime_offset_sec"].nullable is True
     assert set(verdict_props["acting_team"].enum) == {"tracked", "opponent", "unknown"}
     assert {"item_id", "verdict", "confidence"} <= set(schema.properties["verdicts"].items.required)

@@ -1,8 +1,10 @@
 """Pipeline stage wiring the match orientation into the orchestrator.
 
-``resolve`` runs after anchor reconciliation and before verification, so the verifier prompt can
-state the resolved side; ``finalize`` runs after the chronological period segmentation and
-applies the deterministic polarity repair (or flags side-dependent events when unresolved).
+``resolve`` runs after anchor reconciliation and before verification; once the anchors are
+verified, ``event_verifier_sides`` places the events so the event verifier prompt can state the
+resolved side of each event's period; ``finalize`` runs after the chronological period
+segmentation and applies the deterministic polarity repair (or flags side-dependent events when
+unresolved).
 """
 
 from __future__ import annotations
@@ -135,17 +137,23 @@ class OrientationStage:
         )
 
     @staticmethod
-    def verifier_sides(
+    def event_verifier_sides(
         resolution: OrientationResolution,
-        anchors: Sequence[Pass1AnchorCandidate],
+        verified_anchors: Sequence[Pass1AnchorCandidate],
         events: Sequence[Pass1EventCandidate],
         rules: PeriodRules,
         duration_sec: float,
     ) -> VerifierSides | None:
-        """Sides the verifier may be told, or ``None`` when none can be given safely."""
-        if resolution.timeline is None or not resolution.orientation.is_resolved:
+        """Sides the event verifier may be told, or ``None`` while the orientation is unresolved.
+
+        Runs after anchor verification, so the periods come from the verified anchors and no
+        later verification outcome can drop or re-time a ``PeriodStart``.
+        """
+        if not resolution.orientation.is_resolved:
             return None
-        return VerifierSides.build(anchors, events, rules, duration_sec)
+        return VerifierSides.after_anchor_verification(
+            verified_anchors, events, rules, duration_sec
+        )
 
     @staticmethod
     def finalize(

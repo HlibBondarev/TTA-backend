@@ -6,12 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, get_args
 
-from video_analyzer.pass1.models import (
-    ATTACK_DIRECTION_UNKNOWN,
-    ActingTeam,
-    AttackDirection,
-    GoalSide,
-)
+from video_analyzer.pass1.models import ActingTeam, GoalSide
 from video_analyzer.sport.context import AnalysisContext
 from video_analyzer.sport.events import EventDefinition
 from video_analyzer.verifier.models import VerdictKind
@@ -29,9 +24,10 @@ class ClipDescriptor:
     clip_duration_sec: float
     alternatives: tuple[EventDefinition, ...] = ()
     competing_labels: tuple[str, ...] = ()
-    tracked_attack_direction: AttackDirection = ATTACK_DIRECTION_UNKNOWN
     # Goal the tracked team defends in ``period_number`` per the resolved match orientation.
     resolved_defended_side: GoalSide | None = None
+    # Largest forward ``retime`` offset of an anchor (``None``: the anchor cannot be re-timed).
+    max_retime_offset_sec: float | None = None
 
 
 def build_verifier_response_schema(types_module: Any) -> Any:
@@ -46,6 +42,10 @@ def build_verifier_response_schema(types_module: Any) -> Any:
             ),
             "relabel_prompt_code": types_module.Schema(
                 type=types_module.Type.STRING,
+                nullable=True,
+            ),
+            "retime_offset_sec": types_module.Schema(
+                type=types_module.Type.NUMBER,
                 nullable=True,
             ),
             "acting_team": types_module.Schema(
@@ -82,14 +82,7 @@ def build_clip_header(clip: ClipDescriptor) -> str:
         f"{clip.label}, period {clip.period_number}, claimed at "
         f"{clip.candidate_offset_sec:.1f}s into this clip."
     ]
-    if clip.alternatives:
-        options = ", ".join(
-            f"`{alt.prompt_code}` ({alt.name}, {'POSITIVE' if alt.is_positive else 'NEGATIVE'})"
-            for alt in clip.alternatives
-        )
-        lines.append(f"Allowed relabel targets: {options}.")
-    elif not clip.is_anchor:
-        lines.append("No relabel targets are allowed for this clip (use keep or drop).")
+    lines.extend(_verdict_lines(clip))
     side_line = _side_line(clip)
     if side_line:
         lines.append(side_line)
@@ -102,22 +95,36 @@ def build_clip_header(clip: ClipDescriptor) -> str:
     return " ".join(lines)
 
 
+def _verdict_lines(clip: ClipDescriptor) -> list[str]:
+    """The verdicts (and relabel targets) allowed for one clip."""
+    if clip.is_anchor:
+        if clip.max_retime_offset_sec is None:
+            return ["Allowed verdicts: keep or drop."]
+        return [
+            "Allowed verdicts: keep, drop or retime (forward only, at most "
+            f"{clip.max_retime_offset_sec:.1f}s after the claimed moment)."
+        ]
+    if not clip.alternatives:
+        return ["No relabel targets are allowed for this clip (use keep or drop)."]
+    options = ", ".join(
+        f"`{alt.prompt_code}` ({alt.name}, {'POSITIVE' if alt.is_positive else 'NEGATIVE'})"
+        for alt in clip.alternatives
+    )
+    return [
+        f"Allowed relabel targets: {options}.",
+        "Prefer `relabel` over `drop` when one of these targets matches the clip.",
+    ]
+
+
 def _side_line(clip: ClipDescriptor) -> str | None:
-    """The goal orientation sentence: the resolved match orientation, else Pass 1's report."""
-    if clip.resolved_defended_side is not None:
-        defend = clip.resolved_defended_side
-        attack = "right" if defend == "left" else "left"
-        return (
-            f"Resolved match orientation: in period {clip.period_number} the tracked team "
-            f"defends the {defend.upper()} goal and attacks the {attack.upper()} goal."
-        )
-    if clip.tracked_attack_direction == ATTACK_DIRECTION_UNKNOWN:
+    """The resolved match orientation of the clip's period (never a per-chunk Pass 1 guess)."""
+    if clip.resolved_defended_side is None:
         return None
-    attack = clip.tracked_attack_direction
-    defend = "right" if attack == "left" else "left"
+    defend = clip.resolved_defended_side
+    attack = "right" if defend == "left" else "left"
     return (
-        f"Pass 1 reported that the tracked team attacks the {attack.upper()} goal in this "
-        f"part of the match, so it defends the {defend.upper()} goal."
+        f"Resolved match orientation: in period {clip.period_number} the tracked team "
+        f"defends the {defend.upper()} goal and attacks the {attack.upper()} goal."
     )
 
 
@@ -152,12 +159,20 @@ def build_verifier_prompt(context: AnalysisContext, clips: Sequence[ClipDescript
         "team (or a conceded event). `drop`: it did not happen, belongs to the opponent, or is "
         "a duplicate. `relabel`: the action happened but the label is wrong; set "
         "`relabel_prompt_code` to one of the clip's allowed relabel targets.\n"
-        "3. Time anchors can only be `keep` or `drop`.\n"
-        "4. `acting_team`: `tracked`, `opponent` or `unknown` for the acting player.\n"
-        "5. `is_live_play`: false when play is stopped at the claimed moment (timeout, goal "
+        "3. Prefer `relabel` over `drop`: whenever one of the clip's allowed relabel targets "
+        "describes what the clip shows, answer `relabel` with that target. Use `drop` only when "
+        "no allowed label fits.\n"
+        "4. Time anchors can be `keep` or `drop`; an anchor whose clip allows it can also be "
+        "`retime`. Answer `retime` when the anchor really happens LATER in the clip than the "
+        "claimed moment (for example the restart whistle comes after it) and set "
+        "`retime_offset_sec` to the seconds between the claimed moment and the real one "
+        "(positive, within the clip and the stated maximum). Never retime backwards.\n"
+        "5. `acting_team`: `tracked`, `opponent` or `unknown` for the player credited with the "
+        "final label (after any relabel).\n"
+        "6. `is_live_play`: false when play is stopped at the claimed moment (timeout, goal "
         "restart, injury, review, between periods).\n"
-        "6. `actor_cap_color`: the cap color of the acting player when visible, otherwise null.\n"
-        "7. `confidence`: your certainty in the verdict between 0.0 and 1.0.\n"
-        "8. Use BOTH the video and the audio (whistles, horns) of each clip.\n\n"
+        "7. `actor_cap_color`: the cap color of the acting player when visible, otherwise null.\n"
+        "8. `confidence`: your certainty in the verdict between 0.0 and 1.0.\n"
+        "9. Use BOTH the video and the audio (whistles, horns) of each clip.\n\n"
         f"{_format_sport_rules(context)}"
     )

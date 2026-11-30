@@ -188,7 +188,7 @@ def test_clips_are_sent_inline_as_mp4_parts_with_four_fps_metadata(
     assert "Allowed relabel targets" in headers[0]  # Steal <-> Save are confusable
 
 
-def test_clip_windows_are_asymmetric_for_events_and_anchors(
+def test_clip_windows_follow_the_profile_role_of_each_candidate(
     sample_context: AnalysisContext, tmp_path: Path
 ) -> None:
     verifier, _, ffmpeg = _verifier()
@@ -196,14 +196,21 @@ def test_clip_windows_are_asymmetric_for_events_and_anchors(
     _run(
         verifier,
         sample_context,
-        [_event(sample_context, "Steal", 50.0)],
-        [_anchor(80.0, TimeAnchorType.PERIOD_START)],
+        [_event(sample_context, "Steal", 50.0), _event(sample_context, "Goal", 120.0)],
+        [
+            _anchor(80.0, TimeAnchorType.PERIOD_START),
+            _anchor(300.0, TimeAnchorType.STOPPAGE_START),
+            _anchor(330.0, TimeAnchorType.STOPPAGE_END),
+        ],
         tmp_path=tmp_path,
     )
 
     by_center = {call["center"]: call for call in ffmpeg.calls}
-    assert (by_center[50.0]["pre"], by_center[50.0]["post"]) == (3.0, 2.0)
-    assert (by_center[80.0]["pre"], by_center[80.0]["post"]) == (2.0, 3.0)
+    assert (by_center[50.0]["pre"], by_center[50.0]["post"]) == (3.0, 4.0)
+    assert (by_center[120.0]["pre"], by_center[120.0]["post"]) == (3.0, 12.0)
+    assert (by_center[80.0]["pre"], by_center[80.0]["post"]) == (2.0, 12.0)
+    assert (by_center[300.0]["pre"], by_center[300.0]["post"]) == (2.0, 3.0)
+    assert (by_center[330.0]["pre"], by_center[330.0]["post"]) == (3.0, 15.0)
     assert all(call["mezzanine"] == tmp_path / "mezz.mp4" for call in ffmpeg.calls)
 
 

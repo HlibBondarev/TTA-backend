@@ -1,0 +1,235 @@
+"""Two-phase clip verification: anchors, then events with period-correct orientation (#181).
+
+1. The anchors are verified first (kept, dropped or re-timed).
+2. The verified anchors are segmented into periods (#175) so every event can be told the
+   resolved defended side of its own period (#176) instead of a per-chunk Pass 1 guess.
+3. The events are verified with that orientation.
+4. Goals whose own stoppage the anchor phase rejected are dropped or sent to review
+   (goal-stoppage cross-check, ``GOAL_WITHOUT_STOPPAGE``).
+
+Each phase fails open on its own: a crash keeps that phase's candidates, flagged ``UNVERIFIED``.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+from video_analyzer.config import Settings
+from video_analyzer.gemini.resilience import current_job_scope
+from video_analyzer.media.ffmpeg_client import FFmpegCancelledError
+from video_analyzer.pass1.deduplicator import DeduplicationResult
+from video_analyzer.pass1.models import (
+    LabelConflictGroup,
+    Pass1AnchorCandidate,
+    Pass1EventCandidate,
+)
+from video_analyzer.pass1.period_segmenter import PeriodRules
+from video_analyzer.pipeline.orientation import annotate_events
+from video_analyzer.pipeline.orientation_stage import OrientationResolution, OrientationStage
+from video_analyzer.sport.context import AnalysisContext
+from video_analyzer.verifier.apply import mark_anchor_unverified, mark_event_unverified
+from video_analyzer.verifier.base import BaseEventVerifier
+from video_analyzer.verifier.clip_budget import ClipBudgetEstimate, estimate_clip_budget
+from video_analyzer.verifier.goal_stoppage import (
+    cross_check_goal_stoppages,
+    judgements_from_records,
+)
+from video_analyzer.verifier.models import VerificationResult
+
+logger = logging.getLogger(__name__)
+
+CLIP_BUDGET_EXCEEDED: str = "VERIFIER_CLIP_BUDGET_EXCEEDED"
+
+
+@dataclass(frozen=True, slots=True)
+class VerificationJob:
+    """Everything one verification run needs."""
+
+    analysis: AnalysisContext
+    dedup: DeduplicationResult
+    anchors: Sequence[Pass1AnchorCandidate]
+    mezzanine_path: Path
+    work_dir: Path
+    period_rules: PeriodRules
+    duration_sec: float
+    max_candidates: int | None = None
+    cancel_event: threading.Event | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Phase:
+    """Candidates of one verification phase."""
+
+    events: Sequence[Pass1EventCandidate] = ()
+    anchors: Sequence[Pass1AnchorCandidate] = ()
+    conflict_groups: Sequence[LabelConflictGroup] = ()
+    max_candidates: int | None = None
+
+
+class VerificationStage:
+    """Runs the verifier in two phases and applies the goal-stoppage cross-check."""
+
+    def __init__(self, verifier: BaseEventVerifier | None, settings: Settings) -> None:
+        self._verifier = verifier
+        self._settings = settings
+
+    @property
+    def enabled(self) -> bool:
+        return self._verifier is not None
+
+    def run(self, job: VerificationJob, resolution: OrientationResolution) -> VerificationResult:
+        """Verify anchors, place events in periods, verify events, cross-check goals."""
+        events = list(job.dedup.candidates)
+        if self._verifier is None or not (events or job.anchors):
+            return VerificationResult(events=events, anchors=list(job.anchors))
+        cap = self.resolved_max_candidates(job)
+        budget_warnings = self._log_clip_budget(job, cap)
+        anchor_phase = self._verify(job, _Phase(anchors=job.anchors, max_candidates=cap))
+        self._annotate_events(job, resolution, anchor_phase.anchors)
+        event_phase = self._verify_events(job, events, cap)
+        merged = merge_phases(anchor_phase, event_phase)
+        merged.warnings[:0] = budget_warnings
+        self._cross_check_goals(job.analysis, merged, anchor_phase)
+        return merged
+
+    # ------------------------------------------------------------------ phases
+
+    def _verify(self, job: VerificationJob, phase: _Phase) -> VerificationResult:
+        """Run one phase; any non-cancellation failure keeps its candidates, flagged."""
+        assert self._verifier is not None
+        if not (phase.events or phase.anchors):
+            return VerificationResult(events=list(phase.events), anchors=list(phase.anchors))
+        try:
+            return self._verifier.verify(
+                context=job.analysis,
+                events=phase.events,
+                anchors=phase.anchors,
+                mezzanine_path=job.mezzanine_path,
+                work_dir=job.work_dir,
+                conflict_groups=phase.conflict_groups,
+                cancel_event=job.cancel_event,
+                max_candidates=phase.max_candidates,
+                duration_sec=job.duration_sec,
+            )
+        except FFmpegCancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Candidate verification failed; keeping candidates unverified: %s", exc)
+            return _failed_open(phase, f"Candidate verification failed open: {exc}")
+
+    def _verify_events(
+        self, job: VerificationJob, events: list[Pass1EventCandidate], cap: int
+    ) -> VerificationResult:
+        """Verify the events with what is left of the candidate cap after the anchors."""
+        remaining = cap - min(len(job.anchors), cap)
+        phase = _Phase(
+            events=events, conflict_groups=job.dedup.conflict_groups, max_candidates=remaining
+        )
+        if remaining <= 0 and events:
+            return _failed_open(
+                phase,
+                f"Verifier skipped {len(events)} candidate(s) above VERIFIER_MAX_CANDIDATES="
+                f"{cap}; they stay UNVERIFIED.",
+            )
+        return self._verify(job, phase)
+
+    @staticmethod
+    def _annotate_events(
+        job: VerificationJob,
+        resolution: OrientationResolution,
+        verified_anchors: Sequence[Pass1AnchorCandidate],
+    ) -> None:
+        """Tell each event the resolved side of its period, placed on the verified anchors."""
+        sides = OrientationStage.event_verifier_sides(
+            resolution, verified_anchors, job.dedup.candidates, job.period_rules, job.duration_sec
+        )
+        if sides is not None:
+            annotate_events(job.dedup.candidates, resolution.orientation, sides)
+
+    # ------------------------------------------------------------------ budget and goals
+
+    def resolved_max_candidates(self, job: VerificationJob) -> int:
+        """The one candidate cap shared by both phases and the budget estimate.
+
+        The job's cap wins; otherwise the verifier's configured cap, then the settings.
+        """
+        configured = None if self._verifier is None else self._verifier.max_candidates
+        for cap in (job.max_candidates, configured):
+            if cap is not None:
+                return max(1, cap)
+        return max(1, self._settings.verifier_max_candidates)
+
+    def _log_clip_budget(self, job: VerificationJob, cap: int) -> list[str]:
+        estimate = self.estimate_clip_budget(job, cap)
+        remaining = _remaining_budget_usd()
+        logger.info(estimate.describe(remaining))
+        if estimate.fits(remaining):
+            return []
+        return [f"{CLIP_BUDGET_EXCEEDED}: {estimate.describe(remaining)}"]
+
+    def estimate_clip_budget(
+        self, job: VerificationJob, cap: int | None = None
+    ) -> ClipBudgetEstimate:
+        """Clip seconds, tokens and cost the verifier is expected to spend on ``job``."""
+        settings = self._settings
+        return estimate_clip_budget(
+            job.analysis.profile,
+            job.dedup.candidates,
+            job.anchors,
+            max_candidates=self.resolved_max_candidates(job) if cap is None else cap,
+            batch_size=settings.verifier_batch_size,
+            model_name=settings.gemini_verifier_model,
+            pricing_table=settings.resolved_gemini_model_pricing,
+            duration_sec=job.duration_sec,
+        )
+
+    @staticmethod
+    def _cross_check_goals(
+        analysis: AnalysisContext, merged: VerificationResult, anchor_phase: VerificationResult
+    ) -> None:
+        check = cross_check_goal_stoppages(
+            merged.events, judgements_from_records(anchor_phase.verdicts), analysis.profile
+        )
+        merged.events = check.events
+        merged.warnings.extend(check.warnings)
+        dropped = {id(goal) for goal in check.dropped}
+        for record in merged.verdicts:
+            if record.subject_object_id in dropped:
+                record.survived = False
+
+
+def merge_phases(
+    anchor_phase: VerificationResult, event_phase: VerificationResult
+) -> VerificationResult:
+    """One result for both phases; event item ids continue after the anchor item ids."""
+    offset = max((record.item_id for record in anchor_phase.verdicts), default=0)
+    for record in event_phase.verdicts:
+        record.item_id += offset
+    return VerificationResult(
+        events=list(event_phase.events),
+        anchors=list(anchor_phase.anchors),
+        usages=[*anchor_phase.usages, *event_phase.usages],
+        warnings=[*anchor_phase.warnings, *event_phase.warnings],
+        verdicts=[*anchor_phase.verdicts, *event_phase.verdicts],
+    )
+
+
+def _failed_open(phase: _Phase, warning: str) -> VerificationResult:
+    for event in phase.events:
+        mark_event_unverified(event)
+    for anchor in phase.anchors:
+        mark_anchor_unverified(anchor)
+    return VerificationResult(
+        events=list(phase.events), anchors=list(phase.anchors), warnings=[warning]
+    )
+
+
+def _remaining_budget_usd() -> float | None:
+    scope = current_job_scope()
+    if scope is None or scope.budget.max_cost_usd is None:
+        return None
+    return max(0.0, scope.budget.max_cost_usd - scope.budget.estimated_cost_usd)

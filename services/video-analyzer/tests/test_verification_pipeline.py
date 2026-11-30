@@ -50,6 +50,7 @@ class _RecordingVerifier(BaseEventVerifier):
         conflict_groups=(),
         cancel_event=None,
         max_candidates=None,
+        duration_sec=None,
     ) -> VerificationResult:
         self.calls.append(
             {
@@ -109,15 +110,22 @@ def test_verifier_receives_deduplicated_candidates_anchors_and_the_mezzanine(
         sample_job_request
     )
 
-    assert len(verifier.calls) == 1
-    call = verifier.calls[0]
-    assert [e.definition.prompt_code for e in call["events"]] == [CODE_STEAL, CODE_GOAL_CONCEDED]
-    assert [a.type for a in call["anchors"]] == [
+    # Anchors are verified first, then the events (#181).
+    assert len(verifier.calls) == 2
+    anchor_call, event_call = verifier.calls
+    assert anchor_call["events"] == []
+    assert [a.type for a in anchor_call["anchors"]] == [
         TimeAnchorType.PERIOD_START,
         TimeAnchorType.PERIOD_END,
     ]
-    assert call["mezzanine_exists"] is True
-    assert call["mezzanine_name"] == "pass1_mezzanine.mp4"
+    assert event_call["anchors"] == []
+    assert [e.definition.prompt_code for e in event_call["events"]] == [
+        CODE_STEAL,
+        CODE_GOAL_CONCEDED,
+    ]
+    for call in verifier.calls:
+        assert call["mezzanine_exists"] is True
+        assert call["mezzanine_name"] == "pass1_mezzanine.mp4"
     assert len(draft.events) == 2
     assert "pass1Verification" in draft.diagnostics.timings_sec
 
@@ -173,7 +181,7 @@ def test_verified_events_feed_dead_time_filtering_before_pass2(
     ).run(sample_job_request)
 
     seen_times.extend(event.video_time_sec for event in draft.events)
-    assert len(verifier.calls[0]["events"]) == 3  # the verifier still sees every candidate
+    assert len(verifier.calls[1]["events"]) == 3  # the verifier still sees every candidate
     assert seen_times == [50.0, 160.0]
     assert any("Dropped dead-time event" in w for w in draft.diagnostics.warnings)
     assert draft.diagnostics.pass2_windows_processed == 2
@@ -185,7 +193,8 @@ def test_verifier_usage_and_warnings_reach_the_draft_diagnostics(
     usage = GeminiTokenUsage(
         call_count=1, prompt_tokens=1000, candidates_tokens=50, total_tokens=1050
     )
-    verifier = _RecordingVerifier(usages=[usage, usage], warnings=["Verifier note."])
+    # One usage per phase: the anchor and the event phase each make one call.
+    verifier = _RecordingVerifier(usages=[usage], warnings=["Verifier note."])
 
     draft = _orchestrator(
         tmp_path,
@@ -304,7 +313,7 @@ def test_global_timeline_offsets_are_normalized_before_dedup_and_anchors(
         tmp_path, verifier, pass1=pass1, ffmpeg=_TwoChunkFFmpeg(), cap_resolver=MockCapResolver()
     ).run(sample_job_request)
 
-    assert [e.video_time_sec for e in verifier.calls[0]["events"]] == [190.0, 235.0]
+    assert [e.video_time_sec for e in verifier.calls[1]["events"]] == [190.0, 235.0]
     assert verifier.calls[0]["anchor_times"] == [130.0]
     assert any("normalized 3 Pass 1 offset(s)" in w for w in draft.diagnostics.warnings)
 

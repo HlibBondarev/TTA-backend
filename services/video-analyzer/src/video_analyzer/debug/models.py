@@ -209,6 +209,7 @@ class VerdictArtifactRecord(CamelCaseModel):
     verdict: VerdictKind | None = None
     relabel_prompt_code: str | None = None
     relabel_event_definition_id: UUID | None = None
+    retime_offset_sec: float | None = None
     acting_team: ActingTeam | None = None
     is_live_play: bool | None = None
     actor_cap_color: str | None = None
@@ -216,6 +217,7 @@ class VerdictArtifactRecord(CamelCaseModel):
     rationale: str | None = None
     final_label: str | None = None
     final_event_definition_id: UUID | None = None
+    final_video_time_sec: float | None = None
     survived: bool
 
 

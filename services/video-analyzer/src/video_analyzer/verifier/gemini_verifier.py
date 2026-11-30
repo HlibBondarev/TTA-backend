@@ -36,6 +36,7 @@ from video_analyzer.schemas.draft import GeminiTokenUsage, TimeAnchorType
 from video_analyzer.sport.context import AnalysisContext
 from video_analyzer.usage import extract_usage_or_unknown
 from video_analyzer.verifier.apply import (
+    RetimeBounds,
     apply_anchor_verdict,
     apply_event_verdict,
     mark_anchor_unverified,
@@ -43,6 +44,7 @@ from video_analyzer.verifier.apply import (
     settle_conflict_groups,
 )
 from video_analyzer.verifier.base import BaseEventVerifier
+from video_analyzer.verifier.clip_items import ClipItem, build_items, select_items
 from video_analyzer.verifier.models import (
     VerdictRecord,
     VerdictStatus,
@@ -59,51 +61,12 @@ from video_analyzer.verifier.prompt import (
 
 logger = logging.getLogger(__name__)
 
-# Asymmetric windows: events are judged mostly by what led up to them, anchors by what follows.
-EVENT_PRE_SEC: float = 3.0
-EVENT_POST_SEC: float = 2.0
-ANCHOR_PRE_SEC: float = 2.0
-ANCHOR_POST_SEC: float = 3.0
+# Clip windows come from the sport profile (per event definition / anchor type).
 VERIFIER_VIDEO_FPS: int = 4
 VERIFIER_MIME_TYPE: str = "video/mp4"
 VERIFIER_CLIP_DIRNAME: str = "verifier_clips"
 DEFAULT_MAX_ATTEMPTS: int = 2
-
-
-@dataclass(slots=True)
-class _Item:
-    """One candidate (event or anchor) queued for verification."""
-
-    item_id: int
-    event: Pass1EventCandidate | None = None
-    anchor: Pass1AnchorCandidate | None = None
-
-    @property
-    def is_anchor(self) -> bool:
-        return self.anchor is not None
-
-    @property
-    def time_sec(self) -> float:
-        if self.anchor is not None:
-            return self.anchor.video_time_sec
-        assert self.event is not None
-        return self.event.video_time_sec
-
-    @property
-    def pre_sec(self) -> float:
-        return ANCHOR_PRE_SEC if self.is_anchor else EVENT_PRE_SEC
-
-    @property
-    def post_sec(self) -> float:
-        return ANCHOR_POST_SEC if self.is_anchor else EVENT_POST_SEC
-
-    @property
-    def clip_start_sec(self) -> float:
-        return max(0.0, self.time_sec - self.pre_sec)
-
-    @property
-    def clip_end_sec(self) -> float:
-        return self.time_sec + self.post_sec
+_TIME_DECIMALS: int = 3
 
 
 @dataclass(slots=True)
@@ -152,6 +115,10 @@ class GeminiClipVerifier(BaseEventVerifier):
 
     # ------------------------------------------------------------------ public API
 
+    @property
+    def max_candidates(self) -> int | None:
+        return self._max_candidates
+
     def verify(
         self,
         context: AnalysisContext,
@@ -162,10 +129,11 @@ class GeminiClipVerifier(BaseEventVerifier):
         conflict_groups: Sequence[LabelConflictGroup] = (),
         cancel_event: threading.Event | None = None,
         max_candidates: int | None = None,
+        duration_sec: float | None = None,
     ) -> VerificationResult:
         limit = self._max_candidates if max_candidates is None else max(1, max_candidates)
-        items = self._build_items(events, anchors)
-        selected, skipped = items[:limit], items[limit:]
+        items = build_items(context.profile, events, anchors, duration_sec)
+        selected, skipped = select_items(items, limit)
         competing = self._competing_labels(conflict_groups)
         blocked = threading.Event()
         batches = [
@@ -173,7 +141,7 @@ class GeminiClipVerifier(BaseEventVerifier):
             for offset in range(0, len(selected), self._batch_size)
         ]
 
-        def run_batch(batch: list[_Item]) -> _BatchOutcome:
+        def run_batch(batch: list[ClipItem]) -> _BatchOutcome:
             return self._verify_batch(
                 context, batch, mezzanine_path, work_dir, competing, blocked, cancel_event
             )
@@ -202,17 +170,6 @@ class GeminiClipVerifier(BaseEventVerifier):
     # ------------------------------------------------------------------ batching
 
     @staticmethod
-    def _build_items(
-        events: Sequence[Pass1EventCandidate], anchors: Sequence[Pass1AnchorCandidate]
-    ) -> list[_Item]:
-        """Anchors first (they define dead time), then events, each with a stable item id."""
-        items = [_Item(item_id=0, anchor=anchor) for anchor in anchors]
-        items += [_Item(item_id=0, event=event) for event in events]
-        for index, item in enumerate(items, start=1):
-            item.item_id = index
-        return items
-
-    @staticmethod
     def _competing_labels(groups: Sequence[LabelConflictGroup]) -> dict[int, tuple[str, ...]]:
         """Map each conflict-group member (by object id) to the labels of its competitors."""
         competing: dict[int, tuple[str, ...]] = {}
@@ -235,7 +192,7 @@ class GeminiClipVerifier(BaseEventVerifier):
     def _verify_batch(
         self,
         context: AnalysisContext,
-        batch: list[_Item],
+        batch: list[ClipItem],
         mezzanine_path: Path,
         work_dir: Path,
         competing: dict[int, tuple[str, ...]],
@@ -288,7 +245,7 @@ class GeminiClipVerifier(BaseEventVerifier):
     def _prepare_clips(
         self,
         context: AnalysisContext,
-        batch: list[_Item],
+        batch: list[ClipItem],
         mezzanine_path: Path,
         work_dir: Path,
         competing: dict[int, tuple[str, ...]],
@@ -323,7 +280,7 @@ class GeminiClipVerifier(BaseEventVerifier):
 
     @staticmethod
     def _describe(
-        context: AnalysisContext, item: _Item, competing: dict[int, tuple[str, ...]]
+        context: AnalysisContext, item: ClipItem, competing: dict[int, tuple[str, ...]]
     ) -> ClipDescriptor:
         start = max(0.0, item.time_sec - item.pre_sec)
         offset = item.time_sec - start
@@ -336,6 +293,11 @@ class GeminiClipVerifier(BaseEventVerifier):
                 period_number=item.anchor.period_number,
                 candidate_offset_sec=offset,
                 clip_duration_sec=duration,
+                max_retime_offset_sec=(
+                    None
+                    if item.retime_latest_sec is None
+                    else round(item.retime_latest_sec - item.time_sec, _TIME_DECIMALS)
+                ),
             )
         assert item.event is not None
         event = item.event
@@ -356,7 +318,6 @@ class GeminiClipVerifier(BaseEventVerifier):
             clip_duration_sec=duration,
             alternatives=alternatives,
             competing_labels=competing.get(id(event), ()),
-            tracked_attack_direction=event.tracked_attack_direction,
             resolved_defended_side=event.orientation_defended_side,
         )
 
@@ -450,7 +411,7 @@ class GeminiClipVerifier(BaseEventVerifier):
     @staticmethod
     def _apply(
         context: AnalysisContext,
-        items: list[_Item],
+        items: list[ClipItem],
         verdicts: dict[int, VerifierVerdict],
         conflict_groups: Sequence[LabelConflictGroup],
         usages: list[GeminiTokenUsage | None],
@@ -470,7 +431,7 @@ class GeminiClipVerifier(BaseEventVerifier):
                 GeminiClipVerifier._new_record(item, verdict, catalog, item.item_id in skipped_ids)
             )
             if item.anchor is not None:
-                kept_anchor = GeminiClipVerifier._settle_anchor(item.anchor, verdict, warnings)
+                kept_anchor = GeminiClipVerifier._settle_anchor(item, verdict, warnings)
                 if kept_anchor is not None:
                     anchors.append(kept_anchor)
             elif item.event is not None:
@@ -500,7 +461,7 @@ class GeminiClipVerifier(BaseEventVerifier):
 
     @staticmethod
     def _dropped_stoppage_ends(
-        items: Sequence[_Item], kept: Sequence[Pass1AnchorCandidate]
+        items: Sequence[ClipItem], kept: Sequence[Pass1AnchorCandidate]
     ) -> list[Pass1AnchorCandidate]:
         """``StoppageEnd`` anchors the verifier removed."""
         kept_ids = {id(anchor) for anchor in kept}
@@ -514,7 +475,7 @@ class GeminiClipVerifier(BaseEventVerifier):
 
     @staticmethod
     def _new_record(
-        item: _Item,
+        item: ClipItem,
         verdict: VerifierVerdict | None,
         catalog: dict[str, Any],
         skipped: bool,
@@ -540,6 +501,7 @@ class GeminiClipVerifier(BaseEventVerifier):
         record.verdict = verdict.verdict
         record.relabel_prompt_code = verdict.relabel_prompt_code
         record.relabel_event_definition_id = target.event_definition_id if target else None
+        record.retime_offset_sec = verdict.retime_offset_sec
         record.acting_team = verdict.acting_team
         record.is_live_play = verdict.is_live_play
         record.actor_cap_color = verdict.actor_cap_color
@@ -558,7 +520,7 @@ class GeminiClipVerifier(BaseEventVerifier):
     @staticmethod
     def _finalize_records(
         records: list[VerdictRecord],
-        items: list[_Item],
+        items: list[ClipItem],
         events: list[Pass1EventCandidate],
         anchors: list[Pass1AnchorCandidate],
     ) -> None:
@@ -568,18 +530,19 @@ class GeminiClipVerifier(BaseEventVerifier):
             candidate = item.anchor if item.anchor is not None else item.event
             record.survived = id(candidate) in survivors
             record.final_label = GeminiClipVerifier._label_of(item)
+            record.final_video_time_sec = item.time_sec
             if item.event is not None:
                 record.final_event_definition_id = item.event.definition.event_definition_id
 
     @staticmethod
-    def _label_of(item: _Item) -> str:
+    def _label_of(item: ClipItem) -> str:
         if item.anchor is not None:
             return item.anchor.type.value
         assert item.event is not None
         return item.event.definition.prompt_code
 
     @staticmethod
-    def _period_of(item: _Item) -> int:
+    def _period_of(item: ClipItem) -> int:
         if item.anchor is not None:
             return item.anchor.period_number
         assert item.event is not None
@@ -605,14 +568,17 @@ class GeminiClipVerifier(BaseEventVerifier):
 
     @staticmethod
     def _settle_anchor(
-        anchor: Pass1AnchorCandidate,
+        item: ClipItem,
         verdict: VerifierVerdict | None,
         warnings: list[str],
     ) -> Pass1AnchorCandidate | None:
+        anchor = item.anchor
+        assert anchor is not None
         if verdict is None:
             mark_anchor_unverified(anchor)
             return anchor
-        kept, warning = apply_anchor_verdict(anchor, verdict)
+        bounds = None if item.retime_latest_sec is None else RetimeBounds(item.retime_latest_sec)
+        kept, warning = apply_anchor_verdict(anchor, verdict, bounds)
         if warning:
             warnings.append(warning)
         return kept

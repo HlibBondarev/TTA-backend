@@ -461,6 +461,7 @@ class ReplayRecorder:
             verdict=record.verdict,
             relabel_prompt_code=record.relabel_prompt_code,
             relabel_event_definition_id=record.relabel_event_definition_id,
+            retime_offset_sec=record.retime_offset_sec,
             acting_team=record.acting_team,
             is_live_play=record.is_live_play,
             actor_cap_color=record.actor_cap_color,
@@ -468,6 +469,7 @@ class ReplayRecorder:
             rationale=record.rationale,
             final_label=record.final_label,
             final_event_definition_id=record.final_event_definition_id,
+            final_video_time_sec=record.final_video_time_sec,
             survived=record.survived,
         )
 

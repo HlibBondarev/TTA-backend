@@ -1,23 +1,18 @@
-"""Resolved sides the verifier may be told before verification has settled the periods.
+"""Resolved sides the event verifier may be told once the anchors are verified (#176, #181).
 
-Every ``PeriodStart`` is still unverified when the verifier runs, and verification can drop any
-number of them in one run, which can renumber the periods after them. An event's resolved side is
-therefore only handed to the verifier when it is the same in every scenario: each subset of the
-unverified starts dropped, segmented by the real :class:`PeriodSegmenter` (with and without the
-candidate events as boundary evidence, since verification can drop events too). In practice the
-first half keeps its side and the second half relies on the post-segmentation polarity repair.
-
-``PeriodEnd`` anchors are kept in every scenario: they pin the period numbering, and also
-enumerating their drops withholds every side, even in period 1. A scenario that leaves no period
-boundary at all is skipped: segmentation then emits no periods
-and keeps the raw Gemini labels, so there is no period structure a side could be checked against.
+Anchors are verified before events (#181), so every ``PeriodStart`` the verifier dropped or
+re-timed is already settled when the events are judged. The periods of the events are then
+placed by the real :class:`PeriodSegmenter` on the verified anchors. Event verification can still
+drop events, and the segmenter uses events as boundary evidence, so an event's side is only handed
+to the verifier when it is the same with and without the candidate events as evidence. A scenario
+that leaves no period boundary at all is skipped: segmentation then emits no periods and keeps the
+raw Gemini labels, so there is no period structure a side could be checked against.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import replace
-from itertools import combinations
 
 from video_analyzer.pass1.models import GoalSide, Pass1AnchorCandidate, Pass1EventCandidate
 from video_analyzer.pass1.period_segmenter import (
@@ -27,10 +22,6 @@ from video_analyzer.pass1.period_segmenter import (
     period_number_at,
 )
 from video_analyzer.pipeline.orientation import MatchOrientation
-from video_analyzer.schemas.draft import TimeAnchorType
-
-MAX_UNVERIFIED_STARTS: int = 8
-"""Above this many starts (2^n scenarios) no side is given to the verifier at all."""
 
 
 def _segment(
@@ -46,7 +37,7 @@ def _segment(
 
 
 class VerifierSides:
-    """Period placements of every scenario verification could still produce."""
+    """Period placements of every scenario event verification could still produce."""
 
     def __init__(
         self, scenarios: Sequence[Sequence[SegmentedPeriod]], lead_sec: float = 0.0
@@ -57,29 +48,22 @@ class VerifierSides:
         self._lead_sec = lead_sec
 
     @classmethod
-    def build(
+    def after_anchor_verification(
         cls,
         anchors: Sequence[Pass1AnchorCandidate],
         events: Sequence[Pass1EventCandidate],
         rules: PeriodRules,
         duration_sec: float,
-    ) -> VerifierSides | None:
-        """Segment every scenario; ``None`` when there are too many starts to enumerate.
+    ) -> VerifierSides:
+        """Segment the verified ``anchors`` with and without ``events`` as boundary evidence.
 
-        The first scenario keeps every start and every event (the provisional baseline).
+        The first scenario keeps every event (the provisional baseline).
         """
-        starts = [a for a in anchors if a.type == TimeAnchorType.PERIOD_START]
-        if len(starts) > MAX_UNVERIFIED_STARTS:
-            return None
-        others = [a for a in anchors if a.type != TimeAnchorType.PERIOD_START]
         scenarios: list[list[SegmentedPeriod]] = []
-        for count in range(len(starts) + 1):
-            for dropped in combinations(range(len(starts)), count):
-                kept = [start for index, start in enumerate(starts) if index not in dropped]
-                for evidence in (events, ()):
-                    periods = _segment([*kept, *others], evidence, rules, duration_sec)
-                    if periods or not scenarios:
-                        scenarios.append(periods)
+        for evidence in (events, ()):
+            periods = _segment(anchors, evidence, rules, duration_sec)
+            if periods or not scenarios:
+                scenarios.append(periods)
         return cls(scenarios, rules.period_start_lead_sec)
 
     @property
@@ -87,7 +71,7 @@ class VerifierSides:
         return len(self._scenarios)
 
     def period_at(self, time_sec: float) -> int | None:
-        """Provisional period of ``time_sec`` (nothing dropped)."""
+        """Provisional period of ``time_sec`` (every event kept)."""
         return period_number_at(self._scenarios[0], time_sec, self._lead_sec)
 
     def stable_defended_side(
