@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import sys
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -346,32 +347,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.command == "evaluate":
-        # Offline scoring needs no settings, API keys, or .env file.
-        return _run_evaluate(args)
+    # Offline scoring and replays need no settings, API keys, or .env file.
+    offline_runner = _OFFLINE_COMMANDS.get(args.command)
+    if offline_runner is not None:
+        return offline_runner(args)
 
-    if args.command == "replay-periods":
-        return _run_replay_periods(args)
-
-    if args.command == "replay-anchors":
-        return _run_replay_anchors(args)
-
-    if args.command == "replay-orientation":
-        return _run_replay_orientation(args)
-
-    if args.command == "replay-goal-links":
-        return _run_replay_goal_links(args)
-
-    if args.env_file is not None:
-        raw_env = args.env_file.strip()
-        env_path = Path(raw_env)
-        if not raw_env or not env_path.is_file():
-            print(f"Error: env file not found: {args.env_file}", file=sys.stderr)
-            return 2
-        settings = Settings(_env_file=env_path)
-    else:
-        default_env = Path(".env")
-        settings = Settings(_env_file=default_env) if default_env.is_file() else Settings()
+    settings = _load_settings(args.env_file)
+    if settings is None:
+        return 2
 
     logging.basicConfig(
         level=getattr(logging, settings.log_level.upper(), logging.INFO),
@@ -395,6 +378,19 @@ def main(argv: list[str] | None = None) -> int:
 
     parser.print_help()
     return 1
+
+
+def _load_settings(env_file: str | None) -> Settings | None:
+    """Settings from ``--env-file`` (``None`` when it is missing), else from ``./.env``."""
+    if env_file is None:
+        default_env = Path(".env")
+        return Settings(_env_file=default_env) if default_env.is_file() else Settings()
+    raw_env = env_file.strip()
+    env_path = Path(raw_env)
+    if not raw_env or not env_path.is_file():
+        print(f"Error: env file not found: {env_file}", file=sys.stderr)
+        return None
+    return Settings(_env_file=env_path)
 
 
 def _run_evaluate(args: argparse.Namespace) -> int:
@@ -887,6 +883,16 @@ def _format_gemini_usage_summary(gemini_usage: GeminiUsageDiagnostics) -> str | 
         f"thoughts={thoughts_text}, total={total_text} tokens, "
         f"est_cost={cost_text}."
     )
+
+
+_OFFLINE_COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
+    "evaluate": _run_evaluate,
+    "replay-periods": _run_replay_periods,
+    "replay-anchors": _run_replay_anchors,
+    "replay-orientation": _run_replay_orientation,
+    "replay-goal-links": _run_replay_goal_links,
+}
+"""Commands that run fully offline, without settings, API keys or an ``.env`` file."""
 
 
 if __name__ == "__main__":
