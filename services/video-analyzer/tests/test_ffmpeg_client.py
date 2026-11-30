@@ -1464,7 +1464,8 @@ def test_extract_frame_at_returns_none_past_the_end(monkeypatch: pytest.MonkeyPa
 
 
 def test_extract_frame_at_rejects_degenerate_frame_sizes() -> None:
+    client = FFmpegClient(hwaccel="none")
+    mezzanine = Path("mezzanine.mp4")
+
     with pytest.raises(ValueError, match="at least 2 pixels"):
-        FFmpegClient(hwaccel="none").extract_frame_at(
-            Path("mezzanine.mp4"), 1.0, frame_width=1, frame_height=18
-        )
+        client.extract_frame_at(mezzanine, 1.0, frame_width=1, frame_height=18)
