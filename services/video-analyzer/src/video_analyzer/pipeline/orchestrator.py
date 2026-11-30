@@ -15,6 +15,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from video_analyzer.config import Settings
+from video_analyzer.debug.recorder import ReplayRecorder
+from video_analyzer.debug.redaction import ArtifactRedactor
 from video_analyzer.detectors.base import BaseObjectDetector
 from video_analyzer.detectors.concurrency import ConcurrencyLimitedDetector, TimedDetector
 from video_analyzer.gemini.resilience import (
@@ -367,6 +369,7 @@ class VideoAnalysisOrchestrator:
             warnings.extend(start_warnings)
 
             analysis = build_analysis_context(request.match_snapshot, request.runtime_hints)
+            recorder = self._replay_recorder(request, analysis, debug_dir)
             chunk_results, pass1_timings, normalize_warnings = self._run_pass1(
                 video_path=video_path,
                 probe=probe,
@@ -375,6 +378,7 @@ class VideoAnalysisOrchestrator:
                 work_dir=work_dir,
                 cancel_event=cancel_event,
                 progress_callback=progress_callback,
+                recorder=recorder,
             )
             timings.update(pass1_timings)
             warnings.extend(normalize_warnings)
@@ -387,12 +391,15 @@ class VideoAnalysisOrchestrator:
                 profile=analysis.profile,
             )
             warnings.extend(dedup.warnings)
+            recorder.record_deduplication(chunk_results, dedup)
 
-            anchor_cands, anchor_warnings = self._anchor_reconciler.reconcile(
+            reconciliation = self._anchor_reconciler.reconcile_detailed(
                 chunk_results=chunk_results,
                 total_duration_sec=probe.duration_sec,
             )
-            warnings.extend(anchor_warnings)
+            anchor_cands = reconciliation.anchors
+            warnings.extend(reconciliation.warnings)
+            recorder.record_anchor_reconciliation(reconciliation)
 
             verification, verifier_sec = self._run_verification(
                 analysis=analysis,
@@ -406,11 +413,19 @@ class VideoAnalysisOrchestrator:
             )
             timings["pass1Verification"] = verifier_sec
             warnings.extend(verification.warnings)
+            recorder.record_verification(
+                dedup.candidates,
+                anchor_cands,
+                verification,
+                verifier_enabled=self._verifier is not None,
+                model_name=self._settings.gemini_verifier_model,
+            )
 
             events_cand, dead_time_warnings = filter_dead_time_events(
                 verification.events, verification.anchors
             )
             warnings.extend(dead_time_warnings)
+            recorder.record_dead_time(verification.events, events_cand)
             draft_anchors = self._to_draft_anchors(verification.anchors, video_start_utc)
 
             pass2 = self._run_pass2(
@@ -426,6 +441,7 @@ class VideoAnalysisOrchestrator:
                 warnings=warnings,
             )
             timings.update(pass2.timings)
+            recorder.record_pass2(events_cand, pass2.events)
             warnings.extend(self._breaker_warnings(scope))
 
             gemini_usage = build_gemini_usage_diagnostics(
@@ -480,6 +496,18 @@ class VideoAnalysisOrchestrator:
                     gemini_usage=gemini_usage,
                 ),
             )
+
+    def _replay_recorder(
+        self,
+        request: AnalyzeJobRequest,
+        analysis: AnalysisContext,
+        debug_dir: Path | None,
+    ) -> ReplayRecorder:
+        """Build the job's replay recorder (a no-op without a debug directory)."""
+        if debug_dir is None:
+            return ReplayRecorder(None, request.job_id)
+        redactor = ArtifactRedactor.for_job(analysis.lineup, self._settings)
+        return ReplayRecorder(debug_dir, request.job_id, redactor)
 
     def _build_model_metadata(
         self,
@@ -597,6 +625,7 @@ class VideoAnalysisOrchestrator:
         work_dir: Path,
         cancel_event: threading.Event | None,
         progress_callback: Callable[[str, int], None] | None,
+        recorder: ReplayRecorder | None = None,
     ) -> tuple[list[tuple[VideoChunk, Pass1ChunkResult]], dict[str, float], list[str]]:
         opts = request.analysis_options
         self._report(progress_callback, "pass1_chunking", 10)
@@ -638,6 +667,10 @@ class VideoAnalysisOrchestrator:
             before_task=lambda: self._check_cancelled(cancel_event),
         )
         vlm_sec = round(time.monotonic() - t_vlm, 3)
+        if recorder is not None:
+            recorder.record_pass1_chunks(
+                chunk_results, lambda chunk: self._pass1.describe_request(analysis, chunk)
+            )
         chunk_results, normalize_warnings = self._normalize_chunk_results(chunk_results)
         return (
             chunk_results,

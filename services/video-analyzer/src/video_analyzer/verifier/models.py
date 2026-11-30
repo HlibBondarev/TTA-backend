@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
+from uuid import UUID
 
 from pydantic import BaseModel, Field
 
@@ -51,6 +52,49 @@ class VerifierBatchResponse(BaseModel):
     verdicts: list[VerifierVerdict] = Field(default_factory=list)
 
 
+class VerdictStatus(StrEnum):
+    """Whether a verification item received a verdict."""
+
+    VERDICT = "verdict"
+    MISSING = "missing"
+    SKIPPED = "skipped"
+
+
+@dataclass(slots=True)
+class VerdictRecord:
+    """Machine-readable account of one verified item, kept for replayable debug artifacts.
+
+    ``label`` and ``event_definition_id`` describe the candidate as submitted; the ``final_*``
+    fields describe it after the verdict was applied. ``survived`` is False when the verdict or
+    the post-verification pruning removed the item.
+    """
+
+    item_id: int
+    is_anchor: bool
+    video_time_sec: float
+    period_number: int
+    label: str
+    clip_start_sec: float
+    clip_end_sec: float
+    fps: int
+    status: VerdictStatus
+    event_definition_id: UUID | None = None
+    verdict: VerdictKind | None = None
+    relabel_prompt_code: str | None = None
+    relabel_event_definition_id: UUID | None = None
+    acting_team: ActingTeam | None = None
+    is_live_play: bool | None = None
+    actor_cap_color: str | None = None
+    confidence: float | None = None
+    rationale: str | None = None
+    final_label: str | None = None
+    final_event_definition_id: UUID | None = None
+    survived: bool = True
+    # ``id()`` of the verified candidate object: links the record to upstream debug ids within
+    # the running process only and is never persisted.
+    subject_object_id: int = 0
+
+
 @dataclass(slots=True)
 class VerificationResult:
     """Verified events and anchors plus the accounting data of the verification stage."""
@@ -59,3 +103,5 @@ class VerificationResult:
     anchors: list[Pass1AnchorCandidate]
     usages: list[GeminiTokenUsage | None] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    # One record per verification item; empty when the stage did not run or failed open.
+    verdicts: list[VerdictRecord] = field(default_factory=list)

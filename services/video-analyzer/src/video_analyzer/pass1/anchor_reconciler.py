@@ -8,6 +8,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from video_analyzer.media.ffmpeg_client import VideoChunk
+from video_analyzer.pass1.anchor_decisions import (
+    AnchorDecisionKind,
+    AnchorInput,
+    AnchorReconciliationResult,
+    classify_anchor_decisions,
+)
 from video_analyzer.pass1.models import Pass1AnchorCandidate, Pass1ChunkResult
 from video_analyzer.schemas.draft import TimeAnchorType
 
@@ -31,6 +37,8 @@ class _StoppageInterval:
     start: Pass1AnchorCandidate
     end: Pass1AnchorCandidate
     source_chunks: set[int] = field(default_factory=set)
+    # Endpoints of repeated observations folded into this interval by ``_dedupe_intervals``.
+    absorbed: list[Pass1AnchorCandidate] = field(default_factory=list)
 
     @property
     def combined_confidence(self) -> float:
@@ -50,44 +58,44 @@ class AnchorReconciler:
         min_confidence: float = 0.5,
     ) -> tuple[list[Pass1AnchorCandidate], list[str]]:
         """Deduplicate, enforce 1 PeriodStart + 1 PeriodEnd per period, and pair stoppages."""
-        warnings: list[str] = []
-        by_period: dict[int, list[_IndexedAnchor]] = defaultdict(list)
-        chunk_bounds: dict[int, tuple[float, float]] = {}
+        result = self.reconcile_detailed(chunk_results, total_duration_sec, min_confidence)
+        return result.anchors, result.warnings
 
-        for chunk, result in chunk_results:
-            chunk_bounds[chunk.index] = (chunk.start_sec, chunk.end_sec)
-            chunk_duration = max(0.0, chunk.end_sec - chunk.start_sec)
-            for raw in result.time_anchors:
-                if raw.time_sec < 0.0 or raw.time_sec > chunk_duration + 1e-6:
-                    warnings.append(
-                        f"Ignored out-of-range Pass 1 anchor offset {raw.time_sec:.3f}s "
-                        f"in chunk {chunk.index} (valid range: 0.000s..{chunk_duration:.3f}s)."
-                    )
-                    continue
-                if raw.confidence < min_confidence:
-                    continue
-                abs_time = max(0.0, min(total_duration_sec, chunk.start_sec + raw.time_sec))
-                by_period[raw.period_number].append(
-                    _IndexedAnchor(
-                        chunk_index=chunk.index,
-                        anchor=Pass1AnchorCandidate(
-                            video_time_sec=round(abs_time, 3),
-                            period_number=raw.period_number,
-                            type=TimeAnchorType(raw.type),
-                            confidence=raw.confidence,
-                            needs_review=raw.confidence < 0.80,
-                            evidence=raw.evidence,
-                        ),
-                    )
+    def reconcile_detailed(
+        self,
+        chunk_results: Sequence[tuple[VideoChunk, Pass1ChunkResult]],
+        total_duration_sec: float,
+        min_confidence: float = 0.5,
+    ) -> AnchorReconciliationResult:
+        """Like :meth:`reconcile`, additionally returning every input and its decision.
+
+        Args:
+            chunk_results: Chunk-relative Pass 1 results with their chunks.
+            total_duration_sec: Video duration used to clamp absolute anchor times.
+            min_confidence: Anchors below this confidence are ignored.
+
+        Returns:
+            The reconciled anchors, warnings, inputs and one decision per input.
+        """
+        warnings: list[str] = []
+        inputs = self._collect_inputs(chunk_results, total_duration_sec, min_confidence, warnings)
+        chunk_bounds = {chunk.index: (chunk.start_sec, chunk.end_sec) for chunk, _ in chunk_results}
+        by_period: dict[int, list[_IndexedAnchor]] = defaultdict(list)
+        for item in inputs:
+            if item.candidate is not None:
+                by_period[item.period_number].append(
+                    _IndexedAnchor(chunk_index=item.chunk_index, anchor=item.candidate)
                 )
 
         by_period_reconciled: dict[int, list[Pass1AnchorCandidate]] = {}
+        absorbed_into: dict[int, Pass1AnchorCandidate] = {}
         for period_num in sorted(by_period):
             period_anchors = self._reconcile_period(
                 period_num=period_num,
                 indexed_anchors=by_period[period_num],
                 chunk_bounds=chunk_bounds,
                 warnings=warnings,
+                absorbed_into=absorbed_into,
             )
             if period_anchors:
                 by_period_reconciled[period_num] = period_anchors
@@ -98,7 +106,61 @@ class AnchorReconciler:
         for period_num in sorted(by_period_reconciled):
             reconciled.extend(by_period_reconciled[period_num])
         reconciled.sort(key=lambda a: (a.period_number, a.video_time_sec, a.type.value))
-        return reconciled, warnings
+        return AnchorReconciliationResult(
+            anchors=reconciled,
+            warnings=warnings,
+            inputs=inputs,
+            decisions=classify_anchor_decisions(
+                inputs, reconciled, self._merge_window_sec, absorbed_into
+            ),
+        )
+
+    @staticmethod
+    def _collect_inputs(
+        chunk_results: Sequence[tuple[VideoChunk, Pass1ChunkResult]],
+        total_duration_sec: float,
+        min_confidence: float,
+        warnings: list[str],
+    ) -> list[AnchorInput]:
+        """Convert raw anchors to absolute time; out-of-range and low-confidence ones are marked."""
+        inputs: list[AnchorInput] = []
+        for chunk, result in chunk_results:
+            chunk_duration = max(0.0, chunk.end_sec - chunk.start_sec)
+            for anchor_index, raw in enumerate(result.time_anchors):
+                abs_time = round(
+                    max(0.0, min(total_duration_sec, chunk.start_sec + raw.time_sec)), 3
+                )
+                item = AnchorInput(
+                    input_id=len(inputs) + 1,
+                    chunk_index=chunk.index,
+                    anchor_index=anchor_index,
+                    offset_sec=raw.time_sec,
+                    video_time_sec=abs_time,
+                    period_number=raw.period_number,
+                    type=TimeAnchorType(raw.type),
+                    confidence=raw.confidence,
+                    evidence=raw.evidence,
+                )
+                inputs.append(item)
+                if raw.time_sec < 0.0 or raw.time_sec > chunk_duration + 1e-6:
+                    warnings.append(
+                        f"Ignored out-of-range Pass 1 anchor offset {raw.time_sec:.3f}s "
+                        f"in chunk {chunk.index} (valid range: 0.000s..{chunk_duration:.3f}s)."
+                    )
+                    item.ignored = AnchorDecisionKind.IGNORED_OUT_OF_RANGE
+                    continue
+                if raw.confidence < min_confidence:
+                    item.ignored = AnchorDecisionKind.IGNORED_LOW_CONFIDENCE
+                    continue
+                item.candidate = Pass1AnchorCandidate(
+                    video_time_sec=abs_time,
+                    period_number=raw.period_number,
+                    type=TimeAnchorType(raw.type),
+                    confidence=raw.confidence,
+                    needs_review=raw.confidence < 0.80,
+                    evidence=raw.evidence,
+                )
+        return inputs
 
     def _reconcile_period(
         self,
@@ -106,6 +168,7 @@ class AnchorReconciler:
         indexed_anchors: list[_IndexedAnchor],
         chunk_bounds: dict[int, tuple[float, float]],
         warnings: list[str],
+        absorbed_into: dict[int, Pass1AnchorCandidate] | None = None,
     ) -> list[Pass1AnchorCandidate]:
         starts = self._dedupe_cross_chunk_anchors(
             [item for item in indexed_anchors if item.anchor.type == TimeAnchorType.PERIOD_START],
@@ -158,6 +221,7 @@ class AnchorReconciler:
             upper_bound=upper_bound,
             chunk_bounds=chunk_bounds,
             warnings=warnings,
+            absorbed_into=absorbed_into,
         )
         result.extend(paired_stoppages)
 
@@ -264,7 +328,13 @@ class AnchorReconciler:
         upper_bound: float,
         chunk_bounds: dict[int, tuple[float, float]],
         warnings: list[str],
+        absorbed_into: dict[int, Pass1AnchorCandidate] | None = None,
     ) -> list[Pass1AnchorCandidate]:
+        """Pair, deduplicate and resolve the stoppage anchors of one period.
+
+        ``absorbed_into`` (when given) receives, for every endpoint folded into a deduplicated
+        interval, the surviving endpoint of the same type (keyed by the absorbed anchor's id).
+        """
         in_bounds = [
             item
             for item in stoppage_items
@@ -303,6 +373,8 @@ class AnchorReconciler:
             unpaired_ends.extend(left_ends)
 
         deduped_intervals = self._dedupe_intervals(chunk_intervals, chunk_bounds)
+        if absorbed_into is not None:
+            self._record_absorption(deduped_intervals, absorbed_into)
         resolved_intervals = self._select_non_overlapping_intervals(deduped_intervals)
 
         all_end_times = [
@@ -314,28 +386,22 @@ class AnchorReconciler:
             *(iv.start.video_time_sec for iv in resolved_intervals),
         ]
 
-        remaining_starts = [
-            item
-            for item in unpaired_starts
-            if not self._endpoint_matches_interval(
-                item,
-                resolved_intervals,
-                chunk_bounds,
-                is_start=True,
-                separator_times=all_end_times,
-            )
-        ]
-        remaining_ends = [
-            item
-            for item in unpaired_ends
-            if not self._endpoint_matches_interval(
-                item,
-                resolved_intervals,
-                chunk_bounds,
-                is_start=False,
-                separator_times=all_start_times,
-            )
-        ]
+        remaining_starts = self._filter_matched_endpoints(
+            unpaired_starts,
+            resolved_intervals,
+            chunk_bounds,
+            is_start=True,
+            separator_times=all_end_times,
+            absorbed_into=absorbed_into,
+        )
+        remaining_ends = self._filter_matched_endpoints(
+            unpaired_ends,
+            resolved_intervals,
+            chunk_bounds,
+            is_start=False,
+            separator_times=all_start_times,
+            absorbed_into=absorbed_into,
+        )
 
         deduped_starts = self._dedupe_cross_chunk_anchors(
             remaining_starts,
@@ -472,10 +538,25 @@ class AnchorReconciler:
                 continue
             match_target.source_chunks.update(iv.source_chunks)
             if iv.combined_confidence > match_target.combined_confidence:
+                match_target.absorbed.extend((match_target.start, match_target.end))
                 match_target.start = iv.start
                 match_target.end = iv.end
+            else:
+                match_target.absorbed.extend((iv.start, iv.end))
+            match_target.absorbed.extend(iv.absorbed)
 
         return merged
+
+    @staticmethod
+    def _record_absorption(
+        intervals: list[_StoppageInterval],
+        absorbed_into: dict[int, Pass1AnchorCandidate],
+    ) -> None:
+        """Map each absorbed endpoint to the surviving endpoint of the same type."""
+        for iv in intervals:
+            for anchor in iv.absorbed:
+                is_start = anchor.type == TimeAnchorType.STOPPAGE_START
+                absorbed_into[id(anchor)] = iv.start if is_start else iv.end
 
     def _find_interval_merge_target(
         self,
@@ -540,7 +621,33 @@ class AnchorReconciler:
             accepted.append(iv)
         return accepted
 
-    def _endpoint_matches_interval(
+    def _filter_matched_endpoints(
+        self,
+        items: list[_IndexedAnchor],
+        intervals: list[_StoppageInterval],
+        chunk_bounds: dict[int, tuple[float, float]],
+        *,
+        is_start: bool,
+        separator_times: Sequence[float],
+        absorbed_into: dict[int, Pass1AnchorCandidate] | None,
+    ) -> list[_IndexedAnchor]:
+        """Drop unpaired endpoints that repeat an interval endpoint seen in another chunk.
+
+        Each dropped endpoint is recorded in ``absorbed_into`` (when given) against the
+        endpoint of the interval it matched.
+        """
+        remaining: list[_IndexedAnchor] = []
+        for item in items:
+            match = self._matching_interval(
+                item, intervals, chunk_bounds, is_start=is_start, separator_times=separator_times
+            )
+            if match is None:
+                remaining.append(item)
+            elif absorbed_into is not None:
+                absorbed_into[id(item.anchor)] = match.start if is_start else match.end
+        return remaining
+
+    def _matching_interval(
         self,
         item: _IndexedAnchor,
         intervals: list[_StoppageInterval],
@@ -548,7 +655,8 @@ class AnchorReconciler:
         *,
         is_start: bool,
         separator_times: Sequence[float] | None = None,
-    ) -> bool:
+    ) -> _StoppageInterval | None:
+        """Return the first interval whose endpoint ``item`` repeats, or ``None``."""
         for iv in intervals:
             if item.chunk_index in iv.source_chunks:
                 continue
@@ -568,8 +676,8 @@ class AnchorReconciler:
                 [ref.video_time_sec, item.anchor.video_time_sec],
                 chunk_bounds,
             ):
-                return True
-        return False
+                return iv
+        return None
 
     @staticmethod
     def _pair_cross_chunk_endpoints(

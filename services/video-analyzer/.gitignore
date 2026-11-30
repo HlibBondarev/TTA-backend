@@ -2,3 +2,7 @@
 # Only the documented template and this ignore file are tracked in eval_labels/.
 eval_labels/*
 !eval_labels/sample_labels.example.json
+
+# The root Visual Studio rule "[Dd]ebug/" would also hide the debug-artifact source package.
+# Only that package is re-included; local debug/ run artifacts stay ignored.
+!/src/video_analyzer/debug/
