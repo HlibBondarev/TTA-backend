@@ -21,6 +21,12 @@ from video_analyzer.eval.full_match import (
     evaluate_full_match,
     format_full_match_report,
 )
+from video_analyzer.eval.orientation_replay import (
+    OrientationReplay,
+    hinted_orientation,
+    oracle_period1_defended_side,
+    replay_orientation,
+)
 from video_analyzer.eval.period_replay import (
     PeriodReplay,
     oracle_boundary_anchors,
@@ -51,6 +57,8 @@ from video_analyzer.sport.profile import (
     WaterPoloProfile,
     resolve_sport_profile,
 )
+
+_GOAL_SIDES: tuple[str, ...] = ("left", "right")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -100,6 +108,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--opponent-cap-color",
         default=None,
         help="Optional runtime hint: cap color of the opponent team (not part of the snapshot).",
+    )
+    analyze_cmd.add_argument(
+        "--period1-defended-side",
+        choices=_GOAL_SIDES,
+        default=None,
+        help=(
+            "Optional runtime hint: goal the tracked team defends in period 1. Authoritative for "
+            "the match orientation; later periods follow the sport's end-swap rule."
+        ),
     )
     analyze_cmd.add_argument(
         "--out",
@@ -181,8 +198,57 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     _add_replay_periods_parser(subparsers)
+    _add_replay_orientation_parser(subparsers)
 
     return parser
+
+
+def _add_replay_orientation_parser(subparsers: argparse._SubParsersAction) -> None:
+    replay_cmd = subparsers.add_parser(
+        "replay-orientation",
+        help=(
+            "Re-apply the match orientation and the deterministic polarity repair to an existing "
+            "draft (fully offline, no API calls)."
+        ),
+    )
+    replay_cmd.add_argument("--draft", required=True, help="Path to a generated draft JSON file.")
+    replay_cmd.add_argument(
+        "--draft-out", required=True, help="Path for the repaired draft JSON file."
+    )
+    replay_cmd.add_argument(
+        "--labels",
+        default=None,
+        help="Full-match ground truth; required by --oracle-orientation and --oracle-periods.",
+    )
+    side = replay_cmd.add_mutually_exclusive_group(required=True)
+    side.add_argument(
+        "--period1-defended-side",
+        choices=_GOAL_SIDES,
+        default=None,
+        help="Goal the tracked team defends in period 1 (as the runtime hint).",
+    )
+    side.add_argument(
+        "--oracle-orientation",
+        action="store_true",
+        help="Take the period-1 defended goal from the ground truth.",
+    )
+    replay_cmd.add_argument(
+        "--oracle-periods",
+        action="store_true",
+        help="First re-segment periods with the labelled PeriodStart/PeriodEnd pairs.",
+    )
+    replay_cmd.add_argument(
+        "--periods-count", type=int, default=4, help="Regular periods of the match (default 4)."
+    )
+    replay_cmd.add_argument(
+        "--period-minutes",
+        type=float,
+        default=8.0,
+        help="Nominal period duration in minutes (default 8).",
+    )
+    replay_cmd.add_argument(
+        "--json-out", default=None, help="Optional path to write the replay summary JSON."
+    )
 
 
 def _add_replay_periods_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -231,6 +297,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "replay-periods":
         return _run_replay_periods(args)
+
+    if args.command == "replay-orientation":
+        return _run_replay_orientation(args)
 
     if args.env_file is not None:
         raw_env = args.env_file.strip()
@@ -353,6 +422,69 @@ def _run_replay_periods(args: argparse.Namespace) -> int:
     if status != 0:
         return status
     return _write_json_report(args.json_out, replay.to_dict(), inputs)
+
+
+def _replay_orientation_inputs(args: argparse.Namespace) -> tuple[Path, ...] | str:
+    """Validated input paths, or an error message."""
+    needs_labels = args.oracle_orientation or args.oracle_periods
+    if needs_labels and not args.labels:
+        return "--oracle-orientation and --oracle-periods need --labels."
+    if args.periods_count < 1 or not math.isfinite(args.period_minutes) or args.period_minutes <= 0:
+        return "--periods-count and --period-minutes must be positive."
+    inputs = tuple(Path(path).resolve() for path in (args.draft, args.labels) if path)
+    missing = next((path for path in inputs if not path.is_file()), None)
+    if missing is not None:
+        return f"input file not found: {missing}"
+    if args.json_out is not None and _same_destination(args.draft_out, args.json_out):
+        return "--draft-out and --json-out must be different files."
+    return inputs
+
+
+def _run_replay_orientation(args: argparse.Namespace) -> int:
+    inputs = _replay_orientation_inputs(args)
+    if isinstance(inputs, str):
+        print(f"Error: {inputs}", file=sys.stderr)
+        return 2
+    try:
+        replay = _replay_orientation(args)
+    except (KeyError, TypeError, ValueError) as exc:
+        print(f"Error: cannot replay the match orientation: {exc}", file=sys.stderr)
+        return 2
+    print(_format_orientation_replay(replay))
+    status = _write_json_report(args.draft_out, replay.draft, inputs)
+    if status != 0:
+        return status
+    return _write_json_report(args.json_out, replay.to_dict(), inputs)
+
+
+def _replay_orientation(args: argparse.Namespace) -> OrientationReplay:
+    draft = json.loads(Path(args.draft).resolve().read_text(encoding="utf-8"))
+    truth = _load_full_match_truth(Path(args.labels).resolve() if args.labels else None)
+    profile = _replay_profile(truth)
+    if args.oracle_periods and truth is not None:
+        rules = rules_for_replay(profile, args.periods_count, args.period_minutes)
+        draft = replay_period_segmentation(draft, rules, oracle_boundary_anchors(truth)).draft
+    side = (
+        oracle_period1_defended_side(truth)
+        if args.oracle_orientation and truth is not None
+        else args.period1_defended_side
+    )
+    return replay_orientation(draft, profile, hinted_orientation(profile, side), args.periods_count)
+
+
+def _format_orientation_replay(replay: OrientationReplay) -> str:
+    orientation = replay.orientation
+    return "\n".join(
+        [
+            "Match orientation replay",
+            f"  Period 1 defends: {orientation.period1_defended_side} "
+            f"(source {orientation.source.value}, swap after period "
+            f"{orientation.ends_swap_after_period})",
+            f"  Relabelled: {replay.relabelled}, dropped: {replay.dropped}, "
+            f"flagged unresolved: {replay.flagged}",
+            *(f"  - {warning}" for warning in replay.warnings),
+        ]
+    )
 
 
 def _same_destination(first: str, second: str) -> bool:
@@ -495,6 +627,7 @@ def _build_analyze_request(
         runtime_hints=RuntimeHints(
             tracked_cap_color_hint=args.tracked_cap_color,
             opponent_cap_color_hint=args.opponent_cap_color,
+            period1_defended_side=args.period1_defended_side,
         ),
         analysis_options=AnalysisOptions(
             generate_player_presences=args.generate_presences,

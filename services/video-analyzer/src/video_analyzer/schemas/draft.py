@@ -177,6 +177,31 @@ class GeminiUsageDiagnostics(CamelCaseModel):
     estimated_cost: GeminiCostEstimate | None = None
 
 
+class OrientationRepairDiagnostics(CamelCaseModel):
+    """One deterministic polarity repair applied against the match orientation."""
+
+    action: Literal["relabel", "drop"]
+    reason: str
+    video_time_sec: float
+    period_number: int
+    pool_zone_hint: str | None = None
+    defended_side: Literal["left", "right"]
+    from_event_definition_id: UUID
+    to_event_definition_id: UUID | None = None
+
+
+class OrientationDiagnostics(CamelCaseModel):
+    """Resolved match-level goal orientation and the repairs it caused."""
+
+    period1_defended_side: Literal["left", "right"] | None = None
+    ends_swap_after_period: int | None = None
+    source: Literal["runtime_hint", "sprint_lineup", "pass1_tie_break", "unresolved"]
+    confidence: float = 0.0
+    defended_side_by_period: dict[str, Literal["left", "right"]] = Field(default_factory=dict)
+    repairs: list[OrientationRepairDiagnostics] = Field(default_factory=list)
+    flagged_unresolved_event_count: int = 0
+
+
 class PipelineDiagnostics(CamelCaseModel):
     """Execution telemetry and warnings for observability and debugging."""
 
@@ -189,6 +214,7 @@ class PipelineDiagnostics(CamelCaseModel):
     warnings: list[str] = Field(default_factory=list)
     timings_sec: dict[str, float] = Field(default_factory=dict)
     gemini_usage: GeminiUsageDiagnostics = Field(default_factory=GeminiUsageDiagnostics)
+    orientation: OrientationDiagnostics | None = None
 
 
 class VideoAnalysisDraft(CamelCaseModel):

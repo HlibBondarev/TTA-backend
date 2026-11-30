@@ -350,12 +350,13 @@ class GeminiClipVerifier(BaseEventVerifier):
             is_anchor=False,
             label=f"`{event.definition.prompt_code}` ({event.definition.name}, "
             f"{'POSITIVE' if event.definition.is_positive else 'NEGATIVE'})",
-            period_number=event.period_number,
+            period_number=event.orientation_period_number or event.period_number,
             candidate_offset_sec=offset,
             clip_duration_sec=duration,
             alternatives=alternatives,
             competing_labels=competing.get(id(event), ()),
             tracked_attack_direction=event.tracked_attack_direction,
+            resolved_defended_side=event.orientation_defended_side,
         )
 
     # ------------------------------------------------------------------ Gemini call

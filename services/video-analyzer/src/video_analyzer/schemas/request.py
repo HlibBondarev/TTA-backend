@@ -161,6 +161,9 @@ class RuntimeHints(CamelCaseModel):
 
     tracked_cap_color_hint: str | None = None
     opponent_cap_color_hint: str | None = None
+    # Goal the tracked team defends in period 1. When provided it is authoritative for the
+    # match orientation; the sport's end-swap rule derives every later period from it.
+    period1_defended_side: Literal["left", "right"] | None = None
 
 
 class AnalysisOptions(CamelCaseModel):

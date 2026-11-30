@@ -156,13 +156,18 @@ def head_zone_color_shares(
     return {name: _color_pixel_count(hsv, name) / total for name in color_names}
 
 
-def _color_pixel_count(hsv: np.ndarray, color_name: str) -> int:
+def color_mask(hsv: np.ndarray, color_name: str) -> np.ndarray:
+    """Binary (0/255) mask of the pixels inside the HSV ranges of a canonical color name."""
     mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
     for rng in NAMED_COLOR_HSV_RANGES[color_name]:
         lower = np.array([rng.hue_min, rng.sat_min, rng.val_min], dtype=np.uint8)
         upper = np.array([rng.hue_max, rng.sat_max, rng.val_max], dtype=np.uint8)
         mask |= cv2.inRange(hsv, lower, upper)
-    return int(np.count_nonzero(mask))
+    return mask
+
+
+def _color_pixel_count(hsv: np.ndarray, color_name: str) -> int:
+    return int(np.count_nonzero(color_mask(hsv, color_name)))
 
 
 def dominant_head_color(

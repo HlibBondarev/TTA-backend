@@ -215,7 +215,7 @@ class LineupMatcher:
             )
         outcomes[REVIEW_OPPONENT_GOALKEEPER_SIDE] = context.profile.goalkeeper_side_violation(
             candidate.definition.event_definition_id,
-            candidate.tracked_attack_direction,
+            candidate.effective_attack_direction(),
             candidate.pool_zone_hint,
         )
         return outcomes

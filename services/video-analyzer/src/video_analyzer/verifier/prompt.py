@@ -10,6 +10,7 @@ from video_analyzer.pass1.models import (
     ATTACK_DIRECTION_UNKNOWN,
     ActingTeam,
     AttackDirection,
+    GoalSide,
 )
 from video_analyzer.sport.context import AnalysisContext
 from video_analyzer.sport.events import EventDefinition
@@ -29,6 +30,8 @@ class ClipDescriptor:
     alternatives: tuple[EventDefinition, ...] = ()
     competing_labels: tuple[str, ...] = ()
     tracked_attack_direction: AttackDirection = ATTACK_DIRECTION_UNKNOWN
+    # Goal the tracked team defends in ``period_number`` per the resolved match orientation.
+    resolved_defended_side: GoalSide | None = None
 
 
 def build_verifier_response_schema(types_module: Any) -> Any:
@@ -87,13 +90,9 @@ def build_clip_header(clip: ClipDescriptor) -> str:
         lines.append(f"Allowed relabel targets: {options}.")
     elif not clip.is_anchor:
         lines.append("No relabel targets are allowed for this clip (use keep or drop).")
-    if clip.tracked_attack_direction != ATTACK_DIRECTION_UNKNOWN:
-        attack = clip.tracked_attack_direction
-        defend = "right" if attack == "left" else "left"
-        lines.append(
-            f"Pass 1 reported that the tracked team attacks the {attack.upper()} goal in this "
-            f"part of the match, so it defends the {defend.upper()} goal."
-        )
+    side_line = _side_line(clip)
+    if side_line:
+        lines.append(side_line)
     if clip.competing_labels:
         lines.append(
             "Another analysis window reported a competing label for the same moment: "
@@ -101,6 +100,25 @@ def build_clip_header(clip: ClipDescriptor) -> str:
             + ". Decide which label (if any) is correct."
         )
     return " ".join(lines)
+
+
+def _side_line(clip: ClipDescriptor) -> str | None:
+    """The goal orientation sentence: the resolved match orientation, else Pass 1's report."""
+    if clip.resolved_defended_side is not None:
+        defend = clip.resolved_defended_side
+        attack = "right" if defend == "left" else "left"
+        return (
+            f"Resolved match orientation: in period {clip.period_number} the tracked team "
+            f"defends the {defend.upper()} goal and attacks the {attack.upper()} goal."
+        )
+    if clip.tracked_attack_direction == ATTACK_DIRECTION_UNKNOWN:
+        return None
+    attack = clip.tracked_attack_direction
+    defend = "right" if attack == "left" else "left"
+    return (
+        f"Pass 1 reported that the tracked team attacks the {attack.upper()} goal in this "
+        f"part of the match, so it defends the {defend.upper()} goal."
+    )
 
 
 def _format_sport_rules(context: AnalysisContext) -> str:
