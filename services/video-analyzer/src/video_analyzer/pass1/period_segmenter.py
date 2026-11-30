@@ -17,6 +17,7 @@ period 1 throughout). This module rebuilds the periods from the surviving ``Peri
 
 from __future__ import annotations
 
+import math
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
@@ -44,6 +45,8 @@ _DUPLICATE_WINDOW_RATIO: float = 0.5
 # Minimum spacing kept between an inferred boundary and its neighbouring boundary.
 _INFERRED_GAP_SEC: float = 0.5
 _INFERRED_CONFIDENCE: float = 0.5
+# Inferred anchor timestamps are rounded to milliseconds.
+_TIME_DECIMALS: int = 3
 
 _BOUNDARY_TYPES: frozenset[TimeAnchorType] = frozenset(
     {TimeAnchorType.PERIOD_START, TimeAnchorType.PERIOD_END}
@@ -501,8 +504,10 @@ class PeriodSegmenter:
             detail = f"before period start at {upper}s"
         time_sec = max(time_sec, lower + _INFERRED_GAP_SEC)
         if run.total_duration_sec > 0.0:
-            # A span that no longer fits is left to the zero-active-time fallback.
-            time_sec = min(time_sec, run.total_duration_sec)
+            # Inferred anchors are rounded to milliseconds, so clamp to the last whole
+            # millisecond of the footage; a span that no longer fits is left to the
+            # zero-active-time fallback.
+            time_sec = min(time_sec, _floor_ms(run.total_duration_sec))
         return self._inferred(run, TimeAnchorType.PERIOD_END, time_sec, number, detail)
 
     @staticmethod
@@ -510,7 +515,7 @@ class PeriodSegmenter:
         run: _Run, anchor_type: TimeAnchorType, time_sec: float, number: int, detail: str
     ) -> Pass1AnchorCandidate:
         anchor = Pass1AnchorCandidate(
-            video_time_sec=round(max(0.0, time_sec), 3),
+            video_time_sec=round(max(0.0, time_sec), _TIME_DECIMALS),
             period_number=number,
             type=anchor_type,
             confidence=_INFERRED_CONFIDENCE,
@@ -629,6 +634,12 @@ class PeriodSegmenter:
                 f"Segmented {len(periods)} periods although the match has "
                 f"{self._rules.periods_count}; flagged the extra period boundaries for review."
             )
+
+
+def _floor_ms(time_sec: float) -> float:
+    """Largest millisecond-grid time not after ``time_sec`` (rounding it never exceeds it)."""
+    scale = 10**_TIME_DECIMALS
+    return math.floor(round(time_sec * scale, 6)) / scale
 
 
 def _first_between(times: Sequence[float], lower: float, upper: float) -> float | None:

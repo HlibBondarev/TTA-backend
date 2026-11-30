@@ -614,3 +614,13 @@ def test_replay_periods_cli_rejects_one_file_for_both_outputs(tmp_path: Path) ->
 
     assert status == 2
     assert not out.exists()
+
+
+@pytest.mark.parametrize("duration", [100.0006, 100.0004, 100.9999])
+def test_rounded_inferred_period_end_stays_within_a_fractional_duration(duration: float) -> None:
+    result = _segment([_anchor(99.0, START)], duration=duration)
+
+    end = result.periods[0].end
+    assert end.video_time_sec <= duration
+    assert end.video_time_sec == pytest.approx(duration, abs=0.001)
+    assert result.periods[0].active_sec > 0.0
