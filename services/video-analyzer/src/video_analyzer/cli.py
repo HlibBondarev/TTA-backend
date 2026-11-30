@@ -59,6 +59,7 @@ from video_analyzer.sport.profile import (
 )
 
 _GOAL_SIDES: tuple[str, ...] = ("left", "right")
+_DRAFT_HELP = "Path to a generated draft JSON file."
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -167,7 +168,7 @@ def build_parser() -> argparse.ArgumentParser:
         "evaluate",
         help="Score a generated draft against ground-truth labels (fully offline, no API calls).",
     )
-    evaluate_cmd.add_argument("--draft", required=True, help="Path to a generated draft JSON file.")
+    evaluate_cmd.add_argument("--draft", required=True, help=_DRAFT_HELP)
     evaluate_cmd.add_argument(
         "--labels",
         required=True,
@@ -211,7 +212,7 @@ def _add_replay_orientation_parser(subparsers: argparse._SubParsersAction) -> No
             "draft (fully offline, no API calls)."
         ),
     )
-    replay_cmd.add_argument("--draft", required=True, help="Path to a generated draft JSON file.")
+    replay_cmd.add_argument("--draft", required=True, help=_DRAFT_HELP)
     replay_cmd.add_argument(
         "--draft-out", required=True, help="Path for the repaired draft JSON file."
     )
@@ -231,6 +232,14 @@ def _add_replay_orientation_parser(subparsers: argparse._SubParsersAction) -> No
         "--oracle-orientation",
         action="store_true",
         help="Take the period-1 defended goal from the ground truth.",
+    )
+    replay_cmd.add_argument(
+        "--snapshot",
+        default=None,
+        help=(
+            "Optional MatchSnapshot JSON whose event catalog supplies the relabel targets, as in "
+            "the live pipeline (otherwise only definitions present in the draft are used)."
+        ),
     )
     replay_cmd.add_argument(
         "--oracle-periods",
@@ -259,7 +268,7 @@ def _add_replay_periods_parser(subparsers: argparse._SubParsersAction) -> None:
             "(fully offline, no API calls)."
         ),
     )
-    replay_cmd.add_argument("--draft", required=True, help="Path to a generated draft JSON file.")
+    replay_cmd.add_argument("--draft", required=True, help=_DRAFT_HELP)
     replay_cmd.add_argument(
         "--draft-out", required=True, help="Path for the re-segmented draft JSON file."
     )
@@ -431,7 +440,8 @@ def _replay_orientation_inputs(args: argparse.Namespace) -> tuple[Path, ...] | s
         return "--oracle-orientation and --oracle-periods need --labels."
     if args.periods_count < 1 or not math.isfinite(args.period_minutes) or args.period_minutes <= 0:
         return "--periods-count and --period-minutes must be positive."
-    inputs = tuple(Path(path).resolve() for path in (args.draft, args.labels) if path)
+    paths = (args.draft, args.labels, args.snapshot)
+    inputs = tuple(Path(path).resolve() for path in paths if path)
     missing = next((path for path in inputs if not path.is_file()), None)
     if missing is not None:
         return f"input file not found: {missing}"
@@ -447,7 +457,7 @@ def _run_replay_orientation(args: argparse.Namespace) -> int:
         return 2
     try:
         replay = _replay_orientation(args)
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError, SnapshotSourceError) as exc:
         print(f"Error: cannot replay the match orientation: {exc}", file=sys.stderr)
         return 2
     print(_format_orientation_replay(replay))
@@ -469,7 +479,14 @@ def _replay_orientation(args: argparse.Namespace) -> OrientationReplay:
         if args.oracle_orientation and truth is not None
         else args.period1_defended_side
     )
-    return replay_orientation(draft, profile, hinted_orientation(profile, side), args.periods_count)
+    catalog = (
+        profile.build_event_catalog(load_snapshot_file(Path(args.snapshot)).event_definitions)
+        if args.snapshot
+        else []
+    )
+    return replay_orientation(
+        draft, profile, hinted_orientation(profile, side), args.periods_count, catalog
+    )
 
 
 def _format_orientation_replay(replay: OrientationReplay) -> str:

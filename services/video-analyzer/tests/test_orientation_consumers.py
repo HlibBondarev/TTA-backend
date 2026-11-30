@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from tests.support import CODE_GOAL, make_candidate, make_context
+from tests.support import CODE_GOAL, SAMPLE_SNAPSHOT_PATH, make_candidate, make_context
 from tests.test_orchestrator_and_api import MockFFmpegClient, _orchestrator_with
 from tests.test_replay_artifacts import _deterministic_draft_bytes, named_request  # noqa: F401
 from tests.test_verifier import _event, _run, _verifier
@@ -380,3 +380,97 @@ def test_cli_replay_orientation_with_an_explicit_side(tmp_path: Path) -> None:
     assert status == 0
     written = json.loads(out_path.read_text(encoding="utf-8"))
     assert written["diagnostics"]["orientation"]["period1DefendedSide"] == "right"
+
+
+def _goal_only_draft() -> dict[str, Any]:
+    """A draft whose only definition is the scored goal (no conceded-goal counterpart)."""
+    scored = _draft_event(GOAL_ID, "Goal", True, 802.0, "left_goal", 2)
+    scored["matchLineupId"] = "c62f7490-f902-4d81-9a48-9dfa76897821"
+    scored["resolvedCapNumber"] = 9
+    kept = _draft_event(GOAL_ID, "Goal", True, 694.0, "right_goal", 2)
+    kept["matchLineupId"] = "d1aa26f5-2532-4b7a-9008-8792ed59b05e"
+    return {"videoMetadata": {}, "timeAnchors": [], "events": [scored, kept]}
+
+
+def test_replay_without_snapshot_cannot_relabel_to_a_missing_counterpart() -> None:
+    profile = WaterPoloProfile()
+
+    replay = replay_orientation(_goal_only_draft(), profile, hinted_orientation(profile, "left"), 4)
+
+    assert replay.relabelled == 0
+    assert "ORIENTATION_COUNTERPART_MISSING" in replay.draft["events"][0]["reviewReasons"]
+
+
+def test_replay_with_the_snapshot_catalog_relabels_like_the_live_stage() -> None:
+    profile = WaterPoloProfile()
+    catalog = make_context().event_catalog
+
+    replay = replay_orientation(
+        _goal_only_draft(), profile, hinted_orientation(profile, "left"), 4, catalog
+    )
+
+    relabelled = replay.draft["events"][0]
+    assert relabelled["eventDefinitionId"] == GOAL_CONCEDED_ID
+    assert relabelled["promptCode"] == "EVT_18_GC_NEG"
+    assert replay.relabelled == 1
+
+
+def test_replay_clears_attribution_only_for_actor_changing_relabels() -> None:
+    profile = WaterPoloProfile()
+    catalog = make_context().event_catalog
+
+    events = replay_orientation(
+        _goal_only_draft(), profile, hinted_orientation(profile, "left"), 4, catalog
+    ).draft["events"]
+
+    assert events[0]["matchLineupId"] is None
+    assert events[0]["resolvedCapNumber"] is None
+    assert events[0]["candidateLineupIds"] == []
+    assert events[1]["matchLineupId"] == "d1aa26f5-2532-4b7a-9008-8792ed59b05e"
+
+
+def test_cli_replay_orientation_reads_the_snapshot_catalog(tmp_path: Path) -> None:
+    draft_path = tmp_path / "draft.json"
+    draft_path.write_text(json.dumps(_goal_only_draft()), encoding="utf-8")
+    out_path = tmp_path / "out.json"
+
+    status = cli_main(
+        [
+            "replay-orientation",
+            "--draft",
+            str(draft_path),
+            "--snapshot",
+            str(SAMPLE_SNAPSHOT_PATH),
+            "--period1-defended-side",
+            "left",
+            "--draft-out",
+            str(out_path),
+        ]
+    )
+
+    assert status == 0
+    written = json.loads(out_path.read_text(encoding="utf-8"))
+    assert written["events"][0]["eventDefinitionId"] == GOAL_CONCEDED_ID
+
+
+def test_cli_replay_orientation_reports_an_unreadable_snapshot(tmp_path: Path) -> None:
+    draft_path = tmp_path / "draft.json"
+    draft_path.write_text(json.dumps(_goal_only_draft()), encoding="utf-8")
+    snapshot_path = tmp_path / "snapshot.json"
+    snapshot_path.write_text("{not json", encoding="utf-8")
+
+    status = cli_main(
+        [
+            "replay-orientation",
+            "--draft",
+            str(draft_path),
+            "--snapshot",
+            str(snapshot_path),
+            "--period1-defended-side",
+            "left",
+            "--draft-out",
+            str(tmp_path / "out.json"),
+        ]
+    )
+
+    assert status == 2

@@ -13,11 +13,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from video_analyzer.media.ffmpeg_client import FFmpegCancelledError, FFmpegClient, VideoChunk
+from video_analyzer.pass1.dead_time_filter import is_dead_time_event
 from video_analyzer.pass1.models import (
     Pass1AnchorCandidate,
     Pass1ChunkResult,
     Pass1EventCandidate,
 )
+from video_analyzer.pass1.period_segmenter import PeriodRules
 from video_analyzer.pipeline.orientation import (
     ORIENTATION_UNRESOLVED,
     MatchOrientation,
@@ -38,13 +40,23 @@ from video_analyzer.sport.context import AnalysisContext
 from video_analyzer.sport.events import EventDefinition
 from video_analyzer.sport.profile import SportProfile
 
+_IMPLAUSIBLE_TIMELINE_WARNING = (
+    "Provisional PeriodStart anchors are closer than a nominal period or out of order; the "
+    "verifier gets no resolved side and sprint line-ups are not read (the runtime hint, if any, "
+    "still applies after segmentation)."
+)
+
 
 @dataclass(slots=True)
 class OrientationResolution:
-    """The resolved orientation and the timeline used before the final segmentation."""
+    """The resolved orientation and the timeline used before the final segmentation.
+
+    ``timeline`` is ``None`` when the provisional period starts are implausible: verification
+    may still drop a false start and renumber later periods, so no side is derived from them.
+    """
 
     orientation: MatchOrientation
-    timeline: PeriodTimeline
+    timeline: PeriodTimeline | None
     warnings: list[str] = field(default_factory=list)
 
 
@@ -72,13 +84,17 @@ class OrientationStage:
         chunk_results: Sequence[tuple[VideoChunk, Pass1ChunkResult]],
         anchors: Sequence[Pass1AnchorCandidate],
         mezzanine_path: Path,
+        rules: PeriodRules,
         cancel_event: threading.Event | None = None,
     ) -> OrientationResolution:
         """Resolve the orientation: runtime hint, then sprint line-ups, then a Pass 1 tie-break."""
         profile = analysis.profile
-        timeline = PeriodTimeline.from_anchors(anchors, profile.period_start_lead_sec)
         swap = profile.ends_swap_after_period
         hint = analysis.hints.period1_defended_side
+        timeline = PeriodTimeline.from_anchors(anchors, profile.period_start_lead_sec)
+        if not timeline.is_plausible(rules.nominal_period_sec):
+            orientation = resolve_match_orientation(ends_swap_after_period=swap, hint=hint)
+            return OrientationResolution(orientation, None, [_IMPLAUSIBLE_TIMELINE_WARNING])
         if not profile.goal_side_rules or hint is not None:
             orientation = resolve_match_orientation(ends_swap_after_period=swap, hint=hint)
             return OrientationResolution(orientation, timeline)
@@ -123,8 +139,13 @@ class OrientationStage:
         analysis: AnalysisContext,
         events: Sequence[Pass1EventCandidate],
         orientation: MatchOrientation,
+        anchors: Sequence[Pass1AnchorCandidate] = (),
     ) -> OrientationFinalization:
-        """Apply the orientation to segmented events (periods are final at this point)."""
+        """Apply the orientation to segmented events (periods are final at this point).
+
+        Args:
+            anchors: Segmented anchors; a goal twin is only dropped in favour of a live twin.
+        """
         return apply_orientation(
             events,
             orientation,
@@ -132,6 +153,7 @@ class OrientationStage:
             analysis.event_catalog,
             periods_count=analysis.snapshot.sport_configuration.periods_count,
             tracked_cap_color_hint=analysis.hints.tracked_cap_color_hint,
+            anchors=anchors,
         )
 
 
@@ -143,6 +165,7 @@ def apply_orientation(
     *,
     periods_count: int,
     tracked_cap_color_hint: str | None = None,
+    anchors: Sequence[Pass1AnchorCandidate] = (),
 ) -> OrientationFinalization:
     """Annotate segmented events, then repair them (resolved) or flag them (unresolved).
 
@@ -159,7 +182,10 @@ def apply_orientation(
         )
         diagnostics = _diagnostics(orientation, periods_count, PolarityRepairResult([]), flagged)
         return OrientationFinalization(list(events), diagnostics, [warning])
-    result = PolarityRepairer(profile, catalog, tracked_cap_color_hint).repair(events, orientation)
+    repairer = PolarityRepairer(profile, catalog, tracked_cap_color_hint)
+    result = repairer.repair(
+        events, orientation, is_live=lambda event: not is_dead_time_event(event, anchors)
+    )
     diagnostics = _diagnostics(orientation, periods_count, result, 0)
     return OrientationFinalization(result.events, diagnostics, list(result.warnings))
 

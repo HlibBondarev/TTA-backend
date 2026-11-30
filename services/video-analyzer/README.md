@@ -268,6 +268,8 @@ tta-video-analyzer replay-orientation --draft .\output\full_match_v3_draft.json 
 tta-video-analyzer replay-orientation --draft .\output\full_match_v3_oracle.json --period1-defended-side left --draft-out .\output\full_match_v3_oriented.json
 ```
 
+Pass `--snapshot <MatchSnapshot.json>` to take relabel targets from the full snapshot catalog, as the live pipeline does; without it only definitions already present in the draft can be relabel targets, and an event whose counterpart is missing is flagged `ORIENTATION_COUNTERPART_MISSING` instead. A relabel that changes the acting player (for example scored <-> conceded goal) clears the event's lineup attribution. If the provisional `PeriodStart` anchors are closer than a nominal period (a likely false start), the verifier gets no resolved side and line-ups are not read, because verification could still renumber the periods.
+
 ---
 
 ## Zero-Code Provider & Model Switching

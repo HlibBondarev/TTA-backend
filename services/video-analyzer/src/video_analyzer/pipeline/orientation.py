@@ -18,6 +18,7 @@ import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from itertools import pairwise
 from typing import Any
 
 from video_analyzer.pass1.models import (
@@ -214,6 +215,18 @@ class PeriodTimeline:
             if anchor.type == TimeAnchorType.PERIOD_START
         )
         return cls(starts=tuple(starts), lead_sec=max(0.0, lead_sec))
+
+    def is_plausible(self, min_gap_sec: float) -> bool:
+        """True when the starts can be real period starts of one match.
+
+        Consecutive starts closer than ``min_gap_sec`` (a nominal period) or numbers that do not
+        increase with time reveal a false or duplicated start that verification may still drop,
+        which would renumber every later period.
+        """
+        return all(
+            later_sec - earlier_sec >= min_gap_sec and later_number > earlier_number
+            for (earlier_sec, earlier_number), (later_sec, later_number) in pairwise(self.starts)
+        )
 
     def period_at(self, time_sec: float) -> int | None:
         """Period of the latest start at or before ``time_sec`` (lead included).

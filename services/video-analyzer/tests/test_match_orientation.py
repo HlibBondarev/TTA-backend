@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from tests.support import make_candidate, make_context
 from video_analyzer.pass1.models import Pass1AnchorCandidate
+from video_analyzer.pass1.period_segmenter import PeriodRules
 from video_analyzer.pipeline.orientation import (
     MatchOrientation,
     OrientationSource,
@@ -16,6 +19,7 @@ from video_analyzer.pipeline.orientation import (
     pass1_observations,
     resolve_match_orientation,
 )
+from video_analyzer.pipeline.orientation_stage import OrientationStage
 from video_analyzer.schemas.draft import TimeAnchorType
 from video_analyzer.schemas.request import RuntimeHints
 from video_analyzer.sport.profile import DefaultProfile, WaterPoloProfile
@@ -294,3 +298,57 @@ def test_unresolved_annotation_keeps_the_pass1_direction() -> None:
 
     assert event.orientation_defended_side is None
     assert event.effective_attack_direction() == "right"
+
+
+# ------------------------------------------------------------------ provisional timeline guard
+
+
+def test_real_period_starts_form_a_plausible_timeline() -> None:
+    assert _timeline().is_plausible(480.0) is True
+
+
+def test_a_false_start_makes_the_provisional_timeline_implausible() -> None:
+    # A false start at 300 s pushes the real 600 s start to provisional period 3, which would
+    # give a period-2 Save the second-half side before verification drops the false start.
+    timeline = PeriodTimeline.from_anchors([_start(9.0, 1), _start(300.0, 2), _start(600.0, 3)])
+
+    assert timeline.is_plausible(480.0) is False
+
+
+def test_starts_numbered_out_of_time_order_are_implausible() -> None:
+    timeline = PeriodTimeline.from_anchors([_start(9.0, 2), _start(600.0, 1)])
+
+    assert timeline.is_plausible(480.0) is False
+
+
+def _stage_resolution(anchors: list[Pass1AnchorCandidate], hint: str | None):
+    context = make_context(
+        hints=RuntimeHints(
+            tracked_cap_color_hint="white",
+            opponent_cap_color_hint="blue",
+            period1_defended_side=hint,
+        )
+    )
+    stage = OrientationStage(ffmpeg_client=None)  # type: ignore[arg-type]
+    return stage.resolve(context, [], anchors, Path("missing.mp4"), PeriodRules())
+
+
+def test_implausible_timeline_withholds_verifier_sides_but_keeps_the_hint() -> None:
+    resolution = _stage_resolution([_start(9.0, 1), _start(300.0, 2), _start(600.0, 3)], "left")
+
+    assert resolution.timeline is None
+    assert resolution.orientation.period1_defended_side == "left"
+    assert len(resolution.warnings) == 1
+
+
+def test_implausible_timeline_never_reads_lineups() -> None:
+    resolution = _stage_resolution([_start(9.0, 1), _start(300.0, 2)], None)
+
+    assert resolution.orientation.is_resolved is False
+
+
+def test_plausible_timeline_is_handed_to_the_verifier() -> None:
+    resolution = _stage_resolution([_start(9.0, 1), _start(560.5, 2)], "right")
+
+    assert resolution.timeline is not None
+    assert resolution.timeline.period_at(600.0) == 2

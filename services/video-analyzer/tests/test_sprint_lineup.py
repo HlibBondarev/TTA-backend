@@ -9,11 +9,13 @@ import pytest
 from video_analyzer.media.ffmpeg_client import FFmpegCancelledError
 from video_analyzer.pipeline.orientation import PeriodSideObservation
 from video_analyzer.pipeline.sprint_lineup import (
+    LineupGeometry,
     LineupMeasurement,
     SideMass,
     SprintLineupDetector,
     decide_lineup,
     measure_lineup_frame,
+    sampling_window,
 )
 
 HEIGHT, WIDTH = 720, 1280
@@ -158,3 +160,38 @@ def test_detector_needs_two_different_known_cap_colors(
 
     assert observations == []
     assert len(warnings) == 1
+
+
+def _referee_frame(fragment_offset_px: int, cap_offset_px: int) -> np.ndarray:
+    """A large white object on the right with a fragment and a cap at given distances."""
+    hsv = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
+    hsv[:] = WATER_HSV
+    cv2.rectangle(hsv, (900, 300), (1000, 540), WHITE_HSV, thickness=-1)
+    cv2.circle(hsv, (1000 + fragment_offset_px, 380), 4, WHITE_HSV, thickness=-1)
+    cv2.circle(hsv, (1000 + cap_offset_px, 460), 5, WHITE_HSV, thickness=-1)
+    return cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+
+
+def test_exclusion_covers_the_full_configured_margin() -> None:
+    margin_px = round(LineupGeometry().exclusion_margin * HEIGHT)  # 40 px at 720p
+    # Fragment edge sits between half and the full margin; the cap lies well beyond it.
+    frame = _referee_frame(fragment_offset_px=margin_px * 3 // 4 + 4, cap_offset_px=90)
+
+    measurement = measure_lineup_frame(frame, "white", "blue")
+
+    cap_area = measure_lineup_frame(_frame(white_xs=[0.9]), "white", "blue").tracked.right
+    assert measurement.tracked.right == pytest.approx(cap_area)
+
+
+def test_sampling_window_starts_at_the_first_offset_and_keeps_the_last() -> None:
+    window = sampling_window(100.0, (3.0, 5.0, 7.0))
+
+    assert window.start_sec == pytest.approx(103.0)
+    assert window.sample_fps == pytest.approx(0.5)
+    assert window.start_sec + 2 / window.sample_fps < window.center_sec + window.half_window_sec
+
+
+def test_sampling_window_with_one_offset_samples_that_offset() -> None:
+    window = sampling_window(10.0, (5.0,))
+
+    assert window.start_sec == pytest.approx(15.0)

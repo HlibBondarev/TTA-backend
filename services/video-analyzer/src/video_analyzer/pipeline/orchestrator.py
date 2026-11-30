@@ -272,7 +272,6 @@ class VideoAnalysisOrchestrator:
         lineup_matcher: LineupMatcher | None = None,
         fallback_cap_resolver: BaseCapResolver | None = None,
         verifier: BaseEventVerifier | None = None,
-        orientation_stage: OrientationStage | None = None,
     ) -> None:
         self._settings = settings
         self._ffmpeg = ffmpeg_client
@@ -287,7 +286,7 @@ class VideoAnalysisOrchestrator:
         self._actor_matcher = actor_matcher or ActorMatcher()
         self._crop_selector = crop_selector or CropSelector()
         self._lineup_matcher = lineup_matcher or LineupMatcher()
-        self._orientation = orientation_stage or OrientationStage(ffmpeg_client)
+        self._orientation = OrientationStage(ffmpeg_client)
         # One semaphore for ALL Phase A tasks: bounds simultaneous 4K ffmpeg decoders (RAM/CPU).
         self._extraction_slots = threading.BoundedSemaphore(
             settings.ffmpeg_extraction_max_concurrency
@@ -413,12 +412,14 @@ class VideoAnalysisOrchestrator:
             mezzanine_path = FFmpegClient.mezzanine_path(work_dir / _PASS1_CHUNKS_DIRNAME)
             t_orientation = time.monotonic()
             resolution = self._orientation.resolve(
-                analysis, chunk_results, anchor_cands, mezzanine_path, cancel_event
+                analysis, chunk_results, anchor_cands, mezzanine_path, period_rules, cancel_event
             )
             timings["orientation"] = round(time.monotonic() - t_orientation, 3)
             warnings.extend(resolution.warnings)
-            # The verifier is told the resolved side for the period each event falls in by time.
-            annotate_events(dedup.candidates, resolution.orientation, resolution.timeline)
+            # The verifier is told the resolved side for the period each event falls in by time,
+            # but only when the provisional period starts cannot be renumbered by verification.
+            if resolution.timeline is not None:
+                annotate_events(dedup.candidates, resolution.orientation, resolution.timeline)
 
             verification, verifier_sec = self._run_verification(
                 analysis=analysis,
@@ -449,7 +450,7 @@ class VideoAnalysisOrchestrator:
             recorder.record_period_segmentation(verification.anchors, segmentation)
 
             oriented = self._orientation.finalize(
-                analysis, segmentation.events, resolution.orientation
+                analysis, segmentation.events, resolution.orientation, segmentation.anchors
             )
             warnings.extend(oriented.warnings)
 

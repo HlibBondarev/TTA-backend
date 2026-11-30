@@ -10,6 +10,7 @@ period-1 defended goal.
 from __future__ import annotations
 
 import copy
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -67,9 +68,17 @@ def hinted_orientation(profile: SportProfile, period1_defended_side: str) -> Mat
     )
 
 
-def _catalog(events: list[Pass1EventCandidate]) -> list[EventDefinition]:
-    """Distinct definitions present in the draft (relabel targets must appear there)."""
-    unique: dict[Any, EventDefinition] = {}
+def _catalog(
+    events: list[Pass1EventCandidate], snapshot_catalog: Sequence[EventDefinition]
+) -> list[EventDefinition]:
+    """Relabel targets: the snapshot catalog first, then definitions present in the draft.
+
+    Without a snapshot only the draft's own definitions are known, so a counterpart absent from
+    the draft is flagged ``ORIENTATION_COUNTERPART_MISSING`` where the live stage would relabel.
+    """
+    unique: dict[Any, EventDefinition] = {
+        item.event_definition_id: item for item in snapshot_catalog
+    }
     for event in events:
         unique.setdefault(event.definition.event_definition_id, event.definition)
     return list(unique.values())
@@ -80,8 +89,15 @@ def replay_orientation(
     profile: SportProfile,
     orientation: MatchOrientation,
     periods_count: int,
+    catalog: Sequence[EventDefinition] = (),
 ) -> OrientationReplay:
     """Apply ``orientation`` to a copy of ``draft`` (left unchanged).
+
+    The draft's events already passed the live dead-time filter, so every event is treated as
+    live when goal twins are settled.
+
+    Args:
+        catalog: Full event catalog of the match snapshot (the live stage's relabel targets).
 
     Raises:
         ValueError: When ``draft`` is not a draft-shaped JSON object.
@@ -90,10 +106,14 @@ def replay_orientation(
     replayed = copy.deepcopy(draft)
     items: list[dict[str, Any]] = list(replayed.get("events", []))
     events = [draft_event_candidate(item) for item in items]
+    original_ids = [event.definition.event_definition_id for event in events]
     finalization = apply_orientation(
-        events, orientation, profile, _catalog(events), periods_count=periods_count
+        events, orientation, profile, _catalog(events, catalog), periods_count=periods_count
     )
     _write_events(replayed, items, events, finalization)
+    for item, event, original_id in zip(items, events, original_ids, strict=True):
+        if profile.relabel_changes_actor(original_id, event.definition.event_definition_id):
+            _clear_attribution(item)
     diagnostics = replayed.setdefault("diagnostics", {})
     if finalization.diagnostics is not None:
         diagnostics["orientation"] = finalization.diagnostics.model_dump(mode="json", by_alias=True)
@@ -110,6 +130,14 @@ def replay_orientation(
         ),
         warnings=list(finalization.warnings),
     )
+
+
+def _clear_attribution(item: dict[str, Any]) -> None:
+    """Forget the actor of a relabel that changes the acting player (it was the old actor)."""
+    item["matchLineupId"] = None
+    item["resolvedCapNumber"] = None
+    item["candidateLineupIds"] = []
+    item["capConfidence"] = 0.0
 
 
 def _write_events(
