@@ -29,6 +29,7 @@ PIPELINE_DIRNAME = "pipeline"
 MERGED_CANDIDATES_FILENAME = "merged_candidates.json"
 ANCHOR_RECONCILIATION_FILENAME = "anchor_reconciliation.json"
 VERDICTS_FILENAME = "verdicts.json"
+PERIOD_SEGMENTATION_FILENAME = "period_segmentation.json"
 STAGES_FILENAME = "stages.json"
 CHUNK_RAW_GLOB = "chunk_*_raw.json"
 
@@ -46,6 +47,11 @@ def merged_candidates_path(debug_dir: Path) -> Path:
 def anchor_reconciliation_path(debug_dir: Path) -> Path:
     """Return ``pass1/anchor_reconciliation.json``."""
     return debug_dir / PASS1_DIRNAME / ANCHOR_RECONCILIATION_FILENAME
+
+
+def period_segmentation_path(debug_dir: Path) -> Path:
+    """Return ``pipeline/period_segmentation.json``."""
+    return debug_dir / PIPELINE_DIRNAME / PERIOD_SEGMENTATION_FILENAME
 
 
 def verdicts_path(debug_dir: Path) -> Path:
@@ -214,6 +220,57 @@ class VerdictsArtifact(_Artifact):
     verifier_enabled: bool
     model_name: str | None = None
     verdicts: list[VerdictArtifactRecord] = Field(default_factory=list)
+
+
+# ----------------------------------------------------------------------------- Periods
+
+
+class SegmentedPeriodRecord(CamelCaseModel):
+    """One chronological period and how its boundaries were obtained."""
+
+    period_number: int
+    start_anchor_id: str
+    start_sec: float
+    start_inferred: bool
+    end_anchor_id: str
+    end_sec: float
+    end_inferred: bool
+    active_sec: float
+    anchored: bool
+
+
+class PeriodAssignmentRecord(CamelCaseModel):
+    """Period of one anchor or event before and after chronological segmentation."""
+
+    subject_id: str
+    subject_kind: Literal["event", "anchor"]
+    video_time_sec: float
+    previous_period_number: int | None = None
+    period_number: int
+    needs_review: bool
+    review_reasons: list[str] = Field(default_factory=list)
+
+
+class DiscardedAnchorRecord(CamelCaseModel):
+    """An anchor removed by chronological segmentation."""
+
+    anchor_id: str
+    type: TimeAnchorType
+    video_time_sec: float
+    period_number: int
+    reason: str
+
+
+class PeriodSegmentationArtifact(_Artifact):
+    """Chronological periods, boundary inference and every period reassignment."""
+
+    artifact_type: Literal["period_segmentation"] = "period_segmentation"
+    observed_boundaries: int
+    inferred_boundaries: int
+    periods: list[SegmentedPeriodRecord] = Field(default_factory=list)
+    assignments: list[PeriodAssignmentRecord] = Field(default_factory=list)
+    discarded: list[DiscardedAnchorRecord] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
 
 # ----------------------------------------------------------------------------- Stages

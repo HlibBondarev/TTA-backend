@@ -24,10 +24,14 @@ from video_analyzer.debug.models import (
     AnchorInputRecord,
     AnchorOutputRecord,
     AnchorReconciliationArtifact,
+    DiscardedAnchorRecord,
     MergedCandidateRecord,
     MergedCandidatesArtifact,
     MergeMemberRecord,
     Pass1ChunkRawArtifact,
+    PeriodAssignmentRecord,
+    PeriodSegmentationArtifact,
+    SegmentedPeriodRecord,
     StageRecord,
     StagesArtifact,
     VerdictArtifactRecord,
@@ -35,6 +39,7 @@ from video_analyzer.debug.models import (
     anchor_reconciliation_path,
     chunk_raw_path,
     merged_candidates_path,
+    period_segmentation_path,
     stages_path,
     verdicts_path,
 )
@@ -48,6 +53,11 @@ from video_analyzer.pass1.models import (
     Pass1ChunkResult,
     Pass1EventCandidate,
 )
+from video_analyzer.pass1.period_segmenter import (
+    PeriodChange,
+    PeriodSegmentationResult,
+    SegmentedPeriod,
+)
 from video_analyzer.schemas.draft import DraftEvent
 from video_analyzer.verifier.models import VerdictRecord, VerificationResult
 
@@ -57,6 +67,7 @@ STAGE_DEDUP = "pass1_dedup"
 STAGE_RECONCILE = "anchor_reconcile"
 STAGE_VERIFIER_EVENTS = "verifier_events"
 STAGE_VERIFIER_ANCHORS = "verifier_anchors"
+STAGE_PERIOD_SEGMENTATION = "period_segmentation"
 STAGE_DEAD_TIME = "dead_time_filter"
 STAGE_PASS2 = "pass2"
 UNTRACKED_ID = "untracked"
@@ -101,6 +112,11 @@ def anchor_id(index: int) -> str:
     return f"anchor{index:03d}"
 
 
+def inferred_anchor_id(index: int) -> str:
+    """Stable id of the ``index``-th (1-based) inferred period boundary."""
+    return f"inferred{index:03d}"
+
+
 class ReplayRecorder:
     """Writes the replay artifacts of one job under ``debug_dir``."""
 
@@ -116,6 +132,7 @@ class ReplayRecorder:
         self._ids: dict[int, str] = {}
         self._stages: list[StageRecord] = []
         self._draft_event_ids: dict[str, UUID] = {}
+        self._inferred_count = 0
 
     @property
     def enabled(self) -> bool:
@@ -251,6 +268,69 @@ class ReplayRecorder:
             STAGE_VERIFIER_ANCHORS, self._ids_of(anchors_in), self._ids_of(verification.anchors)
         )
 
+    # ------------------------------------------------------------------ periods
+
+    @_guarded
+    def record_period_segmentation(
+        self,
+        anchors_in: Sequence[Pass1AnchorCandidate],
+        segmentation: PeriodSegmentationResult,
+    ) -> None:
+        """Write ``pipeline/period_segmentation.json`` and the segmentation stage."""
+        boundaries = [a for period in segmentation.periods for a in (period.start, period.end)]
+        for anchor in [*segmentation.anchors, *boundaries]:
+            if id(anchor) not in self._ids:
+                self._inferred_count += 1
+                self._ids[id(anchor)] = inferred_anchor_id(self._inferred_count)
+        artifact = PeriodSegmentationArtifact(
+            job_id=self._job_id,
+            observed_boundaries=segmentation.observed_boundary_count,
+            inferred_boundaries=segmentation.inferred_boundary_count,
+            periods=[self._period_record(period) for period in segmentation.periods],
+            assignments=[self._assignment_record(change) for change in segmentation.changes],
+            discarded=[
+                DiscardedAnchorRecord(
+                    anchor_id=self._id_of(item.anchor),
+                    type=item.anchor.type,
+                    video_time_sec=item.anchor.video_time_sec,
+                    period_number=item.anchor.period_number,
+                    reason=item.reason,
+                )
+                for item in segmentation.discarded
+            ],
+            warnings=list(segmentation.warnings),
+        )
+        self._write(period_segmentation_path(self._root), artifact)
+        self._add_stage(
+            STAGE_PERIOD_SEGMENTATION, self._ids_of(anchors_in), self._ids_of(segmentation.anchors)
+        )
+
+    def _period_record(self, period: SegmentedPeriod) -> SegmentedPeriodRecord:
+        return SegmentedPeriodRecord(
+            period_number=period.period_number,
+            start_anchor_id=self._id_of(period.start),
+            start_sec=period.start.video_time_sec,
+            start_inferred=period.start_inferred,
+            end_anchor_id=self._id_of(period.end),
+            end_sec=period.end.video_time_sec,
+            end_inferred=period.end_inferred,
+            active_sec=round(period.active_sec, 3),
+            anchored=period.anchored,
+        )
+
+    def _assignment_record(self, change: PeriodChange) -> PeriodAssignmentRecord:
+        subject = change.subject
+        is_event = isinstance(subject, Pass1EventCandidate)
+        return PeriodAssignmentRecord(
+            subject_id=self._id_of(subject),
+            subject_kind="event" if is_event else "anchor",
+            video_time_sec=subject.video_time_sec,
+            previous_period_number=change.previous_period,
+            period_number=change.period_number,
+            needs_review=subject.needs_review,
+            review_reasons=list(subject.review_reasons) if is_event else [],
+        )
+
     # ------------------------------------------------------------------ later stages
 
     @_guarded
@@ -347,6 +427,7 @@ class ReplayRecorder:
             merged_candidates_path(root),
             anchor_reconciliation_path(root),
             verdicts_path(root),
+            period_segmentation_path(root),
             stages_path(root),
         ]
         for path in stale:

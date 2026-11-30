@@ -21,6 +21,7 @@ from video_analyzer.debug.models import (
     ARTIFACT_SCHEMA_VERSION,
     chunk_raw_path,
     merged_candidates_path,
+    period_segmentation_path,
     stages_path,
     verdicts_path,
 )
@@ -47,6 +48,7 @@ ARTIFACT_KINDS = (
     "pass1/merged_candidates.json",
     "pass1/anchor_reconciliation.json",
     "verifier/verdicts.json",
+    "pipeline/period_segmentation.json",
     "pipeline/stages.json",
 )
 
@@ -221,6 +223,7 @@ def test_pipeline_writes_all_artifact_types_and_the_bundle_round_trips(
         (merged_candidates_path(debug_dir), bundle.merged_candidates),
         (debug_dir / "pass1/anchor_reconciliation.json", bundle.anchor_reconciliation),
         (verdicts_path(debug_dir), bundle.verdicts),
+        (period_segmentation_path(debug_dir), bundle.period_segmentation),
         (stages_path(debug_dir), bundle.stages),
     ]
     for path, artifact in pairs:
@@ -294,7 +297,8 @@ def test_every_input_anchor_has_a_decision_with_time_type_and_reason(
         ("StoppageEnd", 240.0): AnchorDecisionKind.IGNORED_OUT_OF_RANGE,
         ("StoppageEnd", 120.0): AnchorDecisionKind.ORPHANED,
         ("PeriodEnd", 220.0): AnchorDecisionKind.KEPT,
-        ("StoppageStart", 228.0): AnchorDecisionKind.IGNORED_OUT_OF_BOUNDS,
+        # Not discarded against the provisional period bounds; dropped as an unpaired start.
+        ("StoppageStart", 228.0): AnchorDecisionKind.ORPHANED,
     }
     assert all(decision.reason for decision in recon.decisions)
     collapsed = next(d for d in recon.decisions if d.decision == AnchorDecisionKind.COLLAPSED)
@@ -344,6 +348,7 @@ def test_stage_flow_tracks_counts_and_ids_through_pass2(
         "anchor_reconcile",
         "verifier_events",
         "verifier_anchors",
+        "period_segmentation",
         "dead_time_filter",
         "pass2",
     ]
@@ -351,6 +356,25 @@ def test_stage_flow_tracks_counts_and_ids_through_pass2(
     assert by_name["verifier_events"].output_ids == ["cand001", "cand003"]
     assert by_name["pass2"].input_ids == ["cand001", "cand003"]
     assert list(stages.draft_event_ids.values()) == [event.id for event in draft.events]
+
+
+def test_period_segmentation_artifact_records_periods_and_reassignments(
+    named_request: AnalyzeJobRequest, tmp_path: Path
+) -> None:
+    debug_dir = tmp_path / "debug"
+
+    _orchestrator(tmp_path).run(named_request, debug_dir=debug_dir)
+
+    artifact = load_replay_bundle(debug_dir).period_segmentation
+    assert artifact is not None
+    assert [period.period_number for period in artifact.periods] == [1]
+    period = artifact.periods[0]
+    assert period.active_sec > 0.0
+    assert artifact.observed_boundaries + artifact.inferred_boundaries == 2
+    assert period.start_anchor_id.startswith(("anchor", "inferred"))
+    event_ids = [a.subject_id for a in artifact.assignments if a.subject_kind == "event"]
+    assert event_ids == ["cand001", "cand003"]
+    assert all(a.period_number == 1 for a in artifact.assignments)
 
 
 def test_artifacts_contain_no_secrets_or_player_names(

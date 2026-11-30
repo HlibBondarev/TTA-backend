@@ -21,6 +21,12 @@ from video_analyzer.eval.full_match import (
     evaluate_full_match,
     format_full_match_report,
 )
+from video_analyzer.eval.period_replay import (
+    PeriodReplay,
+    oracle_boundary_anchors,
+    replay_period_segmentation,
+    rules_for_replay,
+)
 from video_analyzer.eval.schema import (
     EvalDraft,
     FullMatchGroundTruth,
@@ -39,6 +45,12 @@ from video_analyzer.schemas.request import (
     VideoSource,
 )
 from video_analyzer.snapshot_source import SnapshotSourceError, fetch_snapshot, load_snapshot_file
+from video_analyzer.sport.profile import (
+    SportProfile,
+    UnsupportedSnapshotError,
+    WaterPoloProfile,
+    resolve_sport_profile,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -168,7 +180,45 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional path to write the full JSON report.",
     )
 
+    _add_replay_periods_parser(subparsers)
+
     return parser
+
+
+def _add_replay_periods_parser(subparsers: argparse._SubParsersAction) -> None:
+    replay_cmd = subparsers.add_parser(
+        "replay-periods",
+        help=(
+            "Re-run chronological period segmentation on an existing draft "
+            "(fully offline, no API calls)."
+        ),
+    )
+    replay_cmd.add_argument("--draft", required=True, help="Path to a generated draft JSON file.")
+    replay_cmd.add_argument(
+        "--draft-out", required=True, help="Path for the re-segmented draft JSON file."
+    )
+    replay_cmd.add_argument(
+        "--labels",
+        default=None,
+        help="Full-match ground truth; required for --oracle and used to pick the sport profile.",
+    )
+    replay_cmd.add_argument(
+        "--oracle",
+        action="store_true",
+        help="Replace the draft anchors with the labelled PeriodStart/PeriodEnd pairs.",
+    )
+    replay_cmd.add_argument(
+        "--periods-count", type=int, default=4, help="Regular periods of the match (default 4)."
+    )
+    replay_cmd.add_argument(
+        "--period-minutes",
+        type=float,
+        default=8.0,
+        help="Nominal period duration in minutes (default 8).",
+    )
+    replay_cmd.add_argument(
+        "--json-out", default=None, help="Optional path to write the replay summary JSON."
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -178,6 +228,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "evaluate":
         # Offline scoring needs no settings, API keys, or .env file.
         return _run_evaluate(args)
+
+    if args.command == "replay-periods":
+        return _run_replay_periods(args)
 
     if args.env_file is not None:
         raw_env = args.env_file.strip()
@@ -267,6 +320,90 @@ def _evaluate_full_match(
         "reports": {report.match_mode: report.to_dict() for report in reports},
     }
     return _write_json_report(args.json_out, payload, _input_paths(args))
+
+
+def _run_replay_periods(args: argparse.Namespace) -> int:
+    draft_path = Path(args.draft).resolve()
+    labels_path = Path(args.labels).resolve() if args.labels else None
+    if args.oracle and labels_path is None:
+        print("Error: --oracle needs --labels.", file=sys.stderr)
+        return 2
+    if args.periods_count < 1 or not math.isfinite(args.period_minutes) or args.period_minutes <= 0:
+        print("Error: --periods-count and --period-minutes must be positive.", file=sys.stderr)
+        return 2
+    inputs = tuple(path for path in (draft_path, labels_path) if path is not None)
+    for path in inputs:
+        if not path.is_file():
+            print(f"Error: input file not found: {path}", file=sys.stderr)
+            return 2
+    if args.json_out is not None and _same_destination(args.draft_out, args.json_out):
+        print("Error: --draft-out and --json-out must be different files.", file=sys.stderr)
+        return 2
+    try:
+        draft = json.loads(draft_path.read_text(encoding="utf-8"))
+        truth = _load_full_match_truth(labels_path)
+        rules = rules_for_replay(_replay_profile(truth), args.periods_count, args.period_minutes)
+        anchors = oracle_boundary_anchors(truth) if args.oracle and truth else None
+        replay = replay_period_segmentation(draft, rules, anchors)
+    except (KeyError, TypeError, ValueError) as exc:
+        print(f"Error: cannot replay period segmentation: {exc}", file=sys.stderr)
+        return 2
+    print(_format_period_replay(replay, oracle=args.oracle))
+    status = _write_json_report(args.draft_out, replay.draft, inputs)
+    if status != 0:
+        return status
+    return _write_json_report(args.json_out, replay.to_dict(), inputs)
+
+
+def _same_destination(first: str, second: str) -> bool:
+    """True when two output paths name the same file (also through symlinks or hard links)."""
+    first_path, second_path = Path(first).resolve(), Path(second).resolve()
+    return first_path == second_path or _is_same_file(first_path, (second_path,))
+
+
+def _load_full_match_truth(labels_path: Path | None) -> FullMatchGroundTruth | None:
+    if labels_path is None:
+        return None
+    labels = parse_labels(labels_path.read_text(encoding="utf-8"))
+    if not isinstance(labels, FullMatchGroundTruth):
+        raise ValueError("--labels must be a full-match ground truth file.")
+    return labels
+
+
+def _replay_profile(truth: FullMatchGroundTruth | None) -> SportProfile:
+    """Sport profile of the labelled match; water polo when the sport is unknown."""
+    if truth is None or truth.sport_id is None:
+        return WaterPoloProfile()
+    try:
+        return resolve_sport_profile(truth.sport_id)
+    except UnsupportedSnapshotError:
+        print(
+            f"Note: sport {truth.sport_id} has no profile; replaying with water polo rules.",
+            file=sys.stderr,
+        )
+        return WaterPoloProfile()
+
+
+def _format_period_replay(replay: PeriodReplay, *, oracle: bool) -> str:
+    mode = "oracle boundaries" if oracle else "draft anchors"
+    lines = [
+        f"Period segmentation replay ({mode})",
+        f"  Boundaries: {replay.observed_boundaries} observed, "
+        f"{replay.inferred_boundaries} inferred",
+        f"  Discarded anchors: {replay.discarded_anchors}",
+        f"  Periods with zero active time: {replay.zero_active_periods or 'none'}",
+    ]
+    for period in replay.periods:
+        factor = (
+            f"{period.clean_time_factor:.3f}" if period.clean_time_factor is not None else "n/a"
+        )
+        lines.append(
+            f"  P{period.period_number}: {period.start_sec:.1f}s"
+            f"{' (inferred)' if period.start_inferred else ''} -> {period.end_sec:.1f}s"
+            f"{' (inferred)' if period.end_inferred else ''}, "
+            f"active {period.active_sec:.1f}s, K {factor}"
+        )
+    return "\n".join(lines)
 
 
 def _input_paths(args: argparse.Namespace) -> tuple[Path, ...]:

@@ -94,9 +94,10 @@ Useful optional flags:
 - `--debug-dir <dir>`: Write debug artifacts. Besides the Pass 2 per-event dumps, this writes replayable JSON artifacts, each carrying `artifactSchemaVersion`:
   - `pass1/chunk_NNN_raw.json`: the parsed Gemini Pass 1 response per chunk, before timeline normalization. Includes `tracked_attack_direction`, each event's `acting_team`, the model name, the prompt SHA-256 and token usage.
   - `pass1/merged_candidates.json`: the deduplicated candidates (`candNNN`) with merge provenance (source chunks and raw event ids) and label-conflict groups.
-  - `pass1/anchor_reconciliation.json`: the input and output anchors, plus one decision per input anchor with its time, type and reason. Decisions are `kept`, `paired`, `collapsed`, `ignored_out_of_bounds`, `ignored_out_of_range`, `ignored_low_confidence` or `orphaned`.
+  - `pass1/anchor_reconciliation.json`: the input and output anchors, plus one decision per input anchor with its time, type and reason. Decisions are `kept`, `paired`, `collapsed`, `ignored_out_of_range`, `ignored_low_confidence` or `orphaned` (`ignored_out_of_bounds` only appears in artifacts from earlier versions: stoppages are now discarded after verification, in `pipeline/period_segmentation.json`).
   - `verifier/verdicts.json`: one record per verified item. Each record has the clip window and fps, the status (`verdict` / `missing` / `skipped`), the verdict, the relabel target, the confidence and rationale, and whether the item survived.
-  - `pipeline/stages.json`: the ids and counts entering and leaving each stage (dedup, reconcile, verifier, dead-time filter, Pass 2), and the links from candidates to draft event ids.
+  - `pipeline/period_segmentation.json`: the chronological periods (observed or inferred boundaries, active play seconds), each anchor's and event's period before and after segmentation, and the discarded anchors with their reason.
+  - `pipeline/stages.json`: the ids and counts entering and leaving each stage (dedup, reconcile, verifier, period segmentation, dead-time filter, Pass 2), and the links from candidates to draft event ids.
 
   `video_analyzer.debug.load_replay_bundle(debug_dir)` loads these artifacts into typed models. The artifacts never contain API keys or uploaded file URIs. Lineup names are redacted from free text. The draft is byte-identical with and without `--debug-dir`.
 
@@ -233,6 +234,19 @@ tta-video-analyzer evaluate --draft .\output\full_match_v3_draft.json --labels .
 - **Auto-confirm precision** over **all** auto-confirmed draft events (unmatched ones count as wrong); **cap accuracy** accepts any value in `capNumberCandidates`.
 - **`isLeadToGoal`** precision and recall, plus a count of `isLeadToGoal=true` on Goal definitions (`...4f57`, `...4f72`).
 - **Anchors** are paired by type and time (period is a separate metric); `PeriodStart` is scored against `firstBallTouchVideoTimeSec` with the whistle offset reported separately. The report shows anchors within 0.5 s, signed offsets per type (mean, max), missed and false anchors.
+
+### Period segmentation replay
+
+Period numbers are assigned chronologically after verification: the surviving `PeriodStart`/`PeriodEnd` anchors are ordered by time (raw Gemini period labels are ignored), a missing boundary is inferred from its neighbouring period and flagged `PERIOD_BOUNDARY_INFERRED`, and no emitted period can have zero active play time. `replay-periods` re-runs that stage on an existing draft, fully offline:
+
+```powershell
+# Draft anchors as they survived verification.
+tta-video-analyzer replay-periods --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_v3_ground_truth.json --draft-out .\output\full_match_v3_replayed.json
+# Oracle: the labelled PeriodStart/PeriodEnd pairs replace the draft anchors.
+tta-video-analyzer replay-periods --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_v3_ground_truth.json --oracle --draft-out .\output\full_match_v3_oracle.json
+```
+
+It prints observed versus inferred boundaries and each period's active time and clean-time factor `K` (`--json-out` writes the summary). Score the written draft with `evaluate`. `--periods-count` (default `4`) and `--period-minutes` (default `8`) describe the match.
 
 ---
 

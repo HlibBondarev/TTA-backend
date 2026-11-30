@@ -26,6 +26,10 @@ from video_analyzer.pass1.models import (
     Pass1AnchorCandidate,
     Pass1EventCandidate,
 )
+from video_analyzer.pass1.stoppage_pruning import (
+    prune_orphan_stoppage_ends,
+    prune_superseded_stoppage_starts,
+)
 from video_analyzer.pipeline.parallel import ordered_parallel_map
 from video_analyzer.schemas.draft import GeminiTokenUsage
 from video_analyzer.sport.context import AnalysisContext
@@ -35,8 +39,6 @@ from video_analyzer.verifier.apply import (
     apply_event_verdict,
     mark_anchor_unverified,
     mark_event_unverified,
-    prune_orphan_stoppage_ends,
-    prune_superseded_stoppage_starts,
     settle_conflict_groups,
 )
 from video_analyzer.verifier.base import BaseEventVerifier

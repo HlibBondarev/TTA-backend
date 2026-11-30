@@ -15,6 +15,11 @@ if TYPE_CHECKING:
     from video_analyzer.schemas.request import EventDefinitionSnapshot
 
 
+_DEFAULT_PERIOD_BREAK_SEC: float = 120.0
+_WATER_POLO_HALF_TIME_BREAK_SEC: float = 180.0
+_WATER_POLO_SWIM_OFF_LEAD_SEC: float = 15.0
+
+
 class UnsupportedSnapshotError(ValueError):
     """The snapshot references a sport or event definitions outside the system catalog."""
 
@@ -172,6 +177,22 @@ class SportProfile(ABC):
         cones or fence artifacts.
         """
         return 1
+
+    @property
+    def period_start_lead_sec(self) -> float:
+        """Seconds before an observed ``PeriodStart`` that still belong to that period.
+
+        Covers actions that legitimately precede the anchored period start, such as a
+        swim-off contested between the start whistle and the first ball touch.
+        """
+        return 0.0
+
+    def break_after_period_sec(self, period_number: int, periods_count: int) -> float:
+        """Nominal break in seconds that follows ``period_number`` of ``periods_count``.
+
+        Only bounds how far an inferred period boundary may sit from its neighbouring period.
+        """
+        return _DEFAULT_PERIOD_BREAK_SEC
 
     def goalkeeper_side_violation(
         self,
@@ -452,6 +473,17 @@ class WaterPoloProfile(SportProfile):
     @property
     def cap_zone_geometry(self) -> CapZoneGeometry:
         return WATER_POLO_CAP_ZONE_GEOMETRY
+
+    @property
+    def period_start_lead_sec(self) -> float:
+        # The sprint swim-off is contested between the start whistle and the first ball touch
+        # (about 7-8 s); a PeriodStart anchored on the first touch must still own the sprint.
+        return _WATER_POLO_SWIM_OFF_LEAD_SEC
+
+    def break_after_period_sec(self, period_number: int, periods_count: int) -> float:
+        # World Aquatics: a short interval between periods and a longer half-time break.
+        is_half_time = periods_count % 2 == 0 and period_number == periods_count // 2
+        return _WATER_POLO_HALF_TIME_BREAK_SEC if is_half_time else _DEFAULT_PERIOD_BREAK_SEC
 
     def goalkeeper_side_violation(
         self,
