@@ -124,7 +124,6 @@ def _event(context: AnalysisContext, name: str, time_sec: float, positive: bool 
         video_time_sec=time_sec,
         definition=definition,
         period_number=1,
-        is_lead_to_goal=False,
         actor_bbox_normalized=None,
         pool_zone_hint=None,
         cap_color_hint="white",

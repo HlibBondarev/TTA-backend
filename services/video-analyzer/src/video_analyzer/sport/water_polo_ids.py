@@ -103,3 +103,6 @@ SYSTEM_EVENT_DEFINITION_IDS: frozenset[EventDefinitionId] = (
     POSITIVE_EVENT_DEFINITION_IDS | NEGATIVE_EVENT_DEFINITION_IDS
 )
 """Allowlist of the 34 water polo system event definitions."""
+
+GOAL_ROLE_EVENT_DEFINITION_IDS: frozenset[EventDefinitionId] = frozenset({GOAL, GOAL_CONCEDED})
+"""Scored and conceded goals: never flagged ``isLeadToGoal`` (they are what a cause leads to)."""

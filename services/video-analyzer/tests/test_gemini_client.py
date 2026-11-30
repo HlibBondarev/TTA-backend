@@ -19,8 +19,11 @@ from video_analyzer.gemini.resilience import (
     job_scope,
 )
 from video_analyzer.media.ffmpeg_client import VideoChunk
-from video_analyzer.pass1.gemini_client import GeminiPass1Analyzer
-from video_analyzer.pass1.models import Pass1ChunkResult
+from video_analyzer.pass1.gemini_client import (
+    GeminiPass1Analyzer,
+    _build_pass1_response_schema,
+)
+from video_analyzer.pass1.models import Pass1ChunkResult, Pass1RawEvent
 from video_analyzer.pass1.prompt_builder import Pass1PromptBuilder
 from video_analyzer.pass2.cap_resolver import (
     CapResolutionError,
@@ -152,6 +155,27 @@ def test_gemini_clients_configure_http_timeout_and_default_free_schemas(
     for cfg in captured_configs:
         schema_dump = cfg.response_schema.model_dump(exclude_none=True)  # type: ignore[union-attr]
         assert not _contains_key(schema_dump, "default")
+
+
+def test_pass1_schema_no_longer_asks_gemini_for_is_lead_to_goal() -> None:
+    schema = _build_pass1_response_schema(genai_types).model_dump(exclude_none=True)
+
+    assert not _contains_key(schema, "is_lead_to_goal")
+    assert "is_lead_to_goal" not in Pass1RawEvent.model_fields
+
+
+def test_legacy_is_lead_to_goal_in_a_pass1_payload_is_ignored() -> None:
+    raw = Pass1RawEvent.model_validate(
+        {
+            "time_sec": 1.0,
+            "prompt_code": "EVT",
+            "period_number": 1,
+            "is_lead_to_goal": True,
+            "confidence": 0.9,
+        }
+    )
+
+    assert "is_lead_to_goal" not in raw.model_dump()
 
 
 def test_gemini_pass1_requires_explicit_top_level_keys_in_dict_and_json(

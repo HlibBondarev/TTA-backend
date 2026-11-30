@@ -202,7 +202,6 @@ def draft_event_candidate(item: dict[str, Any]) -> Pass1EventCandidate:
         video_time_sec=float(item["videoTimeSec"]),
         definition=definition,
         period_number=int(item.get("periodNumber") or 1),
-        is_lead_to_goal=bool(item.get("isLeadToGoal")),
         actor_bbox_normalized=item.get("actorBboxNormalized"),
         pool_zone_hint=item.get("poolZoneHint"),
         cap_color_hint=None,

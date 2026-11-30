@@ -20,6 +20,7 @@ from video_analyzer.debug import ArtifactRedactor, ReplayBundleError, load_repla
 from video_analyzer.debug.models import (
     ARTIFACT_SCHEMA_VERSION,
     chunk_raw_path,
+    goal_links_path,
     merged_candidates_path,
     period_segmentation_path,
     stages_path,
@@ -54,6 +55,7 @@ ARTIFACT_KINDS = (
     "pass1/anchor_reconciliation.json",
     "verifier/verdicts.json",
     "pipeline/period_segmentation.json",
+    "pipeline/goal_links.json",
     "pipeline/stages.json",
 )
 
@@ -229,6 +231,7 @@ def test_pipeline_writes_all_artifact_types_and_the_bundle_round_trips(
         (debug_dir / "pass1/anchor_reconciliation.json", bundle.anchor_reconciliation),
         (verdicts_path(debug_dir), bundle.verdicts),
         (period_segmentation_path(debug_dir), bundle.period_segmentation),
+        (goal_links_path(debug_dir), bundle.goal_links),
         (stages_path(debug_dir), bundle.stages),
     ]
     for path, artifact in pairs:
@@ -362,6 +365,20 @@ def test_stage_flow_tracks_counts_and_ids_through_pass2(
     assert by_name["verifier_events"].output_ids == ["cand001", "cand003"]
     assert by_name["pass2"].input_ids == ["cand001", "cand003"]
     assert list(stages.draft_event_ids.values()) == [event.id for event in draft.events]
+
+
+def test_goal_links_artifact_records_one_decision_per_goal(
+    named_request: AnalyzeJobRequest, tmp_path: Path
+) -> None:
+    debug_dir = tmp_path / "debug"
+
+    draft = _orchestrator(tmp_path).run(named_request, debug_dir=debug_dir)
+
+    artifact = load_replay_bundle(debug_dir).goal_links
+    assert artifact is not None
+    assert [record.goal_id for record in artifact.links] == ["cand001", "cand003"]
+    assert {record.outcome for record in artifact.links} == {"no_candidate"}
+    assert not any(event.is_lead_to_goal for event in draft.events)
 
 
 def test_period_segmentation_artifact_records_periods_and_reassignments(

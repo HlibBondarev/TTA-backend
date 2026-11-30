@@ -37,6 +37,7 @@ from video_analyzer.pass1.chunk_time import normalize_chunk_result
 from video_analyzer.pass1.dead_time_filter import filter_dead_time_events
 from video_analyzer.pass1.deduplicator import DeduplicationResult, EventDeduplicator
 from video_analyzer.pass1.gemini_client import BasePass1Analyzer
+from video_analyzer.pass1.goal_linker import GoalLinkRules, link_goals
 from video_analyzer.pass1.models import (
     Pass1AnchorCandidate,
     Pass1ChunkResult,
@@ -180,6 +181,8 @@ class _Pass2Context:
     cap_color_hint: str | None
     cancel_event: threading.Event | None
     debug_dir: Path | None
+    # 1-based Pass 2 event indices of the candidates that lead to a goal.
+    lead_to_goal_indices: frozenset[int] = frozenset()
 
 
 @dataclass(slots=True)
@@ -474,6 +477,12 @@ class VideoAnalysisOrchestrator:
             events_cand = oriented.events
             draft_anchors = self._to_draft_anchors(refinement.anchors, video_start_utc)
 
+            # Goal labels and polarities are final: link each goal to the action behind it.
+            goal_links = link_goals(
+                events_cand, refinement.anchors, GoalLinkRules.for_profile(analysis.profile)
+            )
+            recorder.record_goal_links(events_cand, goal_links)
+
             pass2 = self._run_pass2(
                 video_path=video_path,
                 probe=probe,
@@ -485,6 +494,7 @@ class VideoAnalysisOrchestrator:
                 progress_callback=progress_callback,
                 debug_dir=debug_dir,
                 warnings=warnings,
+                lead_to_goal_causes=goal_links.cause_indices(),
             )
             timings.update(pass2.timings)
             recorder.record_pass2(events_cand, pass2.events)
@@ -757,7 +767,9 @@ class VideoAnalysisOrchestrator:
         progress_callback: Callable[[str, int], None] | None,
         debug_dir: Path | None,
         warnings: list[str],
+        lead_to_goal_causes: frozenset[int] = frozenset(),
     ) -> _Pass2Result:
+        """Resolve actors and build draft events; ``lead_to_goal_causes`` are 0-based indices."""
         ctx = _Pass2Context(
             video_path=video_path,
             probe=probe,
@@ -767,6 +779,7 @@ class VideoAnalysisOrchestrator:
             cap_color_hint=analysis.tracked_cap_color_hint,
             cancel_event=cancel_event,
             debug_dir=debug_dir,
+            lead_to_goal_indices=frozenset(index + 1 for index in lead_to_goal_causes),
         )
         result = _Pass2Result()
         if request.analysis_options.skip_pass2:
@@ -1190,7 +1203,8 @@ class VideoAnalysisOrchestrator:
         )
         if ctx.debug_dir is not None:
             self._write_event_json(item, outcome, lineup, expected_color, ctx)
-        return self._build_draft_event(cand, lineup, video_start_utc)
+        is_lead_to_goal = item.event_index in ctx.lead_to_goal_indices
+        return self._build_draft_event(cand, lineup, video_start_utc, is_lead_to_goal)
 
     def _resolve_lineup(
         self,
@@ -1266,6 +1280,7 @@ class VideoAnalysisOrchestrator:
         cand: Pass1EventCandidate,
         lineup: LineupMatchOutcome,
         video_start_utc: datetime,
+        is_lead_to_goal: bool = False,
     ) -> DraftEvent:
         return DraftEvent(
             id=uuid4(),
@@ -1277,7 +1292,7 @@ class VideoAnalysisOrchestrator:
             period_number=cand.period_number,
             video_time_sec=cand.video_time_sec,
             event_timestamp=to_utc_timestamp(video_start_utc, cand.video_time_sec),
-            is_lead_to_goal=cand.is_lead_to_goal,
+            is_lead_to_goal=is_lead_to_goal,
             match_lineup_id=lineup.match_lineup_id,
             resolved_cap_number=lineup.resolved_cap_number,
             candidate_lineup_ids=lineup.candidate_lineup_ids,

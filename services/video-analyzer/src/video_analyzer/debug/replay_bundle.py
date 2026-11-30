@@ -19,12 +19,14 @@ from video_analyzer.debug.models import (
     CHUNK_RAW_GLOB,
     PASS1_DIRNAME,
     AnchorReconciliationArtifact,
+    GoalLinksArtifact,
     MergedCandidatesArtifact,
     Pass1ChunkRawArtifact,
     PeriodSegmentationArtifact,
     StagesArtifact,
     VerdictsArtifact,
     anchor_reconciliation_path,
+    goal_links_path,
     merged_candidates_path,
     period_segmentation_path,
     stages_path,
@@ -48,6 +50,7 @@ class ReplayBundle:
     anchor_reconciliation: AnchorReconciliationArtifact | None = None
     verdicts: VerdictsArtifact | None = None
     period_segmentation: PeriodSegmentationArtifact | None = None
+    goal_links: GoalLinksArtifact | None = None
     stages: StagesArtifact | None = None
 
 
@@ -83,6 +86,7 @@ def load_replay_bundle(debug_dir: Path) -> ReplayBundle:
         period_segmentation=_load_optional(
             period_segmentation_path(root), PeriodSegmentationArtifact
         ),
+        goal_links=_load_optional(goal_links_path(root), GoalLinksArtifact),
         stages=_load_optional(stages_path(root), StagesArtifact),
     )
     _ensure_single_job(bundle)
@@ -97,6 +101,7 @@ def _ensure_single_job(bundle: ReplayBundle) -> None:
         bundle.anchor_reconciliation,
         bundle.verdicts,
         bundle.period_segmentation,
+        bundle.goal_links,
         bundle.stages,
     ]
     job_ids = {str(artifact.job_id) for artifact in artifacts if artifact is not None}

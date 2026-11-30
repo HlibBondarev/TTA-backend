@@ -22,6 +22,12 @@ from video_analyzer.eval.full_match import (
     evaluate_full_match,
     format_full_match_report,
 )
+from video_analyzer.eval.goal_link_replay import (
+    DraftGoalLinkReplay,
+    TruthGoalLinkReplay,
+    replay_draft_goal_links,
+    replay_truth_goal_links,
+)
 from video_analyzer.eval.orientation_replay import (
     OrientationReplay,
     hinted_orientation,
@@ -203,8 +209,29 @@ def build_parser() -> argparse.ArgumentParser:
     _add_replay_periods_parser(subparsers)
     _add_replay_anchors_parser(subparsers)
     _add_replay_orientation_parser(subparsers)
+    _add_replay_goal_links_parser(subparsers)
 
     return parser
+
+
+def _add_replay_goal_links_parser(subparsers: argparse._SubParsersAction) -> None:
+    replay_cmd = subparsers.add_parser(
+        "replay-goal-links",
+        help=(
+            "Re-derive isLeadToGoal on a draft whose periods are already chronological, and/or "
+            "on the ground-truth events and anchors (fully offline)."
+        ),
+    )
+    replay_cmd.add_argument("--draft", default=None, help=_DRAFT_HELP)
+    replay_cmd.add_argument(
+        "--draft-out", default=None, help="Path for the relinked draft JSON file (needs --draft)."
+    )
+    replay_cmd.add_argument(
+        "--labels",
+        default=None,
+        help="Full-match ground truth: replays the linker on its events and anchors.",
+    )
+    replay_cmd.add_argument("--json-out", default=None, help=_REPLAY_SUMMARY_HELP)
 
 
 def _add_replay_orientation_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -331,6 +358,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "replay-orientation":
         return _run_replay_orientation(args)
+
+    if args.command == "replay-goal-links":
+        return _run_replay_goal_links(args)
 
     if args.env_file is not None:
         raw_env = args.env_file.strip()
@@ -493,6 +523,71 @@ def _format_anchor_replay(replay: AnchorReplay) -> str:
     before, after = replay.mean_abs_error(after=False), replay.mean_abs_error(after=True)
     if after is not None:
         lines.append(f"  PeriodStart MAE vs first touch: {before:.2f}s -> {after:.2f}s")
+    return "\n".join(lines)
+
+
+def _replay_goal_links_inputs(args: argparse.Namespace) -> tuple[Path, ...] | str:
+    """Validated input paths, or an error message."""
+    if args.draft is None and args.labels is None:
+        return "replay-goal-links needs --draft, --labels or both."
+    if args.draft_out is not None and args.draft is None:
+        return "--draft-out needs --draft."
+    inputs = tuple(Path(path).resolve() for path in (args.draft, args.labels) if path)
+    missing = next((path for path in inputs if not path.is_file()), None)
+    if missing is not None:
+        return f"input file not found: {missing}"
+    if args.draft_out and args.json_out and _same_destination(args.draft_out, args.json_out):
+        return "--draft-out and --json-out must be different files."
+    return inputs
+
+
+def _run_replay_goal_links(args: argparse.Namespace) -> int:
+    inputs = _replay_goal_links_inputs(args)
+    if isinstance(inputs, str):
+        print(f"Error: {inputs}", file=sys.stderr)
+        return 2
+    try:
+        truth = _load_full_match_truth(Path(args.labels).resolve() if args.labels else None)
+        profile = _replay_profile(truth)
+        draft_replay = (
+            replay_draft_goal_links(
+                json.loads(Path(args.draft).resolve().read_text(encoding="utf-8")), profile
+            )
+            if args.draft
+            else None
+        )
+        truth_replay = replay_truth_goal_links(truth, profile) if truth is not None else None
+    except (KeyError, TypeError, ValueError) as exc:
+        print(f"Error: cannot replay the goal links: {exc}", file=sys.stderr)
+        return 2
+    print(_format_goal_link_replay(draft_replay, truth_replay))
+    if draft_replay is not None:
+        status = _write_json_report(args.draft_out, draft_replay.draft, inputs)
+        if status != 0:
+            return status
+    summary = {
+        "draft": draft_replay.to_dict() if draft_replay is not None else None,
+        "groundTruth": truth_replay.to_dict() if truth_replay is not None else None,
+    }
+    return _write_json_report(args.json_out, summary, inputs)
+
+
+def _format_goal_link_replay(
+    draft_replay: DraftGoalLinkReplay | None, truth_replay: TruthGoalLinkReplay | None
+) -> str:
+    lines = ["Goal link replay"]
+    if draft_replay is not None:
+        lines.append(
+            f"  Draft isLeadToGoal: {draft_replay.flagged_before} -> {draft_replay.flagged_after} "
+            f"(on goals {draft_replay.flagged_on_goals_before} -> "
+            f"{draft_replay.flagged_on_goals_after})"
+        )
+        lines.extend(f"    {link.render()}" for link in draft_replay.links)
+    if truth_replay is not None:
+        lines.append(f"  Ground truth precision: {truth_replay.precision.render()}")
+        lines.append(f"  Ground truth recall:    {truth_replay.recall.render()}")
+        lines.extend(f"    {link.render()}" for link in truth_replay.links)
+        lines.extend(f"    missed: {name} {sec:.1f}" for sec, name in truth_replay.missed_causes)
     return "\n".join(lines)
 
 

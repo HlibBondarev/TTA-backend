@@ -17,6 +17,7 @@ from uuid import UUID
 from pydantic import Field
 
 from video_analyzer.pass1.anchor_decisions import AnchorDecisionKind
+from video_analyzer.pass1.goal_linker import GoalLinkOutcome
 from video_analyzer.pass1.models import ActingTeam, AttackDirection, Pass1ChunkResult
 from video_analyzer.schemas.draft import CamelCaseModel, GeminiTokenUsage, TimeAnchorType
 from video_analyzer.verifier.models import VerdictKind, VerdictStatus
@@ -30,6 +31,7 @@ MERGED_CANDIDATES_FILENAME = "merged_candidates.json"
 ANCHOR_RECONCILIATION_FILENAME = "anchor_reconciliation.json"
 VERDICTS_FILENAME = "verdicts.json"
 PERIOD_SEGMENTATION_FILENAME = "period_segmentation.json"
+GOAL_LINKS_FILENAME = "goal_links.json"
 STAGES_FILENAME = "stages.json"
 CHUNK_RAW_GLOB = "chunk_*_raw.json"
 
@@ -52,6 +54,11 @@ def anchor_reconciliation_path(debug_dir: Path) -> Path:
 def period_segmentation_path(debug_dir: Path) -> Path:
     """Return ``pipeline/period_segmentation.json``."""
     return debug_dir / PIPELINE_DIRNAME / PERIOD_SEGMENTATION_FILENAME
+
+
+def goal_links_path(debug_dir: Path) -> Path:
+    """Return ``pipeline/goal_links.json``."""
+    return debug_dir / PIPELINE_DIRNAME / GOAL_LINKS_FILENAME
 
 
 def verdicts_path(debug_dir: Path) -> Path:
@@ -114,7 +121,6 @@ class MergedCandidateRecord(CamelCaseModel):
     pool_zone_hint: str | None = None
     cap_color_hint: str | None = None
     confidence: float
-    is_lead_to_goal: bool
     needs_review: bool
     review_reasons: list[str] = Field(default_factory=list)
     evidence: str | None = None
@@ -271,6 +277,31 @@ class PeriodSegmentationArtifact(_Artifact):
     assignments: list[PeriodAssignmentRecord] = Field(default_factory=list)
     discarded: list[DiscardedAnchorRecord] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+
+
+# ----------------------------------------------------------------------------- Goal links
+
+
+class GoalLinkRecord(CamelCaseModel):
+    """The ``isLeadToGoal`` decision for one goal."""
+
+    goal_id: str
+    goal_video_time_sec: float
+    goal_event_definition_id: UUID
+    period_number: int
+    outcome: GoalLinkOutcome
+    cause_id: str | None = None
+    cause_video_time_sec: float | None = None
+    cause_event_definition_id: UUID | None = None
+    cause_class: str | None = None
+    active_sec: float | None = None
+
+
+class GoalLinksArtifact(_Artifact):
+    """Deterministic goal-to-cause links behind every ``isLeadToGoal`` flag of the draft."""
+
+    artifact_type: Literal["goal_links"] = "goal_links"
+    links: list[GoalLinkRecord] = Field(default_factory=list)
 
 
 # ----------------------------------------------------------------------------- Stages

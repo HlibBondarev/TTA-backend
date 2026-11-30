@@ -270,6 +270,24 @@ tta-video-analyzer replay-orientation --draft .\output\full_match_v3_oracle.json
 
 Pass `--snapshot <MatchSnapshot.json>` to take relabel targets from the full snapshot catalog, as the live pipeline does; without it only definitions already present in the draft can be relabel targets, and an event whose counterpart is missing is flagged `ORIENTATION_COUNTERPART_MISSING` instead. A relabel that changes the acting player (for example scored <-> conceded goal) clears the event's lineup attribution. Before verification every `PeriodStart` is still unverified, so an event only gets a resolved side in its verifier prompt when it is the same after dropping any subset of those starts and re-running the period segmentation (`PeriodEnd` anchors are kept: they pin the numbering; second-half events without such evidence rely on the post-segmentation repair); if the starts are closer than a nominal period (a likely false start), no side is given and line-ups are not read.
 
+### `isLeadToGoal` goal links
+
+Gemini no longer reports `isLeadToGoal`. After the polarity repair and before Pass 2, `pass1/goal_linker.py` links each goal to **at most one** tracked-team cause. The cause is the nearest preceding event of the same period, after the previous goal, whose definition can cause a goal of that polarity: positive definitions for a scored goal, negative ones for a conceded goal. That cause is accepted only when it fits its class window, measured in active play time (stoppage intervals subtracted); otherwise the goal gets no link.
+
+| Cause class | Definitions | Max active time | Stoppage in between |
+|---|---|---|---|
+| Live play | Player Beaten, Turnover, Bad Pass, Ball Under, Goalkeeper Error, Assist, Key Pass, Steal | 12 s | Blocks the link |
+| Disciplinary | Exclusion, Exclusion Earned, Penalty Committed, Penalty Earned, Red Card (18s), Red Card (Penalty) | 25 s | Allowed |
+| Disciplinary, long | Red Card (4 Min) | 240 s | Allowed |
+
+A stoppage that starts less than 1 s before the goal, or after it, is the goal's own stoppage and never counts as intervening. Goals (`...4f57`, `...4f72`) are never flagged: a draft event that tries it fails validation with `GOAL_FLAGGED_AS_LEAD_TO_GOAL`. With `--debug-dir`, every decision is written to `pipeline/goal_links.json`.
+
+`replay-goal-links` re-derives the flags of a draft whose periods are already chronological, and/or replays the linker on the ground-truth events and anchors, fully offline:
+
+```powershell
+tta-video-analyzer replay-goal-links --draft .\output\full_match_v3_anchors.json --labels .\eval_labels\full_match_v3_ground_truth.json --draft-out .\output\full_match_v3_linked.json
+```
+
 ---
 
 ## Zero-Code Provider & Model Switching

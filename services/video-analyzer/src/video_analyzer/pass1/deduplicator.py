@@ -191,7 +191,6 @@ class EventDeduplicator:
             video_time_sec=round(abs_time, 3),
             definition=definition,
             period_number=raw.period_number,
-            is_lead_to_goal=raw.is_lead_to_goal,
             actor_bbox_normalized=bbox,
             pool_zone_hint=raw.pool_zone_hint,
             cap_color_hint=raw.cap_color_hint,
@@ -403,7 +402,6 @@ class EventDeduplicator:
             winner.cap_color_hint = loser.cap_color_hint
         if winner.tracked_attack_direction == ATTACK_DIRECTION_UNKNOWN:
             winner.tracked_attack_direction = loser.tracked_attack_direction
-        winner.is_lead_to_goal = winner.is_lead_to_goal or loser.is_lead_to_goal
         # Optional Pass 1 hints cannot uniquely distinguish rapid back-to-back actions across
         # overlapping chunks, so any cross-chunk merge is flagged for Human-in-the-Loop review.
         winner.needs_review = True

@@ -25,6 +25,8 @@ from video_analyzer.debug.models import (
     AnchorOutputRecord,
     AnchorReconciliationArtifact,
     DiscardedAnchorRecord,
+    GoalLinkRecord,
+    GoalLinksArtifact,
     MergedCandidateRecord,
     MergedCandidatesArtifact,
     MergeMemberRecord,
@@ -38,6 +40,7 @@ from video_analyzer.debug.models import (
     VerdictsArtifact,
     anchor_reconciliation_path,
     chunk_raw_path,
+    goal_links_path,
     merged_candidates_path,
     period_segmentation_path,
     stages_path,
@@ -48,6 +51,7 @@ from video_analyzer.media.ffmpeg_client import VideoChunk
 from video_analyzer.pass1.anchor_decisions import AnchorInput, AnchorReconciliationResult
 from video_analyzer.pass1.deduplicator import DeduplicationResult, MergeProvenance, RawEventKey
 from video_analyzer.pass1.gemini_client import Pass1RequestInfo
+from video_analyzer.pass1.goal_linker import GoalLinkDecision, GoalLinkResult
 from video_analyzer.pass1.models import (
     Pass1AnchorCandidate,
     Pass1ChunkResult,
@@ -361,6 +365,17 @@ class ReplayRecorder:
         self._add_stage(STAGE_DEAD_TIME, self._ids_of(events_in), self._ids_of(events_out))
 
     @_guarded
+    def record_goal_links(
+        self, events: Sequence[Pass1EventCandidate], result: GoalLinkResult
+    ) -> None:
+        """Write ``pipeline/goal_links.json`` (one record per goal)."""
+        artifact = GoalLinksArtifact(
+            job_id=self._job_id,
+            links=[self._goal_link_record(events, decision) for decision in result.decisions],
+        )
+        self._write(goal_links_path(self._root), artifact)
+
+    @_guarded
     def record_pass2(
         self,
         candidates: Sequence[Pass1EventCandidate],
@@ -394,7 +409,6 @@ class ReplayRecorder:
             pool_zone_hint=candidate.pool_zone_hint,
             cap_color_hint=candidate.cap_color_hint,
             confidence=candidate.confidence,
-            is_lead_to_goal=candidate.is_lead_to_goal,
             needs_review=candidate.needs_review,
             review_reasons=list(candidate.review_reasons),
             evidence=candidate.evidence,
@@ -409,6 +423,26 @@ class ReplayRecorder:
                 )
                 for member in origin.members
             ],
+        )
+
+    def _goal_link_record(
+        self, events: Sequence[Pass1EventCandidate], decision: GoalLinkDecision
+    ) -> GoalLinkRecord:
+        goal = events[decision.goal_index]
+        cause = events[decision.cause_index] if decision.cause_index is not None else None
+        return GoalLinkRecord(
+            goal_id=self._id_of(goal),
+            goal_video_time_sec=goal.video_time_sec,
+            goal_event_definition_id=goal.definition.event_definition_id,
+            period_number=goal.period_number,
+            outcome=decision.outcome,
+            cause_id=self._id_of(cause) if cause is not None else None,
+            cause_video_time_sec=cause.video_time_sec if cause is not None else None,
+            cause_event_definition_id=(
+                cause.definition.event_definition_id if cause is not None else None
+            ),
+            cause_class=decision.cause_class,
+            active_sec=decision.active_sec,
         )
 
     def _verdict_record(self, record: VerdictRecord) -> VerdictArtifactRecord:
@@ -446,6 +480,7 @@ class ReplayRecorder:
             anchor_reconciliation_path(root),
             verdicts_path(root),
             period_segmentation_path(root),
+            goal_links_path(root),
             stages_path(root),
         ]
         for path in stale:
