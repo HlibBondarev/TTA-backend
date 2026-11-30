@@ -256,6 +256,32 @@ def test_stoppage_starting_less_than_one_second_before_the_goal_is_its_own() -> 
     assert result.cause_indices() == frozenset({0})
 
 
+def test_sub_millisecond_lead_below_one_second_stays_the_goals_own_stoppage() -> None:
+    # 106.0 - 105.0004 = 0.9996 s: less than one second, so the stoppage is the goal's own.
+    events = [_event(wp.STEAL, 100.0), _event(wp.GOAL, 106.0)]
+
+    result = _link(events, _stoppage(105.0004, 120.0))
+
+    assert result.cause_indices() == frozenset({0})
+
+
+def test_float_noise_at_the_one_second_boundary_still_counts_the_stoppage() -> None:
+    # 10.1 - 9.1 evaluates to 0.9999999999999996 but is exactly one second.
+    events = [_event(wp.STEAL, 5.0), _event(wp.GOAL, 10.1)]
+
+    result = _link(events, _stoppage(9.1, 20.0))
+
+    assert result.decisions[0].outcome == GoalLinkOutcome.STOPPAGE_INTERVENED
+
+
+def test_sub_millisecond_excess_over_the_window_is_not_linked() -> None:
+    events = [_event(wp.STEAL, 1000.0), _event(wp.GOAL, 1012.0004)]
+
+    result = _link(events)
+
+    assert result.decisions[0].outcome == GoalLinkOutcome.OUTSIDE_WINDOW
+
+
 def test_stoppages_of_other_periods_are_ignored() -> None:
     events = [_event(wp.STEAL, 100.0, period=2), _event(wp.GOAL, 106.0, period=2)]
 

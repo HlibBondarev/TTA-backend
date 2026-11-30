@@ -36,7 +36,9 @@ from video_analyzer.sport.profile import LeadToGoalWindow, SportProfile
 # for a goal can precede the timestamp of the goal event itself.
 OWN_STOPPAGE_LEAD_SEC: float = 1.0
 _TIME_DECIMALS: int = 3
-_WINDOW_EPSILON_SEC: float = 1e-6
+# Absorbs float subtraction noise only (e.g. 10.1 - 9.1 = 0.9999999999999996); boundary checks
+# never round, so a 0.9996 s lead stays below 1.0 s and a 12.0004 s gap stays above 12 s.
+_FLOAT_EPSILON_SEC: float = 1e-9
 
 Interval = tuple[float, float]
 
@@ -95,11 +97,18 @@ class GoalLinkResult:
 
 
 def active_time_between(intervals: Sequence[Interval], t0: float, t1: float) -> float:
-    """Wall time from ``t0`` to ``t1`` minus the parts covered by stoppage ``intervals``."""
+    """Wall time from ``t0`` to ``t1`` minus the parts covered by stoppage ``intervals``.
+
+    Rounded to milliseconds for reporting; window checks use :func:`_raw_active_time`.
+    """
+    return round(_raw_active_time(intervals, t0, t1), _TIME_DECIMALS)
+
+
+def _raw_active_time(intervals: Sequence[Interval], t0: float, t1: float) -> float:
     if t1 <= t0:
         return 0.0
     stopped = sum(_overlap(interval, t0, t1) for interval in _merged(intervals))
-    return round(max(0.0, (t1 - t0) - stopped), _TIME_DECIMALS)
+    return max(0.0, (t1 - t0) - stopped)
 
 
 def link_goals(
@@ -189,16 +198,17 @@ def _decide(
     intervening = [
         interval
         for interval in intervals
-        if round(goal_sec - interval[0], _TIME_DECIMALS) >= rules.own_stoppage_lead_sec
+        if goal_sec - interval[0] >= rules.own_stoppage_lead_sec - _FLOAT_EPSILON_SEC
         and _overlap(interval, cause_sec, goal_sec) > 0.0
     ]
-    active = active_time_between(intervening, cause_sec, goal_sec)
+    active = _raw_active_time(intervening, cause_sec, goal_sec)
     outcome = GoalLinkOutcome.LINKED
     if intervening and not window.stoppage_allowed:
         outcome = GoalLinkOutcome.STOPPAGE_INTERVENED
-    elif active > window.max_active_sec + _WINDOW_EPSILON_SEC:
+    elif active > window.max_active_sec + _FLOAT_EPSILON_SEC:
         outcome = GoalLinkOutcome.OUTSIDE_WINDOW
-    return GoalLinkDecision(goal_index, outcome, cause_index, window.cause_class, active)
+    reported = round(active, _TIME_DECIMALS)
+    return GoalLinkDecision(goal_index, outcome, cause_index, window.cause_class, reported)
 
 
 def _overlap(interval: Interval, t0: float, t1: float) -> float:
