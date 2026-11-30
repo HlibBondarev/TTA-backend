@@ -19,6 +19,10 @@ from video_analyzer.pass1.models import (
     Pass1AnchorCandidate,
     Pass1EventCandidate,
 )
+from video_analyzer.pass1.stoppage_pruning import (
+    prune_orphan_stoppage_ends,
+    prune_superseded_stoppage_starts,
+)
 from video_analyzer.schemas.draft import TimeAnchorType
 from video_analyzer.sport import AnalysisContext
 from video_analyzer.usage import build_gemini_usage_diagnostics
@@ -34,8 +38,6 @@ from video_analyzer.verifier.apply import (
     apply_anchor_verdict,
     apply_event_verdict,
     mark_anchor_unverified,
-    prune_orphan_stoppage_ends,
-    prune_superseded_stoppage_starts,
     settle_conflict_groups,
 )
 

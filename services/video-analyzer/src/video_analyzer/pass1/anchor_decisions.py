@@ -151,7 +151,7 @@ def _retained_decision(
 def _has_later_end(item: AnchorInput, reconciled: Sequence[Pass1AnchorCandidate]) -> bool:
     return any(
         anchor.type == TimeAnchorType.STOPPAGE_END
-        and anchor.period_number == item.period_number
+        and anchor.period_number == _period_of(item)
         and anchor.video_time_sec > item.video_time_sec
         for anchor in reconciled
     )
@@ -181,12 +181,13 @@ def _dropped_stoppage(
     merge_window_sec: float,
     absorbed_into: Mapping[int, Pass1AnchorCandidate],
 ) -> AnchorDecision:
-    bounds = _period_bounds(item.period_number, reconciled)
+    period = _period_of(item)
+    bounds = _period_bounds(period, reconciled)
     if not bounds.contains(item.video_time_sec):
         return AnchorDecision(
             item.input_id,
             AnchorDecisionKind.IGNORED_OUT_OF_BOUNDS,
-            f"outside period {item.period_number} bounds "
+            f"outside period {period} bounds "
             f"({_format_bound(bounds.lower)}s..{_format_bound(bounds.upper)}s)",
         )
     survivor = absorbed_into.get(id(item.candidate))
@@ -233,10 +234,15 @@ def _find_same_type(
         anchor
         for anchor in reconciled
         if anchor.type == item.type
-        and anchor.period_number == item.period_number
+        and anchor.period_number == _period_of(item)
         and abs(anchor.video_time_sec - item.video_time_sec) <= max_delta_sec
     ]
     return min(matches, key=lambda a: abs(a.video_time_sec - item.video_time_sec), default=None)
+
+
+def _period_of(item: AnchorInput) -> int:
+    """Chronological period the reconciler grouped ``item`` into (raw label as fallback)."""
+    return item.candidate.period_number if item.candidate is not None else item.period_number
 
 
 def _period_bounds(period_number: int, reconciled: Sequence[Pass1AnchorCandidate]) -> _PeriodBounds:

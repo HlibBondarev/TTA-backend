@@ -64,7 +64,9 @@ def test_anchor_reconciler_collapses_duplicate_period_boundaries_and_pairs_stopp
     assert any("dropped unpaired StoppageStart" in w for w in warnings)
 
 
-def test_anchor_reconciler_flags_inverted_period_bounds(tmp_path: Path) -> None:
+def test_anchor_reconciler_splits_an_end_before_a_start_into_consecutive_periods(
+    tmp_path: Path,
+) -> None:
     chunk0 = VideoChunk(index=0, start_sec=0.0, end_sec=120.0, path=tmp_path / "c0.mp4")
     res0 = Pass1ChunkResult(
         time_anchors=[
@@ -82,9 +84,14 @@ def test_anchor_reconciler_flags_inverted_period_bounds(tmp_path: Path) -> None:
         total_duration_sec=120.0,
     )
 
-    assert len(reconciled) == 2
-    assert all(a.needs_review is True for a in reconciled)
-    assert any("was not after PeriodStart" in w for w in warnings)
+    # Raw labels are ignored: the earlier PeriodEnd closes one period, the PeriodStart opens
+    # the next, so nothing is inverted and nothing needs review.
+    assert [(a.period_number, a.type, a.video_time_sec) for a in reconciled] == [
+        (1, TimeAnchorType.PERIOD_END, 40.0),
+        (2, TimeAnchorType.PERIOD_START, 80.0),
+    ]
+    assert not any(a.needs_review for a in reconciled)
+    assert not any("was not after PeriodStart" in w for w in warnings)
 
 
 def test_anchor_reconciler_ignores_out_of_range_chunk_offsets(tmp_path: Path) -> None:
@@ -201,43 +208,41 @@ def test_anchor_reconciler_preserves_distinct_stoppages_and_avoids_cross_pairing
     ]
 
 
-def test_anchor_reconciler_flags_overlapping_periods(tmp_path: Path) -> None:
-    chunk0 = VideoChunk(index=0, start_sec=0.0, end_sec=200.0, path=tmp_path / "c0.mp4")
+def test_anchor_reconciler_keeps_full_match_boundaries_that_share_one_raw_label(
+    tmp_path: Path,
+) -> None:
+    # v3 regression: every boundary came back labelled period 1 and the label-based grouping
+    # collapsed them into one 9.0-1784.5s period.
+    chunk0 = VideoChunk(index=0, start_sec=0.0, end_sec=1800.0, path=tmp_path / "c0.mp4")
+    boundaries = [
+        (9.0, TimeAnchorType.PERIOD_START),
+        (543.0, TimeAnchorType.PERIOD_END),
+        (560.5, TimeAnchorType.PERIOD_START),
+        (1156.5, TimeAnchorType.PERIOD_END),
+        (1163.5, TimeAnchorType.PERIOD_START),
+        (1784.5, TimeAnchorType.PERIOD_END),
+    ]
     res0 = Pass1ChunkResult(
         time_anchors=[
-            Pass1RawAnchor(
-                time_sec=10.0, period_number=1, type=TimeAnchorType.PERIOD_START, confidence=0.95
-            ),
-            Pass1RawAnchor(
-                time_sec=120.0, period_number=1, type=TimeAnchorType.PERIOD_END, confidence=0.95
-            ),
-            Pass1RawAnchor(
-                time_sec=110.0, period_number=2, type=TimeAnchorType.PERIOD_START, confidence=0.95
-            ),
-            Pass1RawAnchor(
-                time_sec=190.0, period_number=2, type=TimeAnchorType.PERIOD_END, confidence=0.95
-            ),
+            Pass1RawAnchor(time_sec=time_sec, period_number=1, type=kind, confidence=0.95)
+            for time_sec, kind in boundaries
         ]
     )
 
     reconciled, warnings = AnchorReconciler().reconcile(
         chunk_results=[(chunk0, res0)],
-        total_duration_sec=200.0,
+        total_duration_sec=1800.0,
     )
 
-    assert any("precedes Period 1" in w for w in warnings)
-    p1_end = next(
-        a for a in reconciled if a.period_number == 1 and a.type == TimeAnchorType.PERIOD_END
-    )
-    p2_start = next(
-        a for a in reconciled if a.period_number == 2 and a.type == TimeAnchorType.PERIOD_START
-    )
-    p2_end = next(
-        a for a in reconciled if a.period_number == 2 and a.type == TimeAnchorType.PERIOD_END
-    )
-    assert p1_end.needs_review is True
-    assert p2_start.needs_review is True
-    assert p2_end.needs_review is False
+    assert [(a.period_number, a.video_time_sec) for a in reconciled] == [
+        (1, 9.0),
+        (1, 543.0),
+        (2, 560.5),
+        (2, 1156.5),
+        (3, 1163.5),
+        (3, 1784.5),
+    ]
+    assert not any("collapsed" in w for w in warnings)
 
 
 def test_anchor_reconciler_preserves_cross_chunk_unpaired_stoppage_pairs(
@@ -546,52 +551,99 @@ def test_anchor_reconciler_preserves_and_flags_touching_stoppage_endpoints(
     assert any("share boundary timestamp 11.0s" in w for w in cross_warnings)
 
 
-def test_anchor_reconciler_retains_latest_prior_period_end_across_shorter_period(
+def test_anchor_reconciler_numbers_out_of_order_raw_labels_chronologically(
     tmp_path: Path,
 ) -> None:
-    chunk0 = VideoChunk(index=0, start_sec=0.0, end_sec=220.0, path=tmp_path / "c0.mp4")
+    chunk0 = VideoChunk(index=0, start_sec=0.0, end_sec=2410.0, path=tmp_path / "c0.mp4")
+    raw = [
+        (9.0, 2, TimeAnchorType.PERIOD_START),
+        (543.0, 2, TimeAnchorType.PERIOD_END),
+        (560.5, 1, TimeAnchorType.PERIOD_START),
+        (1156.5, 1, TimeAnchorType.PERIOD_END),
+        (1163.5, 4, TimeAnchorType.PERIOD_START),
+        (1784.5, 4, TimeAnchorType.PERIOD_END),
+        (1799.0, 1, TimeAnchorType.PERIOD_START),
+        (2404.5, 1, TimeAnchorType.PERIOD_END),
+    ]
     res0 = Pass1ChunkResult(
         time_anchors=[
-            Pass1RawAnchor(
-                time_sec=10.0, period_number=1, type=TimeAnchorType.PERIOD_START, confidence=0.95
-            ),
-            Pass1RawAnchor(
-                time_sec=150.0, period_number=1, type=TimeAnchorType.PERIOD_END, confidence=0.95
-            ),
-            Pass1RawAnchor(
-                time_sec=110.0, period_number=2, type=TimeAnchorType.PERIOD_START, confidence=0.95
-            ),
-            Pass1RawAnchor(
-                time_sec=120.0, period_number=2, type=TimeAnchorType.PERIOD_END, confidence=0.95
-            ),
-            Pass1RawAnchor(
-                time_sec=130.0, period_number=3, type=TimeAnchorType.PERIOD_START, confidence=0.95
-            ),
-            Pass1RawAnchor(
-                time_sec=200.0, period_number=3, type=TimeAnchorType.PERIOD_END, confidence=0.95
-            ),
+            Pass1RawAnchor(time_sec=time_sec, period_number=label, type=kind, confidence=0.95)
+            for time_sec, label, kind in raw
         ]
     )
 
     reconciled, warnings = AnchorReconciler().reconcile(
         chunk_results=[(chunk0, res0)],
-        total_duration_sec=220.0,
+        total_duration_sec=2410.0,
     )
 
-    expected_msg = "Period 3: PeriodStart (130.0s) precedes Period 1 PeriodEnd (150.0s)"
-    assert any(expected_msg in w for w in warnings)
-    p1_end = next(
-        a for a in reconciled if a.period_number == 1 and a.type == TimeAnchorType.PERIOD_END
+    assert [a.period_number for a in reconciled] == [1, 1, 2, 2, 3, 3, 4, 4]
+    assert [a.video_time_sec for a in reconciled] == [time_sec for time_sec, _, _ in raw]
+    assert not any(a.needs_review for a in reconciled)
+    assert not any("precedes Period" in w for w in warnings)
+
+
+def test_anchor_reconciler_keeps_late_stoppages_whose_raw_label_is_an_earlier_period(
+    tmp_path: Path,
+) -> None:
+    # v3 regression: 12 Q4 stoppages labelled period 1 and 2 Q3 stoppages labelled period 2
+    # fell outside the raw-label period bounds and were discarded.
+    chunk0 = VideoChunk(index=0, start_sec=0.0, end_sec=2410.0, path=tmp_path / "c0.mp4")
+    boundaries = [
+        Pass1RawAnchor(
+            time_sec=9.0, period_number=1, type=TimeAnchorType.PERIOD_START, confidence=0.95
+        ),
+        Pass1RawAnchor(
+            time_sec=543.0, period_number=1, type=TimeAnchorType.PERIOD_END, confidence=0.95
+        ),
+        Pass1RawAnchor(
+            time_sec=560.5, period_number=2, type=TimeAnchorType.PERIOD_START, confidence=0.95
+        ),
+        Pass1RawAnchor(
+            time_sec=1156.5, period_number=2, type=TimeAnchorType.PERIOD_END, confidence=0.95
+        ),
+        Pass1RawAnchor(
+            time_sec=1784.5, period_number=1, type=TimeAnchorType.PERIOD_END, confidence=0.95
+        ),
+        Pass1RawAnchor(
+            time_sec=2404.5, period_number=4, type=TimeAnchorType.PERIOD_END, confidence=0.95
+        ),
+    ]
+    q3_pair = [(1384.0, 1400.0)]
+    q4_pairs = [
+        (1873.0, 1890.0),
+        (1932.0, 1953.0),
+        (1989.0, 2004.0),
+        (2109.0, 2130.0),
+        (2208.0, 2225.0),
+        (2267.0, 2299.0),
+    ]
+    stoppages = [
+        Pass1RawAnchor(time_sec=time_sec, period_number=label, type=kind, confidence=0.9)
+        for pairs, label in ((q3_pair, 2), (q4_pairs, 1))
+        for start, end in pairs
+        for time_sec, kind in (
+            (start, TimeAnchorType.STOPPAGE_START),
+            (end, TimeAnchorType.STOPPAGE_END),
+        )
+    ]
+    assert len(stoppages) == 14
+    res0 = Pass1ChunkResult(time_anchors=[*boundaries, *stoppages])
+
+    reconciled, warnings = AnchorReconciler().reconcile(
+        chunk_results=[(chunk0, res0)],
+        total_duration_sec=2410.0,
     )
-    p3_start = next(
-        a for a in reconciled if a.period_number == 3 and a.type == TimeAnchorType.PERIOD_START
-    )
-    p3_end = next(
-        a for a in reconciled if a.period_number == 3 and a.type == TimeAnchorType.PERIOD_END
-    )
-    assert p1_end.needs_review is True
-    assert p3_start.needs_review is True
-    assert p3_end.needs_review is False
+
+    kept = [
+        a
+        for a in reconciled
+        if a.type in (TimeAnchorType.STOPPAGE_START, TimeAnchorType.STOPPAGE_END)
+    ]
+    assert len(kept) == 14
+    assert {a.period_number for a in kept if a.video_time_sec < 1784.5} == {3}
+    assert {a.period_number for a in kept if a.video_time_sec > 1784.5} == {4}
+    assert not any("outside period bounds" in w for w in warnings)
 
 
 def _candidate(time_sec: float, anchor_type: TimeAnchorType) -> Pass1AnchorCandidate:

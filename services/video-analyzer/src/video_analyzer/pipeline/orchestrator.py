@@ -42,6 +42,7 @@ from video_analyzer.pass1.models import (
     Pass1ChunkResult,
     Pass1EventCandidate,
 )
+from video_analyzer.pass1.period_segmenter import PeriodRules, PeriodSegmenter
 from video_analyzer.pass2.actor_matcher import (
     MIN_BALL_DETECTIONS,
     ActorMatcher,
@@ -393,9 +394,13 @@ class VideoAnalysisOrchestrator:
             warnings.extend(dedup.warnings)
             recorder.record_deduplication(chunk_results, dedup)
 
+            period_rules = PeriodRules.for_match(
+                analysis.snapshot.sport_configuration, analysis.profile
+            )
             reconciliation = self._anchor_reconciler.reconcile_detailed(
                 chunk_results=chunk_results,
                 total_duration_sec=probe.duration_sec,
+                period_rules=period_rules,
             )
             anchor_cands = reconciliation.anchors
             warnings.extend(reconciliation.warnings)
@@ -421,12 +426,20 @@ class VideoAnalysisOrchestrator:
                 model_name=self._settings.gemini_verifier_model,
             )
 
+            # Periods are numbered by time only after verification, so dropped or re-timed
+            # anchors can never leave stale period labels behind.
+            segmentation = PeriodSegmenter(period_rules).segment(
+                verification.anchors, verification.events, probe.duration_sec
+            )
+            warnings.extend(segmentation.warnings)
+            recorder.record_period_segmentation(verification.anchors, segmentation)
+
             events_cand, dead_time_warnings = filter_dead_time_events(
-                verification.events, verification.anchors
+                segmentation.events, segmentation.anchors
             )
             warnings.extend(dead_time_warnings)
-            recorder.record_dead_time(verification.events, events_cand)
-            draft_anchors = self._to_draft_anchors(verification.anchors, video_start_utc)
+            recorder.record_dead_time(segmentation.events, events_cand)
+            draft_anchors = self._to_draft_anchors(segmentation.anchors, video_start_utc)
 
             pass2 = self._run_pass2(
                 video_path=video_path,

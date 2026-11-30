@@ -15,6 +15,7 @@ from video_analyzer.pass1.anchor_decisions import (
     classify_anchor_decisions,
 )
 from video_analyzer.pass1.models import Pass1AnchorCandidate, Pass1ChunkResult
+from video_analyzer.pass1.period_segmenter import PeriodRules, provisional_period_numbers
 from video_analyzer.schemas.draft import TimeAnchorType
 
 
@@ -56,9 +57,12 @@ class AnchorReconciler:
         chunk_results: Sequence[tuple[VideoChunk, Pass1ChunkResult]],
         total_duration_sec: float,
         min_confidence: float = 0.5,
+        period_rules: PeriodRules | None = None,
     ) -> tuple[list[Pass1AnchorCandidate], list[str]]:
         """Deduplicate, enforce 1 PeriodStart + 1 PeriodEnd per period, and pair stoppages."""
-        result = self.reconcile_detailed(chunk_results, total_duration_sec, min_confidence)
+        result = self.reconcile_detailed(
+            chunk_results, total_duration_sec, min_confidence, period_rules
+        )
         return result.anchors, result.warnings
 
     def reconcile_detailed(
@@ -66,13 +70,19 @@ class AnchorReconciler:
         chunk_results: Sequence[tuple[VideoChunk, Pass1ChunkResult]],
         total_duration_sec: float,
         min_confidence: float = 0.5,
+        period_rules: PeriodRules | None = None,
     ) -> AnchorReconciliationResult:
         """Like :meth:`reconcile`, additionally returning every input and its decision.
+
+        Anchors are grouped into periods chronologically (raw period labels are ignored), so
+        real boundaries carrying a wrong raw label are never collapsed into another period and
+        stoppages are only discarded outside the period that is open at their time.
 
         Args:
             chunk_results: Chunk-relative Pass 1 results with their chunks.
             total_duration_sec: Video duration used to clamp absolute anchor times.
             min_confidence: Anchors below this confidence are ignored.
+            period_rules: Period constraints of the match (defaults to 4 x 8-minute periods).
 
         Returns:
             The reconciled anchors, warnings, inputs and one decision per input.
@@ -80,12 +90,7 @@ class AnchorReconciler:
         warnings: list[str] = []
         inputs = self._collect_inputs(chunk_results, total_duration_sec, min_confidence, warnings)
         chunk_bounds = {chunk.index: (chunk.start_sec, chunk.end_sec) for chunk, _ in chunk_results}
-        by_period: dict[int, list[_IndexedAnchor]] = defaultdict(list)
-        for item in inputs:
-            if item.candidate is not None:
-                by_period[item.period_number].append(
-                    _IndexedAnchor(chunk_index=item.chunk_index, anchor=item.candidate)
-                )
+        by_period = self._group_chronologically(inputs, period_rules or PeriodRules())
 
         by_period_reconciled: dict[int, list[Pass1AnchorCandidate]] = {}
         absorbed_into: dict[int, Pass1AnchorCandidate] = {}
@@ -100,8 +105,6 @@ class AnchorReconciler:
             if period_anchors:
                 by_period_reconciled[period_num] = period_anchors
 
-        self._flag_cross_period_overlaps(by_period_reconciled, warnings)
-
         reconciled: list[Pass1AnchorCandidate] = []
         for period_num in sorted(by_period_reconciled):
             reconciled.extend(by_period_reconciled[period_num])
@@ -114,6 +117,23 @@ class AnchorReconciler:
                 inputs, reconciled, self._merge_window_sec, absorbed_into
             ),
         )
+
+    @staticmethod
+    def _group_chronologically(
+        inputs: Sequence[AnchorInput], rules: PeriodRules
+    ) -> dict[int, list[_IndexedAnchor]]:
+        """Group candidates by provisional chronological period and relabel them with it."""
+        candidates = [item.candidate for item in inputs if item.candidate is not None]
+        numbers = provisional_period_numbers(candidates, rules)
+        by_period: dict[int, list[_IndexedAnchor]] = defaultdict(list)
+        for item in inputs:
+            if item.candidate is None:
+                continue
+            item.candidate.period_number = numbers[id(item.candidate)]
+            by_period[item.candidate.period_number].append(
+                _IndexedAnchor(chunk_index=item.chunk_index, anchor=item.candidate)
+            )
+        return by_period
 
     @staticmethod
     def _collect_inputs(
@@ -190,18 +210,6 @@ class AnchorReconciler:
             warnings.append(
                 f"Period {period_num}: collapsed {len(ends)} PeriodEnd candidates to latest."
             )
-
-        if (
-            selected_start
-            and selected_end
-            and selected_end.video_time_sec <= selected_start.video_time_sec
-        ):
-            warnings.append(
-                f"Period {period_num}: PeriodEnd ({selected_end.video_time_sec}s) was not after "
-                f"PeriodStart ({selected_start.video_time_sec}s); flagged for review."
-            )
-            selected_start.needs_review = True
-            selected_end.needs_review = True
 
         result: list[Pass1AnchorCandidate] = []
         if selected_start:
@@ -791,44 +799,3 @@ class AnchorReconciler:
             if all(low <= t <= high for t in times_sec):
                 return True
         return False
-
-    @staticmethod
-    def _flag_cross_period_overlaps(
-        by_period_reconciled: dict[int, list[Pass1AnchorCandidate]],
-        warnings: list[str],
-    ) -> None:
-        prev_period: int | None = None
-        prev_end: Pass1AnchorCandidate | None = None
-
-        for period_num in sorted(by_period_reconciled):
-            curr_anchors = sorted(
-                by_period_reconciled[period_num],
-                key=lambda a: (a.video_time_sec, a.type.value),
-            )
-            curr_start = next(
-                (a for a in curr_anchors if a.type == TimeAnchorType.PERIOD_START),
-                curr_anchors[0],
-            )
-            if (
-                prev_period is not None
-                and prev_end is not None
-                and curr_start.video_time_sec < prev_end.video_time_sec
-            ):
-                warnings.append(
-                    f"Period {period_num}: {curr_start.type.value} ({curr_start.video_time_sec}s) "
-                    f"precedes Period {prev_period} {prev_end.type.value} "
-                    f"({prev_end.video_time_sec}s); flagged for review."
-                )
-                prev_end.needs_review = True
-                curr_start.needs_review = True
-                for anchor in curr_anchors:
-                    if anchor.video_time_sec < prev_end.video_time_sec:
-                        anchor.needs_review = True
-
-            curr_end = next(
-                (a for a in reversed(curr_anchors) if a.type == TimeAnchorType.PERIOD_END),
-                curr_anchors[-1],
-            )
-            if prev_end is None or curr_end.video_time_sec >= prev_end.video_time_sec:
-                prev_period = period_num
-                prev_end = curr_end
