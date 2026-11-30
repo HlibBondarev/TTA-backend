@@ -491,7 +491,9 @@ class PeriodSegmenter:
         lower = start.video_time_sec
         next_start = following.start if following is not None else None
         if next_start is None:
-            last = _last_between(evidence, lower, run.total_duration_sec + 1.0)
+            # Without a known duration every later piece of evidence still counts.
+            horizon = run.total_duration_sec + 1.0 if run.total_duration_sec > 0.0 else math.inf
+            last = _last_between(evidence, lower, horizon)
             time_sec = last if last is not None else run.total_duration_sec
             detail = "last evidence of the period" if last is not None else "end of footage"
         else:
@@ -637,9 +639,18 @@ class PeriodSegmenter:
 
 
 def _floor_ms(time_sec: float) -> float:
-    """Largest millisecond-grid time not after ``time_sec`` (rounding it never exceeds it)."""
-    scale = 10**_TIME_DECIMALS
-    return math.floor(round(time_sec * scale, 6)) / scale
+    """Largest millisecond-grid time that is not after ``time_sec``.
+
+    The result is already rounded to the grid, so rounding it again never moves it past
+    ``time_sec``. Binary floating point can put the scaled value just below a grid point
+    (``100.001 * 1000``), so the next grid point is taken whenever it still fits.
+    """
+    step = 10.0**-_TIME_DECIMALS
+    candidate = round(math.floor(time_sec / step) * step, _TIME_DECIMALS)
+    following = round(candidate + step, _TIME_DECIMALS)
+    if following <= time_sec:
+        return following
+    return candidate if candidate <= time_sec else round(candidate - step, _TIME_DECIMALS)
 
 
 def _first_between(times: Sequence[float], lower: float, upper: float) -> float | None:

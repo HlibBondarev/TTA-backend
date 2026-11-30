@@ -624,3 +624,29 @@ def test_rounded_inferred_period_end_stays_within_a_fractional_duration(duration
     assert end.video_time_sec <= duration
     assert end.video_time_sec == pytest.approx(duration, abs=0.001)
     assert result.periods[0].active_sec > 0.0
+
+
+@pytest.mark.parametrize(
+    ("duration", "expected_end"),
+    [(100.0009999999, 100.0), (100.001, 100.001), (100.0019999999999, 100.001), (100.0, 100.0)],
+)
+def test_inferred_period_end_never_rounds_past_a_duration_near_a_millisecond_boundary(
+    duration: float, expected_end: float
+) -> None:
+    result = _segment([_anchor(99.0, START)], duration=duration)
+
+    end = result.periods[0].end.video_time_sec
+    assert end <= duration
+    assert end == expected_end
+
+
+def test_inferred_period_end_uses_later_evidence_when_the_duration_is_unknown(
+    sample_context: AnalysisContext,
+) -> None:
+    event = _event(sample_context, 150.0)
+
+    result = _segment([_anchor(100.0, START)], [event], duration=0.0)
+
+    assert result.periods[0].end.video_time_sec == 150.0
+    assert event.period_number == 1
+    assert event.needs_review is False
