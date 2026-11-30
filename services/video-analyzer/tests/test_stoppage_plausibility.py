@@ -21,7 +21,7 @@ from video_analyzer.pass1.stoppage_plausibility import (
     STOPPAGE_END_POSSIBLY_EARLY,
     STOPPAGE_TOO_SHORT,
     StoppageRules,
-    close_superseded_stoppage_starts,
+    close_orphaned_stoppage_starts,
     enforce_stoppage_plausibility,
 )
 from video_analyzer.pipeline.anchor_refinement import refine_segmented_anchors
@@ -180,7 +180,7 @@ def test_v3_start_at_1384_is_retained_when_its_end_is_dropped() -> None:
     start = _anchor(1384.0, STOP)
     anchors = [start, _anchor(1415.0, STOP), _anchor(1427.0, RESUME), _anchor(1784.5, END)]
 
-    kept, warnings = close_superseded_stoppage_starts(anchors, RULES)
+    kept, warnings = close_orphaned_stoppage_starts(anchors, RULES)
 
     assert start in kept
     assert start.needs_review is True
@@ -194,7 +194,7 @@ def test_v3_start_at_1384_is_retained_when_its_end_is_dropped() -> None:
 def test_inferred_end_stays_before_the_next_anchor() -> None:
     anchors = [_anchor(100.0, STOP), _anchor(110.0, STOP), _anchor(130.0, RESUME)]
 
-    kept, _ = close_superseded_stoppage_starts(anchors, RULES)
+    kept, _ = close_orphaned_stoppage_starts(anchors, RULES)
 
     assert _pairs(kept) == [(100.0, 109.5), (110.0, 130.0)]
 
@@ -202,7 +202,7 @@ def test_inferred_end_stays_before_the_next_anchor() -> None:
 def test_contradicted_start_without_room_for_a_stoppage_is_pruned() -> None:
     anchors = [_anchor(100.0, STOP), _anchor(105.0, STOP), _anchor(130.0, RESUME)]
 
-    kept, warnings = close_superseded_stoppage_starts(anchors, RULES)
+    kept, warnings = close_orphaned_stoppage_starts(anchors, RULES)
 
     assert [a.video_time_sec for a in kept] == [105.0, 130.0]
     assert any("no plausible stoppage fits" in warning for warning in warnings)
@@ -211,15 +211,54 @@ def test_contradicted_start_without_room_for_a_stoppage_is_pruned() -> None:
 def test_profile_without_inferred_duration_prunes_the_start_as_before() -> None:
     anchors = [_anchor(100.0, STOP), _anchor(150.0, STOP), _anchor(170.0, RESUME)]
 
-    kept, _ = close_superseded_stoppage_starts(anchors, StoppageRules.for_profile(DefaultProfile()))
+    kept, _ = close_orphaned_stoppage_starts(anchors, StoppageRules.for_profile(DefaultProfile()))
 
     assert [a.video_time_sec for a in kept] == [150.0, 170.0]
+
+
+def test_trailing_start_whose_end_was_dropped_gets_an_inferred_end() -> None:
+    start = _anchor(100.0, STOP)
+    dropped = _anchor(104.0, RESUME)
+    anchors = [_anchor(50.0, STOP), _anchor(70.0, RESUME), start, _anchor(543.0, END)]
+
+    kept, warnings = close_orphaned_stoppage_starts(anchors, RULES, [dropped])
+
+    assert _pairs(kept) == [(50.0, 70.0), (100.0, 115.0)]
+    assert start.needs_review is True
+    assert any(STOPPAGE_END_INFERRED in warning for warning in warnings)
+
+
+def test_trailing_start_without_a_dropped_end_stays_open() -> None:
+    anchors = [_anchor(100.0, STOP)]
+
+    kept, warnings = close_orphaned_stoppage_starts(anchors, RULES, [])
+
+    assert kept == anchors
+    assert warnings == []
+
+
+def test_dropped_end_of_another_period_does_not_close_a_trailing_start() -> None:
+    anchors = [_anchor(100.0, STOP, period=1)]
+    dropped = _anchor(104.0, RESUME, period=2)
+
+    kept, _ = close_orphaned_stoppage_starts(anchors, RULES, [dropped])
+
+    assert kept == anchors
+
+
+def test_trailing_start_too_close_to_the_period_end_is_pruned() -> None:
+    anchors = [_anchor(540.0, STOP), _anchor(543.0, END)]
+    dropped = _anchor(542.0, RESUME)
+
+    kept, _ = close_orphaned_stoppage_starts(anchors, RULES, [dropped])
+
+    assert [a.type for a in kept] == [END]
 
 
 def test_well_formed_pairs_get_no_inferred_end() -> None:
     anchors = [_anchor(100.0, STOP), _anchor(120.0, RESUME)]
 
-    kept, warnings = close_superseded_stoppage_starts(anchors, RULES)
+    kept, warnings = close_orphaned_stoppage_starts(anchors, RULES)
 
     assert kept == anchors
     assert warnings == []

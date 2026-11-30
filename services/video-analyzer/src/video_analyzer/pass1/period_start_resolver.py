@@ -130,14 +130,17 @@ def _is_touch(event: Pass1EventCandidate, rules: FirstTouchRules) -> bool:
 
 
 def _next_anchor_sec(start: Pass1AnchorCandidate, anchors: Sequence[Pass1AnchorCandidate]) -> float:
-    """Time of the next anchor of the start's period (infinity when there is none)."""
+    """Time of the next anchor of the start's period (infinity when there is none).
+
+    An anchor at the start's own timestamp counts too, so the start never moves past it.
+    """
     return min(
         (
             anchor.video_time_sec
             for anchor in anchors
             if anchor is not start
             and anchor.period_number == start.period_number
-            and anchor.video_time_sec > start.video_time_sec
+            and anchor.video_time_sec >= start.video_time_sec
         ),
         default=float("inf"),
     )

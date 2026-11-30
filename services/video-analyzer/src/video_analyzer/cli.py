@@ -61,6 +61,7 @@ from video_analyzer.sport.profile import (
 
 _GOAL_SIDES: tuple[str, ...] = ("left", "right")
 _DRAFT_HELP = "Path to a generated draft JSON file."
+_REPLAY_SUMMARY_HELP = "Optional path to write the replay summary JSON."
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -257,9 +258,7 @@ def _add_replay_orientation_parser(subparsers: argparse._SubParsersAction) -> No
         default=8.0,
         help="Nominal period duration in minutes (default 8).",
     )
-    replay_cmd.add_argument(
-        "--json-out", default=None, help="Optional path to write the replay summary JSON."
-    )
+    replay_cmd.add_argument("--json-out", default=None, help=_REPLAY_SUMMARY_HELP)
 
 
 def _add_replay_anchors_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -279,9 +278,7 @@ def _add_replay_anchors_parser(subparsers: argparse._SubParsersAction) -> None:
         default=None,
         help="Full-match ground truth; adds the PeriodStart error against the first ball touch.",
     )
-    replay_cmd.add_argument(
-        "--json-out", default=None, help="Optional path to write the replay summary JSON."
-    )
+    replay_cmd.add_argument("--json-out", default=None, help=_REPLAY_SUMMARY_HELP)
 
 
 def _add_replay_periods_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -315,9 +312,7 @@ def _add_replay_periods_parser(subparsers: argparse._SubParsersAction) -> None:
         default=8.0,
         help="Nominal period duration in minutes (default 8).",
     )
-    replay_cmd.add_argument(
-        "--json-out", default=None, help="Optional path to write the replay summary JSON."
-    )
+    replay_cmd.add_argument("--json-out", default=None, help=_REPLAY_SUMMARY_HELP)
 
 
 def main(argv: list[str] | None = None) -> int:

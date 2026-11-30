@@ -5,7 +5,7 @@ short: either the whole pair is fake (no real stoppage happened) or the end fire
 alone cannot tell a fake pair from a real start with a fake end, but the verifier can, so:
 
 * After verification, a ``StoppageStart`` whose end was dropped is kept and closed with an
-  inferred end (:func:`close_superseded_stoppage_starts`) instead of being pruned.
+  inferred end (:func:`close_orphaned_stoppage_starts`) instead of being pruned.
 * After period segmentation, pairs shorter than the sport's minimum are dropped and pairs below
   the suspect duration are flagged (:func:`enforce_stoppage_plausibility`).
 
@@ -153,14 +153,20 @@ def _flag_pair(
 # ------------------------------------------------------------------------------------------
 
 
-def close_superseded_stoppage_starts(
-    anchors: Sequence[Pass1AnchorCandidate], rules: StoppageRules
+def close_orphaned_stoppage_starts(
+    anchors: Sequence[Pass1AnchorCandidate],
+    rules: StoppageRules,
+    dropped_ends: Sequence[Pass1AnchorCandidate] = (),
 ) -> tuple[list[Pass1AnchorCandidate], list[str]]:
     """Keep a ``StoppageStart`` that lost its end, closing it with an inferred end.
 
-    The inferred end sits ``inferred_stoppage_sec`` after the start, but always before the next
-    anchor of the period. The start is still removed when it is contradicted: the next anchor
-    leaves no room for a stoppage of at least ``min_stoppage_sec`` (or inference is disabled).
+    A start lost its end when it is superseded by a later start of its period, or when it is the
+    period's trailing start and one of ``dropped_ends`` (ends removed by verification) followed
+    it. A trailing start without a dropped end is left open: the stoppage may run to the end of
+    the footage. The inferred end sits ``inferred_stoppage_sec`` after the start, but always
+    before the next anchor of the period. The start is still removed when it is contradicted:
+    the next anchor leaves no room for a stoppage of at least ``min_stoppage_sec`` (or inference
+    is disabled).
 
     Returns:
         The anchors (input order, inferred ends appended) and one warning per decision.
@@ -168,7 +174,11 @@ def close_superseded_stoppage_starts(
     kept = list(anchors)
     warnings: list[str] = []
     contradicted: set[int] = set()
-    for start in superseded_stoppage_starts(anchors):
+    orphans = [
+        *superseded_stoppage_starts(anchors),
+        *_trailing_starts_with_dropped_end(anchors, dropped_ends),
+    ]
+    for start in orphans:
         end_sec = _inferred_end_sec(start, anchors, rules)
         if end_sec is None:
             contradicted.add(id(start))
@@ -185,6 +195,25 @@ def close_superseded_stoppage_starts(
             "flagged both for review."
         )
     return [anchor for anchor in kept if id(anchor) not in contradicted], warnings
+
+
+def _trailing_starts_with_dropped_end(
+    anchors: Sequence[Pass1AnchorCandidate], dropped_ends: Sequence[Pass1AnchorCandidate]
+) -> list[Pass1AnchorCandidate]:
+    """Last stoppage anchor of each period when it is a start followed by a dropped end."""
+    last_by_period: dict[int, Pass1AnchorCandidate] = {}
+    for anchor in sorted(anchors, key=lambda a: (a.video_time_sec, a.type.value)):
+        if anchor.type in _STOPPAGE_TYPES:
+            last_by_period[anchor.period_number] = anchor
+    return [
+        last
+        for last in last_by_period.values()
+        if last.type == TimeAnchorType.STOPPAGE_START
+        and any(
+            end.period_number == last.period_number and end.video_time_sec > last.video_time_sec
+            for end in dropped_ends
+        )
+    ]
 
 
 def _inferred_end_sec(

@@ -214,6 +214,16 @@ def test_start_never_moves_to_or_past_the_next_anchor_of_its_period() -> None:
     assert clean_active_seconds(anchors) > 0.0
 
 
+def test_anchor_coincident_with_the_whistle_blocks_the_move() -> None:
+    anchors = [*_period(), _anchor(9.0, STOP), _anchor(40.0, RESUME)]
+
+    result = resolve_first_touch_starts(anchors, [], RULES)
+
+    assert anchors[0].video_time_sec == 9.0
+    assert result.decisions[0].source == "blocked"
+    assert clean_active_seconds(anchors) == pytest.approx(503.0)
+
+
 def test_estimate_is_used_when_the_sprint_event_lies_past_the_next_anchor() -> None:
     anchors = [*_period(), _anchor(17.0, STOP), _anchor(40.0, RESUME)]
 
