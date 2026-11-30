@@ -87,9 +87,12 @@ def estimate_clip_budget(
     batch_size: int,
     model_name: str,
     pricing_table: Mapping[str, Mapping[str, float]],
+    duration_sec: float | None = None,
 ) -> ClipBudgetEstimate:
     """Estimate the verifier load for the candidates the verifier would actually send."""
-    selected, _ = select_items(build_items(profile, events, anchors), max(1, max_candidates))
+    selected, _ = select_items(
+        build_items(profile, events, anchors, duration_sec), max(1, max_candidates)
+    )
     anchor_items = [item for item in selected if item.is_anchor]
     event_items = [item for item in selected if not item.is_anchor]
     batch = max(1, batch_size)

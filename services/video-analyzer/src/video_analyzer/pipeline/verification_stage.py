@@ -86,12 +86,11 @@ class VerificationStage:
         events = list(job.dedup.candidates)
         if self._verifier is None or not (events or job.anchors):
             return VerificationResult(events=events, anchors=list(job.anchors))
-        budget_warnings = self._log_clip_budget(job)
-        anchor_phase = self._verify(
-            job, _Phase(anchors=job.anchors, max_candidates=job.max_candidates)
-        )
+        cap = self.resolved_max_candidates(job)
+        budget_warnings = self._log_clip_budget(job, cap)
+        anchor_phase = self._verify(job, _Phase(anchors=job.anchors, max_candidates=cap))
         self._annotate_events(job, resolution, anchor_phase.anchors)
-        event_phase = self._verify_events(job, events)
+        event_phase = self._verify_events(job, events, cap)
         merged = merge_phases(anchor_phase, event_phase)
         merged.warnings[:0] = budget_warnings
         self._cross_check_goals(job.analysis, merged, anchor_phase)
@@ -114,6 +113,7 @@ class VerificationStage:
                 conflict_groups=phase.conflict_groups,
                 cancel_event=job.cancel_event,
                 max_candidates=phase.max_candidates,
+                duration_sec=job.duration_sec,
             )
         except FFmpegCancelledError:
             raise
@@ -122,15 +122,14 @@ class VerificationStage:
             return _failed_open(phase, f"Candidate verification failed open: {exc}")
 
     def _verify_events(
-        self, job: VerificationJob, events: list[Pass1EventCandidate]
+        self, job: VerificationJob, events: list[Pass1EventCandidate], cap: int
     ) -> VerificationResult:
         """Verify the events with what is left of the candidate cap after the anchors."""
-        cap = job.max_candidates
-        remaining = None if cap is None else cap - min(len(job.anchors), cap)
+        remaining = cap - min(len(job.anchors), cap)
         phase = _Phase(
             events=events, conflict_groups=job.dedup.conflict_groups, max_candidates=remaining
         )
-        if remaining is not None and remaining <= 0 and events:
+        if remaining <= 0 and events:
             return _failed_open(
                 phase,
                 f"Verifier skipped {len(events)} candidate(s) above VERIFIER_MAX_CANDIDATES="
@@ -153,26 +152,39 @@ class VerificationStage:
 
     # ------------------------------------------------------------------ budget and goals
 
-    def _log_clip_budget(self, job: VerificationJob) -> list[str]:
-        estimate = self.estimate_clip_budget(job)
+    def resolved_max_candidates(self, job: VerificationJob) -> int:
+        """The one candidate cap shared by both phases and the budget estimate.
+
+        The job's cap wins; otherwise the verifier's configured cap, then the settings.
+        """
+        configured = None if self._verifier is None else self._verifier.max_candidates
+        for cap in (job.max_candidates, configured):
+            if cap is not None:
+                return max(1, cap)
+        return max(1, self._settings.verifier_max_candidates)
+
+    def _log_clip_budget(self, job: VerificationJob, cap: int) -> list[str]:
+        estimate = self.estimate_clip_budget(job, cap)
         remaining = _remaining_budget_usd()
         logger.info(estimate.describe(remaining))
         if estimate.fits(remaining):
             return []
         return [f"{CLIP_BUDGET_EXCEEDED}: {estimate.describe(remaining)}"]
 
-    def estimate_clip_budget(self, job: VerificationJob) -> ClipBudgetEstimate:
+    def estimate_clip_budget(
+        self, job: VerificationJob, cap: int | None = None
+    ) -> ClipBudgetEstimate:
         """Clip seconds, tokens and cost the verifier is expected to spend on ``job``."""
         settings = self._settings
-        cap = job.max_candidates
         return estimate_clip_budget(
             job.analysis.profile,
             job.dedup.candidates,
             job.anchors,
-            max_candidates=settings.verifier_max_candidates if cap is None else cap,
+            max_candidates=self.resolved_max_candidates(job) if cap is None else cap,
             batch_size=settings.verifier_batch_size,
             model_name=settings.gemini_verifier_model,
             pricing_table=settings.resolved_gemini_model_pricing,
+            duration_sec=job.duration_sec,
         )
 
     @staticmethod

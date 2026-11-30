@@ -136,6 +136,10 @@ DEFAULT_EVENT_CLIP_WINDOW = ClipWindow(_DEFAULT_EVENT_PRE_SEC, _DEFAULT_EVENT_PO
 DEFAULT_ANCHOR_CLIP_WINDOW = ClipWindow(_DEFAULT_ANCHOR_PRE_SEC, _DEFAULT_ANCHOR_POST_SEC)
 
 
+def _clip_length(window: ClipWindow) -> float:
+    return window.pre_sec + window.post_sec
+
+
 @dataclass(frozen=True, slots=True)
 class GoalStoppageRules:
     """How a goal is tied to its own stoppage for the goal-stoppage cross-check (#181).
@@ -376,6 +380,22 @@ class SportProfile(ABC):
     def verifier_event_window(self, event_definition_id: EventDefinitionId) -> ClipWindow:
         """Verifier clip window of an event definition."""
         return DEFAULT_EVENT_CLIP_WINDOW
+
+    @property
+    def verifier_event_windows(self) -> Mapping[EventDefinitionId, ClipWindow]:
+        """Event definitions with a window other than the default (empty: all default)."""
+        return {}
+
+    def longest_verifier_event_window(self) -> tuple[EventDefinitionId | None, ClipWindow]:
+        """The longest event clip window of the profile and a definition that uses it.
+
+        ``None`` as the definition means the default window is the longest.
+        """
+        longest: tuple[EventDefinitionId | None, ClipWindow] = (None, DEFAULT_EVENT_CLIP_WINDOW)
+        for definition_id, window in self.verifier_event_windows.items():
+            if _clip_length(window) > _clip_length(longest[1]):
+                longest = (definition_id, window)
+        return longest
 
     def verifier_anchor_window(self, anchor_type: TimeAnchorType) -> ClipWindow:
         """Verifier clip window of a time anchor type."""
@@ -699,9 +719,14 @@ class WaterPoloProfile(SportProfile):
             title="Sprint Swim-Off Check",
             rules=(
                 "`Sprint Won` vs `Sprint Lost`: the team whose swimmer gains control of the "
-                "ball wins the sprint. If the opponent's swimmer wins it, the tracked team LOST "
-                "the sprint: answer `relabel` with `Sprint Lost` (`acting_team` `tracked`, the "
-                "tracked-team swimmer), never `drop`.",
+                "ball wins the sprint.",
+                "A candidate labeled `Sprint Won` whose sprint the opponent's swimmer won is "
+                "wrongly labeled: the tracked team LOST the sprint, so answer `relabel` with "
+                "`Sprint Lost` (`acting_team` `tracked`, the tracked-team swimmer), never "
+                "`drop`.",
+                "A candidate labeled `Sprint Lost` whose sprint the opponent's swimmer won is "
+                "correct: answer `keep`. Relabel a sprint only to a target listed in the clip's "
+                "allowed relabel targets.",
             ),
         ),
     )
@@ -851,6 +876,10 @@ class WaterPoloProfile(SportProfile):
 
     def verifier_event_window(self, event_definition_id: EventDefinitionId) -> ClipWindow:
         return self._EVENT_CLIP_WINDOWS.get(event_definition_id, DEFAULT_EVENT_CLIP_WINDOW)
+
+    @property
+    def verifier_event_windows(self) -> Mapping[EventDefinitionId, ClipWindow]:
+        return self._EVENT_CLIP_WINDOWS
 
     def verifier_anchor_window(self, anchor_type: TimeAnchorType) -> ClipWindow:
         return self._ANCHOR_CLIP_WINDOWS.get(anchor_type, DEFAULT_ANCHOR_CLIP_WINDOW)

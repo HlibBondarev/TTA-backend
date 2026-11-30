@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -218,8 +219,10 @@ def test_recorded_verdicts_supply_the_real_confidence(confidence: float, action:
 
 @pytest.mark.parametrize("confidence", [-0.1, 1.1])
 def test_assumed_confidence_must_be_a_probability(confidence: float) -> None:
+    draft = _draft()
+
     with pytest.raises(ValueError, match="between 0 and 1"):
-        replay_goal_stoppages(_draft(), PROFILE, assumed_drop_confidence=confidence)
+        replay_goal_stoppages(draft, PROFILE, assumed_drop_confidence=confidence)
 
 
 def test_replay_rejects_a_non_draft_payload() -> None:
@@ -345,3 +348,121 @@ def test_cli_notes_a_debug_dir_without_verdicts(
     captured = capsys.readouterr()
     assert "no verifier verdicts" in captured.err
     assert "judgements from draft_warnings" in captured.out
+
+
+# ------------------------------------------------------------------ review follow-ups
+
+
+# Kept start (5 s) and end (18 s), two dropped ends (18 s) and two superseded starts (5 s).
+_ANCHOR_CLIP_SEC = 5.0 + 18.0 + 2 * 18.0 + 2 * 5.0
+
+
+def test_dropped_events_keep_their_count_and_window_when_no_event_survived() -> None:
+    draft = _draft()
+    draft["events"] = []
+
+    estimate, _ = replay_clip_budget(draft, PROFILE)
+
+    assert estimate.event_count == 1
+    without_events, _ = replay_clip_budget({**draft, "diagnostics": {"warnings": []}}, PROFILE)
+    assert without_events.event_count == 0
+    assert estimate.clip_sec == _ANCHOR_CLIP_SEC + 15.0
+
+
+def test_a_dropped_event_gets_the_profile_bound_not_the_surviving_maximum() -> None:
+    draft = _draft()
+    draft["events"] = [_event(wp.STEAL, 500.0)]  # a 7 s window survives
+
+    estimate, _ = replay_clip_budget(draft, PROFILE)
+
+    assert estimate.clip_sec == _ANCHOR_CLIP_SEC + 7.0 + 15.0
+
+
+def test_recorded_verdicts_keep_unjudged_starts_as_barriers() -> None:
+    verdicts = _verdicts(0.9)
+    barrier = verdicts.verdicts[0].model_copy(
+        update={"video_time_sec": 240.0, "status": "missing", "verdict": None, "confidence": None}
+    )
+    verdicts.verdicts.insert(1, barrier)
+
+    replay = replay_goal_stoppages(_draft(), PROFILE, verdicts=verdicts)
+
+    assert all(goal.action == "kept" for goal in replay.goals)
+
+
+def _debug_dir_with_verdicts(tmp_path: Path) -> Path:
+    debug_dir = tmp_path / "debug"
+    path = verdicts_path(debug_dir)
+    path.parent.mkdir(parents=True)
+    _write(path, _verdicts(0.9).model_dump(mode="json", by_alias=True))
+    return debug_dir
+
+
+@pytest.mark.parametrize("flag", ["--json-out", "--draft-out"])
+def test_cli_never_overwrites_the_consumed_verdicts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], flag: str
+) -> None:
+    draft = _write(tmp_path / DRAFT_FILE, _draft())
+    debug_dir = _debug_dir_with_verdicts(tmp_path)
+    verdicts = verdicts_path(debug_dir)
+    before = verdicts.read_text(encoding="utf-8")
+
+    status = cli_main(
+        [COMMAND, "--draft", str(draft), "--debug-dir", str(debug_dir), flag, str(verdicts)]
+    )
+
+    assert status == 2
+    assert verdicts.read_text(encoding="utf-8") == before
+
+
+@pytest.mark.parametrize("flag", ["--json-out", "--draft-out"])
+def test_cli_never_overwrites_the_verdicts_through_a_hard_link(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], flag: str
+) -> None:
+    draft = _write(tmp_path / DRAFT_FILE, _draft())
+    debug_dir = _debug_dir_with_verdicts(tmp_path)
+    verdicts = verdicts_path(debug_dir)
+    before = verdicts.read_text(encoding="utf-8")
+    link = tmp_path / "linked.json"
+    os.link(verdicts, link)
+
+    status = cli_main(
+        [COMMAND, "--draft", str(draft), "--debug-dir", str(debug_dir), flag, str(link)]
+    )
+
+    assert status == 2
+    assert verdicts.read_text(encoding="utf-8") == before
+
+
+@pytest.mark.parametrize("flag", ["--json-out", "--draft-out"])
+def test_cli_never_overwrites_the_inputs_through_a_symlink(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], flag: str
+) -> None:
+    draft = _write(tmp_path / DRAFT_FILE, _draft())
+    debug_dir = _debug_dir_with_verdicts(tmp_path)
+    verdicts = verdicts_path(debug_dir)
+    before = verdicts.read_text(encoding="utf-8")
+    link = tmp_path / "symlinked.json"
+    try:
+        link.symlink_to(verdicts)
+    except OSError:
+        pytest.skip("symbolic links are not permitted on this system")
+
+    status = cli_main(
+        [COMMAND, "--draft", str(draft), "--debug-dir", str(debug_dir), flag, str(link)]
+    )
+
+    assert status == 2
+    assert verdicts.read_text(encoding="utf-8") == before
+
+
+def test_cli_never_overwrites_the_draft_through_a_hard_link(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    draft = _write(tmp_path / DRAFT_FILE, _draft())
+    before = draft.read_text(encoding="utf-8")
+    link = tmp_path / "draft_link.json"
+    os.link(draft, link)
+
+    assert cli_main([COMMAND, "--draft", str(draft), "--json-out", str(link)]) == 2
+    assert draft.read_text(encoding="utf-8") == before

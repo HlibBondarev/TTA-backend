@@ -19,6 +19,11 @@ from video_analyzer.verifier.models import VerificationResult
 class BaseEventVerifier(ABC):
     """Re-checks Pass 1 candidates on short clips before they reach Pass 2."""
 
+    @property
+    def max_candidates(self) -> int | None:
+        """Configured candidate cap used when a job gives none (``None``: no own cap)."""
+        return None
+
     @abstractmethod
     def verify(
         self,
@@ -30,6 +35,7 @@ class BaseEventVerifier(ABC):
         conflict_groups: Sequence[LabelConflictGroup] = (),
         cancel_event: threading.Event | None = None,
         max_candidates: int | None = None,
+        duration_sec: float | None = None,
     ) -> VerificationResult:
         """Verify ``events`` and ``anchors`` using clips cut from ``mezzanine_path``.
 
@@ -39,4 +45,5 @@ class BaseEventVerifier(ABC):
         Args:
             max_candidates: Per-job override of the configured candidate cap (e.g. scaled with
                 the video duration); ``None`` keeps the configured cap.
+            duration_sec: Probed video duration; no anchor is re-timed past it.
         """

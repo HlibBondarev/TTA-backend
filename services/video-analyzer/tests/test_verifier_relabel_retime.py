@@ -387,7 +387,82 @@ def test_batch_prompt_states_the_relabel_retime_and_sprint_rules() -> None:
     assert "`retime_offset_sec`" in prompt
     assert "Never retime backwards." in prompt
     assert "### Sprint Swim-Off Check" in prompt
-    assert "the tracked team LOST the sprint: answer `relabel` with `Sprint Lost`" in prompt
+    assert "A candidate labeled `Sprint Won` whose sprint the opponent's swimmer won" in prompt
+    assert "the tracked team LOST the sprint, so answer `relabel` with `Sprint Lost`" in prompt
+    assert "A candidate labeled `Sprint Lost` whose sprint the opponent's swimmer won" in prompt
+    assert "is correct: answer `keep`." in prompt
+    assert "only to a target listed in the clip's allowed relabel targets" in prompt
     assert "trust it: the tracked team defends that goal" in prompt
     assert "Goal clips run on past the goal so the centre restart is visible" in prompt
     assert "attack direction given for each clip" not in prompt
+
+
+# ------------------------------------------------------------------ video duration bound
+
+
+def _run_with_duration(verifier, context, anchors, tmp_path: Path, duration_sec: float):
+    return verifier.verify(
+        context,
+        [],
+        anchors,
+        mezzanine_path=tmp_path / "mezz.mp4",
+        work_dir=tmp_path,
+        duration_sec=duration_sec,
+    )
+
+
+@pytest.mark.parametrize(("offset", "accepted"), [(2.0, True), (2.001, False), (10.0, False)])
+def test_retime_never_moves_an_anchor_past_the_end_of_the_video(
+    sample_context: AnalysisContext, tmp_path: Path, offset: float, accepted: bool
+) -> None:
+    verifier, models, _ = _verifier(_retime_responder(offset))
+    anchors = [
+        _anchor(230.0, TimeAnchorType.STOPPAGE_START),
+        _anchor(238.0, TimeAnchorType.STOPPAGE_END),
+    ]
+
+    result = _run_with_duration(verifier, sample_context, anchors, tmp_path, 240.0)
+
+    end = next(a for a in result.anchors if a.type == TimeAnchorType.STOPPAGE_END)
+    assert end.verified is accepted
+    assert end.video_time_sec == (round(238.0 + offset, 3) if accepted else 238.0)
+    assert end.needs_review is not accepted
+    header = next(h for h in _headers(models.requests[0]) if "StoppageEnd" in h)
+    assert "at most 2.0s after the claimed moment" in header
+
+
+def test_an_anchor_at_the_end_of_the_video_cannot_be_retimed(
+    sample_context: AnalysisContext, tmp_path: Path
+) -> None:
+    verifier, models, _ = _verifier(_retime_responder(1.0))
+    anchors = [
+        _anchor(230.0, TimeAnchorType.STOPPAGE_START),
+        _anchor(240.0, TimeAnchorType.STOPPAGE_END),
+    ]
+
+    result = _run_with_duration(verifier, sample_context, anchors, tmp_path, 240.0)
+
+    end = next(a for a in result.anchors if a.type == TimeAnchorType.STOPPAGE_END)
+    assert end.video_time_sec == 240.0
+    assert end.verified is False
+    assert end.needs_review is True
+    assert RETIME_REJECTED_REASON in (end.evidence or "")
+    header = next(h for h in _headers(models.requests[0]) if "StoppageEnd" in h)
+    assert header.endswith("Allowed verdicts: keep or drop.")
+
+
+def test_verifier_exposes_its_configured_candidate_cap() -> None:
+    verifier, _, _ = _verifier(max_candidates=12)
+
+    assert verifier.max_candidates == 12
+
+
+def test_longest_profile_event_window_is_the_goal_window() -> None:
+    definition_id, window = PROFILE.longest_verifier_event_window()
+
+    assert window == ClipWindow(3.0, 12.0)
+    assert PROFILE.verifier_event_window(definition_id) == window
+
+
+def test_neutral_profile_longest_window_is_the_default() -> None:
+    assert DefaultProfile().longest_verifier_event_window() == (None, DEFAULT_EVENT_CLIP_WINDOW)

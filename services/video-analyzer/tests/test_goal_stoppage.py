@@ -210,7 +210,7 @@ def _record(label: str, verdict: VerdictKind | None, **kwargs) -> VerdictRecord:
     return VerdictRecord(**values)
 
 
-def test_judgements_come_only_from_stoppage_anchors_with_a_verdict() -> None:
+def test_judgements_cover_every_submitted_stoppage_anchor() -> None:
     records = [
         _record("StoppageEnd", VerdictKind.DROP),
         _record("StoppageStart", VerdictKind.KEEP, video_time_sec=61.5),
@@ -223,10 +223,12 @@ def test_judgements_come_only_from_stoppage_anchors_with_a_verdict() -> None:
 
     judgements = judgements_from_records(records)
 
-    assert [(j.anchor_type, j.video_time_sec, j.rejected) for j in judgements] == [
-        (END, 67.0, True),
-        (START, 61.5, False),
-        (END, 80.0, False),
+    assert [(j.anchor_type, j.video_time_sec, j.rejected, j.judged) for j in judgements] == [
+        (END, 67.0, True, True),
+        (START, 61.5, False, True),
+        (END, 80.0, False, True),
+        (END, 67.0, False, False),
+        (END, 67.0, False, False),
     ]
 
 
@@ -441,7 +443,8 @@ def test_a_failing_anchor_phase_still_verifies_the_events(tmp_path: Path) -> Non
     )
 
     assert len(verifier.calls) == 2
-    assert all(a.needs_review and not a.verified for a in result.anchors)
+    assert all(a.needs_review for a in result.anchors)
+    assert not any(a.verified for a in result.anchors)
     assert UNVERIFIED_REASON not in goal.review_reasons
     assert any("verification failed open" in w for w in result.warnings)
 
@@ -528,3 +531,98 @@ def test_clip_budget_above_the_remaining_budget_adds_a_warning(tmp_path: Path) -
         )
 
     assert result.warnings[0].startswith("VERIFIER_CLIP_BUDGET_EXCEEDED: Verifier clip budget:")
+
+
+# ------------------------------------------------------------------ review follow-ups
+
+
+@pytest.mark.parametrize("status", [VerdictStatus.MISSING, VerdictStatus.SKIPPED])
+def test_a_start_without_a_verdict_still_ends_the_goals_stoppage(status: VerdictStatus) -> None:
+    goal = _goal(60.5)
+    records = [
+        _record("StoppageStart", VerdictKind.KEEP, video_time_sec=61.5),
+        _record("StoppageStart", None, video_time_sec=90.0, status=status),
+        _record("StoppageEnd", VerdictKind.DROP, video_time_sec=95.0),
+    ]
+
+    check = cross_check_goal_stoppages([goal], judgements_from_records(records), PROFILE)
+
+    assert check.events == [goal]
+    assert check.decisions == []
+
+
+def test_an_unjudged_end_never_rejects_the_goal() -> None:
+    goal = _goal(60.5)
+    judgements = [
+        _judgement(START, 61.5),
+        StoppageJudgement(END, 67.0, rejected=True, confidence=0.9, judged=False),
+    ]
+
+    check = cross_check_goal_stoppages([goal], judgements, PROFILE)
+
+    assert check.events == [goal]
+
+
+class _CappedVerifier(_ScriptedVerifier):
+    """Has its own configured cap and records the cap of each phase."""
+
+    def __init__(self, cap: int | None) -> None:
+        super().__init__()
+        self._cap = cap
+        self.caps: list[int | None] = []
+
+    @property
+    def max_candidates(self) -> int | None:
+        return self._cap
+
+    def verify(self, context, events, anchors, mezzanine_path, work_dir, **kwargs):
+        self.caps.append(kwargs.get("max_candidates"))
+        return super().verify(context, events, anchors, mezzanine_path, work_dir, **kwargs)
+
+
+def test_a_missing_job_cap_is_resolved_once_from_the_verifier(tmp_path: Path) -> None:
+    verifier = _CappedVerifier(cap=5)
+    job = _job([_goal(500.0), _goal(600.0)], _starts(), tmp_path, max_candidates=None)
+    stage = VerificationStage(verifier, _settings())
+
+    stage.run(job, _resolution())
+    estimate = stage.estimate_clip_budget(job)
+
+    assert stage.resolved_max_candidates(job) == 5
+    assert verifier.caps == [5, 1]
+    assert estimate.anchor_count == 4
+    assert estimate.event_count == 1
+
+
+def test_a_verifier_without_its_own_cap_falls_back_to_the_settings(tmp_path: Path) -> None:
+    job = _job([], _starts(), tmp_path, max_candidates=None)
+    settings = Settings(_env_file=None, gemini_api_key="", verifier_max_candidates=3)
+
+    stage = VerificationStage(_CappedVerifier(cap=None), settings)
+
+    assert stage.resolved_max_candidates(job) == 3
+
+
+def test_the_job_cap_wins_over_the_verifier_cap(tmp_path: Path) -> None:
+    job = _job([], _starts(), tmp_path, max_candidates=7)
+
+    stage = VerificationStage(_CappedVerifier(cap=5), _settings())
+
+    assert stage.resolved_max_candidates(job) == 7
+
+
+def test_stage_passes_the_video_duration_to_the_verifier(tmp_path: Path) -> None:
+    class _DurationRecorder(_ScriptedVerifier):
+        durations: list[float | None] = []
+
+        def verify(self, context, events, anchors, mezzanine_path, work_dir, **kwargs):
+            self.durations.append(kwargs.get("duration_sec"))
+            return super().verify(context, events, anchors, mezzanine_path, work_dir, **kwargs)
+
+    verifier = _DurationRecorder()
+
+    VerificationStage(verifier, _settings()).run(
+        _job([_goal(500.0)], _starts(), tmp_path), _resolution()
+    )
+
+    assert verifier.durations == [DURATION_SEC, DURATION_SEC]

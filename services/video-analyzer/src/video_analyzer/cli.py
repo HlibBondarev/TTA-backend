@@ -713,6 +713,7 @@ def _run_replay_goal_stoppages(args: argparse.Namespace) -> int:
         draft = json.loads(inputs[0].read_text(encoding="utf-8"))
         truth = _load_full_match_truth(inputs[1] if len(inputs) > 1 else None)
         profile = _replay_profile(truth)
+        inputs = (*inputs, *_consumed_debug_artifacts(args.debug_dir))
         replay = replay_goal_stoppages(
             draft,
             profile,
@@ -730,6 +731,16 @@ def _run_replay_goal_stoppages(args: argparse.Namespace) -> int:
     if status != 0:
         return status
     return _write_json_report(args.json_out, replay.to_dict(), inputs)
+
+
+def _consumed_debug_artifacts(debug_dir: str | None) -> tuple[Path, ...]:
+    """Debug artifacts the replay reads, protected from ``--draft-out`` / ``--json-out``."""
+    if debug_dir is None:
+        return ()
+    # Imported here: importing the debug package first would close a debug <-> verifier cycle.
+    from video_analyzer.debug.models import verdicts_path
+
+    return (verdicts_path(Path(debug_dir)).resolve(),)
 
 
 def _replay_verdicts(debug_dir: str | None) -> VerdictsArtifact | None:
@@ -767,11 +778,10 @@ def _format_goal_stoppage_replay(replay: GoalStoppageReplay) -> str:
     for goal in replay.goals:
         if goal.action == ACTION_KEPT:
             continue
-        truth = "" if goal.real_goal is None else (" (real goal)" if goal.real_goal else " (false)")
         name = f"{goal.debug_id} " if goal.debug_id else ""
         lines.append(
             f"  {goal.action} {name}goal at {goal.video_time_sec:.1f}s: rejected "
-            f"{goal.rejected_anchor}{truth}"
+            f"{goal.rejected_anchor}{_truth_suffix(goal.real_goal)}"
         )
     if "groundTruth" in summary:
         scored = summary["groundTruth"]
@@ -782,6 +792,12 @@ def _format_goal_stoppage_replay(replay: GoalStoppageReplay) -> str:
     if replay.clip_budget is not None:
         lines.append(f"  {replay.clip_budget.describe(replay.budget_limit_usd)}")
     return "\n".join(lines)
+
+
+def _truth_suffix(real_goal: bool | None) -> str:
+    if real_goal is None:
+        return ""
+    return " (real goal)" if real_goal else " (false)"
 
 
 def _replay_goal_links_inputs(args: argparse.Namespace) -> tuple[Path, ...] | str:

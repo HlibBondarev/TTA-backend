@@ -50,6 +50,7 @@ class _RecordingVerifier(BaseEventVerifier):
         conflict_groups=(),
         cancel_event=None,
         max_candidates=None,
+        duration_sec=None,
     ) -> VerificationResult:
         self.calls.append(
             {

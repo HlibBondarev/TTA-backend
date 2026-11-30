@@ -115,6 +115,10 @@ class GeminiClipVerifier(BaseEventVerifier):
 
     # ------------------------------------------------------------------ public API
 
+    @property
+    def max_candidates(self) -> int | None:
+        return self._max_candidates
+
     def verify(
         self,
         context: AnalysisContext,
@@ -125,9 +129,10 @@ class GeminiClipVerifier(BaseEventVerifier):
         conflict_groups: Sequence[LabelConflictGroup] = (),
         cancel_event: threading.Event | None = None,
         max_candidates: int | None = None,
+        duration_sec: float | None = None,
     ) -> VerificationResult:
         limit = self._max_candidates if max_candidates is None else max(1, max_candidates)
-        items = build_items(context.profile, events, anchors)
+        items = build_items(context.profile, events, anchors, duration_sec)
         selected, skipped = select_items(items, limit)
         competing = self._competing_labels(conflict_groups)
         blocked = threading.Event()

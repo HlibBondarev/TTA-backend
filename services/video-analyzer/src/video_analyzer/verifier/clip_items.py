@@ -62,11 +62,13 @@ def build_items(
     profile: SportProfile,
     events: Sequence[Pass1EventCandidate],
     anchors: Sequence[Pass1AnchorCandidate],
+    duration_sec: float | None = None,
 ) -> list[ClipItem]:
     """Anchors first (they define dead time), then events, each with a stable item id.
 
-    Each item carries its profile clip window, its retime bound (anchors of a re-timeable type)
-    and whether it must be sent above the candidate cap.
+    Each item carries its profile clip window, its retime bound (anchors of a re-timeable type,
+    never past ``duration_sec`` when the video duration is known) and whether it must be sent
+    above the candidate cap.
     """
     early_ends = {
         id(end) for end in possibly_early_stoppage_ends(anchors, StoppageRules.for_profile(profile))
@@ -76,7 +78,7 @@ def build_items(
             item_id=0,
             window=profile.verifier_anchor_window(anchor.type),
             anchor=anchor,
-            retime_latest_sec=_retime_latest_sec(profile, anchor, anchors),
+            retime_latest_sec=_retime_latest_sec(profile, anchor, anchors, duration_sec),
             always_send=id(anchor) in early_ends,
         )
         for anchor in anchors
@@ -108,8 +110,10 @@ def _retime_latest_sec(
     profile: SportProfile,
     anchor: Pass1AnchorCandidate,
     anchors: Sequence[Pass1AnchorCandidate],
+    duration_sec: float | None,
 ) -> float | None:
-    """Latest retime target: within the profile maximum, the clip, and before the next anchor."""
+    """Latest retime target: within the profile maximum, the clip, before the next anchor and
+    inside the video; ``None`` when no forward target fits (a retime is then rejected)."""
     if anchor.type not in profile.verifier_retime_anchor_types:
         return None
     claimed = anchor.video_time_sec
@@ -121,6 +125,7 @@ def _retime_latest_sec(
         claimed + profile.verifier_max_retime_sec,
         claimed + profile.verifier_anchor_window(anchor.type).post_sec,
         next_anchor - RETIME_NEXT_ANCHOR_GAP_SEC,
+        float("inf") if duration_sec is None else duration_sec,
     )
     latest = round(latest, _TIME_DECIMALS)
-    return latest if latest > claimed else None
+    return latest if latest > claimed >= 0.0 else None

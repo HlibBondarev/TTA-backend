@@ -42,6 +42,7 @@ from video_analyzer.verifier.goal_stoppage import (
     GoalStoppageCheck,
     StoppageJudgement,
     cross_check_goal_stoppages,
+    stoppage_judgement,
 )
 from video_analyzer.verifier.models import GOAL_WITHOUT_STOPPAGE_REASON
 
@@ -70,6 +71,8 @@ _VERDICT_STATUS = "verdict"
 _DROP_VERDICT = "drop"
 _EVENTS_KEY = "events"
 _TIME_KEY = "videoTimeSec"
+# Definition id of a dropped event whose window is the profile default (never in a catalog).
+_UNKNOWN_DEFINITION_ID = UUID(int=0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,18 +184,22 @@ def replay_goal_stoppages(
 
 
 def artifact_judgements(verdicts: VerdictsArtifact) -> list[StoppageJudgement]:
-    """Judgements of the stoppage anchors that received a verdict in ``verdicts.json``."""
+    """Judgements of every submitted stoppage anchor in ``verdicts.json``.
+
+    Anchors without a verdict are kept as unjudged pairing barriers, as in the pipeline.
+    """
     judgements: list[StoppageJudgement] = []
     for record in verdicts.verdicts:
         anchor_type = _stoppage_type(record.label) if record.item_kind == "anchor" else None
-        if anchor_type is None or record.status != _VERDICT_STATUS or record.confidence is None:
+        if anchor_type is None:
             continue
+        judged = record.status == _VERDICT_STATUS and record.confidence is not None
         judgements.append(
-            StoppageJudgement(
-                anchor_type=anchor_type,
-                video_time_sec=record.video_time_sec,
-                rejected=record.verdict == _DROP_VERDICT,
-                confidence=record.confidence,
+            stoppage_judgement(
+                anchor_type,
+                record.video_time_sec,
+                rejected=judged and record.verdict == _DROP_VERDICT,
+                confidence=record.confidence if judged else None,
             )
         )
     return judgements
@@ -365,6 +372,7 @@ def replay_clip_budget(
         batch_size=settings.verifier_batch_size,
         model_name=model,
         pricing_table=settings.resolved_gemini_model_pricing,
+        duration_sec=duration or None,
     )
     if limits.max_cost_usd is None:
         return estimate, None
@@ -378,31 +386,23 @@ def _pass1_cost_usd(draft: dict[str, Any]) -> float:
 
 
 def _dropped_events(draft: dict[str, Any], profile: SportProfile) -> list[Pass1EventCandidate]:
-    longest = _longest_window_definition(draft, profile)
-    if longest is None:
-        return []
-    template = draft_event_candidate(longest)
+    """One candidate per dropped-event warning, with the profile's longest event window.
+
+    The bound comes from the whole profile, never from the surviving events, so the count and
+    the clip length of dropped events do not depend on what survived.
+    """
+    definition_id, _ = profile.longest_verifier_event_window()
+    template = draft_event_candidate(
+        {
+            "eventDefinitionId": str(definition_id or _UNKNOWN_DEFINITION_ID),
+            _TIME_KEY: 0.0,
+        }
+    )
     return [
         replace(template, video_time_sec=float(match.group(1)), review_reasons=[])
         for warning in _warnings(draft)
         if (match := _DROPPED_EVENT.match(warning))
     ]
-
-
-def _longest_window_definition(
-    draft: dict[str, Any], profile: SportProfile
-) -> dict[str, Any] | None:
-    items = draft.get(_EVENTS_KEY, [])
-    if not items:
-        return None
-
-    def length(item: dict[str, Any]) -> float:
-        window = profile.verifier_event_window(
-            draft_event_candidate(item).definition.event_definition_id
-        )
-        return window.pre_sec + window.post_sec
-
-    return max(items, key=length)
 
 
 def _dropped_anchors(draft: dict[str, Any]) -> list[Pass1AnchorCandidate]:

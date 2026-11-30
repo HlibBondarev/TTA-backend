@@ -39,12 +39,15 @@ class StoppageJudgement:
         video_time_sec: Time the anchor was submitted at (before any retime).
         rejected: True when the verifier dropped the anchor.
         confidence: Verifier confidence of the judgement.
+        judged: False for a submitted anchor without a verdict (missing or skipped). It never
+            rejects a goal but still delimits stoppages, so pairing never crosses it.
     """
 
     anchor_type: TimeAnchorType
     video_time_sec: float
     rejected: bool
     confidence: float
+    judged: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,23 +77,42 @@ class GoalStoppageCheck:
 
 
 def judgements_from_records(records: Sequence[VerdictRecord]) -> list[StoppageJudgement]:
-    """Stoppage judgements of the anchors that received a verdict (missing verdicts are skipped)."""
+    """Stoppage judgements of every submitted stoppage anchor.
+
+    Anchors without a verdict (missing or skipped) are kept as unjudged pairing barriers.
+    """
     judgements: list[StoppageJudgement] = []
     for record in records:
-        if not record.is_anchor or record.status != VerdictStatus.VERDICT:
+        anchor_type = _stoppage_type(record.label) if record.is_anchor else None
+        if anchor_type is None:
             continue
-        anchor_type = _stoppage_type(record.label)
-        if anchor_type is None or record.verdict is None or record.confidence is None:
-            continue
+        judged = (
+            record.status == VerdictStatus.VERDICT
+            and record.verdict is not None
+            and record.confidence is not None
+        )
         judgements.append(
-            StoppageJudgement(
-                anchor_type=anchor_type,
-                video_time_sec=record.video_time_sec,
-                rejected=record.verdict == VerdictKind.DROP,
-                confidence=record.confidence,
+            stoppage_judgement(
+                anchor_type,
+                record.video_time_sec,
+                rejected=judged and record.verdict == VerdictKind.DROP,
+                confidence=record.confidence if judged else None,
             )
         )
     return judgements
+
+
+def stoppage_judgement(
+    anchor_type: TimeAnchorType,
+    video_time_sec: float,
+    *,
+    rejected: bool,
+    confidence: float | None,
+) -> StoppageJudgement:
+    """A judgement, or an unjudged barrier when ``confidence`` is ``None`` (never rejecting)."""
+    if confidence is None:
+        return StoppageJudgement(anchor_type, video_time_sec, False, 0.0, judged=False)
+    return StoppageJudgement(anchor_type, video_time_sec, rejected, confidence)
 
 
 def _stoppage_type(label: str) -> TimeAnchorType | None:
@@ -154,7 +176,7 @@ def _paired_end(following: Sequence[StoppageJudgement]) -> list[StoppageJudgemen
 
 
 def _strongest_rejection(stoppage: Sequence[StoppageJudgement]) -> StoppageJudgement | None:
-    rejected = [judgement for judgement in stoppage if judgement.rejected]
+    rejected = [judgement for judgement in stoppage if judgement.judged and judgement.rejected]
     return max(rejected, key=lambda j: j.confidence, default=None)
 
 
