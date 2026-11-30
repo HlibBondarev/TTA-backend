@@ -15,6 +15,7 @@ import uvicorn
 from pydantic import ValidationError
 
 from video_analyzer.config import Settings
+from video_analyzer.eval.anchor_replay import AnchorReplay, replay_anchor_refinement
 from video_analyzer.eval.full_match import (
     MatchMode,
     available_match_modes,
@@ -199,6 +200,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     _add_replay_periods_parser(subparsers)
+    _add_replay_anchors_parser(subparsers)
     _add_replay_orientation_parser(subparsers)
 
     return parser
@@ -260,6 +262,28 @@ def _add_replay_orientation_parser(subparsers: argparse._SubParsersAction) -> No
     )
 
 
+def _add_replay_anchors_parser(subparsers: argparse._SubParsersAction) -> None:
+    replay_cmd = subparsers.add_parser(
+        "replay-anchors",
+        help=(
+            "Re-apply stoppage plausibility and first-touch PeriodStart timing to a draft whose "
+            "periods are already chronological, e.g. after replay-periods (fully offline)."
+        ),
+    )
+    replay_cmd.add_argument("--draft", required=True, help=_DRAFT_HELP)
+    replay_cmd.add_argument(
+        "--draft-out", required=True, help="Path for the refined draft JSON file."
+    )
+    replay_cmd.add_argument(
+        "--labels",
+        default=None,
+        help="Full-match ground truth; adds the PeriodStart error against the first ball touch.",
+    )
+    replay_cmd.add_argument(
+        "--json-out", default=None, help="Optional path to write the replay summary JSON."
+    )
+
+
 def _add_replay_periods_parser(subparsers: argparse._SubParsersAction) -> None:
     replay_cmd = subparsers.add_parser(
         "replay-periods",
@@ -306,6 +330,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "replay-periods":
         return _run_replay_periods(args)
+
+    if args.command == "replay-anchors":
+        return _run_replay_anchors(args)
 
     if args.command == "replay-orientation":
         return _run_replay_orientation(args)
@@ -431,6 +458,47 @@ def _run_replay_periods(args: argparse.Namespace) -> int:
     if status != 0:
         return status
     return _write_json_report(args.json_out, replay.to_dict(), inputs)
+
+
+def _run_replay_anchors(args: argparse.Namespace) -> int:
+    inputs = tuple(Path(path).resolve() for path in (args.draft, args.labels) if path)
+    missing = next((path for path in inputs if not path.is_file()), None)
+    if missing is not None:
+        print(f"Error: input file not found: {missing}", file=sys.stderr)
+        return 2
+    if args.json_out is not None and _same_destination(args.draft_out, args.json_out):
+        print("Error: --draft-out and --json-out must be different files.", file=sys.stderr)
+        return 2
+    try:
+        draft = json.loads(inputs[0].read_text(encoding="utf-8"))
+        truth = _load_full_match_truth(inputs[1] if len(inputs) > 1 else None)
+        replay = replay_anchor_refinement(draft, _replay_profile(truth), truth)
+    except (KeyError, TypeError, ValueError) as exc:
+        print(f"Error: cannot replay the anchor refinement: {exc}", file=sys.stderr)
+        return 2
+    print(_format_anchor_replay(replay))
+    status = _write_json_report(args.draft_out, replay.draft, inputs)
+    if status != 0:
+        return status
+    return _write_json_report(args.json_out, replay.to_dict(), inputs)
+
+
+def _format_anchor_replay(replay: AnchorReplay) -> str:
+    lines = [
+        "Anchor refinement replay",
+        f"  Dropped stoppages: {replay.dropped_stoppages or 'none'}",
+        f"  Flagged stoppages: {replay.flagged_stoppages or 'none'}",
+    ]
+    for item in replay.period_starts:
+        error = f", error {item.after_error_sec:+.2f}s" if item.after_error_sec is not None else ""
+        lines.append(
+            f"  P{item.period_number} start: {item.before_sec:.1f}s -> {item.after_sec:.1f}s "
+            f"({item.source}){error}"
+        )
+    before, after = replay.mean_abs_error(after=False), replay.mean_abs_error(after=True)
+    if after is not None:
+        lines.append(f"  PeriodStart MAE vs first touch: {before:.2f}s -> {after:.2f}s")
+    return "\n".join(lines)
 
 
 def _replay_orientation_inputs(args: argparse.Namespace) -> tuple[Path, ...] | str:

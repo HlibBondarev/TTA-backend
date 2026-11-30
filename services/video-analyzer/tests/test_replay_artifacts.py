@@ -30,12 +30,17 @@ from video_analyzer.media.ffmpeg_client import FFmpegClient, VideoChunk
 from video_analyzer.pass1.anchor_decisions import AnchorDecisionKind
 from video_analyzer.pass1.anchor_reconciler import AnchorReconciler
 from video_analyzer.pass1.gemini_client import BasePass1Analyzer, GeminiPass1Analyzer
-from video_analyzer.pass1.models import Pass1ChunkResult, Pass1RawAnchor, Pass1RawEvent
+from video_analyzer.pass1.models import (
+    Pass1AnchorCandidate,
+    Pass1ChunkResult,
+    Pass1RawAnchor,
+    Pass1RawEvent,
+)
 from video_analyzer.pipeline.orchestrator import VideoAnalysisOrchestrator
 from video_analyzer.schemas.draft import TimeAnchorType
 from video_analyzer.schemas.request import AnalyzeJobRequest
 from video_analyzer.sport import AnalysisContext
-from video_analyzer.verifier import GeminiClipVerifier
+from video_analyzer.verifier import GeminiClipVerifier, VerificationResult
 
 PLAYER_FIRST = "Ivanka"
 PLAYER_LAST = "Petrenko"
@@ -349,6 +354,7 @@ def test_stage_flow_tracks_counts_and_ids_through_pass2(
         "verifier_events",
         "verifier_anchors",
         "period_segmentation",
+        "anchor_refinement",
         "dead_time_filter",
         "pass2",
     ]
@@ -487,6 +493,28 @@ def test_redactor_replaces_names_in_free_text_only_and_secrets_everywhere() -> N
     assert payload["actingTeam"] == "Ann"
     assert payload["modelName"] == "key=[redacted-secret]"
     assert payload["c"] is None
+
+
+def test_stoppage_end_inferred_by_the_verifier_gets_a_stable_replay_id(tmp_path: Path) -> None:
+    recorder = ReplayRecorder(tmp_path, UUID(int=1))
+    inferred_end = Pass1AnchorCandidate(
+        video_time_sec=25.0,
+        period_number=1,
+        type=TimeAnchorType.STOPPAGE_END,
+        confidence=0.5,
+        needs_review=True,
+    )
+
+    recorder.record_verification(
+        [], [], VerificationResult(events=[], anchors=[inferred_end]), True, None
+    )
+    recorder.record_anchor_refinement([inferred_end], [inferred_end])
+
+    stages = load_replay_bundle(tmp_path).stages
+    assert stages is not None
+    by_name = {stage.name: stage for stage in stages.stages}
+    assert by_name["verifier_anchors"].output_ids == ["inferred001"]
+    assert by_name["anchor_refinement"].input_ids == ["inferred001"]
 
 
 def test_disabled_recorder_writes_nothing(tmp_path: Path) -> None:

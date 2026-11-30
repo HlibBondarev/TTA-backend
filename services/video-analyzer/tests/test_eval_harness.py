@@ -257,7 +257,8 @@ def test_evaluate_scores_a_real_draft_roundtrip(
                 {"timeSec": 45.0, "eventDefinitionId": str(GOAL_ID), "capNumber": 7},
                 {"timeSec": 110.0, "eventDefinitionId": str(GOAL_CONCEDED_ID)},
             ],
-            "anchors": [{"timeSec": 5.0, "type": "PeriodStart", "periodNumber": 1}],
+            # The mock whistle at 5.0 s has no sprint event, so the first touch is estimated.
+            "anchors": [{"timeSec": 12.5, "type": "PeriodStart", "periodNumber": 1}],
         }
     )
     report = evaluate_draft(EvalDraft.model_validate_json(draft_path.read_text("utf-8")), labels)

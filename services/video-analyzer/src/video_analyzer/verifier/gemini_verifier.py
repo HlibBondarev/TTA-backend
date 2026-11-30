@@ -26,10 +26,11 @@ from video_analyzer.pass1.models import (
     Pass1AnchorCandidate,
     Pass1EventCandidate,
 )
-from video_analyzer.pass1.stoppage_pruning import (
-    prune_orphan_stoppage_ends,
-    prune_superseded_stoppage_starts,
+from video_analyzer.pass1.stoppage_plausibility import (
+    StoppageRules,
+    close_superseded_stoppage_starts,
 )
+from video_analyzer.pass1.stoppage_pruning import prune_orphan_stoppage_ends
 from video_analyzer.pipeline.parallel import ordered_parallel_map
 from video_analyzer.schemas.draft import GeminiTokenUsage
 from video_analyzer.sport.context import AnalysisContext
@@ -480,7 +481,10 @@ class GeminiClipVerifier(BaseEventVerifier):
                     events.append(kept_event)
 
         events, settle_warnings = settle_conflict_groups(events, conflict_groups)
-        anchors, superseded_warnings = prune_superseded_stoppage_starts(anchors)
+        # A start whose end was dropped is kept with an inferred end unless it is contradicted.
+        anchors, superseded_warnings = close_superseded_stoppage_starts(
+            anchors, StoppageRules.for_profile(context.profile)
+        )
         anchors, orphan_warnings = prune_orphan_stoppage_ends(anchors)
         warnings.extend(settle_warnings)
         warnings.extend(superseded_warnings)

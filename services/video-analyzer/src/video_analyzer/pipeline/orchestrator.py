@@ -71,6 +71,7 @@ from video_analyzer.pass2.failure_reasons import (
 from video_analyzer.pass2.lineup_matcher import ActorEvidence, LineupMatcher, LineupMatchOutcome
 from video_analyzer.pass2.team_classifier import TeamClass
 from video_analyzer.pass2.tracker import BoTSortTracker, TrackingResult
+from video_analyzer.pipeline.anchor_refinement import refine_segmented_anchors
 from video_analyzer.pipeline.budget_scaling import ScaledJobLimits, scale_job_limits
 from video_analyzer.pipeline.orientation import annotate_events
 from video_analyzer.pipeline.orientation_stage import OrientationStage
@@ -452,8 +453,16 @@ class VideoAnalysisOrchestrator:
             warnings.extend(segmentation.warnings)
             recorder.record_period_segmentation(verification.anchors, segmentation)
 
+            # Final periods are known: drop implausible stoppages, then move every PeriodStart
+            # from the sprint whistle to the first ball touch.
+            refinement = refine_segmented_anchors(
+                segmentation.anchors, segmentation.events, analysis.profile
+            )
+            warnings.extend(refinement.warnings)
+            recorder.record_anchor_refinement(segmentation.anchors, refinement.anchors)
+
             live_events, dead_time_warnings = filter_dead_time_events(
-                segmentation.events, segmentation.anchors
+                segmentation.events, refinement.anchors
             )
             warnings.extend(dead_time_warnings)
             recorder.record_dead_time(segmentation.events, live_events)
@@ -463,7 +472,7 @@ class VideoAnalysisOrchestrator:
             oriented = self._orientation.finalize(analysis, live_events, resolution.orientation)
             warnings.extend(oriented.warnings)
             events_cand = oriented.events
-            draft_anchors = self._to_draft_anchors(segmentation.anchors, video_start_utc)
+            draft_anchors = self._to_draft_anchors(refinement.anchors, video_start_utc)
 
             pass2 = self._run_pass2(
                 video_path=video_path,

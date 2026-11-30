@@ -8,15 +8,17 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
+# UNVERIFIED_REASON is re-exported: it lives with the candidate models so Pass 1 stages can use
+# it without importing the verifier package.
 from video_analyzer.pass1.models import (
     ACTING_TEAM_UNKNOWN,
     ActingTeam,
     Pass1AnchorCandidate,
     Pass1EventCandidate,
 )
+from video_analyzer.pass1.models import UNVERIFIED_REASON as UNVERIFIED_REASON
 from video_analyzer.schemas.draft import GeminiTokenUsage
 
-UNVERIFIED_REASON: str = "UNVERIFIED"
 RELABEL_REJECTED_REASON: str = "VERIFIER_RELABEL_REJECTED"
 LOW_VERIFIER_CONFIDENCE_REASON: str = "LOW_VERIFIER_CONFIDENCE"
 LOW_VERIFIER_CONFIDENCE_THRESHOLD: float = 0.6
