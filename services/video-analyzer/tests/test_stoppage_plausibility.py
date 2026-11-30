@@ -278,6 +278,18 @@ def test_start_without_room_before_the_next_period_start_is_pruned() -> None:
     assert [a.type for a in kept] == [START]
 
 
+def test_disabled_inference_keeps_a_trailing_start_open_after_its_end_was_dropped() -> None:
+    start = _anchor(100.0, STOP)
+    dropped = _anchor(104.0, RESUME)
+
+    kept, warnings = close_orphaned_stoppage_starts(
+        [start], StoppageRules.for_profile(DefaultProfile()), [dropped]
+    )
+
+    assert kept == [start]
+    assert warnings == []
+
+
 def test_well_formed_pairs_get_no_inferred_end() -> None:
     anchors = [_anchor(100.0, STOP), _anchor(120.0, RESUME)]
 

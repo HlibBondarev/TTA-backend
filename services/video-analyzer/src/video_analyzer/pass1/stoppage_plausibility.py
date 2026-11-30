@@ -165,11 +165,12 @@ def close_orphaned_stoppage_starts(
 
     A start lost its end when it is superseded by a later start of its period, or when it is the
     period's trailing start and one of ``dropped_ends`` (ends removed by verification) followed
-    it. A trailing start without a dropped end is left open: the stoppage may run to the end of
-    the footage. The inferred end sits ``inferred_stoppage_sec`` after the start, but always
-    before the next anchor of the period. The start is still removed when it is contradicted:
-    the next anchor leaves no room for a stoppage of at least ``min_stoppage_sec`` (or inference
-    is disabled).
+    it. A trailing start without a dropped end, or any trailing start when inference is
+    disabled, is left open: the stoppage may run to the end of the footage. The inferred end
+    sits ``inferred_stoppage_sec`` after the start, but always before the next anchor of the
+    period and the next period boundary. A start is still removed when it is contradicted: no
+    stoppage of at least ``min_stoppage_sec`` fits there (a superseded start is also removed
+    when inference is disabled, as before).
 
     Returns:
         The anchors (input order, inferred ends appended) and one warning per decision.
@@ -177,10 +178,10 @@ def close_orphaned_stoppage_starts(
     kept = list(anchors)
     warnings: list[str] = []
     contradicted: set[int] = set()
-    orphans = [
-        *superseded_stoppage_starts(anchors),
-        *_trailing_starts_with_dropped_end(anchors, dropped_ends),
-    ]
+    orphans = superseded_stoppage_starts(anchors)
+    if rules.inferred_stoppage_sec > 0.0:
+        # Without inference a trailing start stays open, as before (neutral profile).
+        orphans += _trailing_starts_with_dropped_end(anchors, dropped_ends)
     for start in orphans:
         end_sec = _inferred_end_sec(start, anchors, rules)
         if end_sec is None:
