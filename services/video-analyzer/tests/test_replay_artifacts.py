@@ -603,3 +603,69 @@ def test_chained_stoppage_merges_attribute_every_absorbed_input_exactly(tmp_path
         assert decision.output_index == output_index
     assert decisions[by_time[34.0]].kind == AnchorDecisionKind.PAIRED
     assert decisions[by_time[44.0]].kind == AnchorDecisionKind.PAIRED
+
+
+def _reconcile_chunks(
+    tmp_path: Path,
+    chunks: list[tuple[tuple[float, float], list[tuple[float, TimeAnchorType, float]]]],
+):
+    """Reconcile absolute-time stoppage anchors given per chunk as (bounds, anchors)."""
+    chunk_results = []
+    for index, ((start, end), anchors) in enumerate(chunks):
+        chunk = VideoChunk(index=index, start_sec=start, end_sec=end, path=tmp_path / "c.mp4")
+        raw = [_anchor(time_sec - start, kind, conf) for time_sec, kind, conf in anchors]
+        chunk_results.append((chunk, Pass1ChunkResult(time_anchors=raw)))
+    return AnchorReconciler(merge_window_sec=3.0).reconcile_detailed(
+        chunk_results, total_duration_sec=100.0
+    )
+
+
+def _decision_at(detailed, time_sec: float, kind: TimeAnchorType):
+    input_id = next(
+        item.input_id
+        for item in detailed.inputs
+        if item.video_time_sec == time_sec and item.type == kind
+    )
+    return next(d for d in detailed.decisions if d.input_id == input_id)
+
+
+def test_absorbed_stoppage_whose_survivor_was_discarded_is_not_reattached(
+    tmp_path: Path,
+) -> None:
+    start, end = TimeAnchorType.STOPPAGE_START, TimeAnchorType.STOPPAGE_END
+    detailed = _reconcile_chunks(
+        tmp_path,
+        [
+            ((0.0, 60.0), [(10.0, start, 0.6), (20.0, end, 0.6)]),
+            ((5.0, 65.0), [(11.0, start, 0.7), (21.0, end, 0.7)]),
+            ((8.0, 68.0), [(15.0, start, 0.8), (22.0, end, 0.8)]),
+        ],
+    )
+
+    # [10,20] is absorbed into [11,21], which overlap selection then replaces with [15,22].
+    assert [a.video_time_sec for a in detailed.anchors] == [15.0, 22.0]
+    for time_sec, kind in ((10.0, start), (20.0, end)):
+        decision = _decision_at(detailed, time_sec, kind)
+        assert decision.kind == AnchorDecisionKind.ORPHANED
+        assert decision.output_index is None
+        assert "later discarded" in decision.reason
+
+
+def test_filtered_unpaired_endpoint_is_attributed_to_its_matched_interval(
+    tmp_path: Path,
+) -> None:
+    start, end = TimeAnchorType.STOPPAGE_START, TimeAnchorType.STOPPAGE_END
+    detailed = _reconcile_chunks(
+        tmp_path,
+        [
+            ((0.0, 60.0), [(10.0, start, 0.9), (19.0, end, 0.9), (20.0, end, 0.9)]),
+            ((5.0, 65.0), [(19.5, start, 0.9), (22.0, end, 0.9)]),
+        ],
+    )
+
+    outputs = [(a.type, a.video_time_sec) for a in detailed.anchors]
+    assert outputs == [(start, 10.0), (end, 19.0), (start, 19.5), (end, 22.0)]
+    decision = _decision_at(detailed, 20.0, end)
+    assert decision.kind == AnchorDecisionKind.COLLAPSED
+    # End 19 is closer, but the unpaired end 20 was matched to the interval ending at 22.
+    assert decision.output_index == outputs.index((end, 22.0))

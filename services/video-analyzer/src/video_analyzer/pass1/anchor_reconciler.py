@@ -386,28 +386,22 @@ class AnchorReconciler:
             *(iv.start.video_time_sec for iv in resolved_intervals),
         ]
 
-        remaining_starts = [
-            item
-            for item in unpaired_starts
-            if not self._endpoint_matches_interval(
-                item,
-                resolved_intervals,
-                chunk_bounds,
-                is_start=True,
-                separator_times=all_end_times,
-            )
-        ]
-        remaining_ends = [
-            item
-            for item in unpaired_ends
-            if not self._endpoint_matches_interval(
-                item,
-                resolved_intervals,
-                chunk_bounds,
-                is_start=False,
-                separator_times=all_start_times,
-            )
-        ]
+        remaining_starts = self._filter_matched_endpoints(
+            unpaired_starts,
+            resolved_intervals,
+            chunk_bounds,
+            is_start=True,
+            separator_times=all_end_times,
+            absorbed_into=absorbed_into,
+        )
+        remaining_ends = self._filter_matched_endpoints(
+            unpaired_ends,
+            resolved_intervals,
+            chunk_bounds,
+            is_start=False,
+            separator_times=all_start_times,
+            absorbed_into=absorbed_into,
+        )
 
         deduped_starts = self._dedupe_cross_chunk_anchors(
             remaining_starts,
@@ -627,7 +621,33 @@ class AnchorReconciler:
             accepted.append(iv)
         return accepted
 
-    def _endpoint_matches_interval(
+    def _filter_matched_endpoints(
+        self,
+        items: list[_IndexedAnchor],
+        intervals: list[_StoppageInterval],
+        chunk_bounds: dict[int, tuple[float, float]],
+        *,
+        is_start: bool,
+        separator_times: Sequence[float],
+        absorbed_into: dict[int, Pass1AnchorCandidate] | None,
+    ) -> list[_IndexedAnchor]:
+        """Drop unpaired endpoints that repeat an interval endpoint seen in another chunk.
+
+        Each dropped endpoint is recorded in ``absorbed_into`` (when given) against the
+        endpoint of the interval it matched.
+        """
+        remaining: list[_IndexedAnchor] = []
+        for item in items:
+            match = self._matching_interval(
+                item, intervals, chunk_bounds, is_start=is_start, separator_times=separator_times
+            )
+            if match is None:
+                remaining.append(item)
+            elif absorbed_into is not None:
+                absorbed_into[id(item.anchor)] = match.start if is_start else match.end
+        return remaining
+
+    def _matching_interval(
         self,
         item: _IndexedAnchor,
         intervals: list[_StoppageInterval],
@@ -635,7 +655,8 @@ class AnchorReconciler:
         *,
         is_start: bool,
         separator_times: Sequence[float] | None = None,
-    ) -> bool:
+    ) -> _StoppageInterval | None:
+        """Return the first interval whose endpoint ``item`` repeats, or ``None``."""
         for iv in intervals:
             if item.chunk_index in iv.source_chunks:
                 continue
@@ -655,8 +676,8 @@ class AnchorReconciler:
                 [ref.video_time_sec, item.anchor.video_time_sec],
                 chunk_bounds,
             ):
-                return True
-        return False
+                return iv
+        return None
 
     @staticmethod
     def _pair_cross_chunk_endpoints(

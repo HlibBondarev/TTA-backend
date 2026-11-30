@@ -96,8 +96,9 @@ def classify_anchor_decisions(
         reconciled: The reconciler output (same objects as ``inputs[*].candidate``).
         merge_window_sec: The reconciler's merge window, used to attribute dropped stoppage
             endpoints to a nearby kept anchor of the same type when no membership is recorded.
-        absorbed_into: Recorded stoppage merge membership (absorbed anchor id to surviving
-            endpoint); it takes precedence over the proximity fallback.
+        absorbed_into: Recorded stoppage membership (absorbed anchor id to the endpoint that
+            absorbed it, from interval deduplication or unpaired-endpoint filtering). When an
+            entry exists it is authoritative; proximity is used only for anchors without one.
     """
     output_index = {id(anchor): index for index, anchor in enumerate(reconciled)}
     absorbed = absorbed_into or {}
@@ -189,11 +190,9 @@ def _dropped_stoppage(
             f"({_format_bound(bounds.lower)}s..{_format_bound(bounds.upper)}s)",
         )
     survivor = absorbed_into.get(id(item.candidate))
-    nearby = (
-        survivor
-        if survivor is not None and id(survivor) in output_index
-        else _find_same_type(item, reconciled, max_delta_sec=merge_window_sec)
-    )
+    if survivor is not None:
+        return _absorbed_stoppage(item, survivor, output_index)
+    nearby = _find_same_type(item, reconciled, max_delta_sec=merge_window_sec)
     if nearby is not None:
         return AnchorDecision(
             item.input_id,
@@ -206,6 +205,23 @@ def _dropped_stoppage(
         AnchorDecisionKind.ORPHANED,
         "unpaired or overlapping stoppage endpoint dropped",
     )
+
+
+def _absorbed_stoppage(
+    item: AnchorInput, survivor: Pass1AnchorCandidate, output_index: dict[int, int]
+) -> AnchorDecision:
+    """Attribute a stoppage endpoint to the recorded survivor that absorbed it.
+
+    A survivor that was itself removed later (for example by overlap selection) is reported as
+    such: the endpoint is never re-attached to an unrelated nearby anchor.
+    """
+    merged = f"merged into {item.type.value} at {survivor.video_time_sec}s"
+    index = output_index.get(id(survivor))
+    if index is None:
+        return AnchorDecision(
+            item.input_id, AnchorDecisionKind.ORPHANED, f"{merged}, which was later discarded"
+        )
+    return AnchorDecision(item.input_id, AnchorDecisionKind.COLLAPSED, merged, index)
 
 
 def _find_same_type(
