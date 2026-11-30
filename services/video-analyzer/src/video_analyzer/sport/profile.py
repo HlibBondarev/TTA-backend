@@ -31,6 +31,9 @@ _WATER_POLO_ENDS_SWAP_AFTER_PERIOD: int = 2
 _WATER_POLO_LIVE_PLAY_LEAD_SEC: float = 12.0
 _WATER_POLO_DISCIPLINARY_LEAD_SEC: float = 25.0
 _WATER_POLO_LONG_DISCIPLINARY_LEAD_SEC: float = 240.0
+# An excluded player sits out 20 s of active play; a goalkeeper excluded that recently is not
+# the one guarding the goal, so its conceded goals and saves go to review (#180).
+_WATER_POLO_EXCLUSION_LOOKBACK_SEC: float = 20.0
 
 
 class UnsupportedSnapshotError(ValueError):
@@ -179,6 +182,25 @@ class SportProfile(ABC):
         review-only role gate raises false flags.
         """
         return frozenset()
+
+    @property
+    def strict_goalkeeper_event_ids(self) -> frozenset[EventDefinitionId]:
+        """Ids of events that only the goalkeeper performs, attributed from the lineup role.
+
+        A subset of :attr:`goalkeeper_event_ids`. These events skip spatial actor matching and
+        cap OCR (#180); the rare field-player case (a goal-line save) is ignored.
+        """
+        return frozenset()
+
+    @property
+    def goalkeeper_exclusion_event_ids(self) -> frozenset[EventDefinitionId]:
+        """Ids of events that remove their actor from play (exclusions and red cards)."""
+        return frozenset()
+
+    @property
+    def goalkeeper_exclusion_lookback_sec(self) -> float:
+        """Active play time after an exclusion of the goalkeeper during which it is not credited."""
+        return 0.0
 
     @property
     def conceded_event_ids(self) -> frozenset[EventDefinitionId]:
@@ -333,6 +355,10 @@ class SportProfile(ABC):
         """Return True when the event is normally performed by the goalkeeper."""
         return event_definition_id in self.goalkeeper_event_ids
 
+    def is_strict_goalkeeper_event(self, event_definition_id: EventDefinitionId) -> bool:
+        """Return True when the event is attributed from the goalkeeper role (#180)."""
+        return event_definition_id in self.strict_goalkeeper_event_ids
+
     def is_field_only_event(self, event_definition_id: EventDefinitionId) -> bool:
         """Return True when the event can never be performed by a goalkeeper."""
         return event_definition_id in self.field_only_event_ids
@@ -413,6 +439,13 @@ class WaterPoloProfile(SportProfile):
     _GOALKEEPER_CAP_COLOR = "red"
     _GOALKEEPER_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
         {wp.GOAL_CONCEDED, wp.SAVE, wp.GOALKEEPER_ERROR}
+    )
+    # Goalkeeper Error keeps the spatial matcher: it is not attributed from the role (#180).
+    _STRICT_GOALKEEPER_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
+        {wp.GOAL_CONCEDED, wp.SAVE}
+    )
+    _GOALKEEPER_EXCLUSION_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
+        {wp.EXCLUSION, wp.RED_CARD_18S, wp.RED_CARD_4MIN}
     )
     _CONCEDED_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.GOAL_CONCEDED})
     # Goalkeepers never contest the period-start swim-off.
@@ -603,6 +636,18 @@ class WaterPoloProfile(SportProfile):
     @property
     def field_only_event_ids(self) -> frozenset[EventDefinitionId]:
         return self._FIELD_ONLY_EVENT_IDS
+
+    @property
+    def strict_goalkeeper_event_ids(self) -> frozenset[EventDefinitionId]:
+        return self._STRICT_GOALKEEPER_EVENT_IDS
+
+    @property
+    def goalkeeper_exclusion_event_ids(self) -> frozenset[EventDefinitionId]:
+        return self._GOALKEEPER_EXCLUSION_EVENT_IDS
+
+    @property
+    def goalkeeper_exclusion_lookback_sec(self) -> float:
+        return _WATER_POLO_EXCLUSION_LOOKBACK_SEC
 
     @property
     def conceded_event_ids(self) -> frozenset[EventDefinitionId]:

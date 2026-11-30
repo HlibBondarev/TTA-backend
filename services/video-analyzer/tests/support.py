@@ -57,6 +57,10 @@ CODE_GOAL = prompt_code_for("Goal", positive=True)
 CODE_STEAL = prompt_code_for("Steal")
 CODE_KEY_PASS = prompt_code_for("Key Pass")
 CODE_GOAL_CONCEDED = prompt_code_for("Goal", positive=False)
+CODE_SAVE = prompt_code_for("Save")
+CODE_TURNOVER = prompt_code_for("Turnover", positive=False)
+CODE_EXCLUSION = prompt_code_for("Exclusion", positive=False)
+CODE_GOALKEEPER_ERROR = prompt_code_for("Goalkeeper Error", positive=False)
 
 
 def find_definition(

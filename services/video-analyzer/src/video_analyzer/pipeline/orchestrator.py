@@ -7,7 +7,7 @@ import re
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -34,10 +34,10 @@ from video_analyzer.media.ffmpeg_client import (
 )
 from video_analyzer.pass1.anchor_reconciler import AnchorReconciler
 from video_analyzer.pass1.chunk_time import normalize_chunk_result
-from video_analyzer.pass1.dead_time_filter import filter_dead_time_events
+from video_analyzer.pass1.dead_time_filter import build_stoppage_intervals, filter_dead_time_events
 from video_analyzer.pass1.deduplicator import DeduplicationResult, EventDeduplicator
 from video_analyzer.pass1.gemini_client import BasePass1Analyzer
-from video_analyzer.pass1.goal_linker import GoalLinkRules, link_goals
+from video_analyzer.pass1.goal_linker import GoalLinkRules, Interval, link_goals
 from video_analyzer.pass1.models import (
     Pass1AnchorCandidate,
     Pass1ChunkResult,
@@ -69,6 +69,13 @@ from video_analyzer.pass2.failure_reasons import (
     REVIEW_OCR_CAP_COLOR_MISMATCH,
     Pass2FailureReason,
     failure_reason_for_breaker,
+)
+from video_analyzer.pass2.goalkeeper_attribution import (
+    GoalkeeperAttribution,
+    GoalkeeperContext,
+    GoalkeeperRules,
+    attribute_goalkeeper,
+    collect_attributed_exclusions,
 )
 from video_analyzer.pass2.lineup_matcher import ActorEvidence, LineupMatcher, LineupMatchOutcome
 from video_analyzer.pass2.team_classifier import TeamClass
@@ -187,6 +194,14 @@ class _Pass2Context:
     lead_to_goal_indices: frozenset[int] = frozenset()
     # 1-based indices of verified Pass 2 events with another verified event within 1.0 s.
     conflict_indices: frozenset[int] = frozenset()
+    # Verified stoppage intervals per period: goalkeeper exclusions are timed in active play.
+    stoppage_intervals: Mapping[int, Sequence[Interval]] = field(default_factory=dict)
+
+    def is_goalkeeper_role(self, candidate: Pass1EventCandidate) -> bool:
+        """True for strict goalkeeper events, attributed from the lineup role (#180)."""
+        return self.analysis.profile.is_strict_goalkeeper_event(
+            candidate.definition.event_definition_id
+        )
 
 
 @dataclass(slots=True)
@@ -499,6 +514,9 @@ class VideoAnalysisOrchestrator:
                 debug_dir=debug_dir,
                 warnings=warnings,
                 lead_to_goal_causes=goal_links.cause_indices(),
+                stoppage_intervals=build_stoppage_intervals(
+                    refinement.anchors, include_unverified_trailing=False
+                ),
             )
             timings.update(pass2.timings)
             recorder.record_pass2(events_cand, pass2.events)
@@ -772,8 +790,13 @@ class VideoAnalysisOrchestrator:
         debug_dir: Path | None,
         warnings: list[str],
         lead_to_goal_causes: frozenset[int] = frozenset(),
+        stoppage_intervals: Mapping[int, Sequence[Interval]] | None = None,
     ) -> _Pass2Result:
-        """Resolve actors and build draft events; ``lead_to_goal_causes`` are 0-based indices."""
+        """Resolve actors and build draft events; ``lead_to_goal_causes`` are 0-based indices.
+
+        ``stoppage_intervals`` are the verified stoppages per period, as the goal linker uses
+        them; the goalkeeper attribution measures exclusions in active play time with them.
+        """
         ctx = _Pass2Context(
             video_path=video_path,
             probe=probe,
@@ -787,6 +810,7 @@ class VideoAnalysisOrchestrator:
             conflict_indices=frozenset(
                 index + 1 for index in verified_conflict_indices(candidates)
             ),
+            stoppage_intervals=dict(stoppage_intervals or {}),
         )
         result = _Pass2Result()
         if request.analysis_options.skip_pass2:
@@ -794,7 +818,9 @@ class VideoAnalysisOrchestrator:
             outcomes = [_CapOutcome() for _ in prepared]
         else:
             prepared, outcomes = self._run_pass2_batches(candidates, ctx, progress_callback)
-            result.windows_processed = len(prepared)
+            result.windows_processed = sum(
+                1 for item in prepared if not ctx.is_goalkeeper_role(item.candidate)
+            )
 
         counters = Pass2Counters()
         for item, outcome in zip(prepared, outcomes, strict=True):
@@ -802,11 +828,91 @@ class VideoAnalysisOrchestrator:
             warnings.extend(outcome.warnings)
             if outcome.token_usage is not None:
                 result.usages.append(outcome.token_usage)
-            result.events.append(self._finish_event(item, outcome, ctx, video_start_utc, counters))
+        result.events = self._finish_events(prepared, outcomes, ctx, video_start_utc, counters)
         warnings.extend(self._attribution_summary(counters, debug_dir))
         warnings.extend(self._fallback_summary(outcomes, result.events))
         result.timings = self._pass2_timings(prepared, outcomes)
         return result
+
+    def _finish_events(
+        self,
+        prepared: list[_PreparedEvent],
+        outcomes: list[_CapOutcome],
+        ctx: _Pass2Context,
+        video_start_utc: datetime,
+        counters: Pass2Counters,
+    ) -> list[DraftEvent]:
+        """Build every draft event, in input order.
+
+        Strict goalkeeper events are attributed last: an exclusion of the goalkeeper must be
+        resolved to its lineup entry before the goalkeeper's later events are decided.
+        """
+        finished: dict[int, DraftEvent] = {}
+        goalkeeper_positions: list[int] = []
+        for position, (item, outcome) in enumerate(zip(prepared, outcomes, strict=True)):
+            if ctx.is_goalkeeper_role(item.candidate):
+                goalkeeper_positions.append(position)
+                continue
+            finished[position] = self._finish_event(item, outcome, ctx, video_start_utc, counters)
+        if goalkeeper_positions:
+            goalkeeper_ctx = self._goalkeeper_context(prepared, finished, ctx)
+            for position in goalkeeper_positions:
+                finished[position] = self._finish_goalkeeper_event(
+                    prepared[position], goalkeeper_ctx, ctx, video_start_utc, counters
+                )
+        return [finished[position] for position in range(len(prepared))]
+
+    @staticmethod
+    def _goalkeeper_context(
+        prepared: list[_PreparedEvent],
+        finished: Mapping[int, DraftEvent],
+        ctx: _Pass2Context,
+    ) -> GoalkeeperContext:
+        """Lineup, hint, attributed exclusions and stoppages shared by the goalkeeper events."""
+        analysis = ctx.analysis
+        resolved = [
+            (prepared[position].candidate, event.match_lineup_id)
+            for position, event in finished.items()
+        ]
+        return GoalkeeperContext(
+            lineup=analysis.lineup,
+            profile=analysis.profile,
+            starting_goalkeeper_cap=analysis.hints.starting_goalkeeper_cap_number,
+            exclusions=collect_attributed_exclusions(
+                resolved, GoalkeeperRules.for_profile(analysis.profile)
+            ),
+            stoppage_intervals=ctx.stoppage_intervals,
+        )
+
+    def _finish_goalkeeper_event(
+        self,
+        item: _PreparedEvent,
+        goalkeeper_ctx: GoalkeeperContext,
+        ctx: _Pass2Context,
+        video_start_utc: datetime,
+        counters: Pass2Counters,
+    ) -> DraftEvent:
+        """Attribute a strict goalkeeper event from the lineup role (no tracking, crops or OCR)."""
+        attribution = attribute_goalkeeper(item.candidate, goalkeeper_ctx)
+        lineup = self._goalkeeper_lineup_outcome(attribution)
+        counters.record_event(None, False, MIN_BALL_DETECTIONS)
+        if ctx.debug_dir is not None:
+            self._write_event_json(
+                item, _CapOutcome(), lineup, None, ctx, attribution.to_debug_dict()
+            )
+        is_lead_to_goal = item.event_index in ctx.lead_to_goal_indices
+        return self._build_draft_event(item.candidate, lineup, video_start_utc, is_lead_to_goal)
+
+    @staticmethod
+    def _goalkeeper_lineup_outcome(attribution: GoalkeeperAttribution) -> LineupMatchOutcome:
+        return LineupMatchOutcome(
+            match_lineup_id=attribution.match_lineup_id,
+            resolved_cap_number=attribution.resolved_cap_number,
+            cap_confidence=None,
+            candidate_lineup_ids=attribution.candidate_lineup_ids,
+            needs_review=attribution.needs_review,
+            review_reasons=attribution.review_reasons,
+        )
 
     @staticmethod
     def _skipped_event(event_index: int, candidate: Pass1EventCandidate) -> _PreparedEvent:
@@ -895,6 +1001,9 @@ class VideoAnalysisOrchestrator:
         ctx: _Pass2Context,
     ) -> _PreparedEvent:
         prepared = self._skipped_event(event_index, candidate)
+        if ctx.is_goalkeeper_role(candidate):
+            # Attributed from the goalkeeper role: no frames, tracking, crops or cap OCR.
+            return prepared
         frames = self._extract_frames(prepared, ctx)
         if not frames:
             prepared.failure_reason = Pass2FailureReason.NO_FRAMES_EXTRACTED
@@ -1262,6 +1371,7 @@ class VideoAnalysisOrchestrator:
         lineup: LineupMatchOutcome,
         expected_color: str | None,
         ctx: _Pass2Context,
+        goalkeeper_attribution: dict[str, object] | None = None,
     ) -> None:
         failure = item.failure_reason or outcome.failure_reason
         record = Pass2DebugRecord(
@@ -1277,6 +1387,7 @@ class VideoAnalysisOrchestrator:
             opponent_cap_color=ctx.analysis.hints.opponent_cap_color_hint,
             gate_outcomes=lineup.gate_outcomes,
             review_reasons=lineup.review_reasons,
+            goalkeeper_attribution=goalkeeper_attribution,
         )
         if ctx.debug_dir is not None:
             write_event_json(ctx.debug_dir, item.event_index, build_event_payload(record))
