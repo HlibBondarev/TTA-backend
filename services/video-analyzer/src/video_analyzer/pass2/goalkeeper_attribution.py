@@ -51,6 +51,15 @@ _HINTED_GOALKEEPER_REASON = "Starting goalkeeper hint"
 # Exclusions are compared in whole milliseconds, as the goal linker reports active time.
 _TIME_DECIMALS = 3
 
+GOALKEEPER_ATTRIBUTION_REASONS: frozenset[str] = frozenset(
+    {
+        REVIEW_GOALKEEPER_RECENTLY_EXCLUDED,
+        REVIEW_MULTIPLE_GOALKEEPERS_IN_LINEUP,
+        REVIEW_NO_GOALKEEPER_IN_LINEUP,
+    }
+)
+"""Reason codes :func:`attribute_goalkeeper` derives from the lineup; a replay recomputes them."""
+
 
 @dataclass(frozen=True, slots=True)
 class GoalkeeperRules:

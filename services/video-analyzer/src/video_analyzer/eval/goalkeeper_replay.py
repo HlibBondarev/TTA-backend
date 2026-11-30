@@ -47,6 +47,7 @@ from video_analyzer.pass2.failure_reasons import (
     Pass2FailureReason,
 )
 from video_analyzer.pass2.goalkeeper_attribution import (
+    GOALKEEPER_ATTRIBUTION_REASONS,
     GoalkeeperAttribution,
     GoalkeeperContext,
     GoalkeeperRules,
@@ -282,8 +283,13 @@ def _lineup_id(item: Mapping[str, Any]) -> UUID | None:
 
 
 def _without_actor_reasons(event: Pass1EventCandidate) -> Pass1EventCandidate:
-    """Keep the event-level review reasons only, as the pipeline sees them before Pass 2."""
-    event.review_reasons = [r for r in event.review_reasons if r not in PASS2_ACTOR_REASONS]
+    """Keep the event-level review reasons only, as the pipeline sees them before Pass 2.
+
+    Goalkeeper reason codes of an earlier attribution are dropped too: the current lineup
+    decides them again. ``OPPONENT_GOALKEEPER_SIDE`` is kept and re-checked (never duplicated).
+    """
+    recomputed = PASS2_ACTOR_REASONS | GOALKEEPER_ATTRIBUTION_REASONS
+    event.review_reasons = [r for r in event.review_reasons if r not in recomputed]
     event.needs_review = False
     return event
 

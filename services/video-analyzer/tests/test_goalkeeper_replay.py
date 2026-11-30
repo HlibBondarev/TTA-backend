@@ -291,6 +291,38 @@ def test_single_goalkeeper_review_when_a_stoppage_shrinks_the_active_gap() -> No
     assert replay.draft["events"][1]["matchLineupId"] is None
 
 
+def _stale_save_draft(*event_reasons: str) -> dict[str, Any]:
+    """A save replayed earlier against a two-goalkeeper lineup, with its stale reasons."""
+    reasons = (*event_reasons, "MULTIPLE_GOALKEEPERS_IN_LINEUP", "NO_GOALKEEPER_IN_LINEUP")
+    save = _event(wp.SAVE, 60.0, name="Save", positive=True, caps=(1, 13), reasons=reasons)
+    stale_exclusion = _event(wp.SAVE, 90.0, name="Save", positive=True, caps=(1,))
+    stale_exclusion["reviewReasons"] = ["GOALKEEPER_RECENTLY_EXCLUDED"]
+    return {"events": [save, stale_exclusion], "timeAnchors": []}
+
+
+def test_rereplay_drops_stale_goalkeeper_reasons_for_a_single_goalkeeper() -> None:
+    replay = replay_goalkeepers(_stale_save_draft(), _lineup([1, 7]), PROFILE)
+    save, later_save = replay.draft["events"]
+
+    assert save["resolvedCapNumber"] == 1
+    assert save["needsReview"] is False
+    assert save["reviewReasons"] == []
+    assert later_save["needsReview"] is False
+    assert later_save["reviewReasons"] == []
+
+
+def test_rereplay_keeps_event_level_reasons_while_dropping_stale_goalkeeper_ones() -> None:
+    draft = _stale_save_draft("ORIENTATION_POLARITY_REPAIRED", "OPPONENT_GOALKEEPER_SIDE")
+
+    replay = replay_goalkeepers(draft, _lineup([1, 7]), PROFILE)
+    save = replay.draft["events"][0]
+
+    assert save["resolvedCapNumber"] == 1
+    assert save["needsReview"] is True
+    assert save["reviewReasons"] == ["ORIENTATION_POLARITY_REPAIRED", "OPPONENT_GOALKEEPER_SIDE"]
+    assert replay.rows[0].reason_code is None
+
+
 def test_summary_and_report_lines() -> None:
     replay = _replay()
     summary = replay.to_dict()
