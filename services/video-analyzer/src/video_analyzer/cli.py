@@ -734,13 +734,17 @@ def _run_replay_goal_stoppages(args: argparse.Namespace) -> int:
 
 
 def _consumed_debug_artifacts(debug_dir: str | None) -> tuple[Path, ...]:
-    """Debug artifacts the replay reads, protected from ``--draft-out`` / ``--json-out``."""
+    """Every JSON artifact under ``debug_dir``, protected from ``--draft-out`` / ``--json-out``.
+
+    The replay bundle loader reads all of them (verdicts, Pass 1 chunks, stages, ...), so each
+    one is an input; the same-file check also covers their links.
+    """
     if debug_dir is None:
         return ()
-    # Imported here: importing the debug package first would close a debug <-> verifier cycle.
-    from video_analyzer.debug.models import verdicts_path
-
-    return (verdicts_path(Path(debug_dir)).resolve(),)
+    root = Path(debug_dir)
+    if not root.is_dir():
+        return ()
+    return tuple(path.resolve() for path in sorted(root.rglob("*.json")) if path.is_file())
 
 
 def _replay_verdicts(debug_dir: str | None) -> VerdictsArtifact | None:

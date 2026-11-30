@@ -466,3 +466,44 @@ def test_cli_never_overwrites_the_draft_through_a_hard_link(
 
     assert cli_main([COMMAND, "--draft", str(draft), "--json-out", str(link)]) == 2
     assert draft.read_text(encoding="utf-8") == before
+
+
+def _debug_dir_with_bundle(tmp_path: Path) -> tuple[Path, Path]:
+    """A debug dir with verdicts and another artifact the bundle loader reads."""
+    debug_dir = _debug_dir_with_verdicts(tmp_path)
+    other = debug_dir / "pipeline" / "stages.json"
+    other.parent.mkdir(parents=True)
+    other.write_text("{}", encoding="utf-8")
+    return debug_dir, other
+
+
+@pytest.mark.parametrize("flag", ["--json-out", "--draft-out"])
+def test_cli_never_overwrites_any_artifact_in_the_debug_dir(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], flag: str
+) -> None:
+    draft = _write(tmp_path / DRAFT_FILE, _draft())
+    debug_dir, other = _debug_dir_with_bundle(tmp_path)
+
+    status = cli_main(
+        [COMMAND, "--draft", str(draft), "--debug-dir", str(debug_dir), flag, str(other)]
+    )
+
+    assert status == 2
+    assert other.read_text(encoding="utf-8") == "{}"
+
+
+@pytest.mark.parametrize("flag", ["--json-out", "--draft-out"])
+def test_cli_never_overwrites_a_debug_artifact_through_a_hard_link(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], flag: str
+) -> None:
+    draft = _write(tmp_path / DRAFT_FILE, _draft())
+    debug_dir, other = _debug_dir_with_bundle(tmp_path)
+    link = tmp_path / "stages_link.json"
+    os.link(other, link)
+
+    status = cli_main(
+        [COMMAND, "--draft", str(draft), "--debug-dir", str(debug_dir), flag, str(link)]
+    )
+
+    assert status == 2
+    assert other.read_text(encoding="utf-8") == "{}"

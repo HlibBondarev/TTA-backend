@@ -466,3 +466,20 @@ def test_longest_profile_event_window_is_the_goal_window() -> None:
 
 def test_neutral_profile_longest_window_is_the_default() -> None:
     assert DefaultProfile().longest_verifier_event_window() == (None, DEFAULT_EVENT_CLIP_WINDOW)
+
+
+@pytest.mark.parametrize(("offset", "accepted"), [(2.0, True), (2.001, False)])
+def test_retime_ceiling_keeps_a_fractional_video_duration(
+    sample_context: AnalysisContext, tmp_path: Path, offset: float, accepted: bool
+) -> None:
+    verifier, _, _ = _verifier(_retime_responder(offset))
+    anchors = [
+        _anchor(230.0, TimeAnchorType.STOPPAGE_START),
+        _anchor(238.0, TimeAnchorType.STOPPAGE_END),
+    ]
+
+    result = _run_with_duration(verifier, sample_context, anchors, tmp_path, 240.0006)
+
+    end = next(a for a in result.anchors if a.type == TimeAnchorType.STOPPAGE_END)
+    assert end.verified is accepted
+    assert end.video_time_sec <= 240.0006

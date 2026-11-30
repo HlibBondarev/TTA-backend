@@ -14,7 +14,6 @@ from video_analyzer.sport.profile import ClipWindow, SportProfile
 
 # A re-timed anchor stays this far before the next submitted anchor.
 RETIME_NEXT_ANCHOR_GAP_SEC: float = 0.5
-_TIME_DECIMALS: int = 3
 
 
 @dataclass(slots=True)
@@ -127,5 +126,5 @@ def _retime_latest_sec(
         next_anchor - RETIME_NEXT_ANCHOR_GAP_SEC,
         float("inf") if duration_sec is None else duration_sec,
     )
-    latest = round(latest, _TIME_DECIMALS)
+    # Full precision: rounding could lift the ceiling past a fractional video duration.
     return latest if latest > claimed >= 0.0 else None
