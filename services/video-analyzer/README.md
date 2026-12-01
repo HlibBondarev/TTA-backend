@@ -347,7 +347,7 @@ The default actor matcher scores every tracklet on the single frame nearest the 
 
 With the flag off, the draft is unchanged. The auto-confirm gates are unchanged in both modes: `SHOT_ACTOR_AMBIGUOUS` still blocks every shot. `carrierDecisive` is only reported, so the shot auto-confirm criteria can be decided on v4 evidence.
 
-Whenever `--debug-dir` is set, each `event_NNN_pass2.json` record gets a `frameEvidence` block. It holds the Pass 1 hint, the per-frame tracklet boxes with team evidence, and the ball boxes. With the flag on, the record also gets a `refinedMatch` block. `replay-actor-refinement` re-runs the refinement on those blocks fully offline and compares it with the single-frame picks:
+Whenever `--debug-dir` is set, each `event_NNN_pass2.json` record gets a `frameEvidence` block. It holds the Pass 1 hint, the per-frame tracklet boxes with team evidence, and the ball boxes, at full precision so a replay reproduces the live decisions. With the flag on, the record also gets a `refinedMatch` block and a `singleFrameTrackId`: `matchedTracklet` and `ocr` then describe the refined pick, and `singleFrameTrackId` keeps the single-frame pick apart. `replay-actor-refinement` re-runs the refinement on those blocks fully offline and compares it with the single-frame picks:
 
 ```powershell
 tta-video-analyzer replay-actor-refinement --draft .\output\full_match_v4_draft.json --debug-dir .\debug\full_match_v4 --labels .\eval_labels\full_match_v3_ground_truth.json
@@ -355,9 +355,10 @@ tta-video-analyzer replay-actor-refinement --draft .\output\full_match_v4_draft.
 
 How the replay scores each event:
 
-- **Baseline top-1:** the OCR cap of the single-frame pick is in `capNumber` / `capNumberCandidates` of a same-definition label within the tolerance.
-- **Refined top-1:** known only where the refined pick keeps the same tracklet. A changed pick has no offline OCR, so it is listed as unscored.
-- **Event-time error:** reported both before and after refinement.
+- **Baseline top-1:** the OCR cap of the single-frame pick is in `capNumber` / `capNumberCandidates` of a same-definition label within the tolerance. A missing cap read counts as wrong. A single-frame pick that was never OCR'd (refinement replaced it live) is unscored.
+- **Refined top-1:** uses the live acceptance rule (a best score below `MIN_REFINED_SCORE` keeps the single-frame pick) and is known only where the refined tracklet is the one that was OCR'd. Any other pick has no offline OCR, so it is listed as unscored.
+- **Labels without a cap** (no `capNumber` or `capNumberCandidates`) leave both picks unscored.
+- **Event-time error:** reported both before and after refinement, including for cap-less labels.
 
 Records written before #183 have no `frameEvidence`. Those events are reported as `NO_FRAME_EVIDENCE` and the replay warns that it is incomplete. The replay never overwrites the draft, the labels or a consumed record, including through a symlink or hard link.
 

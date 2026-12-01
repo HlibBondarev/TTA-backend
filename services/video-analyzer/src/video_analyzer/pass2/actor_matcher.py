@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from math import hypot
 
 from video_analyzer.media.ffmpeg_client import ExtractedFrame
@@ -158,6 +158,28 @@ class ActorMatchResult:
     """Per-frame tracklet and ball boxes (#183); set when collected for debug or refinement."""
     refined: RefinedMatch | None = None
     """Multi-frame re-ranking (#183); set only when refined actor matching is enabled."""
+    single_frame_track_id: int | None = None
+    """Track id of the single-frame pick (#183); set with ``refined`` because ``matched`` may then
+    hold the refined pick instead."""
+
+    def with_evidence(
+        self,
+        evidence: FrameEvidence,
+        refined: RefinedMatch | None = None,
+        refined_pick: MatchedTracklet | None = None,
+    ) -> ActorMatchResult:
+        """A copy carrying the #183 evidence; ``refined_pick`` replaces the single-frame pick."""
+        single_frame = self.matched.tracklet.track_id if self.matched is not None else None
+        return ActorMatchResult(
+            matched=refined_pick or self.matched,
+            failure_reason=None if refined_pick is not None else self.failure_reason,
+            breakdowns=self.breakdowns,
+            opponent_exclusions=self.opponent_exclusions,
+            ball_detections_in_window=self.ball_detections_in_window,
+            frame_evidence=evidence,
+            refined=refined,
+            single_frame_track_id=single_frame if refined is not None else None,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -298,14 +320,10 @@ class ActorMatcher:
             },
         )
         if not self._refinement_enabled:
-            return replace(result, frame_evidence=evidence)
+            return result.with_evidence(evidence)
         refined = refine_match(evidence)
         matched = _refined_matched(refined, tracklets, teams, inputs.target_bbox_px is not None)
-        if matched is None:
-            return replace(result, frame_evidence=evidence, refined=refined)
-        return replace(
-            result, matched=matched, failure_reason=None, frame_evidence=evidence, refined=refined
-        )
+        return result.with_evidence(evidence, refined, matched)
 
     def _team_evidence_by_track(
         self,

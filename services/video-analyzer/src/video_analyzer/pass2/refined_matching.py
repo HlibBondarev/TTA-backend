@@ -89,9 +89,10 @@ class BoxSample:
     def to_dict(self) -> dict[str, Any]:
         return {
             _KEY_FRAME_INDEX: self.frame_index,
-            _KEY_TIME: round(self.video_time_sec, SCORE_DIGITS),
-            _KEY_BBOX: [round(value, 2) for value in self.bbox],
-            _KEY_CONFIDENCE: round(self.confidence, SCORE_DIGITS),
+            # Full precision: replay must reproduce the live speed and tie-break decisions.
+            _KEY_TIME: float(self.video_time_sec),
+            _KEY_BBOX: [float(value) for value in self.bbox],
+            _KEY_CONFIDENCE: float(self.confidence),
         }
 
     @classmethod
@@ -121,7 +122,7 @@ class TrackEvidence:
         return {
             _KEY_TRACK_ID: self.track_id,
             _KEY_TEAM_CLASS: str(self.team_class),
-            "trackedShare": round(self.tracked_share, SCORE_DIGITS),
+            "trackedShare": float(self.tracked_share),
             "goalkeeperEvidence": self.goalkeeper_evidence,
             "observations": [sample.to_dict() for sample in self.samples],
         }
@@ -366,14 +367,19 @@ def refine_match(evidence: FrameEvidence) -> RefinedMatch:
     """Refine the event time and re-rank eligible tracklets over several frames.
 
     Opponent tracklets are never eligible; on a goalkeeper event only tracklets with
-    goalkeeper evidence are. Ties are broken by the lower track id for determinism.
+    goalkeeper evidence are. A tracklet without an observation in the aggregation window around
+    the refined time is not a candidate, so the team bonus alone can never make it one. Ties are
+    broken by the lower track id for determinism.
     """
     time = refine_event_time(evidence)
-    eligible = [track for track in evidence.tracks if _is_eligible(track, evidence.hint)]
-    votes = _carrier_votes(evidence, eligible, time.refined_time_sec)
-    candidates = tuple(
-        _score_candidate(track, evidence, time.refined_time_sec, votes) for track in eligible
-    )
+    refined_time = time.refined_time_sec
+    eligible = [
+        track
+        for track in evidence.tracks
+        if _is_eligible(track, evidence.hint) and _aggregation_window(track, refined_time)
+    ]
+    votes = _carrier_votes(evidence, eligible, refined_time)
+    candidates = tuple(_score_candidate(track, evidence, refined_time, votes) for track in eligible)
     return RefinedMatch(time=time, candidates=candidates, ball_frames=votes.ball_frames)
 
 
@@ -416,19 +422,25 @@ def _best_ball_per_frame(samples: Iterable[BoxSample]) -> list[BoxSample]:
 
 
 def _motion_onset(samples: Sequence[BoxSample], diagonal: float) -> float | None:
-    """Start time of the segment with the largest speed increase that reaches release speed."""
+    """Start time of the segment with the largest speed increase that reaches release speed.
+
+    A speed increase is only measured against the previous *observed* segment: the first
+    segment, and the first one after a detection gap, have no known prior speed and can never
+    be an onset. A ball already moving through the whole window therefore keeps the Pass 1 time.
+    """
     best_time: float | None = None
     best_jump = 0.0
-    previous_speed = 0.0
+    previous_speed: float | None = None
     for first, second in zip(samples, samples[1:], strict=False):
         dt = second.video_time_sec - first.video_time_sec
         if dt <= 0.0 or dt > MAX_BALL_SAMPLE_GAP_SEC:
-            previous_speed = 0.0
+            previous_speed = None
             continue
         speed = _center_distance(first.bbox, second.bbox) / diagonal / dt
-        jump = speed - previous_speed
-        if speed >= MIN_RELEASE_SPEED and jump > best_jump:
-            best_jump, best_time = jump, first.video_time_sec
+        if previous_speed is not None and speed >= MIN_RELEASE_SPEED:
+            jump = speed - previous_speed
+            if jump > best_jump:
+                best_jump, best_time = jump, first.video_time_sec
         previous_speed = speed
     return best_time
 
@@ -478,13 +490,7 @@ def _nearest_holder(ball: BoxSample, eligible: Sequence[TrackEvidence]) -> int |
 def _score_candidate(
     track: TrackEvidence, evidence: FrameEvidence, refined_time: float, votes: _CarrierVotes
 ) -> RefinedCandidate:
-    window = [
-        sample
-        for sample in track.samples
-        if refined_time - AGGREGATE_BEFORE_SEC
-        <= sample.video_time_sec
-        <= refined_time + AGGREGATE_AFTER_SEC
-    ]
+    window = _aggregation_window(track, refined_time)
     spatial = _mean_spatial(window, evidence)
     coverage = _coverage(window, evidence, refined_time)
     held = votes.possession.get(track.track_id, 0)
@@ -506,6 +512,15 @@ def _score_candidate(
 _TEAM_CLASSES_WITH_BONUS = frozenset({TeamClass.TRACKED, TeamClass.GOALKEEPER})
 
 
+def _in_aggregation_window(time_sec: float, refined_time: float) -> bool:
+    return refined_time - AGGREGATE_BEFORE_SEC <= time_sec <= refined_time + AGGREGATE_AFTER_SEC
+
+
+def _aggregation_window(track: TrackEvidence, refined_time: float) -> list[BoxSample]:
+    """The tracklet's samples inside ``[t_ref - 1.0 s, t_ref + 0.5 s]``."""
+    return [s for s in track.samples if _in_aggregation_window(s.video_time_sec, refined_time)]
+
+
 def _frames(samples: Sequence[BoxSample]) -> set[int]:
     return {sample.frame_index for sample in samples}
 
@@ -516,9 +531,7 @@ def _coverage(window: Sequence[BoxSample], evidence: FrameEvidence, refined_time
         sample.frame_index
         for track in evidence.tracks
         for sample in track.samples
-        if refined_time - AGGREGATE_BEFORE_SEC
-        <= sample.video_time_sec
-        <= refined_time + AGGREGATE_AFTER_SEC
+        if _in_aggregation_window(sample.video_time_sec, refined_time)
     }
     return len(_frames(window)) / len(frames) if frames else 0.0
 

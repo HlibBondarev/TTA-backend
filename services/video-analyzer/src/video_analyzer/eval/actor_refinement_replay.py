@@ -2,18 +2,20 @@
 
 The replay never calls a model or a detector. For every draft event with a Pass 2 debug record,
 it re-runs :func:`~video_analyzer.pass2.refined_matching.refine_match` on the record's
-``frameEvidence`` block and compares the refined pick with the single-frame baseline pick
-(``matchedTracklet``).
+``frameEvidence`` block and compares the refined pick with the single-frame baseline pick.
 
-Scoring against a full-match ground truth:
+The record's ``ocr`` block belongs to the final pick (``matchedTracklet``). With refinement off
+that is the single-frame pick; with it on, the single-frame pick is persisted separately as
+``singleFrameTrackId``. A pick is scored only with the OCR of its own tracklet:
 
-* **Baseline top-1**: the baseline pick's OCR cap (``ocr.resolvedCapNumber``) is in the
-  ``capNumber`` / ``capNumberCandidates`` of a labelled event of the same definition within the
-  tolerance.
-* **Refined top-1** is known only where the refined pick equals the baseline pick (same tracklet,
-  same OCR). A changed pick has no OCR read offline, so it is reported as unscored rather than
-  guessed.
-* **Event-time error**: distance from the Pass 1 time and from the refined time to the label.
+* **Baseline top-1**: the single-frame pick's OCR cap is in the ``capNumber`` /
+  ``capNumberCandidates`` of a labelled event of the same definition within the tolerance. A
+  missing cap read counts as wrong; a single-frame pick that was never OCR'd is unscored.
+* **Refined top-1** applies the live acceptance rule (a best score below ``MIN_REFINED_SCORE``
+  keeps the single-frame pick) and is known only where the refined tracklet was the one OCR'd.
+  Any other pick has no OCR offline and is unscored rather than guessed.
+* Labels without an accepted cap leave both picks unscored but still count for the
+  **event-time error**: distance from the Pass 1 time and from the refined time to the label.
 
 Records written before #183 have no ``frameEvidence``; such events are reported as
 ``NO_FRAME_EVIDENCE`` and make the replay incomplete instead of failing it. Role-attributed
@@ -23,14 +25,19 @@ goalkeeper events (#180) never run actor matching and are skipped.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
 
 from video_analyzer.eval.full_match import Ratio
 from video_analyzer.eval.period_replay import validate_draft
 from video_analyzer.eval.schema import FullMatchGroundTruth, GroundTruthEvent
-from video_analyzer.pass2.refined_matching import FrameEvidence, RefinedMatch, refine_match
+from video_analyzer.pass2.refined_matching import (
+    MIN_REFINED_SCORE,
+    FrameEvidence,
+    RefinedMatch,
+    refine_match,
+)
 
 DEFAULT_TOLERANCE_SEC: float = 5.0
 
@@ -45,6 +52,7 @@ _INCOMPLETE_STATUSES = frozenset(
 
 _FRAME_EVIDENCE_KEY = "frameEvidence"
 _TRACK_ID_KEY = "trackId"
+_SINGLE_FRAME_TRACK_ID_KEY = "singleFrameTrackId"
 _TIME_DIGITS = 3
 
 
@@ -57,6 +65,24 @@ class LabelMatch:
 
 
 @dataclass(frozen=True, slots=True)
+class PickProvenance:
+    """Single-frame pick of a Pass 2 record and the tracklet its OCR result belongs to."""
+
+    baseline_track_id: int | None = None
+    ocr_track_id: int | None = None
+    ocr_cap: int | None = None
+
+    def cap_of(self, track_id: int | None) -> tuple[bool, int | None]:
+        """``(was_ocred, cap)`` of ``track_id``; only the final pick's tracklet was OCR'd."""
+        if track_id != self.ocr_track_id:
+            return False, None
+        return True, self.ocr_cap
+
+
+_NO_PICKS = PickProvenance()
+
+
+@dataclass(frozen=True, slots=True)
 class RefinementRow:
     """Baseline vs refined actor pick of one draft event."""
 
@@ -66,8 +92,7 @@ class RefinementRow:
     pass1_time_sec: float
     is_shot: bool = False
     auto_confirmed: bool = False
-    baseline_track_id: int | None = None
-    baseline_cap: int | None = None
+    picks: PickProvenance = _NO_PICKS
     refined: RefinedMatch | None = None
     label: LabelMatch | None = None
 
@@ -81,8 +106,20 @@ class RefinementRow:
         return self.status not in (STATUS_NO_RECORD, STATUS_GOALKEEPER_ROLE)
 
     @property
+    def baseline_track_id(self) -> int | None:
+        return self.picks.baseline_track_id
+
+    @property
+    def baseline_cap(self) -> int | None:
+        return self.picks.cap_of(self.baseline_track_id)[1]
+
+    @property
     def refined_track_id(self) -> int | None:
-        return self.refined.track_id if self.refined is not None else None
+        """The refined pick under the live rule: a weak or missing pick keeps the baseline."""
+        best = self.refined.best if self.refined is not None else None
+        if best is None or best.score < MIN_REFINED_SCORE:
+            return self.baseline_track_id
+        return best.track_id
 
     @property
     def changed(self) -> bool:
@@ -91,17 +128,23 @@ class RefinementRow:
 
     @property
     def baseline_correct(self) -> bool | None:
-        """``None`` when unlabelled; ``False`` when labelled but no cap was read."""
-        if self.label is None:
-            return None
-        return self.baseline_cap is not None and self.baseline_cap in self.label.accepted_caps
+        return self._pick_correct(self.baseline_track_id)
 
     @property
     def refined_correct(self) -> bool | None:
-        """Known only when the refined pick keeps the baseline tracklet (and its OCR)."""
-        if not self.evaluated or self.changed:
+        """Known only when the refined pick's own tracklet was OCR'd."""
+        if not self.evaluated:
             return None
-        return self.baseline_correct
+        return self._pick_correct(self.refined_track_id)
+
+    def _pick_correct(self, track_id: int | None) -> bool | None:
+        """``None`` when unlabelled, cap-less or never OCR'd; ``False`` when no cap was read."""
+        if self.label is None or not self.label.accepted_caps:
+            return None
+        was_ocred, cap = self.picks.cap_of(track_id)
+        if not was_ocred:
+            return None
+        return cap is not None and cap in self.label.accepted_caps
 
     @property
     def refined_time_sec(self) -> float | None:
@@ -241,18 +284,16 @@ class ActorRefinementReplay:
             f"(pick changed on {len(self.changed_rows)})",
         ]
         if self.scored:
-            lines.append(f"  Baseline top-1 (all records): {self.baseline_accuracy.render()}")
-            lines.append(
-                f"  Baseline top-1 (evaluated):   {self.baseline_evaluated_accuracy.render()}"
-            )
-            lines.append(
-                f"  Refined top-1 (known):       {self.refined_known_accuracy.render()} "
-                f"({len(self.changed_rows)} changed pick(s) need OCR and are unscored)"
-            )
-            lines.append(
-                "  Mean event-time error: "
-                f"{_render_sec(self.mean_time_error_before)} -> "
-                f"{_render_sec(self.mean_time_error_after)}"
+            lines.extend(
+                (
+                    f"  Baseline top-1 (all records): {self.baseline_accuracy.render()}",
+                    f"  Baseline top-1 (evaluated):   {self.baseline_evaluated_accuracy.render()}",
+                    f"  Refined top-1 (known):       {self.refined_known_accuracy.render()} "
+                    "(picks without an OCR read of their own tracklet are unscored)",
+                    "  Mean event-time error: "
+                    f"{_render_sec(self.mean_time_error_before)} -> "
+                    f"{_render_sec(self.mean_time_error_after)}",
+                )
             )
         lines.extend(f"    {row.render()}" for row in self.rows)
         return lines
@@ -292,49 +333,71 @@ def _replay_row(
     record: Mapping[str, Any] | None,
     label: LabelMatch | None,
 ) -> RefinementRow:
-    base = RefinementRow(
+    status, evidence = _record_evidence(record)
+    picks = _NO_PICKS
+    if record is not None and status != STATUS_GOALKEEPER_ROLE:
+        picks = _record_picks(record)
+    return RefinementRow(
         event_index=event_index,
         event_name=str(item.get("eventName") or "event"),
-        status=STATUS_NO_RECORD,
-        pass1_time_sec=float(item["videoTimeSec"]),
+        status=status,
+        pass1_time_sec=(
+            evidence.hint.event_time_sec if evidence is not None else float(item["videoTimeSec"])
+        ),
         is_shot=bool(item.get("isShot")),
         auto_confirmed=item.get("matchLineupId") is not None and not item.get("needsReview"),
+        picks=picks,
+        refined=refine_match(evidence) if evidence is not None else None,
         label=label,
     )
+
+
+def _record_evidence(record: Mapping[str, Any] | None) -> tuple[str, FrameEvidence | None]:
+    """Replay status of a record and its parsed frame evidence, when there is one."""
     if record is None:
-        return base
+        return STATUS_NO_RECORD, None
     if record.get("goalkeeperAttribution") is not None:
-        return replace(base, status=STATUS_GOALKEEPER_ROLE)
-    base = replace(
-        base, baseline_track_id=_baseline_track_id(record), baseline_cap=_baseline_cap(record)
-    )
+        return STATUS_GOALKEEPER_ROLE, None
     payload = record.get(_FRAME_EVIDENCE_KEY)
     if not isinstance(payload, Mapping):
-        return replace(base, status=STATUS_NO_FRAME_EVIDENCE)
+        return STATUS_NO_FRAME_EVIDENCE, None
     try:
-        evidence = FrameEvidence.from_dict(payload)
+        return STATUS_REFINED, FrameEvidence.from_dict(payload)
     except ValueError:
-        return replace(base, status=STATUS_INVALID_FRAME_EVIDENCE)
-    return replace(
-        base,
-        status=STATUS_REFINED,
-        pass1_time_sec=evidence.hint.event_time_sec,
-        refined=refine_match(evidence),
+        return STATUS_INVALID_FRAME_EVIDENCE, None
+
+
+def _record_picks(record: Mapping[str, Any]) -> PickProvenance:
+    """Single-frame pick and OCR provenance of a record.
+
+    Records without ``singleFrameTrackId`` were written with refinement off (or before #183),
+    so their final pick is the single-frame pick.
+    """
+    final_track_id = _final_track_id(record)
+    baseline = final_track_id
+    if _SINGLE_FRAME_TRACK_ID_KEY in record:
+        baseline = _optional_int(record[_SINGLE_FRAME_TRACK_ID_KEY])
+    return PickProvenance(
+        baseline_track_id=baseline, ocr_track_id=final_track_id, ocr_cap=_ocr_cap(record)
     )
 
 
-def _baseline_track_id(record: Mapping[str, Any]) -> int | None:
+def _final_track_id(record: Mapping[str, Any]) -> int | None:
     matched = record.get("matchedTracklet")
-    if not isinstance(matched, Mapping) or matched.get(_TRACK_ID_KEY) is None:
+    if not isinstance(matched, Mapping):
         return None
-    return int(matched[_TRACK_ID_KEY])
+    return _optional_int(matched.get(_TRACK_ID_KEY))
 
 
-def _baseline_cap(record: Mapping[str, Any]) -> int | None:
+def _ocr_cap(record: Mapping[str, Any]) -> int | None:
     ocr = record.get("ocr")
-    if not isinstance(ocr, Mapping) or ocr.get("resolvedCapNumber") is None:
+    if not isinstance(ocr, Mapping):
         return None
-    return int(ocr["resolvedCapNumber"])
+    return _optional_int(ocr.get("resolvedCapNumber"))
+
+
+def _optional_int(value: Any) -> int | None:
+    return None if value is None else int(value)
 
 
 def _label_match(

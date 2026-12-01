@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 
 import pytest
@@ -171,6 +172,47 @@ def test_static_ball_keeps_the_pass1_time() -> None:
     assert refinement.source == TIME_SOURCE_PASS1
 
 
+def _moving_ball(times: list[float], speed_px_per_sec: float) -> tuple[BoxSample, ...]:
+    """Ball moving right at a constant speed from ``HELD_BALL_X`` at the first time."""
+    start = times[0]
+    return tuple(
+        _sample(t, _ball_box(HELD_BALL_X + (t - start) * speed_px_per_sec, HELD_BALL_Y))
+        for t in times
+    )
+
+
+def test_ball_already_moving_through_the_window_keeps_the_pass1_time() -> None:
+    # 200 px/s on a 500 px diagonal is 0.4 diagonals/s: above release speed from the first
+    # segment, but no speed increase is ever observed.
+    ball = _moving_ball(_times(EVENT_TIME - 1.5, EVENT_TIME + 1.5), 200.0)
+
+    refinement = refine_event_time(_evidence(ball=ball))
+
+    assert refinement.source == TIME_SOURCE_PASS1
+    assert refinement.refined_time_sec == EVENT_TIME
+
+
+def test_first_segment_after_a_gap_is_never_an_onset() -> None:
+    before = tuple(_sample(t, _ball_box(HELD_BALL_X, HELD_BALL_Y)) for t in (18.5, 18.75))
+    after = _moving_ball(_times(20.0, 21.0), 200.0)
+
+    refinement = refine_event_time(_evidence(ball=before + after))
+
+    assert refinement.source == TIME_SOURCE_PASS1
+
+
+def test_onset_is_measured_against_an_observed_segment_after_a_gap() -> None:
+    # Gap 18.5 -> 19.75 s, then one observed still segment, then a release at 20.0 s.
+    before = (_sample(18.5, _ball_box(HELD_BALL_X, HELD_BALL_Y)),)
+    still = (_sample(19.75, _ball_box(HELD_BALL_X, HELD_BALL_Y)),)
+    moving = _moving_ball(_times(20.0, 21.0), 200.0)
+
+    refinement = refine_event_time(_evidence(ball=before + still + moving))
+
+    assert refinement.source == TIME_SOURCE_BALL_RELEASE
+    assert refinement.refined_time_sec == pytest.approx(20.0)
+
+
 # ------------------------------------------------------------- multi-frame and ball carrier
 
 
@@ -240,6 +282,24 @@ def test_equally_close_carriers_vote_for_the_lower_track_id() -> None:
     assert refined.is_tied is False
 
 
+def test_track_without_observations_near_the_refined_time_is_no_candidate() -> None:
+    far_only = TrackEvidence(9, (_sample(17.5, SHOOTER_BOX),), TeamClass.TRACKED, 1.0)
+
+    refined = refine_match(_evidence(tracks=(far_only,), ball=()))
+
+    assert refined.candidates == ()
+    assert refined.best is None
+
+
+def test_local_tracks_stay_candidates_next_to_a_far_one() -> None:
+    far_only = TrackEvidence(9, (_sample(17.5, SHOOTER_BOX),), TeamClass.TRACKED, 1.0)
+    local = _track(NEIGHBOUR_ID, NEIGHBOUR_BOX)
+
+    refined = refine_match(_evidence(tracks=(far_only, local), ball=()))
+
+    assert [c.track_id for c in refined.candidates] == [NEIGHBOUR_ID]
+
+
 def test_refinement_is_deterministic() -> None:
     first = refine_match(_evidence()).to_dict()
     second = refine_match(_evidence()).to_dict()
@@ -257,6 +317,25 @@ def test_frame_evidence_round_trips_through_its_debug_dict() -> None:
 
     assert refine_match(restored).to_dict() == refine_match(evidence).to_dict()
     assert restored.to_dict() == evidence.to_dict()
+
+
+def test_frame_evidence_keeps_full_precision_through_json() -> None:
+    # 31.249 px over 0.25 s on a 500 px diagonal is just below release speed; rounding the
+    # boxes to 2 digits would turn it into exactly 31.25 px and a release.
+    times = (19.5, 19.75, 20.0, 20.25)
+    xs = (HELD_BALL_X, HELD_BALL_X, HELD_BALL_X + 31.249, HELD_BALL_X + 62.498)
+    ball = tuple(
+        BoxSample(_frame(t), t + 1e-7, _ball_box(x, HELD_BALL_Y), 0.812345678)
+        for t, x in zip(times, xs, strict=True)
+    )
+    tracks = (TrackEvidence(SHOOTER_ID, (_sample(20.0, SHOOTER_BOX),), TeamClass.TRACKED, 2 / 3),)
+    evidence = _evidence(tracks=tracks, ball=ball)
+
+    restored = FrameEvidence.from_dict(json.loads(json.dumps(evidence.to_dict())))
+
+    assert restored == evidence
+    assert refine_event_time(restored) == refine_event_time(evidence)
+    assert refine_event_time(evidence).source == TIME_SOURCE_PASS1
 
 
 def test_unknown_schema_version_is_rejected() -> None:
@@ -367,6 +446,40 @@ def test_flag_on_keeps_the_single_frame_pick_when_refined_score_is_too_weak(
     assert result.refined is not None
     assert result.matched is not None
     assert result.matched.tracklet.track_id == NEIGHBOUR_ID
+
+
+def test_flag_on_keeps_the_single_frame_pick_when_no_track_is_near_the_refined_time() -> None:
+    context = make_context()
+    candidate = make_candidate(
+        context, "Shot on Goal", bbox=list(NEIGHBOUR_HINT), time_sec=EVENT_TIME
+    )
+    tracklets = [Tracklet(NEIGHBOUR_ID, [_observation(17.5, NEIGHBOUR_BOX)])]
+
+    def run(matcher: ActorMatcher):
+        return matcher.match_detailed(
+            candidate,
+            tracklets,
+            context,
+            FRAME_W,
+            FRAME_H,
+            ball_detections=[],
+            collect_frame_evidence=True,
+        )
+
+    base, refined = run(ActorMatcher()), run(ActorMatcher(refinement_enabled=True))
+
+    assert refined.refined is not None
+    assert refined.refined.candidates == ()
+    assert refined.matched == base.matched
+    assert refined.failure_reason == base.failure_reason
+
+
+def test_flag_on_records_the_single_frame_pick_next_to_the_refined_one() -> None:
+    result = _live_match(ActorMatcher(refinement_enabled=True))
+
+    assert result.single_frame_track_id == NEIGHBOUR_ID
+    assert result.matched is not None
+    assert result.matched.tracklet.track_id == SHOOTER_ID
 
 
 def test_ball_action_ids_are_profile_owned_and_exclude_goalkeeper_events() -> None:

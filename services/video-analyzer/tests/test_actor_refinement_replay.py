@@ -25,9 +25,20 @@ from video_analyzer.eval.actor_refinement_replay import (
     STATUS_NO_FRAME_EVIDENCE,
     STATUS_NO_RECORD,
     STATUS_REFINED,
+    ActorRefinementReplay,
+    LabelMatch,
+    PickProvenance,
+    RefinementRow,
     replay_actor_refinement,
 )
 from video_analyzer.eval.schema import FullMatchGroundTruth
+from video_analyzer.pass2.refined_matching import (
+    MIN_REFINED_SCORE,
+    TIME_SOURCE_PASS1,
+    RefinedCandidate,
+    RefinedMatch,
+    TimeRefinement,
+)
 
 COMMAND = "replay-actor-refinement"
 ID_PREFIX = "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f"
@@ -226,6 +237,102 @@ def test_replay_is_idempotent_and_never_mutates_its_inputs() -> None:
     assert first == second
     assert draft == draft_before
     assert records == records_before
+
+
+BASE_TRACK, OTHER_TRACK = 5, 9
+
+
+def _row_with(
+    picks: PickProvenance, caps: frozenset[int], refined: RefinedMatch | None = None
+) -> RefinementRow:
+    return RefinementRow(
+        event_index=1,
+        event_name="Steal",
+        status=STATUS_REFINED,
+        pass1_time_sec=EVENT_TIME,
+        picks=picks,
+        refined=refined,
+        label=LabelMatch(nearest_time_sec=EVENT_TIME + 1.0, accepted_caps=caps),
+    )
+
+
+def _refined_pick(track_id: int, score: float) -> RefinedMatch:
+    candidate = RefinedCandidate(track_id, 0.0, 0.0, 0.0, 0.0, 0.0, score)
+    return RefinedMatch(
+        time=TimeRefinement(EVENT_TIME, TIME_SOURCE_PASS1, 1.5), candidates=(candidate,)
+    )
+
+
+def test_cap_less_label_is_unscored_but_keeps_its_time_error() -> None:
+    row = _row_with(PickProvenance(BASE_TRACK, BASE_TRACK, 7), frozenset())
+
+    assert row.baseline_correct is None
+    assert row.refined_correct is None
+    assert row.time_error_before == pytest.approx(1.0)
+    assert ActorRefinementReplay(rows=[row], scored=True).baseline_accuracy.denominator == 0
+
+
+def test_missing_ocr_is_wrong_when_the_label_accepts_a_cap() -> None:
+    row = _row_with(PickProvenance(BASE_TRACK, BASE_TRACK, None), frozenset({7}))
+
+    assert row.baseline_correct is False
+    assert row.refined_correct is False
+
+
+@pytest.mark.parametrize(
+    "refined",
+    [
+        None,
+        RefinedMatch(time=TimeRefinement(EVENT_TIME, TIME_SOURCE_PASS1, 1.5)),
+        _refined_pick(OTHER_TRACK, MIN_REFINED_SCORE - 0.01),
+    ],
+    ids=["no-refined-result", "no-candidate", "below-min-score"],
+)
+def test_weak_or_missing_refined_pick_keeps_the_baseline(refined: RefinedMatch | None) -> None:
+    row = _row_with(PickProvenance(BASE_TRACK, BASE_TRACK, 7), frozenset({7}), refined)
+
+    assert row.refined_track_id == BASE_TRACK
+    assert row.changed is False
+    assert row.refined_correct is True
+
+
+def test_refined_pick_at_the_min_score_is_accepted() -> None:
+    refined = _refined_pick(OTHER_TRACK, MIN_REFINED_SCORE)
+    row = _row_with(PickProvenance(BASE_TRACK, BASE_TRACK, 7), frozenset({7}), refined)
+
+    assert row.refined_track_id == OTHER_TRACK
+    assert row.changed is True
+    assert row.refined_correct is None  # never OCR'd
+
+
+def test_flag_on_record_scores_each_pick_only_with_its_own_ocr() -> None:
+    # Live refinement replaced the single-frame NEIGHBOUR pick: OCR belongs to the SHOOTER.
+    record = _record(
+        1, SHOOTER_ID, 11, frameEvidence=_evidence().to_dict(), singleFrameTrackId=NEIGHBOUR_ID
+    )
+
+    replay = replay_actor_refinement(make_draft(), {1: record}, truth=make_truth())
+    row = _row(replay, 1)
+
+    assert row.baseline_track_id == NEIGHBOUR_ID
+    assert row.baseline_cap is None
+    assert row.baseline_correct is None  # the single-frame pick was never OCR'd
+    assert row.refined_track_id == SHOOTER_ID
+    assert row.refined_correct is True
+    assert replay.baseline_accuracy.denominator == 0
+    assert replay.refined_known_accuracy.numerator == 1
+
+
+def test_flag_on_record_without_a_single_frame_pick_leaves_the_baseline_unscored() -> None:
+    record = _record(
+        1, SHOOTER_ID, 11, frameEvidence=_evidence().to_dict(), singleFrameTrackId=None
+    )
+
+    row = _row(replay_actor_refinement(make_draft(), {1: record}, truth=make_truth()), 1)
+
+    assert row.baseline_track_id is None
+    assert row.baseline_correct is None
+    assert row.refined_correct is True
 
 
 def test_non_draft_input_is_rejected() -> None:
