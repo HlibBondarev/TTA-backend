@@ -692,3 +692,21 @@ def test_partial_answers_survive_the_gemini_batch(context: AnalysisContext, tmp_
     assert sorted(response.verdicts) == [1]
     assert len(models.requests) == 1
     assert not any("failed open" in warning for warning in response.warnings)
+
+
+def test_candidate_from_another_period_is_not_confirmed(context: AnalysisContext) -> None:
+    goal = _goal(context)
+    goal.period_number = 2
+    earlier_period = make_candidate(context, "Player Beaten", False, time_sec=98.5)
+    code = _code(context, "Player Beaten", False)
+
+    result = apply_goal_causes(
+        [_request(context, goal)],
+        {1: _answer(code=code, offset=9.0)},
+        [earlier_period, goal],
+        PROFILE,
+    )
+
+    assert result.outcomes[0].status == GoalCauseStatus.CREATED
+    assert result.created[0].period_number == 2
+    assert result.created[0] is not earlier_period

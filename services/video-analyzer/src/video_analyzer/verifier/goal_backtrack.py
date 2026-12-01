@@ -229,13 +229,16 @@ def _matching_event(
 ) -> Pass1EventCandidate | None:
     """The closest candidate with ``definition`` near ``time_sec`` that the linker can accept.
 
-    It lies before the goal and strictly after the previous goal of the same period.
+    It has the goal's period and lies before the goal, strictly after the previous goal of
+    that period. Periods are still Pass 1 labels here (segmentation runs later), as for the
+    previous goal in :func:`build_backtrack_requests`.
     """
     floor_sec = -math.inf if request.previous_goal_sec is None else request.previous_goal_sec
     matches = [
         event
         for event in events
         if event.definition.event_definition_id == definition.event_definition_id
+        and event.period_number == request.goal.period_number
         and floor_sec < event.video_time_sec < request.goal_time_sec
         and abs(event.video_time_sec - time_sec) <= CONFIRM_TOLERANCE_SEC
     ]
