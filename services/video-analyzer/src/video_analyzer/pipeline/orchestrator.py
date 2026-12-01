@@ -306,7 +306,9 @@ class VideoAnalysisOrchestrator:
         self._deduplicator = deduplicator or EventDeduplicator()
         self._anchor_reconciler = anchor_reconciler or AnchorReconciler()
         self._tracker = tracker or BoTSortTracker()
-        self._actor_matcher = actor_matcher or ActorMatcher()
+        self._actor_matcher = actor_matcher or ActorMatcher(
+            refinement_enabled=settings.pass2_refined_actor_matching
+        )
         self._crop_selector = crop_selector or CropSelector()
         self._lineup_matcher = lineup_matcher or LineupMatcher(settings.pass2_min_actor_margin)
         self._orientation = OrientationStage(ffmpeg_client)
@@ -1082,6 +1084,7 @@ class VideoAnalysisOrchestrator:
             frame_height=frames[0].native_height,
             frames=frames,
             ball_detections=tracking.ball_detections,
+            collect_frame_evidence=ctx.debug_dir is not None,
         )
         prepared.match_result = match_result
         matched = match_result.matched

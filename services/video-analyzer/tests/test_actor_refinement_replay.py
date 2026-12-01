@@ -1,0 +1,370 @@
+"""Offline replay of the #183 refined actor matching on persisted Pass 2 per-frame evidence."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tests.test_refined_matching import (
+    EVENT_TIME,
+    NEIGHBOUR_ID,
+    RELEASE_TIME,
+    SHOOTER_ID,
+    _evidence,
+    _hint,
+)
+from video_analyzer.cli import main as cli_main
+from video_analyzer.eval.actor_refinement_replay import (
+    STATUS_GOALKEEPER_ROLE,
+    STATUS_INVALID_FRAME_EVIDENCE,
+    STATUS_NO_FRAME_EVIDENCE,
+    STATUS_NO_RECORD,
+    STATUS_REFINED,
+    replay_actor_refinement,
+)
+from video_analyzer.eval.schema import FullMatchGroundTruth
+
+COMMAND = "replay-actor-refinement"
+ID_PREFIX = "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f"
+SHOT, STEAL, SAVE, GOAL = "54", "51", "55", "57"
+NAMES = {SHOT: "Shot on Goal", STEAL: "Steal", SAVE: "Save", GOAL: "Goal"}
+LATER_TIME = 300.0
+
+# Event index -> expected status.
+EXPECTED_STATUS = {
+    1: STATUS_REFINED,
+    2: STATUS_REFINED,
+    3: STATUS_NO_FRAME_EVIDENCE,
+    4: STATUS_GOALKEEPER_ROLE,
+    5: STATUS_NO_RECORD,
+    6: STATUS_INVALID_FRAME_EVIDENCE,
+}
+
+
+def _event(suffix: str, time_sec: float, *, cap: int | None = None) -> dict[str, Any]:
+    return {
+        "eventDefinitionId": ID_PREFIX + suffix,
+        "eventName": NAMES[suffix],
+        "isPositive": True,
+        "isShot": suffix in (SHOT, GOAL),
+        "periodNumber": 1,
+        "videoTimeSec": time_sec,
+        "matchLineupId": "lineup" if cap is not None else None,
+        "resolvedCapNumber": cap,
+        "needsReview": cap is None,
+        "reviewReasons": [],
+    }
+
+
+def make_draft() -> dict[str, Any]:
+    return {
+        "events": [
+            _event(SHOT, EVENT_TIME, cap=2),
+            _event(STEAL, EVENT_TIME),
+            _event(GOAL, LATER_TIME),
+            _event(SAVE, LATER_TIME + 1.0, cap=1),
+            _event(STEAL, LATER_TIME + 50.0),
+            _event(STEAL, LATER_TIME + 80.0),
+        ],
+        "timeAnchors": [],
+    }
+
+
+def _record(index: int, track_id: int | None, cap: int | None, **extra: Any) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "eventIndex": index,
+        "matchedTracklet": None if track_id is None else {"trackId": track_id},
+        "ocr": None if cap is None else {"resolvedCapNumber": cap},
+    }
+    record.update(extra)
+    return record
+
+
+def make_records() -> dict[int, dict[str, Any]]:
+    invalid = _evidence().to_dict()
+    invalid["schemaVersion"] = 99
+    return {
+        # Boxed neighbour picked on one frame; the ball carrier is the shooter.
+        1: _record(1, NEIGHBOUR_ID, 2, frameEvidence=_evidence().to_dict()),
+        # Non-ball event without ball evidence: refined keeps the boxed track.
+        2: _record(
+            2, NEIGHBOUR_ID, 12, frameEvidence=_evidence(_hint(is_shot=False), ball=()).to_dict()
+        ),
+        # Pre-#183 record: no frameEvidence block.
+        3: _record(3, 4, 5),
+        4: _record(4, None, None, goalkeeperAttribution={"capNumber": 1}),
+        6: _record(6, 3, 9, frameEvidence=invalid),
+    }
+
+
+def make_truth() -> FullMatchGroundTruth:
+    labels = [
+        (RELEASE_TIME, SHOT, 11),
+        (EVENT_TIME, STEAL, 12),
+        (LATER_TIME, GOAL, 5),
+    ]
+    return FullMatchGroundTruth.model_validate(
+        {
+            "schemaVersion": "1.0-ground-truth",
+            "periods": [
+                {
+                    "periodNumber": 1,
+                    "whistleStartSec": 0.0,
+                    "clockStartFirstTouchSec": 1.0,
+                    "periodEndSec": 600.0,
+                }
+            ],
+            "groundTruthEvents": [
+                {
+                    "source": f"label_{position}",
+                    "videoTimeSec": time_sec,
+                    "eventDefinitionId": ID_PREFIX + suffix,
+                    "capNumber": cap,
+                }
+                for position, (time_sec, suffix, cap) in enumerate(labels)
+            ],
+        }
+    )
+
+
+def _replay():
+    return replay_actor_refinement(make_draft(), make_records(), truth=make_truth())
+
+
+def _row(replay, index: int):
+    return next(row for row in replay.rows if row.event_index == index)
+
+
+# ------------------------------------------------------------------------------ replay
+
+
+def test_every_event_gets_the_expected_status() -> None:
+    replay = _replay()
+
+    assert {row.event_index: row.status for row in replay.rows} == EXPECTED_STATUS
+
+
+def test_changed_pick_is_reported_and_left_unscored() -> None:
+    row = _row(_replay(), 1)
+
+    assert row.baseline_track_id == NEIGHBOUR_ID
+    assert row.refined_track_id == SHOOTER_ID
+    assert row.changed is True
+    assert row.baseline_correct is False
+    assert row.refined_correct is None
+    assert row.carrier_decisive is True
+
+
+def test_kept_pick_inherits_the_baseline_verdict() -> None:
+    row = _row(_replay(), 2)
+
+    assert row.changed is False
+    assert row.baseline_correct is True
+    assert row.refined_correct is True
+
+
+def test_event_time_errors_use_the_nearest_label() -> None:
+    row = _row(_replay(), 1)
+
+    assert row.time_error_before == pytest.approx(RELEASE_TIME - EVENT_TIME)
+    assert row.time_error_after == pytest.approx(0.0)
+
+
+def test_pre_183_records_still_score_the_baseline_but_make_the_replay_incomplete() -> None:
+    replay = _replay()
+    row = _row(replay, 3)
+
+    assert row.baseline_correct is True
+    assert row.refined_correct is None
+    assert replay.complete is False
+    assert [r.event_index for r in replay.incomplete_rows] == [3, 5, 6]
+
+
+def test_goalkeeper_role_events_are_skipped_without_making_the_replay_incomplete() -> None:
+    row = _row(_replay(), 4)
+
+    assert row.has_baseline is False
+    assert row.evaluated is False
+
+
+def test_summary_metrics() -> None:
+    summary = _replay().to_dict()
+
+    assert summary["evaluatedEvents"] == 2
+    assert summary["pickChangedEventIndices"] == [1]
+    assert summary["autoConfirmPickChangedEventIndices"] == [1]
+    assert summary["carrierDecisiveShotEventIndices"] == [1]
+    assert summary["baselineTop1Correct"] == 2
+    assert summary["baselineTop1Labelled"] == 3
+    assert summary["baselineTop1EvaluatedAccuracy"] == 0.5
+    assert summary["refinedTop1KnownCorrect"] == 1
+    assert summary["refinedTop1Known"] == 1
+    assert summary["meanTimeErrorBeforeSec"] == 0.25
+    assert summary["meanTimeErrorAfterSec"] == 0.0
+
+
+def test_unscored_replay_reports_no_accuracy() -> None:
+    summary = replay_actor_refinement(make_draft(), make_records()).to_dict()
+
+    assert summary["baselineTop1Accuracy"] is None
+    assert summary["refinedTop1KnownAccuracy"] is None
+    assert summary["meanTimeErrorBeforeSec"] is None
+
+
+def test_replay_is_idempotent_and_never_mutates_its_inputs() -> None:
+    draft, records = make_draft(), make_records()
+    draft_before, records_before = copy.deepcopy(draft), copy.deepcopy(records)
+
+    first = replay_actor_refinement(draft, records, truth=make_truth()).to_dict()
+    second = replay_actor_refinement(draft, records, truth=make_truth()).to_dict()
+
+    assert first == second
+    assert draft == draft_before
+    assert records == records_before
+
+
+def test_non_draft_input_is_rejected() -> None:
+    with pytest.raises(ValueError):
+        replay_actor_refinement({"events": "nope"}, {})
+
+
+# --------------------------------------------------------------------------------- CLI
+
+
+def _write_inputs(tmp_path: Path) -> tuple[Path, Path, Path]:
+    debug_dir = tmp_path / "debug"
+    debug_dir.mkdir()
+    for index, record in make_records().items():
+        (debug_dir / f"event_{index:03d}_pass2.json").write_text(json.dumps(record), "utf-8")
+    draft = tmp_path / "draft.json"
+    draft.write_text(json.dumps(make_draft()), "utf-8")
+    labels = tmp_path / "labels.json"
+    labels.write_text(make_truth().model_dump_json(by_alias=True), "utf-8")
+    return draft, debug_dir, labels
+
+
+def _args(draft: Path, debug_dir: Path, labels: Path, *extra: str) -> list[str]:
+    return [
+        COMMAND,
+        "--draft",
+        str(draft),
+        "--debug-dir",
+        str(debug_dir),
+        "--labels",
+        str(labels),
+        *extra,
+    ]
+
+
+def test_cli_writes_the_summary_and_warns_when_incomplete(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    draft, debug_dir, labels = _write_inputs(tmp_path)
+    out = tmp_path / "summary.json"
+
+    status = cli_main(_args(draft, debug_dir, labels, "--json-out", str(out)))
+
+    assert status == 0
+    summary = json.loads(out.read_text("utf-8"))
+    assert summary["pickChangedEventIndices"] == [1]
+    captured = capsys.readouterr()
+    assert "Baseline top-1 (all records): 66.7% (2/3)" in captured.out
+    assert "e03 Goal 300.0s -> NO_FRAME_EVIDENCE" in captured.out
+    assert "the replay is incomplete" in captured.err
+
+
+def test_cli_is_idempotent(tmp_path: Path) -> None:
+    draft, debug_dir, labels = _write_inputs(tmp_path)
+    first, second = tmp_path / "first.json", tmp_path / "second.json"
+
+    assert cli_main(_args(draft, debug_dir, labels, "--json-out", str(first))) == 0
+    assert cli_main(_args(draft, debug_dir, labels, "--json-out", str(second))) == 0
+
+    assert first.read_bytes() == second.read_bytes()
+
+
+@pytest.mark.parametrize("target", ["draft", "labels", "record"])
+def test_cli_never_overwrites_a_consumed_input(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], target: str
+) -> None:
+    draft, debug_dir, labels = _write_inputs(tmp_path)
+    paths = {"draft": draft, "labels": labels, "record": debug_dir / "event_001_pass2.json"}
+    before = paths[target].read_bytes()
+
+    status = cli_main(_args(draft, debug_dir, labels, "--json-out", str(paths[target])))
+
+    assert status == 2
+    assert paths[target].read_bytes() == before
+    assert "must not overwrite" in capsys.readouterr().err
+
+
+def test_cli_never_overwrites_a_record_through_a_hard_link(tmp_path: Path) -> None:
+    draft, debug_dir, labels = _write_inputs(tmp_path)
+    record = debug_dir / "event_002_pass2.json"
+    before = record.read_bytes()
+    link = tmp_path / "linked.json"
+    os.link(record, link)
+
+    status = cli_main(_args(draft, debug_dir, labels, "--json-out", str(link)))
+
+    assert status == 2
+    assert record.read_bytes() == before
+
+
+def test_cli_never_overwrites_a_record_through_a_symlink(tmp_path: Path) -> None:
+    draft, debug_dir, labels = _write_inputs(tmp_path)
+    record = debug_dir / "event_001_pass2.json"
+    before = record.read_bytes()
+    link = tmp_path / "symlinked.json"
+    try:
+        link.symlink_to(record)
+    except OSError:
+        pytest.skip("symlinks are not permitted on this system")
+
+    status = cli_main(_args(draft, debug_dir, labels, "--json-out", str(link)))
+
+    assert status == 2
+    assert record.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--tolerance-sec", "-1"], "--tolerance-sec must be a non-negative number"),
+        (["--tolerance-sec", "nan"], "--tolerance-sec must be a non-negative number"),
+    ],
+)
+def test_cli_rejects_invalid_arguments(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], extra: list[str], message: str
+) -> None:
+    draft, debug_dir, labels = _write_inputs(tmp_path)
+
+    status = cli_main(_args(draft, debug_dir, labels, *extra))
+
+    assert status == 2
+    assert message in capsys.readouterr().err
+
+
+def test_cli_reports_a_missing_debug_directory(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    draft, _, labels = _write_inputs(tmp_path)
+
+    status = cli_main(_args(draft, tmp_path / "absent", labels))
+
+    assert status == 2
+    assert "debug directory not found" in capsys.readouterr().err
+
+
+def test_cli_reports_a_missing_draft(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _, debug_dir, labels = _write_inputs(tmp_path)
+
+    status = cli_main(_args(tmp_path / "absent.json", debug_dir, labels))
+
+    assert status == 2
+    assert "input file not found" in capsys.readouterr().err

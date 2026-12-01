@@ -411,3 +411,41 @@ def test_chosen_bbox_on_frame_picks_the_observation_of_the_requested_frame() -> 
     assert chosen_bbox_on_frame(tracklet, 3) == second
     assert chosen_bbox_on_frame(tracklet, 1) is None
     assert chosen_bbox_on_frame(None, 0) is None
+
+
+# ------------------------------------------------------------- per-frame evidence (#183)
+
+
+def test_debug_records_persist_per_frame_evidence_without_refinement_by_default(
+    sample_job_request: AnalyzeJobRequest, tmp_path: Path
+) -> None:
+    plain_dir = tmp_path / "plain"
+    plain_dir.mkdir()
+    draft, debug_dir = _run(sample_job_request, tmp_path, detector=_LabelDetector("White team"))
+    plain, _ = _run(
+        sample_job_request, plain_dir, debug=False, detector=_LabelDetector("White team")
+    )
+
+    payload = _event_json(debug_dir, 1)
+    evidence = payload["frameEvidence"]
+    assert evidence["schemaVersion"] == 1
+    assert evidence["tracks"][0]["teamClass"] == "tracked"
+    assert evidence["tracks"][0]["observations"]
+    assert "refinedMatch" not in payload
+    assert [e.match_lineup_id for e in draft.events] == [e.match_lineup_id for e in plain.events]
+
+
+def test_refined_matching_flag_records_the_refined_match(
+    sample_job_request: AnalyzeJobRequest, tmp_path: Path
+) -> None:
+    draft, debug_dir = _run(
+        sample_job_request,
+        tmp_path,
+        detector=_LabelDetector("White team"),
+        pass2_refined_actor_matching=True,
+    )
+
+    payload = _event_json(debug_dir, 1)
+    assert payload["refinedMatch"]["trackId"] == payload["matchedTracklet"]["trackId"]
+    assert payload["frameEvidence"]["tracks"]
+    assert len(draft.events) == EVENT_COUNT
