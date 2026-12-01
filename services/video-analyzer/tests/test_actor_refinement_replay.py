@@ -294,6 +294,32 @@ def test_no_pick_at_all_is_a_known_miss() -> None:
     assert row.refined_correct is False
 
 
+@pytest.mark.parametrize("status", [STATUS_NO_RECORD, STATUS_GOALKEEPER_ROLE])
+def test_rows_without_a_field_event_baseline_stay_unscored(status: str) -> None:
+    row = RefinementRow(
+        event_index=1,
+        event_name="Save",
+        status=status,
+        pass1_time_sec=EVENT_TIME,
+        label=LabelMatch(nearest_time_sec=EVENT_TIME, accepted_caps=frozenset({7})),
+    )
+
+    assert row.baseline_correct is None
+    assert row.to_dict()["baselineCorrect"] is None
+
+
+def test_field_event_record_without_a_pick_is_still_a_miss() -> None:
+    row = RefinementRow(
+        event_index=1,
+        event_name="Steal",
+        status=STATUS_NO_FRAME_EVIDENCE,
+        pass1_time_sec=EVENT_TIME,
+        label=LabelMatch(nearest_time_sec=EVENT_TIME, accepted_caps=frozenset({7})),
+    )
+
+    assert row.baseline_correct is False
+
+
 def test_record_ocr_block_decides_whether_ocr_ran() -> None:
     draft, truth = make_draft(), make_truth()
     skipped = _record(2, NEIGHBOUR_ID, None, frameEvidence=_evidence().to_dict())

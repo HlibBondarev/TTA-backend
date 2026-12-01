@@ -132,6 +132,9 @@ class RefinementRow:
 
     @property
     def baseline_correct(self) -> bool | None:
+        """``None`` for rows without a field-event baseline (no record, goalkeeper role)."""
+        if not self.has_baseline:
+            return None
         return self._pick_correct(self.baseline_track_id)
 
     @property
