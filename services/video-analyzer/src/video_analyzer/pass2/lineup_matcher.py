@@ -129,7 +129,7 @@ def evaluate_gates(
         )
     event_id = candidate.definition.event_definition_id
     outcomes[REVIEW_OPPONENT_GOALKEEPER_SIDE] = profile.goalkeeper_side_violation(
-        event_id, candidate.effective_attack_direction(), candidate.pool_zone_hint
+        event_id, candidate.effective_attack_direction(), candidate.observed_goal_side()
     )
     if not profile.is_goalkeeper_event(event_id):
         outcomes.update(_ambiguity_gates(candidate, profile, actor_evidence, signals))

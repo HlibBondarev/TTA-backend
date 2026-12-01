@@ -59,6 +59,111 @@ def ordered_parallel_map[T, R](
     return _collect_results(futures)
 
 
+def ordered_lagged_map[T, R](
+    fn: Callable[[T, list[R]], R],
+    items: Iterable[T],
+    max_workers: int,
+    lag: int,
+    before_task: Callable[[], None] | None = None,
+) -> list[R]:
+    """Like :func:`ordered_parallel_map`, but task ``i`` also receives the results of tasks
+    ``0 .. i - lag`` in item order, waiting for them when they are still running.
+
+    What a task sees depends only on ``lag``, never on thread scheduling, so the outcome is
+    deterministic for a given ``lag``. The pool starts tasks in item order, so a task only waits
+    on tasks that already started and the map cannot deadlock. A failed dependency fails its
+    dependants; the earliest real failure by item order is raised.
+    """
+    materialized = list(items)
+    step = max(1, lag)
+    if max_workers <= 1 or len(materialized) <= 1:
+        return _run_lagged_sequentially(fn, materialized, step, before_task)
+    return _LaggedRun(fn, materialized, step, before_task).run(max_workers)
+
+
+class _LaggedRun[T, R]:
+    """State of one parallel :func:`ordered_lagged_map` run."""
+
+    def __init__(
+        self,
+        fn: Callable[[T, list[R]], R],
+        items: list[T],
+        lag: int,
+        before_task: Callable[[], None] | None,
+    ) -> None:
+        self._fn = fn
+        self._items = items
+        self._lag = lag
+        self._before_task = before_task
+        self._futures: list[Future[R]] = []
+        self._done = [threading.Event() for _ in items]
+        self._submitted = threading.Event()
+        self._abort = threading.Event()
+
+    def run(self, max_workers: int) -> list[R]:
+        with ThreadPoolExecutor(
+            max_workers=min(max_workers, len(self._items)),
+            thread_name_prefix="va-parallel",
+        ) as pool:
+            try:
+                for index in range(len(self._items)):
+                    self._futures.append(
+                        pool.submit(contextvars.copy_context().run, self._task, index)
+                    )
+            except BaseException:
+                # Release the already-submitted workers as aborted, or the executor exit would
+                # wait forever for workers blocked on the submission gate.
+                self._abort.set()
+                self._submitted.set()
+                raise
+            self._submitted.set()
+            wait(self._futures)
+        return _collect_results(self._futures)
+
+    def _check(self) -> None:
+        """Skip the task after a sibling failure; run the cancellation hook."""
+        if self._abort.is_set():
+            raise _AbortedError("Skipped because another task failed.")
+        if self._before_task is not None:
+            self._before_task()
+
+    def _task(self, index: int) -> R:
+        try:
+            self._submitted.wait()
+            self._check()
+            visible = _visible_count(index, self._lag)
+            for event in self._done[:visible]:
+                event.wait()
+            # Checked again: the job may have been cancelled while waiting for dependencies.
+            self._check()
+            prior = [self._futures[position].result() for position in range(visible)]
+            return self._fn(self._items[index], prior)
+        except BaseException:
+            self._abort.set()
+            raise
+        finally:
+            self._done[index].set()
+
+
+def _run_lagged_sequentially[T, R](
+    fn: Callable[[T, list[R]], R],
+    items: list[T],
+    lag: int,
+    before_task: Callable[[], None] | None,
+) -> list[R]:
+    results: list[R] = []
+    for index, item in enumerate(items):
+        if before_task is not None:
+            before_task()
+        results.append(fn(item, results[: _visible_count(index, lag)]))
+    return results
+
+
+def _visible_count(index: int, lag: int) -> int:
+    """Number of leading results task ``index`` may see: tasks ``0 .. index - lag``."""
+    return max(0, index - lag + 1)
+
+
 def _collect_results[R](futures: list[Future[R]]) -> list[R]:
     """Return results in item order, raising the earliest real (non-skip) failure."""
     for future in futures:

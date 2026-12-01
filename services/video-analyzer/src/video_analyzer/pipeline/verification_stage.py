@@ -6,6 +6,8 @@
 3. The events are verified with that orientation.
 4. Goals whose own stoppage the anchor phase rejected are dropped or sent to review
    (goal-stoppage cross-check, ``GOAL_WITHOUT_STOPPAGE``).
+5. Every surviving goal gets one back-tracking clip asking which tracked-team action caused it
+   (#182); the answer confirms an existing candidate or creates one for the #178 linker.
 
 Each phase fails open on its own: a crash keeps that phase's candidates, flagged ``UNVERIFIED``.
 """
@@ -33,7 +35,12 @@ from video_analyzer.pipeline.orientation_stage import OrientationResolution, Ori
 from video_analyzer.sport.context import AnalysisContext
 from video_analyzer.verifier.apply import mark_anchor_unverified, mark_event_unverified
 from video_analyzer.verifier.base import BaseEventVerifier
-from video_analyzer.verifier.clip_budget import ClipBudgetEstimate, estimate_clip_budget
+from video_analyzer.verifier.clip_budget import (
+    ClipBudgetEstimate,
+    estimate_backtrack_budget,
+    estimate_clip_budget,
+)
+from video_analyzer.verifier.goal_backtrack import apply_goal_causes, build_backtrack_requests
 from video_analyzer.verifier.goal_stoppage import (
     cross_check_goal_stoppages,
     judgements_from_records,
@@ -43,6 +50,7 @@ from video_analyzer.verifier.models import VerificationResult
 logger = logging.getLogger(__name__)
 
 CLIP_BUDGET_EXCEEDED: str = "VERIFIER_CLIP_BUDGET_EXCEEDED"
+GOAL_BACKTRACK_BUDGET_EXCEEDED: str = "GOAL_BACKTRACK_BUDGET_EXCEEDED"
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +102,7 @@ class VerificationStage:
         merged = merge_phases(anchor_phase, event_phase)
         merged.warnings[:0] = budget_warnings
         self._cross_check_goals(job.analysis, merged, anchor_phase)
+        self._backtrack_goals(job, merged)
         return merged
 
     # ------------------------------------------------------------------ phases
@@ -200,6 +209,53 @@ class VerificationStage:
         for record in merged.verdicts:
             if record.subject_object_id in dropped:
                 record.survived = False
+
+    def _backtrack_goals(self, job: VerificationJob, merged: VerificationResult) -> None:
+        """Ask which tracked-team action caused each surviving goal (#182); fails open.
+
+        Skipped, with a warning, when the estimated cost does not fit the remaining budget.
+        """
+        assert self._verifier is not None
+        analysis = job.analysis
+        requests = build_backtrack_requests(analysis.profile, analysis.event_catalog, merged.events)
+        estimate = estimate_backtrack_budget(
+            analysis.profile,
+            len(requests),
+            batch_size=self._settings.verifier_batch_size,
+            model_name=self._settings.gemini_verifier_model,
+            pricing_table=self._settings.resolved_gemini_model_pricing,
+        )
+        if estimate is None:
+            return
+        remaining = _remaining_budget_usd()
+        logger.info(estimate.describe(remaining))
+        if not estimate.fits(remaining):
+            merged.warnings.append(
+                f"{GOAL_BACKTRACK_BUDGET_EXCEEDED}: {estimate.describe(remaining)}"
+            )
+            return
+        try:
+            response = self._verifier.backtrack_goals(
+                analysis, requests, job.mezzanine_path, job.work_dir, job.cancel_event
+            )
+        except FFmpegCancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Goal back-tracking failed; no cause was added: %s", exc)
+            merged.warnings.append(f"Goal back-tracking failed open: {exc}")
+            return
+        result = apply_goal_causes(
+            requests,
+            response.verdicts,
+            merged.events,
+            analysis.profile,
+            analysis.tracked_cap_color_hint,
+        )
+        merged.events = result.events
+        merged.usages.extend(response.usages)
+        merged.warnings.extend([*response.warnings, *result.warnings])
+        merged.goal_causes = result.outcomes
+        merged.goal_cause_candidates = result.created
 
 
 def merge_phases(

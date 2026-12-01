@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -45,7 +46,15 @@ from video_analyzer.verifier.apply import (
 )
 from video_analyzer.verifier.base import BaseEventVerifier
 from video_analyzer.verifier.clip_items import ClipItem, build_items, select_items
+from video_analyzer.verifier.goal_backtrack import GoalBacktrackRequest, GoalBacktrackResponse
+from video_analyzer.verifier.goal_backtrack_prompt import (
+    build_backtrack_clip_header,
+    build_backtrack_prompt,
+    build_backtrack_response_schema,
+)
 from video_analyzer.verifier.models import (
+    GoalCauseBatchResponse,
+    GoalCauseVerdict,
     VerdictRecord,
     VerdictStatus,
     VerificationResult,
@@ -76,6 +85,50 @@ class _BatchOutcome:
     verdicts: dict[int, VerifierVerdict] = field(default_factory=dict)
     usages: list[GeminiTokenUsage] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+
+
+def _backtrack_envelope(response: Any) -> dict[str, Any]:
+    """The JSON object of a text response; ``RuntimeError`` when it is empty or unreadable."""
+    raw_text = getattr(response, "text", None)
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        raise RuntimeError("Gemini goal back-tracking returned an empty response.")
+    try:
+        envelope = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Gemini goal back-tracking returned invalid JSON: {exc}") from exc
+    if not isinstance(envelope, dict):
+        raise RuntimeError("Gemini goal back-tracking returned a non-object JSON payload.")
+    return envelope
+
+
+@dataclass(frozen=True, slots=True)
+class _ClipCut:
+    """Where one clip is cut from the mezzanine and how its temporary file is named."""
+
+    item_id: int
+    center_sec: float
+    pre_sec: float
+    post_sec: float
+    prefix: str
+
+
+def _run_failing_open(
+    request: Callable[[], None], blocked: threading.Event, warnings: list[str]
+) -> None:
+    """Run one Gemini batch request; any failure becomes a warning (the batch fails open).
+
+    An open breaker or an exhausted budget also stops every later batch of the same run.
+    """
+    try:
+        request()
+    except GeminiCallBlockedError as exc:
+        blocked.set()
+        warnings.append(f"Verifier stopped ({exc.reason.value}): {exc.detail}".rstrip(": "))
+    except GeminiResilienceError as exc:
+        warnings.append(f"Verifier batch failed open: {exc}")
+    except Exception as exc:
+        logger.warning("Verifier batch failed: %s", exc)
+        warnings.append(f"Verifier batch failed open: {exc}")
 
 
 class GeminiClipVerifier(BaseEventVerifier):
@@ -167,6 +220,138 @@ class GeminiClipVerifier(BaseEventVerifier):
         skipped_ids = frozenset(item.item_id for item in skipped)
         return self._apply(context, items, verdicts, conflict_groups, usages, warnings, skipped_ids)
 
+    def backtrack_goals(
+        self,
+        context: AnalysisContext,
+        requests: Sequence[GoalBacktrackRequest],
+        mezzanine_path: Path,
+        work_dir: Path,
+        cancel_event: threading.Event | None = None,
+    ) -> GoalBacktrackResponse:
+        blocked = threading.Event()
+        batches = [
+            list(requests[offset : offset + self._batch_size])
+            for offset in range(0, len(requests), self._batch_size)
+        ]
+
+        def run_batch(batch: list[GoalBacktrackRequest]) -> GoalBacktrackResponse:
+            return self._backtrack_batch(
+                context, batch, mezzanine_path, work_dir, blocked, cancel_event
+            )
+
+        response = GoalBacktrackResponse()
+        for outcome in ordered_parallel_map(
+            run_batch,
+            batches,
+            self._max_concurrency,
+            before_task=lambda: self._raise_if_cancelled(cancel_event),
+        ):
+            response.verdicts.update(outcome.verdicts)
+            response.usages.extend(outcome.usages)
+            response.warnings.extend(outcome.warnings)
+        return response
+
+    def _backtrack_batch(
+        self,
+        context: AnalysisContext,
+        batch: list[GoalBacktrackRequest],
+        mezzanine_path: Path,
+        work_dir: Path,
+        blocked: threading.Event,
+        cancel_event: threading.Event | None,
+    ) -> GoalBacktrackResponse:
+        outcome = GoalBacktrackResponse()
+        if blocked.is_set():
+            return outcome
+        cut: list[tuple[GoalBacktrackRequest, bytes]] = []
+        for request in batch:
+            clip = self._cut_clip(
+                _ClipCut(
+                    request.item_id,
+                    request.goal_time_sec,
+                    request.window.pre_sec,
+                    request.window.post_sec,
+                    "goal_cause",
+                ),
+                mezzanine_path,
+                work_dir,
+                cancel_event,
+                outcome.warnings,
+            )
+            if clip is not None:
+                cut.append((request, clip))
+        if not cut:
+            return outcome
+        submitted = {request.item_id for request, _ in cut}
+
+        def request_answers() -> None:
+            usages: list[GeminiTokenUsage] = []
+            try:
+                answers = self._request_backtrack(context, cut, usages)
+            finally:
+                outcome.usages.extend(usages)
+            outcome.verdicts = {key: v for key, v in answers.items() if key in submitted}
+
+        _run_failing_open(request_answers, blocked, outcome.warnings)
+        return outcome
+
+    def _request_backtrack(
+        self,
+        context: AnalysisContext,
+        cut: list[tuple[GoalBacktrackRequest, bytes]],
+        usages: list[GeminiTokenUsage],
+    ) -> dict[int, GoalCauseVerdict]:
+        if not self._api_key and self._client is None:
+            raise RuntimeError("GEMINI_API_KEY must be set to run the goal back-tracking clips.")
+
+        from google.genai import types
+
+        client = self._get_client()
+        contents: list[Any] = []
+        for request, data in cut:
+            part = types.Part.from_bytes(data=data, mime_type=VERIFIER_MIME_TYPE)
+            part.video_metadata = types.VideoMetadata(fps=VERIFIER_VIDEO_FPS)
+            contents.extend([build_backtrack_clip_header(request), part])
+        contents.append(build_backtrack_prompt(context, [request for request, _ in cut]))
+        config = build_generate_content_config(
+            types,
+            thinking_level=self._thinking_level,
+            response_mime_type="application/json",
+            response_schema=build_backtrack_response_schema(types),
+            temperature=0.0,
+        )
+        return self._generate_with_retry(
+            client, contents, config, usages, self._parse_backtrack_response
+        )
+
+    @staticmethod
+    def _parse_backtrack_response(response: Any) -> dict[int, GoalCauseVerdict]:
+        """Valid answers by item id; each answer is validated on its own.
+
+        An invalid answer is skipped with a warning so the other answers of the batch survive;
+        an unreadable envelope raises ``RuntimeError`` and the batch is retried.
+        """
+        parsed = getattr(response, "parsed", None)
+        if isinstance(parsed, GoalCauseBatchResponse):
+            return {answer.item_id: answer for answer in parsed.verdicts}
+        envelope = parsed if isinstance(parsed, dict) else _backtrack_envelope(response)
+        raw_answers = envelope.get("verdicts")
+        if not isinstance(raw_answers, list):
+            raise RuntimeError("Gemini goal back-tracking returned no `verdicts` list.")
+        answers: dict[int, GoalCauseVerdict] = {}
+        for position, raw in enumerate(raw_answers):
+            try:
+                answer = GoalCauseVerdict.model_validate(raw)
+            except ValidationError as exc:
+                logger.warning(
+                    "Ignored invalid goal back-tracking answer at position %d: %s",
+                    position,
+                    exc.errors(include_url=False),
+                )
+                continue
+            answers[answer.item_id] = answer
+        return answers
+
     # ------------------------------------------------------------------ batching
 
     @staticmethod
@@ -207,19 +392,12 @@ class GeminiClipVerifier(BaseEventVerifier):
         )
         if not descriptors:
             return outcome
-        try:
+
+        def request() -> None:
             verdicts = self._request_verdicts(context, descriptors, clips, outcome.usages)
             outcome.verdicts = self._restrict_to_batch(verdicts, descriptors, outcome.warnings)
-        except GeminiCallBlockedError as exc:
-            blocked.set()
-            outcome.warnings.append(
-                f"Verifier stopped ({exc.reason.value}): {exc.detail}".rstrip(": ")
-            )
-        except GeminiResilienceError as exc:
-            outcome.warnings.append(f"Verifier batch failed open: {exc}")
-        except Exception as exc:
-            logger.warning("Verifier batch failed: %s", exc)
-            outcome.warnings.append(f"Verifier batch failed open: {exc}")
+
+        _run_failing_open(request, blocked, outcome.warnings)
         return outcome
 
     @staticmethod
@@ -255,28 +433,41 @@ class GeminiClipVerifier(BaseEventVerifier):
         """Cut one clip per item; items whose clip cannot be cut are left unverified."""
         descriptors: list[ClipDescriptor] = []
         clips: list[bytes] = []
-        clip_dir = work_dir / VERIFIER_CLIP_DIRNAME
         for item in batch:
-            clip_path = clip_dir / f"clip_{item.item_id:04d}.mp4"
-            try:
-                self._ffmpeg.cut_verification_clip(
-                    mezzanine_path=mezzanine_path,
-                    center_sec=item.time_sec,
-                    pre_sec=item.pre_sec,
-                    post_sec=item.post_sec,
-                    out_path=clip_path,
-                    cancel_event=cancel_event,
-                )
-                clips.append(clip_path.read_bytes())
-            except FFmpegCancelledError:
-                raise
-            except Exception as exc:
-                outcome.warnings.append(f"Verifier could not cut clip {item.item_id}: {exc}")
-                continue
-            finally:
-                clip_path.unlink(missing_ok=True)
-            descriptors.append(self._describe(context, item, competing))
+            cut = _ClipCut(item.item_id, item.time_sec, item.pre_sec, item.post_sec, "clip")
+            clip = self._cut_clip(cut, mezzanine_path, work_dir, cancel_event, outcome.warnings)
+            if clip is not None:
+                clips.append(clip)
+                descriptors.append(self._describe(context, item, competing))
         return descriptors, clips
+
+    def _cut_clip(
+        self,
+        cut: _ClipCut,
+        mezzanine_path: Path,
+        work_dir: Path,
+        cancel_event: threading.Event | None,
+        warnings: list[str],
+    ) -> bytes | None:
+        """Cut one clip and return its bytes, or ``None`` (with a warning) when cutting fails."""
+        clip_path = work_dir / VERIFIER_CLIP_DIRNAME / f"{cut.prefix}_{cut.item_id:04d}.mp4"
+        try:
+            self._ffmpeg.cut_verification_clip(
+                mezzanine_path=mezzanine_path,
+                center_sec=cut.center_sec,
+                pre_sec=cut.pre_sec,
+                post_sec=cut.post_sec,
+                out_path=clip_path,
+                cancel_event=cancel_event,
+            )
+            return clip_path.read_bytes()
+        except FFmpegCancelledError:
+            raise
+        except Exception as exc:
+            warnings.append(f"Verifier could not cut {cut.prefix} {cut.item_id}: {exc}")
+            return None
+        finally:
+            clip_path.unlink(missing_ok=True)
 
     @staticmethod
     def _describe(
@@ -349,15 +540,16 @@ class GeminiClipVerifier(BaseEventVerifier):
             response_schema=build_verifier_response_schema(types),
             temperature=0.0,
         )
-        return self._generate_with_retry(client, contents, config, usages)
+        return self._generate_with_retry(client, contents, config, usages, self._parse_response)
 
-    def _generate_with_retry(
+    def _generate_with_retry[V](
         self,
         client: Any,
         contents: list[Any],
         config: Any,
         usages: list[GeminiTokenUsage],
-    ) -> dict[int, VerifierVerdict]:
+        parse: Callable[[Any], dict[int, V]],
+    ) -> dict[int, V]:
         last_exc: Exception | None = None
         for attempt in range(1, self._max_attempts + 1):
             response = self._resilience.call(
@@ -368,7 +560,7 @@ class GeminiClipVerifier(BaseEventVerifier):
             )
             usages.append(extract_usage_or_unknown(response))
             try:
-                return self._parse_response(response)
+                return parse(response)
             except (RuntimeError, ValidationError) as exc:
                 last_exc = exc
                 logger.warning(

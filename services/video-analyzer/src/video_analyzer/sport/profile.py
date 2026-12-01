@@ -58,6 +58,9 @@ _WATER_POLO_GOAL_STOPPAGE_POST_SEC: float = 5.0
 # A goal whose stoppage the verifier rejected at or above this confidence is dropped; a weaker
 # rejection only sends the goal to review.
 _WATER_POLO_GOAL_STOPPAGE_DROP_CONFIDENCE: float = 0.8
+# Goal back-tracking clip (#182): the action that caused a goal happens in the 10 s before it.
+_WATER_POLO_GOAL_BACKTRACK_PRE_SEC: float = 10.0
+_WATER_POLO_GOAL_BACKTRACK_POST_SEC: float = 1.0
 
 
 class UnsupportedSnapshotError(ValueError):
@@ -416,6 +419,11 @@ class SportProfile(ABC):
         """Goal-stoppage cross-check rules, or ``None`` to disable the cross-check."""
         return None
 
+    @property
+    def goal_backtrack_window(self) -> ClipWindow | None:
+        """Clip around each verified goal asking which action caused it (``None``: disabled)."""
+        return None
+
     def event_polarity(self, event_definition_id: EventDefinitionId) -> bool | None:
         """``isPositive`` of a system definition, or ``None`` when the profile does not know it."""
         return None
@@ -619,6 +627,9 @@ class WaterPoloProfile(SportProfile):
             _WATER_POLO_STOPPAGE_END_CLIP_PRE_SEC, _WATER_POLO_STOPPAGE_END_CLIP_POST_SEC
         ),
     }
+    _GOAL_BACKTRACK_WINDOW = ClipWindow(
+        _WATER_POLO_GOAL_BACKTRACK_PRE_SEC, _WATER_POLO_GOAL_BACKTRACK_POST_SEC
+    )
     _GOAL_STOPPAGE_RULES = GoalStoppageRules(
         pre_sec=_WATER_POLO_GOAL_STOPPAGE_PRE_SEC,
         post_sec=_WATER_POLO_GOAL_STOPPAGE_POST_SEC,
@@ -626,14 +637,19 @@ class WaterPoloProfile(SportProfile):
     )
     _PASS1_RULES: tuple[PromptRuleBlock, ...] = (
         PromptRuleBlock(
-            title="Pool Orientation And Attack Direction",
+            title="Pool Orientation And Goal Side",
             rules=(
-                "At the start of the chunk, locate the two goals and decide whether the TRACKED "
-                "TEAM attacks the LEFT or the RIGHT goal (use the cap colors and the goalkeepers). "
-                "Report it as `tracked_attack_direction` (`left`, `right` or `unknown`).",
-                "Bind that direction to every event: the tracked team attacks toward its attack "
-                "goal and defends the opposite goal. Teams can change ends between periods, so "
-                "detect the direction again in every clip.",
+                "When the Clip Context states the resolved match orientation, it is "
+                "authoritative: the tracked team defends that goal and attacks the opposite one "
+                "for the whole period. Never contradict it.",
+                "Otherwise, at the start of the chunk, locate the two goals and decide whether "
+                "the TRACKED TEAM attacks the LEFT or the RIGHT goal (use the cap colors and the "
+                "goalkeepers). Report it as `tracked_attack_direction` (`left`, `right` or "
+                "`unknown`).",
+                "Set `goal_side` on every event to the goal NEAREST the action as seen in the "
+                "frame: `left` or `right`, or null when the action is not near either goal. "
+                "`goal_side` is absolute: never derive it from team-relative wording such as "
+                "`tracked_goal_area` or `opponent_goal_area`.",
                 "Set `acting_team` on every event to `tracked`, `opponent` or `unknown`, based on "
                 "the cap color of the acting player.",
             ),
@@ -659,6 +675,11 @@ class WaterPoloProfile(SportProfile):
                 "blocked by a field player is a `Missed Shot`.",
                 "`Steal` vs `Save`: a `Steal` takes the ball from a field player; a `Save` is a "
                 "stop by the tracked team's own goalkeeper of an opponent shot.",
+                "Opponent misses: an opponent shot that misses the goal defended by the tracked "
+                "team (wide, over the bar, or off the frame without a touch) is NOT a `Save`, NOT "
+                "a NEGATIVE `Goal` and NOT a `Steal`. Report it only as the opponent's action "
+                "with `acting_team` `opponent`, unless the tracked goalkeeper or a tracked player "
+                "actually touches the ball.",
                 "`Goal` POSITIVE vs `Goal` NEGATIVE: decide the polarity from the goal the ball "
                 "ENTERED, never from the referee signal alone. A ball that enters "
                 "the goal defended by the tracked team (the goal of the tracked team's red-cap "
@@ -670,6 +691,22 @@ class WaterPoloProfile(SportProfile):
                 "NEGATIVE "
                 "`Goal`. If the opponent restarts from the center, the tracked team scored: "
                 "report the POSITIVE `Goal`.",
+            ),
+        ),
+        PromptRuleBlock(
+            title="Exclusions",
+            rules=(
+                "An exclusion is signalled by a LONG referee whistle, the referee's arm pointing "
+                "toward the re-entry corner, and the excluded player swimming to the re-entry "
+                "area next to the goal line of their own team.",
+                "`Exclusion` (NEGATIVE): a TRACKED-team player is excluded. `Exclusion Earned` "
+                "(POSITIVE): an OPPONENT player is excluded after a tracked player drew the foul. "
+                "Decide by the cap color of the player who swims to the re-entry area.",
+                "An exclusion is NEVER a `Save` and NEVER a `Goal` of either polarity, even when "
+                "it happens in front of a goal. Report the exclusion, not a goalkeeper action.",
+                "The long exclusion whistle does NOT stop the play: never report a "
+                "`StoppageStart` / `StoppageEnd` pair for it; play continues with a numerical "
+                "advantage.",
             ),
         ),
         PromptRuleBlock(
@@ -736,10 +773,17 @@ class WaterPoloProfile(SportProfile):
         ),
         active_players_label="Active players per team in water",
         audio_cues="(referee whistles, period horn/buzzer, goal whistle, shot-clock horn)",
-        period_start_cue="sprint swim-off whistle",
+        period_start_cue=(
+            "the period clock starts at the first ball touch after the sprint swim-off whistle; "
+            "report this anchor at the sprint swim-off WHISTLE, the pipeline moves it to the "
+            "first touch"
+        ),
         period_end_cue="end-of-period buzzer/horn",
         stoppage_start_cue="timeout/goal/review pause",
-        stoppage_end_cue="play restart whistle",
+        stoppage_end_cue=(
+            "the restart whistle that RESUMES play after the pause, NOT the first whistle after "
+            "a goal"
+        ),
     )
 
     @property
@@ -888,6 +932,10 @@ class WaterPoloProfile(SportProfile):
     def goal_stoppage_rules(self) -> GoalStoppageRules | None:
         return self._GOAL_STOPPAGE_RULES
 
+    @property
+    def goal_backtrack_window(self) -> ClipWindow | None:
+        return self._GOAL_BACKTRACK_WINDOW
+
     def event_polarity(self, event_definition_id: EventDefinitionId) -> bool | None:
         if event_definition_id in wp.POSITIVE_EVENT_DEFINITION_IDS:
             return True
@@ -909,6 +957,8 @@ class WaterPoloProfile(SportProfile):
 
         The tracked goalkeeper defends the goal opposite to the attack direction, so a
         goalkeeper event on the attacked side belongs to the opponent goalkeeper.
+        ``pool_zone_hint`` may be an absolute zone hint or a bare goal side (``left``/``right``,
+        the candidate's observed goal side).
         """
         if not self.is_goalkeeper_event(event_definition_id):
             return False

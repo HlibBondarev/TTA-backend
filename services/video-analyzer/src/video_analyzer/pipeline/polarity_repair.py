@@ -1,7 +1,8 @@
 """Deterministic polarity repair of side-dependent events against the match orientation.
 
 Runs after verification and chronological period segmentation. An event's absolute
-``pool_zone_hint`` (``left_goal``, ``right_attack_zone``) tells at which goal it happened; when
+``goal_side`` reported by Pass 1 (#182), or else an absolute ``pool_zone_hint`` (``left_goal``,
+``right_attack_zone``), tells at which goal it happened; when
 that goal contradicts the goal the sport profile expects for the event (see
 :attr:`SportProfile.goal_side_rules`), the event is relabelled to its counterpart (``Save`` <->
 ``Shot on Goal``, ``Goal`` <-> ``Goal`` conceded) or dropped (a ``Missed Shot`` at the tracked
@@ -19,7 +20,7 @@ from video_analyzer.pass1.models import GoalSide, Pass1EventCandidate
 from video_analyzer.pipeline.orientation import ORIENTATION_UNRESOLVED, MatchOrientation
 from video_analyzer.sport.events import EventDefinition
 from video_analyzer.sport.ids import EventDefinitionId
-from video_analyzer.sport.profile import GoalSideRule, SportProfile, zone_side
+from video_analyzer.sport.profile import GoalSideRule, SportProfile
 
 TWIN_WINDOW_SEC: float = 1.0
 """Opposite-polarity twins closer than this many seconds are the same moment."""
@@ -85,7 +86,7 @@ def _contradiction(
 ) -> _SideCheck | None:
     """Return the violated rule when the event's absolute zone contradicts the orientation."""
     rule = rules.get(event.definition.event_definition_id)
-    observed = zone_side(event.pool_zone_hint)
+    observed = event.observed_goal_side()
     defended = orientation.defended_side(event.period_number)
     if rule is None or observed is None or defended is None:
         return None
@@ -277,12 +278,12 @@ def flag_side_dependent_events(events: Sequence[Pass1EventCandidate], profile: S
     """Flag events a resolved orientation could have repaired with ``ORIENTATION_UNRESOLVED``.
 
     Returns:
-        The number of flagged events (side-dependent events with an absolute zone hint).
+        The number of flagged events (side-dependent events with an observed goal side).
     """
     rules = profile.goal_side_rules
     flagged = 0
     for event in events:
-        if event.definition.event_definition_id in rules and zone_side(event.pool_zone_hint):
+        if event.definition.event_definition_id in rules and event.observed_goal_side():
             _add_reason(event, ORIENTATION_UNRESOLVED)
             flagged += 1
     return flagged

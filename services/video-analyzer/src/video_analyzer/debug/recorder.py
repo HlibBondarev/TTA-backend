@@ -25,6 +25,8 @@ from video_analyzer.debug.models import (
     AnchorOutputRecord,
     AnchorReconciliationArtifact,
     DiscardedAnchorRecord,
+    GoalCauseArtifactRecord,
+    GoalCausesArtifact,
     GoalLinkRecord,
     GoalLinksArtifact,
     MergedCandidateRecord,
@@ -40,6 +42,7 @@ from video_analyzer.debug.models import (
     VerdictsArtifact,
     anchor_reconciliation_path,
     chunk_raw_path,
+    goal_causes_path,
     goal_links_path,
     merged_candidates_path,
     period_segmentation_path,
@@ -63,7 +66,7 @@ from video_analyzer.pass1.period_segmenter import (
     SegmentedPeriod,
 )
 from video_analyzer.schemas.draft import DraftEvent
-from video_analyzer.verifier.models import VerdictRecord, VerificationResult
+from video_analyzer.verifier.models import GoalCauseOutcome, VerdictRecord, VerificationResult
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +118,11 @@ def candidate_id(index: int) -> str:
 def anchor_id(index: int) -> str:
     """Stable id of the ``index``-th (1-based) reconciled anchor, e.g. ``anchor004``."""
     return f"anchor{index:03d}"
+
+
+def goal_cause_id(index: int) -> str:
+    """Stable id of the ``index``-th (1-based) candidate created by goal back-tracking."""
+    return f"goal_cause{index:03d}"
 
 
 def inferred_anchor_id(index: int) -> str:
@@ -268,6 +276,16 @@ class ReplayRecorder:
         self._write(verdicts_path(self._root), artifact)
         # Stoppage ends inferred for starts whose end was dropped are new anchors.
         self._register_inferred(verification.anchors)
+        # Causes created by goal back-tracking are new events (#182).
+        for index, candidate in enumerate(verification.goal_cause_candidates, start=1):
+            self._ids[id(candidate)] = goal_cause_id(index)
+        self._write(
+            goal_causes_path(self._root),
+            GoalCausesArtifact(
+                job_id=self._job_id,
+                goal_causes=[self._goal_cause_record(item) for item in verification.goal_causes],
+            ),
+        )
         self._add_stage(
             STAGE_VERIFIER_EVENTS, self._ids_of(events_in), self._ids_of(verification.events)
         )
@@ -407,6 +425,7 @@ class ReplayRecorder:
                 else None
             ),
             pool_zone_hint=candidate.pool_zone_hint,
+            goal_side=candidate.goal_side,
             cap_color_hint=candidate.cap_color_hint,
             confidence=candidate.confidence,
             needs_review=candidate.needs_review,
@@ -473,6 +492,23 @@ class ReplayRecorder:
             survived=record.survived,
         )
 
+    def _goal_cause_record(self, outcome: GoalCauseOutcome) -> GoalCauseArtifactRecord:
+        return GoalCauseArtifactRecord(
+            item_id=outcome.item_id,
+            goal_id=self._ids.get(outcome.goal_object_id, UNTRACKED_ID),
+            goal_video_time_sec=outcome.goal_video_time_sec,
+            goal_event_definition_id=outcome.goal_event_definition_id,
+            clip_start_sec=outcome.clip_start_sec,
+            clip_end_sec=outcome.clip_end_sec,
+            status=outcome.status,
+            cause_id=self._ids.get(outcome.cause_object_id) if outcome.cause_object_id else None,
+            cause_prompt_code=outcome.cause_prompt_code,
+            cause_event_definition_id=outcome.cause_event_definition_id,
+            cause_video_time_sec=outcome.cause_video_time_sec,
+            confidence=outcome.confidence,
+            rationale=outcome.detail,
+        )
+
     def _remove_stale_artifacts(self) -> None:
         """Delete replay artifacts of a previous run; an empty directory is left unchanged."""
         root = self._root
@@ -481,6 +517,7 @@ class ReplayRecorder:
             merged_candidates_path(root),
             anchor_reconciliation_path(root),
             verdicts_path(root),
+            goal_causes_path(root),
             period_segmentation_path(root),
             goal_links_path(root),
             stages_path(root),

@@ -33,6 +33,7 @@ from video_analyzer.media.ffmpeg_client import (
     VideoProbeResult,
 )
 from video_analyzer.pass1.anchor_reconciler import AnchorReconciler
+from video_analyzer.pass1.chunk_context import ChunkPeriodEstimator, Pass1ChunkContext
 from video_analyzer.pass1.chunk_time import normalize_chunk_result
 from video_analyzer.pass1.dead_time_filter import build_stoppage_intervals, filter_dead_time_events
 from video_analyzer.pass1.deduplicator import EventDeduplicator
@@ -83,7 +84,7 @@ from video_analyzer.pass2.tracker import BoTSortTracker, TrackingResult
 from video_analyzer.pipeline.anchor_refinement import refine_segmented_anchors
 from video_analyzer.pipeline.budget_scaling import ScaledJobLimits, scale_job_limits
 from video_analyzer.pipeline.orientation_stage import OrientationResolution, OrientationStage
-from video_analyzer.pipeline.parallel import ordered_parallel_map
+from video_analyzer.pipeline.parallel import ordered_lagged_map, ordered_parallel_map
 from video_analyzer.pipeline.timestamp_aligner import (
     resolve_video_start_utc,
     synthesize_closed_presences,
@@ -396,6 +397,9 @@ class VideoAnalysisOrchestrator:
 
             analysis = build_analysis_context(request.match_snapshot, request.runtime_hints)
             recorder = self._replay_recorder(request, analysis, debug_dir)
+            period_rules = PeriodRules.for_match(
+                analysis.snapshot.sport_configuration, analysis.profile
+            )
             chunk_results, pass1_timings, normalize_warnings = self._run_pass1(
                 video_path=video_path,
                 probe=probe,
@@ -405,6 +409,7 @@ class VideoAnalysisOrchestrator:
                 cancel_event=cancel_event,
                 progress_callback=progress_callback,
                 recorder=recorder,
+                period_rules=period_rules,
             )
             timings.update(pass1_timings)
             warnings.extend(normalize_warnings)
@@ -419,9 +424,6 @@ class VideoAnalysisOrchestrator:
             warnings.extend(dedup.warnings)
             recorder.record_deduplication(chunk_results, dedup)
 
-            period_rules = PeriodRules.for_match(
-                analysis.snapshot.sport_configuration, analysis.profile
-            )
             reconciliation = self._anchor_reconciler.reconcile_detailed(
                 chunk_results=chunk_results,
                 total_duration_sec=probe.duration_sec,
@@ -678,6 +680,7 @@ class VideoAnalysisOrchestrator:
         cancel_event: threading.Event | None,
         progress_callback: Callable[[str, int], None] | None,
         recorder: ReplayRecorder | None = None,
+        period_rules: PeriodRules | None = None,
     ) -> tuple[list[tuple[VideoChunk, Pass1ChunkResult]], dict[str, float], list[str]]:
         opts = request.analysis_options
         self._report(progress_callback, "pass1_chunking", 10)
@@ -705,23 +708,38 @@ class VideoAnalysisOrchestrator:
             _PASS1_PROGRESS_SPAN,
         )
 
-        def analyze(chunk: VideoChunk) -> tuple[VideoChunk, Pass1ChunkResult]:
-            result = self._pass1.analyze_chunk(analysis, chunk)
+        estimator = ChunkPeriodEstimator(
+            period_rules or PeriodRules(), probe.duration_sec, self._anchor_reconciler
+        )
+        contexts: dict[int, Pass1ChunkContext] = {}
+
+        def analyze(
+            chunk: VideoChunk, earlier: list[tuple[VideoChunk, Pass1ChunkResult]]
+        ) -> tuple[VideoChunk, Pass1ChunkResult]:
+            chunk_context = estimator.context_for(chunk, earlier)
+            contexts[chunk.index] = chunk_context
+            result = self._pass1.analyze_chunk_in_context(analysis, chunk, chunk_context)
             progress.advance()
             return chunk, result
 
-        # Results are merged by chunk index (input order), so output is deterministic and
-        # PASS1_MAX_CONCURRENCY=1 reproduces the sequential behavior exactly.
-        chunk_results = ordered_parallel_map(
+        # Results are merged by chunk index (input order). Chunk i is told the period that
+        # chunks 0..i-lag place it in (#182); the lag equals the concurrency, so the prompts
+        # depend only on PASS1_MAX_CONCURRENCY, and 1 sees every earlier chunk.
+        concurrency = self._settings.pass1_max_concurrency
+        chunk_results = ordered_lagged_map(
             analyze,
             chunks,
-            self._settings.pass1_max_concurrency,
+            concurrency,
+            lag=concurrency,
             before_task=lambda: self._check_cancelled(cancel_event),
         )
         vlm_sec = round(time.monotonic() - t_vlm, 3)
         if recorder is not None:
             recorder.record_pass1_chunks(
-                chunk_results, lambda chunk: self._pass1.describe_request(analysis, chunk)
+                chunk_results,
+                lambda chunk: self._pass1.describe_request(
+                    analysis, chunk, contexts.get(chunk.index)
+                ),
             )
         chunk_results, normalize_warnings = self._normalize_chunk_results(chunk_results)
         return (

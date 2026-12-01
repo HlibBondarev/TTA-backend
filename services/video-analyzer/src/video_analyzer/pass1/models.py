@@ -10,6 +10,7 @@ from pydantic.json_schema import SkipJsonSchema
 
 from video_analyzer.schemas.draft import GeminiTokenUsage, TimeAnchorType
 from video_analyzer.sport.events import EventDefinition
+from video_analyzer.sport.profile import zone_side
 
 ActingTeam = Literal["tracked", "opponent", "unknown"]
 AttackDirection = Literal["left", "right", "unknown"]
@@ -45,6 +46,13 @@ class Pass1RawEvent(BaseModel):
     pool_zone_hint: str | None = Field(
         default=None,
         description="Brief pool area label such as center_forward, right_wing_5m, or home_goal.",
+    )
+    goal_side: GoalSide | None = Field(
+        default=None,
+        description=(
+            "Absolute goal nearest the action as seen in the frame (left or right); null when "
+            "the action is not near either goal. Any other value is rejected."
+        ),
     )
     cap_color_hint: str | None = Field(
         default=None,
@@ -115,12 +123,21 @@ class Pass1EventCandidate:
     # and the period it was resolved for; ``None`` while the orientation is unresolved.
     orientation_defended_side: GoalSide | None = None
     orientation_period_number: int | None = None
+    # Absolute goal nearest the action as reported by Pass 1 (#182); ``None`` when not reported.
+    goal_side: GoalSide | None = None
 
     def effective_attack_direction(self) -> AttackDirection:
         """Goal the tracked team attacks: the resolved orientation first, else Pass 1's report."""
         if self.orientation_defended_side is None:
             return self.tracked_attack_direction
         return "right" if self.orientation_defended_side == "left" else "left"
+
+    def observed_goal_side(self) -> GoalSide | None:
+        """Goal the action happened at: the reported ``goal_side`` first, else an absolute zone.
+
+        Relative zone hints (``tracked_goal_area``) never name a side, so they return ``None``.
+        """
+        return self.goal_side or zone_side(self.pool_zone_hint)
 
 
 @dataclass(slots=True)

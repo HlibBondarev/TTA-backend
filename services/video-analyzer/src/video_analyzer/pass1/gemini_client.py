@@ -21,7 +21,8 @@ from video_analyzer.gemini.resilience import (
     GeminiResilienceError,
 )
 from video_analyzer.media.ffmpeg_client import VideoChunk
-from video_analyzer.pass1.models import ActingTeam, AttackDirection, Pass1ChunkResult
+from video_analyzer.pass1.chunk_context import Pass1ChunkContext
+from video_analyzer.pass1.models import ActingTeam, AttackDirection, GoalSide, Pass1ChunkResult
 from video_analyzer.pass1.prompt_builder import Pass1PromptBuilder
 from video_analyzer.schemas.draft import GeminiTokenUsage, TimeAnchorType
 from video_analyzer.sport.context import AnalysisContext
@@ -50,6 +51,11 @@ def _build_pass1_response_schema(types_module: Any) -> Any:
             ),
             "cap_color_hint": types_module.Schema(
                 type=types_module.Type.STRING,
+                nullable=True,
+            ),
+            "goal_side": types_module.Schema(
+                type=types_module.Type.STRING,
+                enum=list(get_args(GoalSide)),
                 nullable=True,
             ),
             "acting_team": types_module.Schema(
@@ -121,12 +127,30 @@ class BasePass1Analyzer(ABC):
     def analyze_chunk(self, context: AnalysisContext, chunk: VideoChunk) -> Pass1ChunkResult:
         """Analyze one overlapping chunk and return chunk-relative candidate events and anchors."""
 
-    def describe_request(self, context: AnalysisContext, chunk: VideoChunk) -> Pass1RequestInfo:
+    def analyze_chunk_in_context(
+        self,
+        context: AnalysisContext,
+        chunk: VideoChunk,
+        chunk_context: Pass1ChunkContext | None,
+    ) -> Pass1ChunkResult:
+        """Like :meth:`analyze_chunk`, with what earlier chunks revealed about this one (#182).
+
+        The default ignores ``chunk_context``; analyzers that build a prompt override it.
+        """
+        return self.analyze_chunk(context, chunk)
+
+    def describe_request(
+        self,
+        context: AnalysisContext,
+        chunk: VideoChunk,
+        chunk_context: Pass1ChunkContext | None = None,
+    ) -> Pass1RequestInfo:
         """Describe the request for ``chunk`` without calling any API.
 
         Args:
             context: Per-job analysis context.
             chunk: The chunk the request is (or was) made for.
+            chunk_context: The chunk context the request was built with.
 
         Returns:
             The model name and prompt digest; unknown values are ``None``.
@@ -160,13 +184,21 @@ class GeminiPass1Analyzer(BasePass1Analyzer):
         self._resilience = resilience or GeminiResilience("pass1", model_name)
 
     def analyze_chunk(self, context: AnalysisContext, chunk: VideoChunk) -> Pass1ChunkResult:
+        return self.analyze_chunk_in_context(context, chunk, None)
+
+    def analyze_chunk_in_context(
+        self,
+        context: AnalysisContext,
+        chunk: VideoChunk,
+        chunk_context: Pass1ChunkContext | None,
+    ) -> Pass1ChunkResult:
         if not self._api_key and self._client is None:
             raise RuntimeError("GEMINI_API_KEY must be set to run Pass 1 video analysis.")
 
         from google.genai import types
 
         client = self._get_client()
-        prompt = self._prompt_builder.build_chunk_prompt(context, chunk)
+        prompt = self._prompt_builder.build_chunk_prompt(context, chunk, chunk_context)
 
         uploaded_file = self._resilience.call(
             lambda: client.files.upload(file=str(chunk.path)),
@@ -192,8 +224,13 @@ class GeminiPass1Analyzer(BasePass1Analyzer):
         finally:
             self._safe_delete_file(client, uploaded_file)
 
-    def describe_request(self, context: AnalysisContext, chunk: VideoChunk) -> Pass1RequestInfo:
-        prompt = self._prompt_builder.build_chunk_prompt(context, chunk)
+    def describe_request(
+        self,
+        context: AnalysisContext,
+        chunk: VideoChunk,
+        chunk_context: Pass1ChunkContext | None = None,
+    ) -> Pass1RequestInfo:
+        prompt = self._prompt_builder.build_chunk_prompt(context, chunk, chunk_context)
         return Pass1RequestInfo(model_name=self._model_name, prompt_sha256=prompt_sha256(prompt))
 
     def _get_client(self) -> Any:

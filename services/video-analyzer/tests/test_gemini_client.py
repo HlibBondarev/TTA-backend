@@ -276,9 +276,14 @@ def test_pass1_prompt_builder_uses_full_unrounded_chunk_duration(
     prompt_sub = builder.build_chunk_prompt(sample_context, chunk_sub)
     assert "Clip duration: 15.2s" in prompt_sub
     assert "valid range 0.0 to 15.2)" in prompt_sub
-    # The global timeline window conflicts with the relative-time rule and must not be shown.
+    # The absolute position is context only (#182): it is stated once, marked as such, and the
+    # legacy timeline window section with its competing time scale stays removed.
     assert "Chunk Timeline Window" not in prompt_sub
     assert "105.10s" not in prompt_sub
+    assert (
+        "this clip covers 105.1s to 120.3s of the full match video. Use it only to place the "
+        "clip in the match; `time_sec` stays relative to the clip start."
+    ) in prompt_sub
 
 
 def test_gemini_clients_extract_usage_metadata_from_responses(

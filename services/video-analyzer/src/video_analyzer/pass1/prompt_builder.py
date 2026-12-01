@@ -6,6 +6,8 @@ from collections.abc import Sequence
 from decimal import Decimal
 
 from video_analyzer.media.ffmpeg_client import VideoChunk
+from video_analyzer.pass1.chunk_context import Pass1ChunkContext, hinted_defended_sides
+from video_analyzer.pass1.models import GoalSide
 from video_analyzer.sport.context import AnalysisContext
 from video_analyzer.sport.events import EventDefinition
 from video_analyzer.sport.profile import PromptRuleBlock, SportProfile
@@ -38,6 +40,71 @@ def _polarity_example(catalog: Sequence[EventDefinition], profile: SportProfile)
     )
 
 
+_SIDES: tuple[GoalSide, GoalSide] = ("left", "right")
+
+
+def _other_side(side: GoalSide) -> GoalSide:
+    return _SIDES[1] if side == _SIDES[0] else _SIDES[0]
+
+
+def _period_line(chunk: VideoChunk, chunk_context: Pass1ChunkContext | None) -> str:
+    hint = chunk_context.period if chunk_context is not None else None
+    if hint is None:
+        return "- Period: unknown in advance; decide `period_number` from the clip itself."
+    if hint.is_exact_for(chunk):
+        return (
+            f"- Period: this clip starts in period {hint.period_number} (from the time anchors "
+            "of earlier clips); a new period may still start inside the clip."
+        )
+    return (
+        f"- Period: earlier clips, analysed up to {hint.known_until_sec:.1f}s, were in period "
+        f"{hint.period_number}; this clip starts in period {hint.period_number} or a later one."
+    )
+
+
+def _orientation_lines(
+    context: AnalysisContext, chunk: VideoChunk, chunk_context: Pass1ChunkContext | None
+) -> list[str]:
+    sides = hinted_defended_sides(context)
+    if sides is None:
+        return [
+            "- Match orientation: not resolved in advance; report `tracked_attack_direction` "
+            "from what this clip shows."
+        ]
+    by_side = {
+        side: ", ".join(str(number) for number, defended in sides.items() if defended == side)
+        for side in _SIDES
+    }
+    summary = " and ".join(
+        f"the {side.upper()} goal in period(s) {periods}"
+        for side, periods in by_side.items()
+        if periods
+    )
+    lines = [f"- Resolved match orientation (authoritative): the tracked team defends {summary}."]
+    hint = chunk_context.period if chunk_context is not None else None
+    defended = sides.get(hint.period_number) if hint is not None else None
+    if hint is not None and defended is not None and hint.is_exact_for(chunk):
+        lines.append(
+            f"- In period {hint.period_number} the tracked team defends the "
+            f"{defended.upper()} goal and attacks the {_other_side(defended).upper()} goal."
+        )
+    return lines
+
+
+def _clip_context_block(
+    context: AnalysisContext, chunk: VideoChunk, chunk_context: Pass1ChunkContext | None
+) -> str:
+    lines = [
+        "### Clip Context",
+        f"- Absolute position: this clip covers {chunk.start_sec:.1f}s to {chunk.end_sec:.1f}s "
+        "of the full match video. Use it only to place the clip in the match; `time_sec` stays "
+        "relative to the clip start.",
+        _period_line(chunk, chunk_context),
+        *_orientation_lines(context, chunk, chunk_context),
+    ]
+    return "\n".join(lines) + "\n\n"
+
+
 def _format_rule_blocks(blocks: Sequence[PromptRuleBlock]) -> str:
     sections = [block.format() for block in blocks]
     return "\n\n".join(sections) + "\n\n" if sections else ""
@@ -50,8 +117,19 @@ class Pass1PromptBuilder:
     interpolated. Raw SVG (``playground`` / ``shotMap``) is deliberately never read here.
     """
 
-    def build_chunk_prompt(self, context: AnalysisContext, chunk: VideoChunk) -> str:
-        """Build the Pass 1 instruction prompt for a single overlapping chunk."""
+    def build_chunk_prompt(
+        self,
+        context: AnalysisContext,
+        chunk: VideoChunk,
+        chunk_context: Pass1ChunkContext | None = None,
+    ) -> str:
+        """Build the Pass 1 instruction prompt for a single overlapping chunk.
+
+        Args:
+            context: Per-job analysis context.
+            chunk: The chunk to analyse; its absolute time range is stated in the prompt.
+            chunk_context: Expected period from earlier chunks (``None``: unknown).
+        """
         snapshot = context.snapshot
         cfg = snapshot.sport_configuration
         text = context.profile.pass1_text
@@ -100,7 +178,10 @@ class Pass1PromptBuilder:
             f"`PeriodEnd` ({text.period_end_cue}), `StoppageStart` ({text.stoppage_start_cue}), "
             f"and `StoppageEnd` ({text.stoppage_end_cue}).\n"
             "6. Set `acting_team` for every event to `tracked`, `opponent` or `unknown`, and "
-            "`tracked_attack_direction` once per clip (`left`, `right` or `unknown`).\n\n"
+            "`tracked_attack_direction` once per clip (`left`, `right` or `unknown`).\n"
+            "7. Set `goal_side` for every event to the absolute goal nearest the action "
+            "(`left` or `right` as seen in the frame), or null when it is not near a goal.\n\n"
+            f"{_clip_context_block(context, chunk, chunk_context)}"
             f"{_format_rule_blocks(context.profile.pass1_rules)}"
             "### Event Definition Catalog (`promptCode`)\n"
             f"{definitions_block}\n"
