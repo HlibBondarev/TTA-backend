@@ -264,7 +264,7 @@ def _refined_pick(track_id: int, score: float) -> RefinedMatch:
 
 
 def test_cap_less_label_is_unscored_but_keeps_its_time_error() -> None:
-    row = _row_with(PickProvenance(BASE_TRACK, BASE_TRACK, 7), frozenset())
+    row = _row_with(PickProvenance(BASE_TRACK, BASE_TRACK, 7, ocr_ran=True), frozenset())
 
     assert row.baseline_correct is None
     assert row.refined_correct is None
@@ -272,11 +272,38 @@ def test_cap_less_label_is_unscored_but_keeps_its_time_error() -> None:
     assert ActorRefinementReplay(rows=[row], scored=True).baseline_accuracy.denominator == 0
 
 
-def test_missing_ocr_is_wrong_when_the_label_accepts_a_cap() -> None:
-    row = _row_with(PickProvenance(BASE_TRACK, BASE_TRACK, None), frozenset({7}))
+def test_ocr_without_a_cap_is_wrong_when_the_label_accepts_a_cap() -> None:
+    row = _row_with(PickProvenance(BASE_TRACK, BASE_TRACK, None, ocr_ran=True), frozenset({7}))
 
     assert row.baseline_correct is False
     assert row.refined_correct is False
+
+
+def test_skipped_ocr_leaves_the_pick_unscored() -> None:
+    # e.g. no usable crops: the pipeline never called the cap resolver and wrote "ocr": null.
+    row = _row_with(PickProvenance(BASE_TRACK, BASE_TRACK, None, ocr_ran=False), frozenset({7}))
+
+    assert row.baseline_correct is None
+    assert row.refined_correct is None
+
+
+def test_no_pick_at_all_is_a_known_miss() -> None:
+    row = _row_with(PickProvenance(None, None, None, ocr_ran=False), frozenset({7}))
+
+    assert row.baseline_correct is False
+    assert row.refined_correct is False
+
+
+def test_record_ocr_block_decides_whether_ocr_ran() -> None:
+    draft, truth = make_draft(), make_truth()
+    skipped = _record(2, NEIGHBOUR_ID, None, frameEvidence=_evidence().to_dict())
+    read_nothing = {**skipped, "ocr": {"resolvedCapNumber": None}}
+
+    skipped_row = _row(replay_actor_refinement(draft, {2: skipped}, truth=truth), 2)
+    read_row = _row(replay_actor_refinement(draft, {2: read_nothing}, truth=truth), 2)
+
+    assert skipped_row.baseline_correct is None
+    assert read_row.baseline_correct is False
 
 
 @pytest.mark.parametrize(
@@ -289,7 +316,9 @@ def test_missing_ocr_is_wrong_when_the_label_accepts_a_cap() -> None:
     ids=["no-refined-result", "no-candidate", "below-min-score"],
 )
 def test_weak_or_missing_refined_pick_keeps_the_baseline(refined: RefinedMatch | None) -> None:
-    row = _row_with(PickProvenance(BASE_TRACK, BASE_TRACK, 7), frozenset({7}), refined)
+    row = _row_with(
+        PickProvenance(BASE_TRACK, BASE_TRACK, 7, ocr_ran=True), frozenset({7}), refined
+    )
 
     assert row.refined_track_id == BASE_TRACK
     assert row.changed is False
@@ -298,7 +327,9 @@ def test_weak_or_missing_refined_pick_keeps_the_baseline(refined: RefinedMatch |
 
 def test_refined_pick_at_the_min_score_is_accepted() -> None:
     refined = _refined_pick(OTHER_TRACK, MIN_REFINED_SCORE)
-    row = _row_with(PickProvenance(BASE_TRACK, BASE_TRACK, 7), frozenset({7}), refined)
+    row = _row_with(
+        PickProvenance(BASE_TRACK, BASE_TRACK, 7, ocr_ran=True), frozenset({7}), refined
+    )
 
     assert row.refined_track_id == OTHER_TRACK
     assert row.changed is True
@@ -323,7 +354,7 @@ def test_flag_on_record_scores_each_pick_only_with_its_own_ocr() -> None:
     assert replay.refined_known_accuracy.numerator == 1
 
 
-def test_flag_on_record_without_a_single_frame_pick_leaves_the_baseline_unscored() -> None:
+def test_flag_on_record_without_a_single_frame_pick_scores_the_baseline_as_a_miss() -> None:
     record = _record(
         1, SHOOTER_ID, 11, frameEvidence=_evidence().to_dict(), singleFrameTrackId=None
     )
@@ -331,7 +362,7 @@ def test_flag_on_record_without_a_single_frame_pick_leaves_the_baseline_unscored
     row = _row(replay_actor_refinement(make_draft(), {1: record}, truth=make_truth()), 1)
 
     assert row.baseline_track_id is None
-    assert row.baseline_correct is None
+    assert row.baseline_correct is False  # the single-frame matcher found no actor
     assert row.refined_correct is True
 
 

@@ -355,7 +355,7 @@ tta-video-analyzer replay-actor-refinement --draft .\output\full_match_v4_draft.
 
 How the replay scores each event:
 
-- **Baseline top-1:** the OCR cap of the single-frame pick is in `capNumber` / `capNumberCandidates` of a same-definition label within the tolerance. A missing cap read counts as wrong. A single-frame pick that was never OCR'd (refinement replaced it live) is unscored.
+- **Baseline top-1:** the OCR cap of the single-frame pick is in `capNumber` / `capNumberCandidates` of a same-definition label within the tolerance. A missing cap read (OCR ran but resolved no cap) and a missing pick count as wrong. A single-frame pick that was never OCR'd (`ocr` is `null`, e.g. no usable crops, or refinement replaced it live) is unscored.
 - **Refined top-1:** uses the live acceptance rule (a best score below `MIN_REFINED_SCORE` keeps the single-frame pick) and is known only where the refined tracklet is the one that was OCR'd. Any other pick has no offline OCR, so it is listed as unscored.
 - **Labels without a cap** (no `capNumber` or `capNumberCandidates`) leave both picks unscored.
 - **Event-time error:** reported both before and after refinement, including for cap-less labels.

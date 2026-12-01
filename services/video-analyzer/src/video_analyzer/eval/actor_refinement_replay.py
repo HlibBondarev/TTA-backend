@@ -10,7 +10,8 @@ that is the single-frame pick; with it on, the single-frame pick is persisted se
 
 * **Baseline top-1**: the single-frame pick's OCR cap is in the ``capNumber`` /
   ``capNumberCandidates`` of a labelled event of the same definition within the tolerance. A
-  missing cap read counts as wrong; a single-frame pick that was never OCR'd is unscored.
+  missing cap read (OCR ran, no cap) and a missing pick count as wrong; a single-frame pick
+  that was never OCR'd (``ocr`` is ``null``, or refinement replaced it live) is unscored.
 * **Refined top-1** applies the live acceptance rule (a best score below ``MIN_REFINED_SCORE``
   keeps the single-frame pick) and is known only where the refined tracklet was the one OCR'd.
   Any other pick has no OCR offline and is unscored rather than guessed.
@@ -71,10 +72,13 @@ class PickProvenance:
     baseline_track_id: int | None = None
     ocr_track_id: int | None = None
     ocr_cap: int | None = None
+    ocr_ran: bool = False
+    """The record has an ``ocr`` block. It is ``null`` when OCR was skipped (no usable crops,
+    blocked or failed resolver call), which is not the same as OCR reading no cap."""
 
     def cap_of(self, track_id: int | None) -> tuple[bool, int | None]:
-        """``(was_ocred, cap)`` of ``track_id``; only the final pick's tracklet was OCR'd."""
-        if track_id != self.ocr_track_id:
+        """``(was_ocred, cap)`` of ``track_id``; only the final pick's tracklet can be OCR'd."""
+        if not self.ocr_ran or track_id != self.ocr_track_id:
             return False, None
         return True, self.ocr_cap
 
@@ -138,9 +142,15 @@ class RefinementRow:
         return self._pick_correct(self.refined_track_id)
 
     def _pick_correct(self, track_id: int | None) -> bool | None:
-        """``None`` when unlabelled, cap-less or never OCR'd; ``False`` when no cap was read."""
+        """``None`` when unlabelled, cap-less or never OCR'd.
+
+        ``False`` when there is no pick at all (a known miss of the matcher) or when OCR ran on
+        the pick but read no accepted cap.
+        """
         if self.label is None or not self.label.accepted_caps:
             return None
+        if track_id is None:
+            return False
         was_ocred, cap = self.picks.cap_of(track_id)
         if not was_ocred:
             return None
@@ -378,7 +388,10 @@ def _record_picks(record: Mapping[str, Any]) -> PickProvenance:
     if _SINGLE_FRAME_TRACK_ID_KEY in record:
         baseline = _optional_int(record[_SINGLE_FRAME_TRACK_ID_KEY])
     return PickProvenance(
-        baseline_track_id=baseline, ocr_track_id=final_track_id, ocr_cap=_ocr_cap(record)
+        baseline_track_id=baseline,
+        ocr_track_id=final_track_id,
+        ocr_cap=_ocr_cap(record),
+        ocr_ran=isinstance(record.get("ocr"), Mapping),
     )
 
 
