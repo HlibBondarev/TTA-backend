@@ -179,6 +179,13 @@ def build_event_payload(record: Pass2DebugRecord) -> dict[str, Any]:
         "gates": record.gate_outcomes,
         "reviewReasons": record.review_reasons,
     }
+    if match is not None and match.frame_evidence is not None:
+        payload["frameEvidence"] = match.frame_evidence.to_dict()
+    if match is not None and match.refined is not None:
+        # ``matchedTracklet`` and ``ocr`` describe the final (possibly refined) pick; the
+        # single-frame pick is kept separately so a replay never scores it with that OCR.
+        payload["refinedMatch"] = match.refined.to_dict()
+        payload["singleFrameTrackId"] = match.single_frame_track_id
     if record.goalkeeper_attribution is not None:
         payload["goalkeeperAttribution"] = record.goalkeeper_attribution
     return payload

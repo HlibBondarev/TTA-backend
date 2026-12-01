@@ -146,6 +146,7 @@ All values are environment variables (see `.env.example`). Defaults target a sin
 | `PASS2_PHASE_A_MAX_CONCURRENCY` / `PASS2_PHASE_B_MAX_CONCURRENCY` | `4` / `4` | `1` / `1` |
 | `PASS2_BATCH_SIZE` (events per Phase A -> Phase B batch) | `48` | `48` |
 | `PASS2_MIN_ACTOR_MARGIN` (optional `LOW_ACTOR_MARGIN` auto-confirm gate; empty = off) | off | `0.035` |
+| `PASS2_REFINED_ACTOR_MATCHING` (#183 multi-frame actor matching with event-time refinement and ball-carrier evidence; provisional thresholds) | `false` | `true` |
 | `DETECTOR_MAX_CONCURRENCY` (global semaphore across all Phase A tasks) | `4` | `1` |
 | `DETECTOR_INPUT_WIDTH` | `1280` | same |
 | `ROBOFLOW_MAX_RETRIES`, `ROBOFLOW_RETRY_BASE_SEC` | `3`, `1.0` | same |
@@ -335,6 +336,31 @@ tta-video-analyzer replay-actor-gates --draft .\output\full_match_v3_draft.json 
 ```
 
 To enable the `LOW_ACTOR_MARGIN` gate, append `--min-actor-margin 0.035`; the option is off by default. An auto-confirm whose `event_NNN_pass2.json` record is missing is reported as not evaluated, and the replay warns that it is incomplete.
+
+### Refined actor matching (#183, phase 1)
+
+The default actor matcher scores every tracklet on the single frame nearest the Pass 1 time. `pass2/refined_matching.py` adds a re-ranking that is **off by default** (`PASS2_REFINED_ACTOR_MATCHING=false`). Its thresholds are provisional until they are tuned on the per-frame evidence of the v4 control run.
+
+- **Event-time refinement:** for shot-class events and the profile's possession events (`ball_action_event_ids`), the action time moves to the ball's motion onset or release. The search window is +-1.5 s, or the whole +-2.5 s Pass 2 window when Pass 1 confidence is below 0.6.
+- **Multi-frame matching:** spatial evidence is averaged over the frames in `[t - 1.0 s, t + 0.5 s]` around the refined time, instead of being read from one frame.
+- **Ball-carrier evidence:** possession before release and the trajectory origin. For shots it is weighted above box proximity. Opponent tracklets are never eligible, and goalkeeper events need goalkeeper evidence. Role-attributed goalkeeper events (#180) never reach the matcher.
+
+With the flag off, the draft is unchanged. The auto-confirm gates are unchanged in both modes: `SHOT_ACTOR_AMBIGUOUS` still blocks every shot. `carrierDecisive` is only reported, so the shot auto-confirm criteria can be decided on v4 evidence.
+
+Whenever `--debug-dir` is set, each `event_NNN_pass2.json` record gets a `frameEvidence` block. It holds the Pass 1 hint, the per-frame tracklet boxes with team evidence, and the ball boxes, at full precision so a replay reproduces the live decisions. With the flag on, the record also gets a `refinedMatch` block and a `singleFrameTrackId`: `matchedTracklet` and `ocr` then describe the refined pick, and `singleFrameTrackId` keeps the single-frame pick apart. `replay-actor-refinement` re-runs the refinement on those blocks fully offline and compares it with the single-frame picks:
+
+```powershell
+tta-video-analyzer replay-actor-refinement --draft .\output\full_match_v4_draft.json --debug-dir .\debug\full_match_v4 --labels .\eval_labels\full_match_v3_ground_truth.json
+```
+
+How the replay scores each event:
+
+- **Baseline top-1:** the OCR cap of the single-frame pick is in `capNumber` / `capNumberCandidates` of a same-definition label within the tolerance. A missing cap read (OCR ran but resolved no cap) and a missing pick count as wrong. A single-frame pick that was never OCR'd (`ocr` is `null`, e.g. no usable crops, or refinement replaced it live) is unscored.
+- **Refined top-1:** uses the live acceptance rule (a best score below `MIN_REFINED_SCORE` keeps the single-frame pick) and is known only where the refined tracklet is the one that was OCR'd. Any other pick has no offline OCR, so it is listed as unscored.
+- **Labels without a cap** (no `capNumber` or `capNumberCandidates`) leave both picks unscored.
+- **Event-time error:** reported both before and after refinement, including for cap-less labels.
+
+Records written before #183 have no `frameEvidence`. Those events are reported as `NO_FRAME_EVIDENCE` and the replay warns that it is incomplete. The replay never overwrites the draft, the labels or a consumed record, including through a symlink or hard link.
 
 ### Goalkeeper attribution
 

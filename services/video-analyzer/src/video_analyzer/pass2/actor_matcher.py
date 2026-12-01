@@ -10,6 +10,14 @@ from video_analyzer.media.ffmpeg_client import ExtractedFrame
 from video_analyzer.pass1.models import Pass1EventCandidate
 from video_analyzer.pass2.auto_confirm_gates import runner_up_margin
 from video_analyzer.pass2.failure_reasons import Pass2FailureReason
+from video_analyzer.pass2.refined_matching import (
+    MIN_REFINED_SCORE,
+    EventHint,
+    FrameEvidence,
+    RefinedMatch,
+    build_frame_evidence,
+    refine_match,
+)
 from video_analyzer.pass2.team_classifier import (
     TeamClass,
     TeamClassificationSpec,
@@ -146,6 +154,32 @@ class ActorMatchResult:
     breakdowns: list[CandidateBreakdown] = field(default_factory=list)
     opponent_exclusions: int = 0
     ball_detections_in_window: int = 0
+    frame_evidence: FrameEvidence | None = None
+    """Per-frame tracklet and ball boxes (#183); set when collected for debug or refinement."""
+    refined: RefinedMatch | None = None
+    """Multi-frame re-ranking (#183); set only when refined actor matching is enabled."""
+    single_frame_track_id: int | None = None
+    """Track id of the single-frame pick (#183); set with ``refined`` because ``matched`` may then
+    hold the refined pick instead."""
+
+    def with_evidence(
+        self,
+        evidence: FrameEvidence,
+        refined: RefinedMatch | None = None,
+        refined_pick: MatchedTracklet | None = None,
+    ) -> ActorMatchResult:
+        """A copy carrying the #183 evidence; ``refined_pick`` replaces the single-frame pick."""
+        single_frame = self.matched.tracklet.track_id if self.matched is not None else None
+        return ActorMatchResult(
+            matched=refined_pick or self.matched,
+            failure_reason=None if refined_pick is not None else self.failure_reason,
+            breakdowns=self.breakdowns,
+            opponent_exclusions=self.opponent_exclusions,
+            ball_detections_in_window=self.ball_detections_in_window,
+            frame_evidence=evidence,
+            refined=refined,
+            single_frame_track_id=single_frame if refined is not None else None,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,6 +193,7 @@ class _MatchInputs:
     spec: TeamClassificationSpec
     frames_by_index: dict[int, ExtractedFrame] | None
     ball_window: list[FrameDetection]
+    all_ball_detections: tuple[FrameDetection, ...] = ()
 
 
 class ActorMatcher:
@@ -168,9 +203,20 @@ class ActorMatcher:
         self,
         min_spatial_score: float = MIN_SPATIAL_SCORE,
         classifier: TeamClassifier | None = None,
+        *,
+        refinement_enabled: bool = False,
     ) -> None:
+        """Create the matcher.
+
+        Args:
+            min_spatial_score: Spatial score below which a non-overlapping tracklet is excluded.
+            classifier: Team classifier (a default one when ``None``).
+            refinement_enabled: Re-rank tracklets with multi-frame, ball-carrier evidence around
+                a refined event time (#183, provisional; off by default).
+        """
         self._min_spatial_score = min_spatial_score
         self._classifier = classifier or TeamClassifier()
+        self._refinement_enabled = refinement_enabled
 
     def match(
         self,
@@ -193,6 +239,7 @@ class ActorMatcher:
         *,
         frames: Sequence[ExtractedFrame] | None = None,
         ball_detections: Sequence[FrameDetection] | None = None,
+        collect_frame_evidence: bool = False,
     ) -> ActorMatchResult:
         """Match the actor and report why a tracklet was chosen, excluded or absent.
 
@@ -204,11 +251,13 @@ class ActorMatcher:
             frame_height: Native frame height in pixels.
             frames: Window frames; enables HSV cap-color voting when provided.
             ball_detections: Ball detections of the window for the soft proximity bonus.
+            collect_frame_evidence: Attach the per-frame evidence for the debug JSON even when
+                refinement is disabled. It never changes the selected tracklet.
 
         Returns:
             :class:`ActorMatchResult`. Opponent tracklets are never selected.
         """
-        if not tracklets or frame_width <= 0 or frame_height <= 0:
+        if frame_width <= 0 or frame_height <= 0:
             return ActorMatchResult(
                 None,
                 Pass2FailureReason.NO_PLAYER_TRACKLET_MATCHED,
@@ -225,13 +274,73 @@ class ActorMatcher:
             for tracklet in tracklets
             if tracklet.observations
         ]
-        return self._finalize(
+        result = self._finalize(
             candidate,
             tracklets,
             breakdowns,
             inputs,
             has_spatial_hint=inputs.target_bbox_px is not None,
         )
+        if not (self._refinement_enabled or collect_frame_evidence):
+            return result
+        return self._with_frame_evidence(
+            result, candidate, context, tracklets, inputs, (frame_width, frame_height)
+        )
+
+    def _with_frame_evidence(
+        self,
+        result: ActorMatchResult,
+        candidate: Pass1EventCandidate,
+        context: AnalysisContext,
+        tracklets: list[Tracklet],
+        inputs: _MatchInputs,
+        frame_size: tuple[int, int],
+    ) -> ActorMatchResult:
+        """Attach the per-frame evidence and, when enabled, apply the refined re-ranking."""
+        teams = self._team_evidence_by_track(tracklets, result.breakdowns, inputs)
+        hint = EventHint(
+            event_time_sec=candidate.video_time_sec,
+            pass1_confidence=candidate.confidence,
+            target_bbox_normalized=_normalized_box(candidate.actor_bbox_normalized),
+            is_shot=candidate.definition.is_shot,
+            is_ball_action=context.profile.is_ball_action_event(
+                candidate.definition.event_definition_id
+            ),
+            is_goalkeeper_event=inputs.is_goalkeeper_event,
+        )
+        evidence = build_frame_evidence(
+            hint,
+            frame_size[0],
+            frame_size[1],
+            tracklets,
+            inputs.all_ball_detections,
+            {
+                track_id: (team.team_class, team.tracked_share, team.goalkeeper_evidence)
+                for track_id, team in teams.items()
+            },
+        )
+        if not self._refinement_enabled:
+            return result.with_evidence(evidence)
+        refined = refine_match(evidence)
+        matched = _refined_matched(refined, tracklets, teams, inputs.target_bbox_px is not None)
+        return result.with_evidence(evidence, refined, matched)
+
+    def _team_evidence_by_track(
+        self,
+        tracklets: list[Tracklet],
+        breakdowns: list[CandidateBreakdown],
+        inputs: _MatchInputs,
+    ) -> dict[int, TeamEvidence]:
+        """Team evidence of every tracklet, classifying those the single-frame pass skipped."""
+        known = {b.track_id: b.team_evidence for b in breakdowns if _was_classified(b)}
+        return {
+            tracklet.track_id: known.get(tracklet.track_id)
+            or self._classifier.classify(
+                tracklet, inputs.event_time_sec, inputs.frames_by_index, inputs.spec
+            )
+            for tracklet in tracklets
+            if tracklet.observations
+        }
 
     def _build_inputs(
         self,
@@ -262,6 +371,7 @@ class ActorMatcher:
             spec=TeamClassificationSpec.from_context(context),
             frames_by_index={f.index: f for f in frames} if frames is not None else None,
             ball_window=_ball_window(ball_detections, event_time),
+            all_ball_detections=tuple(ball_detections or ()),
         )
 
     def _evaluate(
@@ -390,6 +500,43 @@ class ActorMatcher:
             opponent_exclusions=opponent_exclusions,
             ball_detections_in_window=ball_in_window,
         )
+
+
+def _was_classified(breakdown: CandidateBreakdown) -> bool:
+    """True when the single-frame pass ran the team classifier on this tracklet."""
+    evidence = breakdown.team_evidence
+    return evidence.observation_count > 0 or evidence.team_class != TeamClass.UNKNOWN
+
+
+def _normalized_box(box: Sequence[float] | None) -> tuple[float, float, float, float] | None:
+    if box is None or len(box) != 4:
+        return None
+    return float(box[0]), float(box[1]), float(box[2]), float(box[3])
+
+
+def _refined_matched(
+    refined: RefinedMatch,
+    tracklets: list[Tracklet],
+    teams: dict[int, TeamEvidence],
+    has_spatial_hint: bool,
+) -> MatchedTracklet | None:
+    """The refined pick as a :class:`MatchedTracklet`, or ``None`` when it is too weak."""
+    best = refined.best
+    if best is None or best.score < MIN_REFINED_SCORE:
+        return None
+    tracklet = next(t for t in tracklets if t.track_id == best.track_id)
+    obs = tracklet.observation_nearest_to(refined.time.refined_time_sec) or tracklet.observations[0]
+    team = teams.get(best.track_id, TeamEvidence())
+    return MatchedTracklet(
+        tracklet=tracklet,
+        match_score=round(min(1.0, best.score), 4),
+        nearest_observation=obs,
+        has_spatial_hint=has_spatial_hint,
+        is_tied=refined.is_tied,
+        team_class=team.team_class,
+        team_evidence=team,
+        runner_up_margin=refined.margin,
+    )
 
 
 def _ball_window(

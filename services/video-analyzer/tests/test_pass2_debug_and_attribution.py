@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import itertools
 import json
+from datetime import UTC, datetime
 from pathlib import Path
+from uuid import UUID
 
 import numpy as np
 
@@ -21,12 +24,14 @@ from video_analyzer.pass2.failure_reasons import (
     REVIEW_OCR_CAP_COLOR_MISMATCH,
     Pass2FailureReason,
 )
+from video_analyzer.pass2.team_classifier import TeamClassifier
 from video_analyzer.pipeline.orchestrator import VideoAnalysisOrchestrator
 from video_analyzer.schemas.draft import PipelineDiagnostics
 from video_analyzer.schemas.request import AnalyzeJobRequest
 
 EVENT_COUNT = 6
 ATTRIBUTION_WARNING = "Pass 2 actor attribution"
+FIXED_START_UTC = datetime(2026, 1, 10, 12, 0, tzinfo=UTC)
 
 
 class _LabelDetector(MockDetector):
@@ -411,3 +416,98 @@ def test_chosen_bbox_on_frame_picks_the_observation_of_the_requested_frame() -> 
     assert chosen_bbox_on_frame(tracklet, 3) == second
     assert chosen_bbox_on_frame(tracklet, 1) is None
     assert chosen_bbox_on_frame(None, 0) is None
+
+
+# ------------------------------------------------------------- per-frame evidence (#183)
+
+
+def test_debug_records_persist_per_frame_evidence_without_refinement_by_default(
+    sample_job_request: AnalyzeJobRequest, tmp_path: Path
+) -> None:
+    plain_dir = tmp_path / "plain"
+    plain_dir.mkdir()
+    draft, debug_dir = _run(sample_job_request, tmp_path, detector=_LabelDetector("White team"))
+    plain, _ = _run(
+        sample_job_request, plain_dir, debug=False, detector=_LabelDetector("White team")
+    )
+
+    payload = _event_json(debug_dir, 1)
+    evidence = payload["frameEvidence"]
+    assert evidence["schemaVersion"] == 1
+    assert evidence["tracks"][0]["teamClass"] == "tracked"
+    assert evidence["tracks"][0]["observations"]
+    assert "refinedMatch" not in payload
+    assert [e.match_lineup_id for e in draft.events] == [e.match_lineup_id for e in plain.events]
+
+
+def test_refined_matching_flag_records_the_refined_match(
+    sample_job_request: AnalyzeJobRequest, tmp_path: Path
+) -> None:
+    draft, debug_dir = _run(
+        sample_job_request,
+        tmp_path,
+        detector=_LabelDetector("White team"),
+        pass2_refined_actor_matching=True,
+    )
+
+    payload = _event_json(debug_dir, 1)
+    assert payload["refinedMatch"]["trackId"] == payload["matchedTracklet"]["trackId"]
+    assert payload["frameEvidence"]["tracks"]
+    assert len(draft.events) == EVENT_COUNT
+    assert "singleFrameTrackId" in payload
+
+
+class _TwoPlayerDetector(MockDetector):
+    """The standard player plus a far-away one the single-frame pass excludes on space alone."""
+
+    def detect(self, frame_bgr: np.ndarray) -> list[Detection]:
+        h, w = frame_bgr.shape[:2]
+        boxes = ((0.45 * w, 0.35 * h, 0.55 * w, 0.65 * h), (0.02 * w, 0.02 * h, 0.08 * w, 0.2 * h))
+        return [
+            Detection(
+                bbox_xyxy=box, confidence=0.91, role=CanonicalRole.PLAYER, raw_class_name="White"
+            )
+            for box in boxes
+        ]
+
+
+def _draft_bytes(request, tmp_path: Path, monkeypatch, *, debug: bool) -> tuple[bytes, int, int]:
+    """Deterministic draft bytes, team-classifier calls and paid cap-resolver calls of one run."""
+    counter = itertools.count(1)
+    monkeypatch.setattr(
+        "video_analyzer.pipeline.orchestrator.uuid4", lambda: UUID(int=next(counter))
+    )
+    classify_calls = []
+    original = TeamClassifier.classify
+
+    def spy(self, *args, **kwargs):
+        classify_calls.append(args[0].track_id)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(TeamClassifier, "classify", spy)
+    resolver = _AlwaysSevenCapResolver()
+    tmp_path.mkdir(exist_ok=True)
+    request = request.model_copy(update={"video_start_utc": FIXED_START_UTC})
+    draft, _ = _run(
+        request, tmp_path, debug=debug, detector=_TwoPlayerDetector(), cap_resolver=resolver
+    )
+    payload = draft.model_dump(mode="json", by_alias=True)
+    payload["diagnostics"].pop("timingsSec")
+    return json.dumps(payload, sort_keys=True).encode("utf-8"), len(classify_calls), resolver.calls
+
+
+def test_extra_team_classification_under_debug_dir_never_changes_the_draft(
+    sample_job_request: AnalyzeJobRequest, tmp_path: Path, monkeypatch
+) -> None:
+    plain, plain_classified, plain_paid = _draft_bytes(
+        sample_job_request, tmp_path / "plain", monkeypatch, debug=False
+    )
+    debug, debug_classified, debug_paid = _draft_bytes(
+        sample_job_request, tmp_path / "debug_run", monkeypatch, debug=True
+    )
+
+    assert debug_classified > plain_classified  # the skipped far player was classified locally
+    assert debug_paid == plain_paid  # no extra cap-resolver (paid) call
+    assert debug == plain
+    tracks = _event_json(tmp_path / "debug_run" / "debug", 1)["frameEvidence"]["tracks"]
+    assert len(tracks) == 2

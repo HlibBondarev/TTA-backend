@@ -257,6 +257,15 @@ class SportProfile(ABC):
         return frozenset()
 
     @property
+    def ball_action_event_ids(self) -> frozenset[EventDefinitionId]:
+        """Ids of possession events whose actor holds or releases the ball (#183).
+
+        Together with shot-class definitions, these are the events whose Pass 2 time may be
+        refined from ball motion when refined actor matching is enabled.
+        """
+        return frozenset()
+
+    @property
     def goalkeeper_exclusion_lookback_sec(self) -> float:
         """Active play time after an exclusion of the goalkeeper during which it is not credited."""
         return 0.0
@@ -462,6 +471,10 @@ class SportProfile(ABC):
         """Return True when the event is attributed from the goalkeeper role (#180)."""
         return event_definition_id in self.strict_goalkeeper_event_ids
 
+    def is_ball_action_event(self, event_definition_id: EventDefinitionId) -> bool:
+        """Return True for a possession event whose actor holds or releases the ball."""
+        return event_definition_id in self.ball_action_event_ids
+
     def is_field_only_event(self, event_definition_id: EventDefinitionId) -> bool:
         """Return True when the event can never be performed by a goalkeeper."""
         return event_definition_id in self.field_only_event_ids
@@ -551,6 +564,10 @@ class WaterPoloProfile(SportProfile):
         {wp.EXCLUSION, wp.RED_CARD_18S, wp.RED_CARD_4MIN}
     )
     _CONCEDED_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.GOAL_CONCEDED})
+    # Possession events whose actor holds or releases the ball (#183 event-time refinement).
+    _BALL_ACTION_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
+        {wp.GOAL, wp.KEY_PASS, wp.ASSIST, wp.DRIBBLE_ADVANCE, wp.TURNOVER, wp.BAD_PASS}
+    )
     # Goalkeepers never contest the period-start swim-off.
     _FIELD_ONLY_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.SPRINT_WON, wp.SPRINT_LOST})
     # Whoever wins the swim-off makes the first ball touch that starts the period clock.
@@ -829,6 +846,10 @@ class WaterPoloProfile(SportProfile):
     @property
     def goalkeeper_exclusion_event_ids(self) -> frozenset[EventDefinitionId]:
         return self._GOALKEEPER_EXCLUSION_EVENT_IDS
+
+    @property
+    def ball_action_event_ids(self) -> frozenset[EventDefinitionId]:
+        return self._BALL_ACTION_EVENT_IDS
 
     @property
     def goalkeeper_exclusion_lookback_sec(self) -> float:

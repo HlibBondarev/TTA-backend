@@ -24,6 +24,7 @@ from video_analyzer.eval.actor_gate_replay import (
     load_pass2_records,
     replay_actor_gates,
 )
+from video_analyzer.eval.actor_refinement_replay import replay_actor_refinement
 from video_analyzer.eval.anchor_replay import AnchorReplay, replay_anchor_refinement
 from video_analyzer.eval.full_match import (
     MatchMode,
@@ -244,6 +245,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_replay_orientation_parser(subparsers)
     _add_replay_goal_links_parser(subparsers)
     _add_replay_actor_gates_parser(subparsers)
+    _add_replay_actor_refinement_parser(subparsers)
     _add_replay_goalkeepers_parser(subparsers)
     _add_replay_goal_stoppages_parser(subparsers)
 
@@ -398,6 +400,32 @@ def _add_replay_actor_gates_parser(subparsers: argparse._SubParsersAction) -> No
         "--oracle-orientation",
         action="store_true",
         help="Take the period-1 defended side from --labels.",
+    )
+    replay_cmd.add_argument("--json-out", default=None, help=_REPLAY_SUMMARY_HELP)
+
+
+def _add_replay_actor_refinement_parser(subparsers: argparse._SubParsersAction) -> None:
+    replay_cmd = subparsers.add_parser(
+        "replay-actor-refinement",
+        help=(
+            "Re-run the #183 refined actor matching on the per-frame evidence persisted in a "
+            "run's Pass 2 debug JSON and compare it with the single-frame picks (fully offline)."
+        ),
+    )
+    replay_cmd.add_argument("--draft", required=True, help=_DRAFT_HELP)
+    replay_cmd.add_argument(
+        "--debug-dir",
+        required=True,
+        help="The draft run's --debug-dir holding the event_NNN_pass2.json records.",
+    )
+    replay_cmd.add_argument(
+        "--labels", default=None, help="Full-match ground truth used to score picks and times."
+    )
+    replay_cmd.add_argument(
+        "--tolerance-sec",
+        type=float,
+        default=DEFAULT_TOLERANCE_SEC,
+        help=f"Time tolerance against the labels (default {DEFAULT_TOLERANCE_SEC}).",
     )
     replay_cmd.add_argument("--json-out", default=None, help=_REPLAY_SUMMARY_HELP)
 
@@ -899,16 +927,53 @@ def _replay_actor_gates_inputs(args: argparse.Namespace) -> tuple[Path, ...] | s
     margin = args.min_actor_margin
     if margin is not None and (not math.isfinite(margin) or not 0.0 <= margin <= 1.0):
         return "--min-actor-margin must be between 0 and 1."
+    inputs = _pass2_record_inputs(args)
+    if isinstance(inputs, str):
+        return inputs
+    if args.draft_out and args.json_out and _same_destination(args.draft_out, args.json_out):
+        return _DISTINCT_OUTPUTS_ERROR
+    return inputs
+
+
+def _pass2_record_inputs(args: argparse.Namespace) -> tuple[Path, ...] | str:
+    """The draft, labels and consumed Pass 2 records, resolved; or an error message."""
     inputs = tuple(Path(path).resolve() for path in (args.draft, args.labels) if path)
     missing = next((path for path in inputs if not path.is_file()), None)
     if missing is not None:
         return f"input file not found: {missing}"
     # The consumed Pass 2 records are inputs too: no output may overwrite them.
     records = sorted(Path(args.debug_dir).resolve().glob(PASS2_RECORD_GLOB))
-    inputs += tuple(path.resolve() for path in records)
-    if args.draft_out and args.json_out and _same_destination(args.draft_out, args.json_out):
-        return _DISTINCT_OUTPUTS_ERROR
-    return inputs
+    return inputs + tuple(path.resolve() for path in records)
+
+
+def _run_replay_actor_refinement(args: argparse.Namespace) -> int:
+    if not math.isfinite(args.tolerance_sec) or args.tolerance_sec < 0:
+        print("Error: --tolerance-sec must be a non-negative number.", file=sys.stderr)
+        return 2
+    inputs = _pass2_record_inputs(args)
+    if isinstance(inputs, str):
+        print(f"Error: {inputs}", file=sys.stderr)
+        return 2
+    try:
+        draft = json.loads(inputs[0].read_text(encoding="utf-8"))
+        truth = _load_full_match_truth(Path(args.labels).resolve() if args.labels else None)
+        replay = replay_actor_refinement(
+            draft,
+            load_pass2_records(Path(args.debug_dir)),
+            truth=truth,
+            tolerance_sec=args.tolerance_sec,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        print(f"Error: cannot replay the refined actor matching: {exc}", file=sys.stderr)
+        return 2
+    print("\n".join(replay.render_lines()))
+    if not replay.complete:
+        print(
+            f"Warning: {len(replay.incomplete_rows)} event(s) have no usable per-frame evidence "
+            "(missing record, pre-#183 record or invalid block); the replay is incomplete.",
+            file=sys.stderr,
+        )
+    return _write_json_report(args.json_out, replay.to_dict(), inputs)
 
 
 def _run_replay_actor_gates(args: argparse.Namespace) -> int:
@@ -1335,6 +1400,7 @@ _OFFLINE_COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "replay-orientation": _run_replay_orientation,
     "replay-goal-links": _run_replay_goal_links,
     "replay-actor-gates": _run_replay_actor_gates,
+    "replay-actor-refinement": _run_replay_actor_refinement,
     "replay-goalkeepers": _run_replay_goalkeepers,
     "replay-goal-stoppages": _run_replay_goal_stoppages,
 }
