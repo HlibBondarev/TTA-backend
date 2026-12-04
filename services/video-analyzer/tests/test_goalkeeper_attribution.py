@@ -46,6 +46,7 @@ _RECENTLY_EXCLUDED = "GOALKEEPER_RECENTLY_EXCLUDED"
 _MULTIPLE = "MULTIPLE_GOALKEEPERS_IN_LINEUP"
 _NO_GOALKEEPER = "NO_GOALKEEPER_IN_LINEUP"
 _SIDE = "OPPONENT_GOALKEEPER_SIDE"
+_ASSUMED = "STARTING_GOALKEEPER_ASSUMED"
 
 
 # ------------------------------------------------------------------ helpers
@@ -284,15 +285,19 @@ def test_two_goalkeepers_without_hint_list_goalkeepers_only_in_lineup_order() ->
     assert {item.score for item in attribution.candidate_lineup_ids} == {0.5}
 
 
-def test_two_goalkeepers_with_starting_hint_13_rank_13_first_and_stay_in_review() -> None:
+def test_two_goalkeepers_with_starting_hint_13_resolve_13_and_stay_in_review() -> None:
     context = _context([1, 2, 13, 7])
 
     attribution = attribute_goalkeeper(
         _conceded(context), _goalkeeper_context(context, starting_cap=13)
     )
 
+    assert attribution.match_lineup_id == _entry(context.snapshot, 13).id
+    assert attribution.resolved_cap_number == 13
     assert attribution.needs_review is True
-    assert attribution.reason_code == _MULTIPLE
+    assert attribution.auto_confirmed is False
+    assert attribution.reason_code == _ASSUMED
+    assert attribution.review_reasons == [_ASSUMED, _MULTIPLE]
     assert _caps(attribution) == [13, 1]
     assert attribution.candidate_lineup_ids[0].reason == "Starting goalkeeper hint"
     assert attribution.candidate_lineup_ids[0].score > attribution.candidate_lineup_ids[1].score
@@ -306,6 +311,83 @@ def test_two_goalkeepers_with_starting_hint_1_rank_1_first() -> None:
     )
 
     assert _caps(attribution) == [1, 13]
+    assert attribution.resolved_cap_number == 1
+
+
+def test_hinted_goalkeeper_keeps_event_level_reasons_first() -> None:
+    context = _context([1, 13])
+    candidate = _conceded(context)
+    candidate.review_reasons = ["VERIFIER_UNCERTAIN"]
+
+    attribution = attribute_goalkeeper(candidate, _goalkeeper_context(context, starting_cap=1))
+
+    assert attribution.review_reasons == ["VERIFIER_UNCERTAIN", _ASSUMED, _MULTIPLE]
+
+
+def test_hinted_goalkeeper_recently_excluded_is_not_resolved() -> None:
+    context = _context([1, 13, 7])
+    goalkeeper_ctx = _goalkeeper_context(context, starting_cap=1, exclusions=[(50.0, 1, 1)])
+
+    attribution = attribute_goalkeeper(_conceded(context, 60.0), goalkeeper_ctx)
+
+    assert attribution.match_lineup_id is None
+    assert attribution.resolved_cap_number is None
+    assert attribution.needs_review is True
+    assert attribution.reason_code == _RECENTLY_EXCLUDED
+    assert attribution.review_reasons == [_MULTIPLE, _RECENTLY_EXCLUDED]
+    assert _caps(attribution) == [1, 13]
+
+
+def test_exclusion_of_the_other_goalkeeper_does_not_block_the_hint() -> None:
+    context = _context([1, 13])
+    goalkeeper_ctx = _goalkeeper_context(context, starting_cap=1, exclusions=[(50.0, 1, 13)])
+
+    attribution = attribute_goalkeeper(_conceded(context, 60.0), goalkeeper_ctx)
+
+    assert attribution.resolved_cap_number == 1
+    assert attribution.reason_code == _ASSUMED
+
+
+def test_hinted_goalkeeper_with_a_side_violation_is_not_resolved() -> None:
+    context = _context([1, 13])
+    candidate = make_candidate(
+        context, "Save", time_sec=30.0, pool_zone_hint="left_goal", attack_direction="left"
+    )
+
+    attribution = attribute_goalkeeper(candidate, _goalkeeper_context(context, starting_cap=1))
+
+    assert attribution.match_lineup_id is None
+    assert attribution.resolved_cap_number is None
+    assert attribution.needs_review is True
+    assert attribution.reason_code == _MULTIPLE
+    assert attribution.review_reasons == [_SIDE, _MULTIPLE]
+    assert _caps(attribution) == [1, 13]
+
+
+def test_hint_not_in_the_lineup_resolves_nothing() -> None:
+    context = _context([1, 13, 7])
+
+    attribution = attribute_goalkeeper(
+        _conceded(context), _goalkeeper_context(context, starting_cap=7)
+    )
+
+    assert attribution.match_lineup_id is None
+    assert attribution.reason_code == _MULTIPLE
+    assert attribution.review_reasons == [_MULTIPLE]
+    assert _caps(attribution) == [1, 13]
+    assert {item.score for item in attribution.candidate_lineup_ids} == {0.5}
+
+
+def test_single_goalkeeper_ignores_the_starting_hint() -> None:
+    context = _context([1, 7])
+
+    attribution = attribute_goalkeeper(
+        _conceded(context), _goalkeeper_context(context, starting_cap=13)
+    )
+
+    assert attribution.auto_confirmed is True
+    assert attribution.resolved_cap_number == 1
+    assert attribution.reason_code is None
 
 
 def test_no_goalkeeper_goes_to_review_without_candidates() -> None:
@@ -326,6 +408,22 @@ def test_debug_summary_reports_the_decision() -> None:
     assert attribution.to_debug_dict() == {
         "reasonCode": _MULTIPLE,
         "matchLineupId": None,
+        "resolvedCapNumber": None,
+        "candidateCaps": [1, 13],
+        "autoConfirmed": False,
+    }
+
+
+def test_debug_summary_reports_the_assumed_starting_goalkeeper() -> None:
+    context = _context([1, 13])
+    attribution = attribute_goalkeeper(
+        _conceded(context), _goalkeeper_context(context, starting_cap=1)
+    )
+
+    assert attribution.to_debug_dict() == {
+        "reasonCode": _ASSUMED,
+        "matchLineupId": str(_entry(context.snapshot, 1).id),
+        "resolvedCapNumber": 1,
         "candidateCaps": [1, 13],
         "autoConfirmed": False,
     }
@@ -482,7 +580,7 @@ def test_pipeline_ignores_an_exclusion_of_a_field_player(
     assert draft.events[1].needs_review is False
 
 
-def test_pipeline_keeps_goalkeeper_only_review_with_two_goalkeepers_and_a_hint(
+def test_pipeline_resolves_the_hinted_goalkeeper_in_review_with_two_goalkeepers(
     sample_job_request: AnalyzeJobRequest, tmp_path: Path
 ) -> None:
     request = sample_job_request.model_copy(
@@ -500,7 +598,8 @@ def test_pipeline_keeps_goalkeeper_only_review_with_two_goalkeepers_and_a_hint(
     save = draft.events[0]
     assert resolver.calls == 0
     assert save.needs_review is True
-    assert save.review_reasons == [_MULTIPLE]
+    assert save.resolved_cap_number == 13
+    assert save.review_reasons == [_ASSUMED, _MULTIPLE]
     assert [c.cap_number for c in save.candidate_lineup_ids] == [13, 1]
 
 

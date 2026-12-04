@@ -20,6 +20,7 @@ from video_analyzer.sport import water_polo_ids as wp
 
 PROFILE = WaterPoloProfile()
 _MULTIPLE = "MULTIPLE_GOALKEEPERS_IN_LINEUP"
+_ASSUMED = "STARTING_GOALKEEPER_ASSUMED"
 _MAPPED = "mapped"
 _TIME = "time"
 _RELABELLED = "relabelled"
@@ -169,18 +170,29 @@ def test_every_goalkeeper_row_gets_goalkeeper_only_candidates_and_review() -> No
     assert _row_caps(replay) == [(1, 13)] * 4
     assert replay.goalkeeper_only is True
     assert replay.all_in_review is True
+    assert {row.reason_code for row in replay.rows} == {_ASSUMED}
+    assert [row.resolved_cap_after for row in replay.rows] == [1] * 4
+    assert [row.event_index for row in replay.resolved_to_starting_goalkeeper] == [2, 3, 4, 6]
+
+
+def test_without_hint_every_goalkeeper_row_stays_unresolved() -> None:
+    replay = _replay(starting_cap=None)
+
     assert {row.reason_code for row in replay.rows} == {_MULTIPLE}
+    assert {row.resolved_cap_after for row in replay.rows} == {None}
+    assert replay.resolved_to_starting_goalkeeper == []
 
 
-def test_field_player_auto_confirms_e20_and_e59_are_gone() -> None:
+def test_field_player_auto_confirms_e20_and_e59_move_to_the_hinted_goalkeeper() -> None:
     replay = _replay()
     items = replay.draft["events"]
 
     assert [row.event_index for row in replay.field_player_auto_confirms_before] == [3, 6]
-    assert items[2]["matchLineupId"] is None
-    assert items[5]["matchLineupId"] is None
+    assert items[2]["matchLineupId"] == items[5]["matchLineupId"]
+    assert items[2]["resolvedCapNumber"] == 1
+    assert items[5]["resolvedCapNumber"] == 1
     assert items[2]["needsReview"] is True
-    assert items[5]["resolvedCapNumber"] is None
+    assert items[5]["needsReview"] is True
 
 
 def test_non_goalkeeper_rows_are_left_untouched() -> None:
@@ -194,8 +206,8 @@ def test_non_goalkeeper_rows_are_left_untouched() -> None:
 def test_pass2_actor_reasons_are_replaced_and_event_reasons_kept() -> None:
     items = _replay().draft["events"]
 
-    assert items[1]["reviewReasons"] == ["ORIENTATION_POLARITY_REPAIRED", _MULTIPLE]
-    assert items[3]["reviewReasons"] == [_MULTIPLE]
+    assert items[1]["reviewReasons"] == ["ORIENTATION_POLARITY_REPAIRED", _ASSUMED, _MULTIPLE]
+    assert items[3]["reviewReasons"] == [_ASSUMED, _MULTIPLE]
     assert items[1]["capConfidence"] is None
 
 
@@ -330,9 +342,15 @@ def test_summary_and_report_lines() -> None:
 
     assert summary["goalkeeperCaps"] == [1, 13]
     assert summary["fieldPlayerAutoConfirmsBefore"] == [3, 6]
+    assert summary["resolvedToStartingGoalkeeper"] == [2, 3, 4, 6]
+    assert summary["rows"][1]["resolvedCapAfter"] == 1
+    assert any("Resolved to the starting goalkeeper: 4/4" in line for line in lines)
     assert summary["labels"][_MAPPED]["rankedFirst"]["numerator"] == 4
     assert any("ranked first (mapped): 66.7% (4/6)" in line for line in lines)
-    assert any("e03 Goal conceded 802.0s: auto-confirmed #7" in line for line in lines)
+    assert any(
+        "e03 Goal conceded 802.0s: auto-confirmed #7 -> review resolved #1 [#1, #13]" in line
+        for line in lines
+    )
 
 
 # -------------------------------------------------------------------- CLI
