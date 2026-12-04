@@ -24,6 +24,7 @@ from video_analyzer.pass2.failure_reasons import (
     REVIEW_OCR_CAP_COLOR_MISMATCH,
     Pass2FailureReason,
 )
+from video_analyzer.pass2.refined_matching import FRAME_EVIDENCE_SCHEMA_VERSION
 from video_analyzer.pass2.team_classifier import TeamClassifier
 from video_analyzer.pipeline.orchestrator import VideoAnalysisOrchestrator
 from video_analyzer.schemas.draft import PipelineDiagnostics
@@ -433,7 +434,9 @@ def test_debug_records_persist_per_frame_evidence_without_refinement_by_default(
 
     payload = _event_json(debug_dir, 1)
     evidence = payload["frameEvidence"]
-    assert evidence["schemaVersion"] == 1
+    assert evidence["schemaVersion"] == FRAME_EVIDENCE_SCHEMA_VERSION
+    assert len(evidence["frameWarps"]) == len(evidence["tracks"][0]["observations"])
+    assert "ballCandidates" in evidence and "ball" not in evidence
     assert evidence["tracks"][0]["teamClass"] == "tracked"
     assert evidence["tracks"][0]["observations"]
     assert "refinedMatch" not in payload

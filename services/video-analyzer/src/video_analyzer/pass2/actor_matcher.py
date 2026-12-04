@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import hypot
 
 from video_analyzer.media.ffmpeg_client import ExtractedFrame
@@ -15,6 +15,7 @@ from video_analyzer.pass2.refined_matching import (
     EventHint,
     FrameEvidence,
     RefinedMatch,
+    SceneEvidence,
     build_frame_evidence,
     refine_match,
 )
@@ -194,6 +195,7 @@ class _MatchInputs:
     frames_by_index: dict[int, ExtractedFrame] | None
     ball_window: list[FrameDetection]
     all_ball_detections: tuple[FrameDetection, ...] = ()
+    scene: SceneEvidence | None = None
 
 
 class ActorMatcher:
@@ -240,6 +242,7 @@ class ActorMatcher:
         frames: Sequence[ExtractedFrame] | None = None,
         ball_detections: Sequence[FrameDetection] | None = None,
         collect_frame_evidence: bool = False,
+        scene: SceneEvidence | None = None,
     ) -> ActorMatchResult:
         """Match the actor and report why a tracklet was chosen, excluded or absent.
 
@@ -253,6 +256,7 @@ class ActorMatcher:
             ball_detections: Ball detections of the window for the soft proximity bonus.
             collect_frame_evidence: Attach the per-frame evidence for the debug JSON even when
                 refinement is disabled. It never changes the selected tracklet.
+            scene: Scene-filter evidence persisted with the per-frame evidence (#204).
 
         Returns:
             :class:`ActorMatchResult`. Opponent tracklets are never selected.
@@ -265,8 +269,11 @@ class ActorMatcher:
                     _ball_window(ball_detections, candidate.video_time_sec)
                 ),
             )
-        inputs = self._build_inputs(
-            candidate, context, frame_width, frame_height, frames, ball_detections
+        inputs = replace(
+            self._build_inputs(
+                candidate, context, frame_width, frame_height, frames, ball_detections
+            ),
+            scene=scene,
         )
         geometry = inputs.spec.geometry
         breakdowns = [
@@ -318,6 +325,7 @@ class ActorMatcher:
                 track_id: (team.team_class, team.tracked_share, team.goalkeeper_evidence)
                 for track_id, team in teams.items()
             },
+            inputs.scene,
         )
         if not self._refinement_enabled:
             return result.with_evidence(evidence)

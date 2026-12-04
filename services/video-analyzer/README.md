@@ -90,6 +90,7 @@ Useful optional flags:
 - `--tracked-cap-color white` / `--opponent-cap-color blue`: Optional cap-color runtime hints (not part of the snapshot).
 - `--period1-defended-side left|right`: Optional runtime hint (`runtimeHints.period1DefendedSide` in the job payload): the goal the tracked team defends in period 1. It is authoritative for the match orientation; see [Match orientation](#match-orientation-and-polarity-repair).
 - `--starting-gk-cap 13`: Optional runtime hint (`runtimeHints.startingGoalkeeperCapNumber`): the cap of the goalkeeper who starts the match. With two or more goalkeepers it ranks that goalkeeper first among the candidates of conceded goals and saves and resolves it, always in review (`STARTING_GOALKEEPER_ASSUMED`); see [Goalkeeper attribution](#goalkeeper-attribution). A cap that matches no goalkeeper lineup entry is rejected.
+- `--pool-roi "0,0.42;1,0.42;1,1;0,1"`: Optional runtime hint (`runtimeHints.poolRoi`): the pool polygon as normalized `x,y` points (at least 3, each within `[0, 1]`). It replaces the automatic water mask of the [Pass 2 scene filter](#pass-2-scene-filter-204) when the colour mask fails (unusual lighting, a covered pool).
 - `--video-start-utc "2026-11-23T15:00:00Z"`: Align timestamps to a known recording start UTC time. If omitted, the pipeline automatically selects a safe past `T0` so `T0 + duration <= UtcNow`.
 - `--skip-pass2`: Quickly validate Pass 1 Gemini event detection and time anchors only.
 - `--generate-presences`: Opt in to emitting closed (`timeOut > timeIn`) player presence intervals for resolved players (disabled by default: `playerPresences: []`).
@@ -147,6 +148,7 @@ All values are environment variables (see `.env.example`). Defaults target a sin
 | `PASS2_BATCH_SIZE` (events per Phase A -> Phase B batch) | `48` | `48` |
 | `PASS2_MIN_ACTOR_MARGIN` (optional `LOW_ACTOR_MARGIN` auto-confirm gate; empty = off) | off | `0.035` |
 | `PASS2_REFINED_ACTOR_MATCHING` (#183 multi-frame actor matching with event-time refinement and ball-carrier evidence; provisional thresholds) | `false` | `true` |
+| `PASS2_SCENE_FILTER` (#204 water mask, world-static ball suppression and temporal ball selection; thresholds live in the sport profile) | `true` | same |
 | `DETECTOR_MAX_CONCURRENCY` (global semaphore across all Phase A tasks) | `4` | `1` |
 | `DETECTOR_INPUT_WIDTH` | `1280` | same |
 | `ROBOFLOW_MAX_RETRIES`, `ROBOFLOW_RETRY_BASE_SEC` | `3`, `1.0` | same |
@@ -379,7 +381,7 @@ The default actor matcher scores every tracklet on the single frame nearest the 
 
 With the flag off, the draft is unchanged. The auto-confirm gates are unchanged in both modes: `SHOT_ACTOR_AMBIGUOUS` still blocks every shot. `carrierDecisive` is only reported, so the shot auto-confirm criteria can be decided on v4 evidence.
 
-Whenever `--debug-dir` is set, each `event_NNN_pass2.json` record gets a `frameEvidence` block. It holds the Pass 1 hint, the per-frame tracklet boxes with team evidence, and the ball boxes, at full precision so a replay reproduces the live decisions. With the flag on, the record also gets a `refinedMatch` block and a `singleFrameTrackId`: `matchedTracklet` and `ocr` then describe the refined pick, and `singleFrameTrackId` keeps the single-frame pick apart. `replay-actor-refinement` re-runs the refinement on those blocks fully offline and compares it with the single-frame picks:
+Whenever `--debug-dir` is set, each `event_NNN_pass2.json` record gets a `frameEvidence` block. It holds the Pass 1 hint, the per-frame tracklet boxes with team evidence, and the ball boxes, at full precision so a replay reproduces the live decisions. Since #204 the block is `schemaVersion: 2` (see [Pass 2 scene filter](#pass-2-scene-filter-204)); version 1 blocks of older runs are still read. With the flag on, the record also gets a `refinedMatch` block and a `singleFrameTrackId`: `matchedTracklet` and `ocr` then describe the refined pick, and `singleFrameTrackId` keeps the single-frame pick apart. `replay-actor-refinement` re-runs the refinement on those blocks fully offline and compares it with the single-frame picks:
 
 ```powershell
 tta-video-analyzer replay-actor-refinement --draft .\output\full_match_v4_draft.json --debug-dir .\debug\full_match_v4 --labels .\eval_labels\full_match_ground_truth.json
@@ -393,6 +395,23 @@ How the replay scores each event:
 - **Event-time error:** reported both before and after refinement, including for cap-less labels.
 
 Records written before #183 have no `frameEvidence`. Those events are reported as `NO_FRAME_EVIDENCE` and the replay warns that it is incomplete. The replay never overwrites the draft, the labels or a consumed record, including through a symlink or hard link.
+
+### Pass 2 scene filter (#204)
+
+Ball and player detections that cannot be in play are filtered before tracking and actor matching (`pass2/scene_filter.py`, on by default; `PASS2_SCENE_FILTER=false` restores the previous behaviour). Thresholds are part of the sport profile (`WaterMaskSpec`, `BallFilterSpec`); only water polo defines a water mask.
+
+- **Water mask.** One mask per Pass 2 window from the HSV colour of the water: strong-saturation seeds grow into connected low-saturation glare, a pixel is water when most frames agree, and each large component in the lower half of the frame (which drops a blue sky) is replaced by its convex hull, so players and lane ropes inside the pool count as water. A window with less than 10% water gets no mask. `runtimeHints.poolRoi` / `--pool-roi` replaces the colour mask with a polygon.
+- **Players** whose bottom band (the lower 25% of the box) is less than 25% water are `OUTSIDE_WATER`: spectators, coaches and referees on the deck are never tracked.
+- **Balls are never rejected for being outside the water alone:** a ball in flight is often seen over the deck, the stands or the sky. A ball is rejected when it stays at the same **world** position (camera motion compensated with the tracker's affine warps): `WORLD_STATIC` on 4 or more frames, or on 2 frames at least 2 s apart, anywhere; `OUTSIDE_WATER` on 2 or more frames when its surroundings are not water. This removes cones, trees, floats and spare balls on the deck. A ball held perfectly still for about a second (4 frames) is removed too; the replay below measures that risk.
+- **Temporal ball selection.** The remaining candidates of a frame are ranked by confidence weighted by their consistency with the previously kept ball: full weight at the same place, down to half weight at the distance a ball covers at 1 frame diagonal per second. A previous ball older than 1 s is ignored, so the first ball of a sequence is still the most confident one.
+
+Rejected detections stay in the debug overlay in gray with their reason (`WORLD_STATIC`, `OUTSIDE_WATER`, `NOT_SELECTED`), and the water mask is outlined in cyan. `frameEvidence` version 2 replaces `ball` with `ballCandidates` (every ball detection with its `rejectReason`, `null` for kept balls) and adds `frameWarps` (per-frame affine to the previous frame), `excludedPlayers` and `waterMask` (`source`: `FRAMES` or `POOL_ROI`, and `coverage`). The reader accepts version 1 blocks (kept balls only, no warps), so `replay-*` commands keep working on older debug directories.
+
+`replay-actor-refinement --ball-filter static` applies the world-static rule to the persisted ball samples of each record, fully offline, then prints the removed samples per event (clustered positions) and the #183 metrics before and after the removal. It only removes samples. Version 1 blocks carry no camera warps, so their positions are compared in raw pixels; version 2 blocks use their warps. The water test needs frames and never runs offline.
+
+```powershell
+tta-video-analyzer replay-actor-refinement --draft .\output\full_match_v4_draft.json --debug-dir .\debug\full_match_v4 --labels .\eval_labels\full_match_ground_truth.json --ball-filter static
+```
 
 ### Goalkeeper attribution
 

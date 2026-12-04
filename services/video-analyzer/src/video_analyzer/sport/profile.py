@@ -98,6 +98,134 @@ WATER_POLO_CAP_ZONE_GEOMETRY = CapZoneGeometry(
 )
 """Head-and-shoulders safe zone: water polo caps sit low in the detector box."""
 
+
+@dataclass(frozen=True, slots=True)
+class WaterMaskSpec:
+    """How a Pass 2 window finds its water and when a detection counts as in the water (#204).
+
+    The window mask is a per-pixel majority vote (the median of a binary mask) of an HSV
+    water-color test over the window frames, computed on a ``mask_width`` copy. Strongly
+    saturated water pixels seed it; weakly saturated ones (glare) join only when connected to a
+    seed. Components that are too small, or never reach the lower part of the frame (the sky
+    shares the water hue), are dropped. Every kept component is replaced by its convex hull, so
+    players, lane ropes and glare inside the pool count as water.
+
+    OpenCV HSV convention: hue 0-179, saturation and value 0-255.
+
+    Attributes:
+        hue_min: Lowest water hue.
+        hue_max: Highest water hue.
+        strong_saturation_min: Saturation of a seed (unmistakable water) pixel.
+        weak_saturation_min: Saturation of a glare pixel that may join a seeded component.
+        value_min: Darkest water pixel.
+        value_max: Brightest water pixel.
+        mask_width: Width, in pixels, of the image the mask is computed on.
+        vote_share: Share of the window frames a pixel must be water-colored in.
+        open_kernel_px: Opening kernel side that removes isolated specks (mask pixels).
+        close_kernel_px: Closing kernel side that bridges lane ropes and thin occluders.
+        min_component_share: Smallest kept component, as a share of the frame area.
+        min_component_bottom: A kept component must reach this share of the frame height.
+        min_coverage: Below this water share of the frame the mask is unreliable and unused.
+        ball_ring_scale: Width of the ring around a ball box, in box sizes per side.
+        ball_min_water_share: Ring water share at or above which a ball is in the water.
+        player_band_fraction: Bottom share of a player box that must stand in the water.
+        player_min_water_share: Water share of that band at or above which a player is kept.
+    """
+
+    hue_min: int
+    hue_max: int
+    strong_saturation_min: int
+    weak_saturation_min: int
+    value_min: int
+    value_max: int
+    mask_width: int
+    vote_share: float
+    open_kernel_px: int
+    close_kernel_px: int
+    min_component_share: float
+    min_component_bottom: float
+    min_coverage: float
+    ball_ring_scale: float
+    ball_min_water_share: float
+    player_band_fraction: float
+    player_min_water_share: float
+
+
+WATER_POLO_WATER_MASK_SPEC = WaterMaskSpec(
+    hue_min=88,
+    hue_max=118,
+    strong_saturation_min=40,
+    weak_saturation_min=12,
+    value_min=40,
+    value_max=245,
+    mask_width=480,
+    vote_share=0.5,
+    open_kernel_px=3,
+    close_kernel_px=9,
+    min_component_share=0.02,
+    min_component_bottom=0.5,
+    min_coverage=0.10,
+    ball_ring_scale=1.5,
+    ball_min_water_share=0.25,
+    player_band_fraction=0.25,
+    player_min_water_share=0.25,
+)
+"""Teal pool water, calibrated on the 57 v4 full-match Pass 2 windows (1080p, outdoor pool).
+
+Pool water is hue ~99-110 at saturation ~50-150; glare in front of a goal drops to saturation
+~20, and the sky shares the hue at saturation ~30-60. On v4 every spectator box scored a band
+water share of 0.0 while 6342/6346 in-water player boxes scored at least 0.25.
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class BallFilterSpec:
+    """World-static suppression and temporal selection of Pass 2 ball candidates (#204).
+
+    Sightings are compared after camera-motion compensation, so a static object stays at one
+    world position even while the camera pans. A ball in play never does for long; a ball in
+    flight over the deck never repeats a position at all.
+
+    Attributes:
+        static_radius_box_sizes: Two sightings are at one world position when their centers are
+            at most this many box sizes (the larger box side) apart.
+        static_min_frames: Distinct frames at one world position that make a candidate
+            world-static clutter (deck cones, trees, lane-rope floats).
+        static_min_span_sec: Two sightings at one world position at least this far apart in
+            time also make a candidate world-static, for clutter detected only intermittently.
+        outside_water_min_frames: Outside the water, this many distinct frames at one world
+            position already reject a candidate.
+        consistency_floor: Score factor of a candidate out of reach of the previous ball.
+        max_ball_speed_diagonals_per_sec: Ball travel per second, in frame diagonals, that is
+            still fully consistent with the previous accepted ball.
+        consistency_max_gap_sec: A previous accepted ball older than this is ignored.
+    """
+
+    static_radius_box_sizes: float
+    static_min_frames: int
+    static_min_span_sec: float
+    outside_water_min_frames: int
+    consistency_floor: float
+    max_ball_speed_diagonals_per_sec: float
+    consistency_max_gap_sec: float
+
+
+DEFAULT_BALL_FILTER_SPEC = BallFilterSpec(
+    static_radius_box_sizes=0.25,
+    static_min_frames=4,
+    static_min_span_sec=2.0,
+    outside_water_min_frames=2,
+    consistency_floor=0.5,
+    max_ball_speed_diagonals_per_sec=1.0,
+    consistency_max_gap_sec=1.0,
+)
+"""Calibrated on the v4 ``frameEvidence`` ball samples (4 fps, kept balls only).
+
+A 0.25 box-size radius holds deck-cone jitter (~6 px) and slow pans, but not a ball drifting
+~8 px per frame. The thresholds remove the cone and tree samples of v4 events 040, 046, 051,
+065 and 067; a ball held still for a second is the known false positive.
+"""
+
 _SIDE_LEFT: Literal["left"] = "left"
 _SIDE_RIGHT: Literal["right"] = "right"
 
@@ -380,6 +508,16 @@ class SportProfile(ABC):
         cones or fence artifacts.
         """
         return 1
+
+    @property
+    def water_mask_spec(self) -> WaterMaskSpec | None:
+        """Water region of a Pass 2 window (#204); ``None`` for sports not played in water."""
+        return None
+
+    @property
+    def ball_filter_spec(self) -> BallFilterSpec:
+        """World-static suppression and temporal selection of Pass 2 balls (#204)."""
+        return DEFAULT_BALL_FILTER_SPEC
 
     @property
     def period_start_lead_sec(self) -> float:
@@ -972,6 +1110,10 @@ class WaterPoloProfile(SportProfile):
     @property
     def cap_zone_geometry(self) -> CapZoneGeometry:
         return WATER_POLO_CAP_ZONE_GEOMETRY
+
+    @property
+    def water_mask_spec(self) -> WaterMaskSpec | None:
+        return WATER_POLO_WATER_MASK_SPEC
 
     @property
     def period_start_lead_sec(self) -> float:

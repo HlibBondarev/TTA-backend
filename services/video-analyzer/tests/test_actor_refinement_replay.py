@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -15,11 +16,15 @@ from tests.test_refined_matching import (
     NEIGHBOUR_ID,
     RELEASE_TIME,
     SHOOTER_ID,
+    _ball_path,
     _evidence,
     _hint,
+    _sample,
+    _times,
 )
 from video_analyzer.cli import main as cli_main
 from video_analyzer.eval.actor_refinement_replay import (
+    BALL_FILTER_STATIC,
     STATUS_GOALKEEPER_ROLE,
     STATUS_INVALID_FRAME_EVIDENCE,
     STATUS_NO_FRAME_EVIDENCE,
@@ -29,16 +34,24 @@ from video_analyzer.eval.actor_refinement_replay import (
     LabelMatch,
     PickProvenance,
     RefinementRow,
+    compare_ball_filter,
     replay_actor_refinement,
+    static_ball_filter,
 )
 from video_analyzer.eval.schema import FullMatchGroundTruth
 from video_analyzer.pass2.refined_matching import (
     MIN_REFINED_SCORE,
     TIME_SOURCE_PASS1,
+    BoxSample,
+    CandidateSample,
+    FrameEvidence,
     RefinedCandidate,
     RefinedMatch,
+    SceneEvidence,
     TimeRefinement,
 )
+from video_analyzer.pass2.scene_filter import FrameWarp
+from video_analyzer.sport.profile import DEFAULT_BALL_FILTER_SPEC
 
 COMMAND = "replay-actor-refinement"
 ID_PREFIX = "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f"
@@ -532,3 +545,146 @@ def test_cli_reports_a_missing_draft(tmp_path: Path, capsys: pytest.CaptureFixtu
 
     assert status == 2
     assert "input file not found" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------- ball filter (#204)
+
+CONE_X, CONE_Y = 360.0, 20.0
+PAN_PX = 30.0
+STATIC = static_ball_filter(DEFAULT_BALL_FILTER_SPEC)
+
+
+def _cone_samples(*, pan: bool = False) -> tuple[BoxSample, ...]:
+    """A cone on the deck through the whole window; ``pan`` moves it with a camera pan."""
+    samples = []
+    for step, time_sec in enumerate(_times(EVENT_TIME - 2.5, EVENT_TIME + 2.5)):
+        x = CONE_X - (PAN_PX * step if pan else 0.0)
+        samples.append(_sample(time_sec, (x, CONE_Y, x + 8.0, CONE_Y + 8.0)))
+    return tuple(samples)
+
+
+def _moving_ball() -> tuple[BoxSample, ...]:
+    times = _times(EVENT_TIME - 2.5, EVENT_TIME + 2.5)
+    return tuple(
+        _sample(t, (40.0 + 12.0 * step, 200.0, 48.0 + 12.0 * step, 208.0))
+        for step, t in enumerate(times)
+    )
+
+
+def _with_cone(evidence: FrameEvidence) -> FrameEvidence:
+    ball = tuple(sorted(evidence.ball + _cone_samples(), key=lambda s: s.frame_index))
+    return FrameEvidence(
+        evidence.hint, evidence.frame_width, evidence.frame_height, evidence.tracks, ball
+    )
+
+
+def test_static_ball_filter_removes_the_cone_and_keeps_the_moving_ball() -> None:
+    evidence = _evidence(ball=_moving_ball() + _cone_samples())
+
+    filtered, removal = STATIC(evidence)
+
+    assert filtered.ball == _moving_ball()
+    assert removal.total == len(evidence.ball)
+    assert removal.removed == _cone_samples()
+    assert removal.render() == f"removed 21/42 ball samples: 21x({CONE_X + 4:.0f},{CONE_Y + 4:.0f})"
+
+
+def test_static_ball_filter_compensates_camera_motion_with_v2_warps() -> None:
+    cone = _cone_samples(pan=True)
+    warps = tuple(
+        FrameWarp(s.frame_index, s.video_time_sec, (1.0, 0.0, -PAN_PX, 0.0, 1.0, 0.0)) for s in cone
+    )
+    scene = SceneEvidence(tuple(CandidateSample(s, None) for s in cone), warps)
+    v1 = _evidence(ball=cone)
+
+    assert STATIC(v1)[1].removed == ()
+    assert STATIC(replace(v1, scene=scene))[1].removed == cone
+
+
+def test_static_ball_filter_also_removes_a_motionless_held_ball() -> None:
+    """Known limitation: a ball held perfectly still for seconds looks like clutter."""
+    _, removal = STATIC(_evidence(ball=_ball_path()))
+
+    assert {s.video_time_sec for s in removal.removed} == set(
+        _times(EVENT_TIME - 2.5, RELEASE_TIME)
+    )
+
+
+def test_ball_filter_comparison_reports_removals_and_metrics_before_and_after() -> None:
+    records = make_records()
+    records[1]["frameEvidence"] = _with_cone(_evidence(ball=_moving_ball())).to_dict()
+
+    comparison = compare_ball_filter(
+        make_draft(), records, mode=BALL_FILTER_STATIC, ball_filter=STATIC, truth=make_truth()
+    )
+
+    assert all(row.ball_removal is None for row in comparison.before.rows)
+    assert [row.event_index for row in comparison.after.removal_rows] == [1]
+    assert comparison.removed_samples == len(_cone_samples())
+    summary = comparison.to_dict()
+    assert summary["ballFilter"] == BALL_FILTER_STATIC
+    assert summary["removalEventIndices"] == [1]
+    assert "rows" not in summary["before"]
+    assert summary["after"]["rows"][0]["ballFilter"]["removedSamples"] == len(_cone_samples())
+    lines = comparison.render_lines()
+    assert lines[0].startswith("Ball filter 'static' (#204, removal only): 21 ball sample(s)")
+    assert any(line.startswith("    e01 Shot on Goal: removed 21/42") for line in lines)
+    assert any("Mean event-time error (refined):" in line for line in lines)
+
+
+def test_ball_filter_never_moves_a_clean_release() -> None:
+    """With the cone removed the release is the same as on the clean evidence."""
+    clean = replay_actor_refinement(
+        make_draft(),
+        {1: _record(1, NEIGHBOUR_ID, 2, frameEvidence=_evidence(ball=_moving_ball()).to_dict())},
+    )
+    filtered = replay_actor_refinement(
+        make_draft(),
+        {
+            1: _record(
+                1,
+                NEIGHBOUR_ID,
+                2,
+                frameEvidence=_with_cone(_evidence(ball=_moving_ball())).to_dict(),
+            )
+        },
+        ball_filter=STATIC,
+    )
+
+    assert filtered.rows[0].refined == clean.rows[0].refined
+
+
+def test_cli_ball_filter_writes_the_before_and_after_summary(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    draft, debug_dir, labels = _write_inputs(tmp_path)
+    record = make_records()[1]
+    record["frameEvidence"] = _with_cone(_evidence(ball=_moving_ball())).to_dict()
+    (debug_dir / "event_001_pass2.json").write_text(json.dumps(record), "utf-8")
+    out = tmp_path / "summary.json"
+
+    status = cli_main(
+        _args(draft, debug_dir, labels, "--ball-filter", "static", "--json-out", str(out))
+    )
+
+    assert status == 0
+    summary = json.loads(out.read_text("utf-8"))
+    assert summary["ballFilter"] == "static"
+    assert summary["removedSamples"] == len(_cone_samples())
+    assert set(summary["before"]) == set(summary["after"]) - {"rows"}
+    captured = capsys.readouterr()
+    assert "e01 Shot on Goal: removed 21/42 ball samples" in captured.out
+    assert "#183 metrics before -> after the ball filter:" in captured.out
+    assert "the replay is incomplete" in captured.err
+
+
+def test_cli_rejects_an_unknown_ball_filter(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    draft, debug_dir, labels = _write_inputs(tmp_path)
+
+    with pytest.raises(SystemExit) as exc:
+        cli_main(_args(draft, debug_dir, labels, "--ball-filter", "magic"))
+
+    assert exc.value.code == 2
+    assert "invalid choice: 'magic'" in capsys.readouterr().err

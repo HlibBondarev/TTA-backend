@@ -10,7 +10,7 @@ import sys
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 import uvicorn
@@ -24,7 +24,15 @@ from video_analyzer.eval.actor_gate_replay import (
     load_pass2_records,
     replay_actor_gates,
 )
-from video_analyzer.eval.actor_refinement_replay import replay_actor_refinement
+from video_analyzer.eval.actor_refinement_replay import (
+    BALL_FILTER_MODES,
+    BALL_FILTER_NONE,
+    ActorRefinementReplay,
+    BallFilterComparison,
+    compare_ball_filter,
+    replay_actor_refinement,
+    static_ball_filter,
+)
 from video_analyzer.eval.anchor_replay import (
     AnchorReplay,
     artifact_end_judgements,
@@ -99,6 +107,29 @@ if TYPE_CHECKING:
     from video_analyzer.debug.models import VerdictsArtifact
 
 _GOAL_SIDES: tuple[str, ...] = ("left", "right")
+_POOL_ROI_POINT_SEPARATOR = ";"
+_POOL_ROI_COORDINATE_SEPARATOR = ","
+
+
+def _parse_pool_roi(text: str) -> list[tuple[float, float]]:
+    """Parse ``'x1,y1;x2,y2;...'`` into points; range checks belong to ``RuntimeHints``.
+
+    Raises:
+        argparse.ArgumentTypeError: When a point is not two comma-separated numbers.
+    """
+    points: list[tuple[float, float]] = []
+    for raw_point in text.split(_POOL_ROI_POINT_SEPARATOR):
+        parts = [part.strip() for part in raw_point.split(_POOL_ROI_COORDINATE_SEPARATOR)]
+        try:
+            x, y = (float(part) for part in parts)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(
+                f"invalid pool ROI point {raw_point.strip()!r}: expected 'x,y'."
+            ) from exc
+        points.append((x, y))
+    return points
+
+
 _DRAFT_HELP = "Path to a generated draft JSON file."
 _REPLAY_SUMMARY_HELP = "Optional path to write the replay summary JSON."
 _DISTINCT_OUTPUTS_ERROR = "--draft-out and --json-out must be different files."
@@ -170,6 +201,15 @@ def build_parser() -> argparse.ArgumentParser:
             "goalkeepers it ranks that goalkeeper first for conceded goals and saves and "
             "resolves it in review (never auto-confirmed); it must match a goalkeeper lineup "
             "entry."
+        ),
+    )
+    analyze_cmd.add_argument(
+        "--pool-roi",
+        type=_parse_pool_roi,
+        default=None,
+        help=(
+            "Optional runtime hint: pool polygon as normalized 'x1,y1;x2,y2;x3,y3;...' points "
+            "(fractions of the frame). Replaces the Pass 2 water-color mask; fixed cameras only."
         ),
     )
     analyze_cmd.add_argument(
@@ -470,6 +510,15 @@ def _add_replay_actor_refinement_parser(subparsers: argparse._SubParsersAction) 
         type=float,
         default=DEFAULT_TOLERANCE_SEC,
         help=f"Time tolerance against the labels (default {DEFAULT_TOLERANCE_SEC}).",
+    )
+    replay_cmd.add_argument(
+        "--ball-filter",
+        choices=BALL_FILTER_MODES,
+        default=BALL_FILTER_NONE,
+        help=(
+            "Filter the persisted ball samples before refinement (#204). 'static' removes "
+            "world-static clutter (cones, trees) and reports the metrics before and after."
+        ),
     )
     replay_cmd.add_argument("--json-out", default=None, help=_REPLAY_SUMMARY_HELP)
 
@@ -1080,24 +1129,39 @@ def _run_replay_actor_refinement(args: argparse.Namespace) -> int:
         return 2
     try:
         draft = json.loads(inputs[0].read_text(encoding="utf-8"))
-        truth = _load_full_match_truth(Path(args.labels).resolve() if args.labels else None)
-        replay = replay_actor_refinement(
-            draft,
-            load_pass2_records(Path(args.debug_dir)),
-            truth=truth,
-            tolerance_sec=args.tolerance_sec,
-        )
+        report = _actor_refinement_report(args, draft)
     except (KeyError, TypeError, ValueError) as exc:
         print(f"Error: cannot replay the refined actor matching: {exc}", file=sys.stderr)
         return 2
-    print("\n".join(replay.render_lines()))
+    print("\n".join(report.render_lines()))
+    replay = report.after if isinstance(report, BallFilterComparison) else report
     if not replay.complete:
         print(
             f"Warning: {len(replay.incomplete_rows)} event(s) have no usable per-frame evidence "
             "(missing record, pre-#183 record or invalid block); the replay is incomplete.",
             file=sys.stderr,
         )
-    return _write_json_report(args.json_out, replay.to_dict(), inputs)
+    return _write_json_report(args.json_out, report.to_dict(), inputs)
+
+
+def _actor_refinement_report(
+    args: argparse.Namespace, draft: dict[str, Any]
+) -> ActorRefinementReplay | BallFilterComparison:
+    """The plain replay, or the before/after comparison when a ball filter is requested."""
+    truth = _load_full_match_truth(Path(args.labels).resolve() if args.labels else None)
+    records = load_pass2_records(Path(args.debug_dir))
+    if args.ball_filter == BALL_FILTER_NONE:
+        return replay_actor_refinement(
+            draft, records, truth=truth, tolerance_sec=args.tolerance_sec
+        )
+    return compare_ball_filter(
+        draft,
+        records,
+        mode=args.ball_filter,
+        ball_filter=static_ball_filter(_replay_profile(truth).ball_filter_spec),
+        truth=truth,
+        tolerance_sec=args.tolerance_sec,
+    )
 
 
 def _run_replay_actor_gates(args: argparse.Namespace) -> int:
@@ -1431,6 +1495,7 @@ def _build_analyze_request(
             opponent_cap_color_hint=args.opponent_cap_color,
             period1_defended_side=args.period1_defended_side,
             starting_goalkeeper_cap_number=args.starting_gk_cap,
+            pool_roi=args.pool_roi,
         ),
         analysis_options=AnalysisOptions(
             generate_player_presences=args.generate_presences,

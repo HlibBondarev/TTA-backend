@@ -333,7 +333,8 @@ def test_frame_evidence_keeps_full_precision_through_json() -> None:
 
     restored = FrameEvidence.from_dict(json.loads(json.dumps(evidence.to_dict())))
 
-    assert restored == evidence
+    # The written block always carries scene evidence; everything refinement reads is exact.
+    assert replace(restored, scene=None) == evidence
     assert refine_event_time(restored) == refine_event_time(evidence)
     assert refine_event_time(evidence).source == TIME_SOURCE_PASS1
 
@@ -357,7 +358,7 @@ def test_missing_required_field_is_rejected(field: str) -> None:
 
 def test_bad_box_is_rejected() -> None:
     payload = _evidence().to_dict()
-    payload["ball"][0]["bbox"] = [1.0, 2.0]
+    payload["ballCandidates"][0]["bbox"] = [1.0, 2.0]
 
     with pytest.raises(ValueError, match="bbox"):
         FrameEvidence.from_dict(payload)
