@@ -474,9 +474,11 @@ class _TwoPlayerDetector(MockDetector):
 def _draft_bytes(request, tmp_path: Path, monkeypatch, *, debug: bool) -> tuple[bytes, int, int]:
     """Deterministic draft bytes, team-classifier calls and paid cap-resolver calls of one run."""
     counter = itertools.count(1)
-    monkeypatch.setattr(
-        "video_analyzer.pipeline.orchestrator.uuid4", lambda: UUID(int=next(counter))
-    )
+    for target in (
+        "video_analyzer.pipeline.orchestrator.uuid4",
+        "video_analyzer.pass1.models.uuid4",
+    ):
+        monkeypatch.setattr(target, lambda: UUID(int=next(counter)))
     classify_calls = []
     original = TeamClassifier.classify
 

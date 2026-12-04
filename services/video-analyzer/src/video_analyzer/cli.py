@@ -30,6 +30,11 @@ from video_analyzer.eval.anchor_replay import (
     artifact_end_judgements,
     replay_anchor_refinement,
 )
+from video_analyzer.eval.duplicate_replay import (
+    DuplicateReplay,
+    artifact_conflict_groups,
+    replay_duplicates,
+)
 from video_analyzer.eval.full_match import (
     MatchMode,
     available_match_modes,
@@ -253,8 +258,38 @@ def build_parser() -> argparse.ArgumentParser:
     _add_replay_actor_refinement_parser(subparsers)
     _add_replay_goalkeepers_parser(subparsers)
     _add_replay_goal_stoppages_parser(subparsers)
+    _add_replay_duplicates_parser(subparsers)
 
     return parser
+
+
+def _add_replay_duplicates_parser(subparsers: argparse._SubParsersAction) -> None:
+    replay_cmd = subparsers.add_parser(
+        "replay-duplicates",
+        help=(
+            "Re-apply the post-verification near-duplicate suppression to an existing draft "
+            "(fully offline, no API calls)."
+        ),
+    )
+    replay_cmd.add_argument("--draft", required=True, help=_DRAFT_HELP)
+    replay_cmd.add_argument(
+        "--draft-out", required=True, help="Path for the suppressed draft JSON file."
+    )
+    replay_cmd.add_argument(
+        "--debug-dir",
+        default=None,
+        help=(
+            "The draft run's --debug-dir: its Pass 1 label-conflict groups gate the Save/Steal "
+            "pair (without it a Save/Steal pair is always kept)."
+        ),
+    )
+    replay_cmd.add_argument(
+        "--period1-defended-side",
+        choices=_GOAL_SIDES,
+        default=None,
+        help="Goal the tracked team defends in period 1 (default: the draft's own orientation).",
+    )
+    replay_cmd.add_argument("--json-out", default=None, help=_REPLAY_SUMMARY_HELP)
 
 
 def _add_replay_goal_stoppages_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -783,6 +818,59 @@ def _run_replay_goal_stoppages(args: argparse.Namespace) -> int:
     if status != 0:
         return status
     return _write_json_report(args.json_out, replay.to_dict(), inputs)
+
+
+def _replay_duplicates_inputs(args: argparse.Namespace) -> tuple[Path, ...] | str:
+    """Validated input paths, or an error message."""
+    draft_path = Path(args.draft).resolve()
+    if not draft_path.is_file():
+        return f"input file not found: {draft_path}"
+    if args.debug_dir is not None and not Path(args.debug_dir).is_dir():
+        return f"debug directory not found: {Path(args.debug_dir).resolve()}"
+    if args.json_out is not None and _same_destination(args.draft_out, args.json_out):
+        return _DISTINCT_OUTPUTS_ERROR
+    return (draft_path, *_consumed_debug_artifacts(args.debug_dir))
+
+
+def _run_replay_duplicates(args: argparse.Namespace) -> int:
+    inputs = _replay_duplicates_inputs(args)
+    if isinstance(inputs, str):
+        print(f"Error: {inputs}", file=sys.stderr)
+        return 2
+    try:
+        replay = _replay_duplicates(args, inputs[0])
+    except (KeyError, TypeError, ValueError) as exc:
+        print(f"Error: cannot replay the duplicate suppression: {exc}", file=sys.stderr)
+        return 2
+    print("\n".join(replay.render_lines()))
+    status = _write_json_report(args.draft_out, replay.draft, inputs)
+    if status != 0:
+        return status
+    return _write_json_report(args.json_out, replay.to_dict(), inputs)
+
+
+def _replay_duplicates(args: argparse.Namespace, draft_path: Path) -> DuplicateReplay:
+    """Replay ``--draft`` with the conflict groups of ``--debug-dir``.
+
+    Raises:
+        ValueError: When the draft or the replay bundle cannot be read.
+    """
+    draft = json.loads(draft_path.read_text(encoding="utf-8"))
+    profile = WaterPoloProfile()
+    groups: list[list[UUID]] = []
+    if args.debug_dir is not None:
+        # Imported here: importing the debug package first would close a debug <-> verifier cycle.
+        from video_analyzer.debug import load_replay_bundle
+
+        bundle = load_replay_bundle(Path(args.debug_dir))
+        groups = artifact_conflict_groups(bundle.merged_candidates, bundle.stages)
+    side = args.period1_defended_side
+    return replay_duplicates(
+        draft,
+        profile,
+        orientation=hinted_orientation(profile, side) if side else None,
+        conflict_groups=groups,
+    )
 
 
 def _consumed_debug_artifacts(debug_dir: str | None) -> tuple[Path, ...]:
@@ -1434,6 +1522,7 @@ _OFFLINE_COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "replay-actor-refinement": _run_replay_actor_refinement,
     "replay-goalkeepers": _run_replay_goalkeepers,
     "replay-goal-stoppages": _run_replay_goal_stoppages,
+    "replay-duplicates": _run_replay_duplicates,
 }
 """Commands that run fully offline, without settings, API keys or an ``.env`` file."""
 

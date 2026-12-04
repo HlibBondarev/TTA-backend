@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Annotated, Literal
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
 from pydantic.json_schema import SkipJsonSchema
@@ -21,6 +22,11 @@ ATTACK_DIRECTION_UNKNOWN: AttackDirection = "unknown"
 # Review reason of a candidate kept although the verifier never confirmed it (fail open).
 UNVERIFIED_REASON: str = "UNVERIFIED"
 GoalSide = Literal["left", "right"]
+
+
+def new_event_id() -> UUID:
+    """A fresh id for a candidate's future draft event (looked up at call time)."""
+    return uuid4()
 
 
 class Pass1RawEvent(BaseModel):
@@ -125,6 +131,9 @@ class Pass1EventCandidate:
     orientation_period_number: int | None = None
     # Absolute goal nearest the action as reported by Pass 1 (#182); ``None`` when not reported.
     goal_side: GoalSide | None = None
+    # Id of the draft event built from this candidate, known before the draft so diagnostics
+    # (e.g. ``DUPLICATE_SUPPRESSED``, #203) can name the event that was kept.
+    event_id: UUID = field(default_factory=lambda: new_event_id())
 
     def effective_attack_direction(self) -> AttackDirection:
         """Goal the tracked team attacks: the resolved orientation first, else Pass 1's report."""

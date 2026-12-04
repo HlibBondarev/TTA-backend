@@ -305,6 +305,24 @@ tta-video-analyzer replay-anchors --draft .\output\full_match_v4_draft.json --de
 
 The live-play contradiction is replayed only from saved verifier verdicts: without `--debug-dir`, or when it holds no `verifier/verdicts.json`, `replay-anchors` skips it and keeps every inferred stoppage.
 
+### Post-verification near-duplicate suppression (#203)
+
+Pass 1 deduplication merges only cross-chunk events with the same label and matching hints. Two cases therefore reach the draft twice: the same action seen twice in one chunk, and an action reported once with a relative zone (`opponent_goal_area`) and once with an absolute one (`right_goal_area`). A step after the goal-stoppage cross-check, and before goal back-tracking and goal linking, removes these duplicates:
+
+* **Same definition.** Two verified events of the same definition within 1.5 s are one action, across or within chunks.
+* **Shot pair.** `Shot on Goal` / `Missed Shot` within 1.5 s collapse to the better verdict.
+* **Save / Steal guard.** A goalkeeper `Save` and a field player's `Steal` of the rebound about 1 s later are two real actions. The pair collapses only when both events are in the same Pass 1 label-conflict group and at most 0.5 s apart. No other pair of different definitions is ever merged.
+* **Zones.** Relative zones are resolved through the side the tracked team defends in the event's period: `opponent_goal_*` is the attacked goal and `tracked_goal_*` the defended one. Events at different goals never merge. A relative zone whose side is unresolved matches only the same relative zone.
+
+The event with the higher verifier confidence is kept, then the earlier one. `UNVERIFIED` events are never touched. Each removal adds a `DUPLICATE_SUPPRESSED` warning with the kept event's draft id. The windows and pairs live in the sport profile (`duplicate_suppression_rules`), keyed by system definition ids.
+
+`replay-duplicates` re-applies the step to an existing draft, fully offline. The period sides come from the draft's `diagnostics.orientation`, or from `--period1-defended-side`. With `--debug-dir`, the run's label-conflict groups gate the Save / Steal pair; without it, every Save / Steal pair is kept. Events created by goal back-tracking are skipped: in the pipeline they appear after the step.
+
+```powershell
+tta-video-analyzer replay-duplicates --draft .\output\full_match_v4_draft.json --debug-dir .\debug\full_match_v4 --draft-out .\output\full_match_v4_dedup.json --json-out .\output\full_match_v4_dedup_summary.json
+tta-video-analyzer evaluate --draft .\output\full_match_v4_dedup.json --labels .\eval_labels\full_match_ground_truth.json --match-mode time
+```
+
 ### Pass 1 prompt rules, clip context and goal back-tracking
 
 * **Prompt rules (water polo).** An `Exclusions` block describes the long whistle, the arm signal toward the re-entry corner and the excluded player swimming to the re-entry area; it separates `Exclusion` (tracked player excluded) from `Exclusion Earned` (opponent excluded), and says that an exclusion is never a `Save` or a goal and never a stoppage pair. An opponent shot that misses the tracked team's goal is never a `Save`, conceded `Goal` or `Steal` unless a tracked player touches the ball; it is reported with `acting_team = "opponent"`, which the deduplicator drops. The anchor cues say that the period clock starts at the first ball touch (Pass 1 still reports the sprint whistle, which the #177 resolver moves) and that `StoppageEnd` is the restart whistle that resumes play, not the first whistle after a goal.

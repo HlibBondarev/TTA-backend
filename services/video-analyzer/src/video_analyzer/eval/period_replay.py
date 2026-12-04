@@ -16,7 +16,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from video_analyzer.eval.schema import FullMatchGroundTruth
-from video_analyzer.pass1.models import Pass1AnchorCandidate, Pass1EventCandidate
+from video_analyzer.pass1.models import Pass1AnchorCandidate, Pass1EventCandidate, new_event_id
 from video_analyzer.pass1.period_segmenter import (
     PERIOD_BOUNDARY_INFERRED,
     PeriodRules,
@@ -185,7 +185,10 @@ def draft_anchor_candidates(draft: dict[str, Any]) -> list[Pass1AnchorCandidate]
 
 
 def draft_event_candidate(item: dict[str, Any]) -> Pass1EventCandidate:
-    """Rebuild a Pass 1-style event candidate from a draft event payload."""
+    """Rebuild a Pass 1-style event candidate from a draft event payload.
+
+    The candidate keeps the draft event's ``id`` (a fresh one when it is missing or not a UUID).
+    """
     name = str(item.get("eventName") or item.get("promptCode") or "event")
     definition = EventDefinition(
         prompt_code=str(item.get("promptCode") or ""),
@@ -208,7 +211,15 @@ def draft_event_candidate(item: dict[str, Any]) -> Pass1EventCandidate:
         confidence=float(item.get("eventConfidence") or 0.0),
         needs_review=bool(item.get("needsReview")),
         review_reasons=list(item.get("reviewReasons") or []),
+        event_id=_draft_event_id(item),
     )
+
+
+def _draft_event_id(item: dict[str, Any]) -> UUID:
+    try:
+        return UUID(str(item["id"]))
+    except (KeyError, ValueError):
+        return new_event_id()
 
 
 def _write_events(draft: dict[str, Any], events: Sequence[Pass1EventCandidate]) -> None:
