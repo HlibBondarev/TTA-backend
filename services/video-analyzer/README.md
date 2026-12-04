@@ -295,13 +295,15 @@ The clip verifier runs in two phases: the anchors first, then (after a period se
 tta-video-analyzer replay-goal-stoppages --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_ground_truth.json --tolerance-sec 5.0 --draft-out .\output\full_match_v3_goal_stoppages.json
 ```
 
+With the run's `--debug-dir`, the judgements and their confidences come from `verifier/verdicts.json`. Older drafts have no verdict artifact, so the judgements are rebuilt from the draft's stoppage anchors and verifier warnings; a dropped anchor's confidence was not recorded there, so it is the explicit `--assumed-drop-confidence` (default `1.0`) and is reported in the summary.
+
 `replay-anchors` re-applies the post-segmentation anchor refinement (stoppage plausibility, first-touch `PeriodStart`); with the run's `--debug-dir`, it first removes every inferred stoppage whose dropped end `verifier/verdicts.json` judged live play, fully offline:
 
 ```powershell
 tta-video-analyzer replay-anchors --draft .\output\full_match_v4_draft.json --debug-dir .\debug\full_match_v4 --labels .\eval_labels\full_match_ground_truth.json --draft-out .\output\full_match_v4_anchors.json
 ```
 
-With the run's `--debug-dir`, the judgements and their confidences come from `verifier/verdicts.json`. Older drafts have no verdict artifact, so the judgements are rebuilt from the draft's stoppage anchors and verifier warnings; a dropped anchor's confidence was not recorded there, so it is the explicit `--assumed-drop-confidence` (default `1.0`) and is reported in the summary.
+The live-play contradiction is replayed only from saved verifier verdicts: without `--debug-dir`, or when it holds no `verifier/verdicts.json`, `replay-anchors` skips it and keeps every inferred stoppage.
 
 ### Pass 1 prompt rules, clip context and goal back-tracking
 
