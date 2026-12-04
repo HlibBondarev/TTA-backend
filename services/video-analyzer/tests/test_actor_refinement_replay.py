@@ -709,7 +709,8 @@ def test_profile_gives_pre_205_blocks_the_role_window_of_their_definition() -> N
     symmetric = _row(replay_actor_refinement(draft, records), 1)
     role = _row(replay_actor_refinement(draft, records, profile=WaterPoloProfile()), 1)
 
-    assert symmetric.refined is not None and role.refined is not None
+    assert symmetric.refined is not None
+    assert role.refined is not None
     assert symmetric.refined.time.window == DEFAULT_SEARCH_WINDOW
     assert symmetric.refined.time.source == TIME_SOURCE_PASS1
     assert role.refined.time.window == Pass2Window(4.0, 1.5)
@@ -723,6 +724,15 @@ def test_non_shot_events_keep_the_default_window_under_a_profile() -> None:
     windowed = with_role_window(evidence, _event(STEAL, EVENT_TIME), WaterPoloProfile())
 
     assert windowed.hint.window == DEFAULT_SEARCH_WINDOW
+
+
+def test_role_window_copy_keeps_every_other_field() -> None:
+    evidence = replace(_evidence(), anchor=_PASS1_TIME)
+
+    windowed = with_role_window(evidence, _event(SHOT, EVENT_TIME), WaterPoloProfile())
+
+    assert windowed.hint == replace(evidence.hint, window=Pass2Window(4.0, 1.5))
+    assert replace(windowed, hint=evidence.hint) == evidence
 
 
 def test_a_persisted_window_wins_over_the_profile() -> None:

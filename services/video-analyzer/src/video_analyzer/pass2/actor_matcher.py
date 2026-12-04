@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from math import hypot
 
 from video_analyzer.media.ffmpeg_client import ExtractedFrame
@@ -93,6 +93,21 @@ class CandidateBreakdown:
     time_penalty: float = 0.0
     exclusion_reason: str | None = None
     final_score: float | None = None
+
+    def with_team(self, evidence: TeamEvidence) -> CandidateBreakdown:
+        """Return a copy of this breakdown carrying the tracklet's team evidence."""
+        return CandidateBreakdown(
+            track_id=self.track_id,
+            team_evidence=evidence,
+            iou=self.iou,
+            proximity=self.proximity,
+            spatial_score=self.spatial_score,
+            team_bonus=self.team_bonus,
+            ball_bonus=self.ball_bonus,
+            time_penalty=self.time_penalty,
+            exclusion_reason=self.exclusion_reason,
+            final_score=self.final_score,
+        )
 
     def with_exclusion(self, reason: str) -> CandidateBreakdown:
         """Return a copy of this breakdown excluded for ``reason``."""
@@ -413,7 +428,7 @@ class ActorMatcher:
         if not check.passed or check.observation is None:
             return check.breakdown
         evidence = teams[check.tracklet.track_id]
-        base = replace(check.breakdown, team_evidence=evidence)
+        base = check.breakdown.with_team(evidence)
         exclusion = _team_exclusion(evidence, inputs.is_goalkeeper_event)
         if exclusion is not None:
             return base.with_exclusion(exclusion)

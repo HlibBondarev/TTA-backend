@@ -49,6 +49,7 @@ from video_analyzer.pass2.refined_matching import (
     MIN_REFINED_SCORE,
     TIME_SOURCE_BALL_RELEASE,
     BoxSample,
+    EventHint,
     FrameEvidence,
     RefinedMatch,
     refine_match,
@@ -485,7 +486,24 @@ def with_role_window(
         return evidence
     definition_id = EventDefinitionId(UUID(str(item["eventDefinitionId"])))
     window = profile.pass2_window(definition_id, DEFAULT_SEARCH_WINDOW)
-    return replace(evidence, hint=replace(evidence.hint, window=window))
+    hint = evidence.hint
+    return FrameEvidence(
+        hint=EventHint(
+            event_time_sec=hint.event_time_sec,
+            pass1_confidence=hint.pass1_confidence,
+            target_bbox_normalized=hint.target_bbox_normalized,
+            is_shot=hint.is_shot,
+            is_ball_action=hint.is_ball_action,
+            is_goalkeeper_event=hint.is_goalkeeper_event,
+            window=window,
+        ),
+        frame_width=evidence.frame_width,
+        frame_height=evidence.frame_height,
+        tracks=evidence.tracks,
+        ball=evidence.ball,
+        scene=evidence.scene,
+        anchor=evidence.anchor,
+    )
 
 
 def _record_evidence(record: Mapping[str, Any] | None) -> tuple[str, FrameEvidence | None]:
