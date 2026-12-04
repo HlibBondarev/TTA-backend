@@ -218,8 +218,10 @@ The default `--tolerance-sec` is **5.0 s** (the canonical tolerance).
 
 Labels with `schemaVersion: "1.0-ground-truth"` (`periods`, `groundTruthEvents`, `groundTruthTimeAnchors`, `v3FalsePositiveTimeAnchors`, `v3ModelComparisons`) are scored by `video_analyzer.eval.full_match`. Unknown keys fail validation, so a renamed key never parses zero labels. Anchor `evidence` and `coachNote` text are never validated or scored.
 
+The local (gitignored) full-match labels live at `eval_labels/full_match_ground_truth.json`, a version-independent name kept up to date after each run's review. The `v3*` keys are legacy names. `v3ModelComparisons` still drives `mapped` mode and is validated at parse time, so these keys are kept as they are.
+
 ```powershell
-tta-video-analyzer evaluate --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_v3_ground_truth.json
+tta-video-analyzer evaluate --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_ground_truth.json
 ```
 
 Optional arguments:
@@ -230,14 +232,17 @@ Optional arguments:
 For example:
 
 ```powershell
-tta-video-analyzer evaluate --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_v3_ground_truth.json --match-mode mapped --json-out .\output\full_match_v3_eval.json
+tta-video-analyzer evaluate --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_ground_truth.json --match-mode mapped --json-out .\output\full_match_v3_eval.json
 ```
 
 - **Match modes**: `mapped` pairs draft events through the coach's `v3ModelComparisons[].draftEventId`; `time` matches greedily by time. Without `--match-mode`, both are reported when the mapping resolves against the draft, else only `time`.
 - **Events**: exact type at row level and strict (`abs(dt) <= tolerance`), exact recall, real-event precision, any-label recall, exact type per ground-truth period, and period-label accuracy.
 - **Auto-confirm precision** over **all** auto-confirmed draft events (unmatched ones count as wrong); **cap accuracy** accepts any value in `capNumberCandidates`.
+- **Candidate cap top-1 / top-3** score what a reviewer sees on the same denominator as cap accuracy. They use the resolved cap when there is one, plus the ranked `candidateLineupIds`. A candidate counts as top-k only when at most k candidates score at least as high, so a tie across the cut-off (for example the whole roster at the fallback score) is never a hit. Cap accuracy alone stays near zero while most events are in review.
 - **`isLeadToGoal`** precision and recall, plus a count of `isLeadToGoal=true` on Goal definitions (`...4f57`, `...4f72`).
-- **Anchors** are paired by type and time (period is a separate metric); `PeriodStart` is scored against `firstBallTouchVideoTimeSec` with the whistle offset reported separately. The report shows anchors within 0.5 s, signed offsets per type (mean, max), missed and false anchors.
+- **Back-tracked causes**: events flagged `GOAL_CAUSE_BACKTRACKED`, their precision (matched to a label of the same definition) and their recall of labelled `isLeadToGoal` causes.
+- **Anchors** are paired by type and time (period is a separate metric); `PeriodStart` is scored against `firstBallTouchVideoTimeSec` with the whistle offset reported separately. The report shows anchors within 0.5 s, signed offsets per type (mean, max), and the counts of missed and false anchors. Every false and missed anchor is also listed with its time, type, period and, for false anchors, the pipeline provenance tags found in its evidence (`STOPPAGE_END_INFERRED`, `VERIFIER_RETIMED`, `STOPPAGE_END_POSSIBLY_EARLY`, …).
+- **Review reasons**: how many draft events carry each review reason.
 
 ### Period segmentation replay
 
@@ -245,9 +250,9 @@ Period numbers are assigned chronologically after verification: the surviving `P
 
 ```powershell
 # Draft anchors as they survived verification.
-tta-video-analyzer replay-periods --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_v3_ground_truth.json --draft-out .\output\full_match_v3_replayed.json
+tta-video-analyzer replay-periods --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_ground_truth.json --draft-out .\output\full_match_v3_replayed.json
 # Oracle: the labelled PeriodStart/PeriodEnd pairs replace the draft anchors.
-tta-video-analyzer replay-periods --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_v3_ground_truth.json --oracle --draft-out .\output\full_match_v3_oracle.json
+tta-video-analyzer replay-periods --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_ground_truth.json --oracle --draft-out .\output\full_match_v3_oracle.json
 ```
 
 It prints observed versus inferred boundaries and each period's active time and clean-time factor `K` (`--json-out` writes the summary). Score the written draft with `evaluate`. `--periods-count` (default `4`) and `--period-minutes` (default `8`) describe the match.
@@ -266,7 +271,7 @@ The verifier prompt states the resolved defended and attacked goal for each even
 
 ```powershell
 # Oracle: labelled periods, then the labelled period-1 side.
-tta-video-analyzer replay-orientation --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_v3_ground_truth.json --oracle-periods --oracle-orientation --draft-out .\output\full_match_v3_oriented.json
+tta-video-analyzer replay-orientation --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_ground_truth.json --oracle-periods --oracle-orientation --draft-out .\output\full_match_v3_oriented.json
 # A known side, on a draft whose periods are already chronological.
 tta-video-analyzer replay-orientation --draft .\output\full_match_v3_oracle.json --period1-defended-side left --draft-out .\output\full_match_v3_oriented.json
 ```
@@ -286,7 +291,7 @@ The clip verifier runs in two phases: the anchors first, then (after a period se
 `replay-goal-stoppages` applies the cross-check to an existing draft, estimates its clip budget and scores the goals against a full-match ground truth, fully offline:
 
 ```powershell
-tta-video-analyzer replay-goal-stoppages --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_v3_ground_truth.json --tolerance-sec 5.0 --draft-out .\output\full_match_v3_goal_stoppages.json
+tta-video-analyzer replay-goal-stoppages --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_ground_truth.json --tolerance-sec 5.0 --draft-out .\output\full_match_v3_goal_stoppages.json
 ```
 
 With the run's `--debug-dir`, the judgements and their confidences come from `verifier/verdicts.json`. Older drafts have no verdict artifact, so the judgements are rebuilt from the draft's stoppage anchors and verifier warnings; a dropped anchor's confidence was not recorded there, so it is the explicit `--assumed-drop-confidence` (default `1.0`) and is reported in the summary.
@@ -313,7 +318,7 @@ A stoppage that starts less than 1 s before the goal, or after it, is the goal's
 `replay-goal-links` re-derives the flags of a draft whose periods are already chronological, and/or replays the linker on the ground-truth events and anchors, fully offline:
 
 ```powershell
-tta-video-analyzer replay-goal-links --draft .\output\full_match_v3_anchors.json --labels .\eval_labels\full_match_v3_ground_truth.json --draft-out .\output\full_match_v3_linked.json
+tta-video-analyzer replay-goal-links --draft .\output\full_match_v3_anchors.json --labels .\eval_labels\full_match_ground_truth.json --draft-out .\output\full_match_v3_linked.json
 ```
 
 The draft does not record which `StoppageStart` anchors were verified, and the pipeline ignores an unverified trailing start. Pass the run's `--debug-dir` so the replay reads `verifier/verdicts.json`; without it, every trailing start is replayed as unverified. Ground-truth events without `isPositive` take the polarity of their system definition, and events whose polarity is still unknown are left out of the linking.
@@ -332,7 +337,7 @@ Spatial actor matching reads the cap of the chosen tracklet correctly but often 
 Goalkeeper-role events (Save, Goal conceded, Goalkeeper error) bypass these gates; they keep the goalkeeper side and role checks. `replay-actor-gates` re-evaluates the gates on a draft's auto-confirms from its Pass 2 debug records and scores them against a full-match ground truth, fully offline:
 
 ```powershell
-tta-video-analyzer replay-actor-gates --draft .\output\full_match_v3_draft.json --debug-dir .\debug\full_match_v3 --labels .\eval_labels\full_match_v3_ground_truth.json --oracle-orientation
+tta-video-analyzer replay-actor-gates --draft .\output\full_match_v3_draft.json --debug-dir .\debug\full_match_v3 --labels .\eval_labels\full_match_ground_truth.json --oracle-orientation
 ```
 
 To enable the `LOW_ACTOR_MARGIN` gate, append `--min-actor-margin 0.035`; the option is off by default. An auto-confirm whose `event_NNN_pass2.json` record is missing is reported as not evaluated, and the replay warns that it is incomplete.
@@ -350,7 +355,7 @@ With the flag off, the draft is unchanged. The auto-confirm gates are unchanged 
 Whenever `--debug-dir` is set, each `event_NNN_pass2.json` record gets a `frameEvidence` block. It holds the Pass 1 hint, the per-frame tracklet boxes with team evidence, and the ball boxes, at full precision so a replay reproduces the live decisions. With the flag on, the record also gets a `refinedMatch` block and a `singleFrameTrackId`: `matchedTracklet` and `ocr` then describe the refined pick, and `singleFrameTrackId` keeps the single-frame pick apart. `replay-actor-refinement` re-runs the refinement on those blocks fully offline and compares it with the single-frame picks:
 
 ```powershell
-tta-video-analyzer replay-actor-refinement --draft .\output\full_match_v4_draft.json --debug-dir .\debug\full_match_v4 --labels .\eval_labels\full_match_v3_ground_truth.json
+tta-video-analyzer replay-actor-refinement --draft .\output\full_match_v4_draft.json --debug-dir .\debug\full_match_v4 --labels .\eval_labels\full_match_ground_truth.json
 ```
 
 How the replay scores each event:
@@ -377,7 +382,7 @@ No cap number is ever assumed: the lineup has no starter flag and goalkeepers ma
 `replay-goalkeepers` re-attributes the conceded goals and saves of an existing draft with the snapshot lineup, fully offline, and reports for every labelled goalkeeper event whether the paired row ranks the labelled cap first (coach mapping and ±5.0 s time pairing):
 
 ```powershell
-tta-video-analyzer replay-goalkeepers --draft .\output\full_match_v3_oriented.json --snapshot .\sample_snapshots\waterpolo_default_snapshot.json --labels .\eval_labels\full_match_v3_ground_truth.json --starting-gk-cap 1 --draft-out .\output\full_match_v3_goalkeepers.json
+tta-video-analyzer replay-goalkeepers --draft .\output\full_match_v3_oriented.json --snapshot .\sample_snapshots\waterpolo_default_snapshot.json --labels .\eval_labels\full_match_ground_truth.json --starting-gk-cap 1 --draft-out .\output\full_match_v3_goalkeepers.json
 ```
 
 ---

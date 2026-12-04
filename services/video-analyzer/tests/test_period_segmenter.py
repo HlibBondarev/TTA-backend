@@ -62,7 +62,9 @@ GT_STOPPAGES: tuple[tuple[tuple[float, float], ...], ...] = (
 )
 
 V3_DRAFT = Path(__file__).resolve().parents[1] / "output" / "full_match_v3_draft.json"
-V3_LABELS = Path(__file__).resolve().parents[1] / "eval_labels" / "full_match_v3_ground_truth.json"
+FULL_MATCH_LABELS = (
+    Path(__file__).resolve().parents[1] / "eval_labels" / "full_match_ground_truth.json"
+)
 
 
 def _anchor(
@@ -423,12 +425,12 @@ def test_v3_surviving_anchors_never_produce_a_period_without_active_time(
 
 
 @pytest.mark.skipif(
-    not (V3_DRAFT.is_file() and V3_LABELS.is_file()),
-    reason="local v3 draft and ground truth are not committed",
+    not (V3_DRAFT.is_file() and FULL_MATCH_LABELS.is_file()),
+    reason="local full-match draft and ground truth are not committed",
 )
 def test_oracle_replay_on_the_local_v3_draft_labels_all_rows_correctly() -> None:
     draft = json.loads(V3_DRAFT.read_text(encoding="utf-8"))
-    truth = parse_labels(V3_LABELS.read_text(encoding="utf-8"))
+    truth = parse_labels(FULL_MATCH_LABELS.read_text(encoding="utf-8"))
     assert isinstance(truth, FullMatchGroundTruth)
 
     replay = replay_period_segmentation(draft, WATER_POLO_RULES, oracle_boundary_anchors(truth))

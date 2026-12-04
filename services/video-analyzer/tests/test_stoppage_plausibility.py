@@ -344,15 +344,17 @@ def test_refinement_on_v3_anchors_keeps_active_time_in_every_period() -> None:
 
 
 V3_DRAFT = Path(__file__).resolve().parents[1] / "output" / "full_match_v3_draft.json"
-V3_LABELS = Path(__file__).resolve().parents[1] / "eval_labels" / "full_match_v3_ground_truth.json"
+FULL_MATCH_LABELS = (
+    Path(__file__).resolve().parents[1] / "eval_labels" / "full_match_ground_truth.json"
+)
 
 
 @pytest.mark.skipif(
-    not (V3_DRAFT.is_file() and V3_LABELS.is_file()),
-    reason="local v3 draft and ground truth are not committed",
+    not (V3_DRAFT.is_file() and FULL_MATCH_LABELS.is_file()),
+    reason="local full-match draft and ground truth are not committed",
 )
 def test_anchor_replay_on_the_local_v3_draft_meets_the_issue_targets() -> None:
-    truth = parse_labels(V3_LABELS.read_text(encoding="utf-8"))
+    truth = parse_labels(FULL_MATCH_LABELS.read_text(encoding="utf-8"))
     assert isinstance(truth, FullMatchGroundTruth)
     rules = rules_for_replay(PROFILE, periods_count=4, period_minutes=8.0)
     draft = json.loads(V3_DRAFT.read_text(encoding="utf-8"))
