@@ -126,6 +126,10 @@ class Settings(BaseSettings):
     # Multi-frame actor matching with event-time refinement and ball-carrier evidence (#183).
     # Off by default: its thresholds are provisional until tuned on v4 per-frame evidence.
     pass2_refined_actor_matching: bool = Field(default=False)
+    # Ball-release time anchoring before actor matching (#205). Re-centres the single-frame
+    # matcher, its ball sub-window and crop selection on the release time; independent of
+    # PASS2_REFINED_ACTOR_MATCHING. Without a visible release the Pass 1 time is kept.
+    pass2_time_anchoring: bool = Field(default=True)
     # Water-ROI and world-static suppression of Pass 2 ball and player detections (#204).
     # Thresholds live in the sport profile; this switch only turns the whole filter off.
     pass2_scene_filter: bool = Field(default=True)

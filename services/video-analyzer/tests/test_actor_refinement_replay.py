@@ -37,10 +37,13 @@ from video_analyzer.eval.actor_refinement_replay import (
     compare_ball_filter,
     replay_actor_refinement,
     static_ball_filter,
+    with_role_window,
 )
 from video_analyzer.eval.schema import FullMatchGroundTruth
 from video_analyzer.pass2.refined_matching import (
+    DEFAULT_SEARCH_WINDOW,
     MIN_REFINED_SCORE,
+    TIME_SOURCE_BALL_RELEASE,
     TIME_SOURCE_PASS1,
     BoxSample,
     CandidateSample,
@@ -51,9 +54,10 @@ from video_analyzer.pass2.refined_matching import (
     TimeRefinement,
 )
 from video_analyzer.pass2.scene_filter import FrameWarp
-from video_analyzer.sport.profile import DEFAULT_BALL_FILTER_SPEC
+from video_analyzer.sport.profile import DEFAULT_BALL_FILTER_SPEC, Pass2Window, WaterPoloProfile
 
 COMMAND = "replay-actor-refinement"
+_PASS1_TIME = TimeRefinement(EVENT_TIME, EVENT_TIME, TIME_SOURCE_PASS1, DEFAULT_SEARCH_WINDOW)
 ID_PREFIX = "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f"
 SHOT, STEAL, SAVE, GOAL = "54", "51", "55", "57"
 NAMES = {SHOT: "Shot on Goal", STEAL: "Steal", SAVE: "Save", GOAL: "Goal"}
@@ -271,9 +275,7 @@ def _row_with(
 
 def _refined_pick(track_id: int, score: float) -> RefinedMatch:
     candidate = RefinedCandidate(track_id, 0.0, 0.0, 0.0, 0.0, 0.0, score)
-    return RefinedMatch(
-        time=TimeRefinement(EVENT_TIME, TIME_SOURCE_PASS1, 1.5), candidates=(candidate,)
-    )
+    return RefinedMatch(time=_PASS1_TIME, candidates=(candidate,))
 
 
 def test_cap_less_label_is_unscored_but_keeps_its_time_error() -> None:
@@ -349,7 +351,7 @@ def test_record_ocr_block_decides_whether_ocr_ran() -> None:
     "refined",
     [
         None,
-        RefinedMatch(time=TimeRefinement(EVENT_TIME, TIME_SOURCE_PASS1, 1.5)),
+        RefinedMatch(time=_PASS1_TIME),
         _refined_pick(OTHER_TRACK, MIN_REFINED_SCORE - 0.01),
     ],
     ids=["no-refined-result", "no-candidate", "below-min-score"],
@@ -689,3 +691,74 @@ def test_cli_rejects_an_unknown_ball_filter(
 
     assert exc.value.code == 2
     assert "invalid choice: 'magic'" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------ role windows (#205)
+
+
+def _early_release_record() -> dict[str, Any]:
+    """A pre-#205 shot block whose ball is released 3 s before the Pass 1 time."""
+    early_release = EVENT_TIME - 3.0
+    evidence = _evidence(ball=_ball_path(early_release, start=EVENT_TIME - 4.0))
+    return _record(1, NEIGHBOUR_ID, 2, frameEvidence=evidence.to_dict())
+
+
+def test_profile_gives_pre_205_blocks_the_role_window_of_their_definition() -> None:
+    draft, records = make_draft(), {1: _early_release_record()}
+
+    symmetric = _row(replay_actor_refinement(draft, records), 1)
+    role = _row(replay_actor_refinement(draft, records, profile=WaterPoloProfile()), 1)
+
+    assert symmetric.refined is not None
+    assert role.refined is not None
+    assert symmetric.refined.time.window == DEFAULT_SEARCH_WINDOW
+    assert symmetric.refined.time.source == TIME_SOURCE_PASS1
+    assert role.refined.time.window == Pass2Window(4.0, 1.5)
+    assert role.refined.time.source == TIME_SOURCE_BALL_RELEASE
+    assert role.refined.time.refined_time_sec == pytest.approx(EVENT_TIME - 3.0)
+
+
+def test_non_shot_events_keep_the_default_window_under_a_profile() -> None:
+    evidence = _evidence(_hint(is_shot=False, is_ball_action=True))
+
+    windowed = with_role_window(evidence, _event(STEAL, EVENT_TIME), WaterPoloProfile())
+
+    assert windowed.hint.window == DEFAULT_SEARCH_WINDOW
+
+
+def test_role_window_copy_keeps_every_other_field() -> None:
+    evidence = replace(_evidence(), anchor=_PASS1_TIME)
+
+    windowed = with_role_window(evidence, _event(SHOT, EVENT_TIME), WaterPoloProfile())
+
+    assert windowed.hint == replace(evidence.hint, window=Pass2Window(4.0, 1.5))
+    assert replace(windowed, hint=evidence.hint) == evidence
+
+
+def test_a_persisted_window_wins_over_the_profile() -> None:
+    persisted = Pass2Window(1.0, 1.0)
+    evidence = _evidence(_hint(window=persisted))
+
+    windowed = with_role_window(evidence, _event(SHOT, EVENT_TIME), WaterPoloProfile())
+
+    assert windowed.hint.window == persisted
+
+
+def test_cli_replays_with_the_role_windows(tmp_path: Path) -> None:
+    draft_path = tmp_path / "draft.json"
+    draft_path.write_text(json.dumps(make_draft()), encoding="utf-8")
+    debug_dir = tmp_path / "debug"
+    debug_dir.mkdir()
+    (debug_dir / "event_001_pass2.json").write_text(
+        json.dumps(_early_release_record()), encoding="utf-8"
+    )
+    out = tmp_path / "replay.json"
+
+    code = cli_main(
+        [COMMAND, "--draft", str(draft_path), "--debug-dir", str(debug_dir), "--json-out", str(out)]
+    )
+
+    assert code == 0
+    refined = json.loads(out.read_text(encoding="utf-8"))["rows"][0]["refinedMatch"]
+    assert refined["timeSource"] == TIME_SOURCE_BALL_RELEASE
+    assert (refined["searchBeforeSec"], refined["searchAfterSec"]) == (4.0, 1.5)

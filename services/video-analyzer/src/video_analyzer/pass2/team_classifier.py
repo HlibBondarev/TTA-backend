@@ -2,16 +2,21 @@
 
 The classifier never hardcodes team colors: tracked/opponent colors come from runtime hints
 and the goalkeeper token/color from the active :class:`SportProfile`. Two independent signals
-vote per observation near the event time:
+vote per observation:
 
 1. the detector label (``"White team"``, ``"Goalkeeper"``, ...), and
 2. a lightweight HSV pixel vote on the head/cap zone of the same observation.
+
+Every observation of a tracklet votes (#205): a tracklet only spans one Pass 2 window (5-5.5 s
+by default), within which a cap color cannot change. The class therefore no longer depends on the
+event time, so an anchored time cannot flip it. A vote split between both teams is reported as
+``TEAM_VOTE_MIXED``, a hint that the tracker switched identities between two players.
 """
 
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING
@@ -28,10 +33,12 @@ from video_analyzer.pass2.color_constants import (
     LABEL_VOTE_WEIGHT,
     MIN_COLOR_PIXEL_SHARE,
     MIN_HSV_VOTES_TO_OVERRIDE_OPPONENT_LABEL,
+    MIN_MIXED_VOTE_OBSERVATIONS,
     MIN_ZONE_SIDE_PX,
     NAMED_COLOR_HSV_RANGES,
     OPPONENT_EXCLUSION_SHARE,
-    TEAM_WINDOW_HALF_SEC,
+    TEAM_VOTE_MIXED_MAX_SHARE,
+    TEAM_VOTE_MIXED_MIN_SHARE,
     TRACKED_CONFIRM_SHARE,
     canonical_color,
     colors_in_text,
@@ -43,6 +50,9 @@ from video_analyzer.sport.profile import DEFAULT_CAP_ZONE_GEOMETRY, CapZoneGeome
 if TYPE_CHECKING:
     from video_analyzer.media.ffmpeg_client import ExtractedFrame
     from video_analyzer.sport.context import AnalysisContext
+
+TEAM_VOTE_MIXED = "TEAM_VOTE_MIXED"
+"""Debug diagnostic: the tracklet's votes are split between both teams (#205)."""
 
 
 class TeamClass(StrEnum):
@@ -56,7 +66,7 @@ class TeamClass(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class TeamEvidence:
-    """Structured result of classifying one tracklet around the event time."""
+    """Structured result of classifying one tracklet over all its observations."""
 
     team_class: TeamClass = TeamClass.UNKNOWN
     confidence: float = 0.0
@@ -66,6 +76,27 @@ class TeamEvidence:
     observation_count: int = 0
     tracked_share: float = 0.0
     """Weighted share of votes (labels and cap color) pointing at the tracked team."""
+    opponent_share: float = 0.0
+    """Weighted share of votes pointing at the opponent; with ``tracked_share`` it sums to 1
+    whenever any team vote was cast."""
+
+    @property
+    def vote_mixed(self) -> bool:
+        """The team votes are split, e.g. after a tracker ID switch between two players.
+
+        Needs at least two observations and a tracked share inside the mixed band.
+        """
+        has_team_votes = self.tracked_share + self.opponent_share > 0.0
+        return (
+            has_team_votes
+            and self.observation_count >= MIN_MIXED_VOTE_OBSERVATIONS
+            and TEAM_VOTE_MIXED_MIN_SHARE <= self.tracked_share <= TEAM_VOTE_MIXED_MAX_SHARE
+        )
+
+    @property
+    def diagnostics(self) -> tuple[str, ...]:
+        """Debug-only diagnostics of the vote; never used for a decision."""
+        return (TEAM_VOTE_MIXED,) if self.vote_mixed else ()
 
     def to_debug_dict(self) -> dict[str, object]:
         """Return a JSON-serializable breakdown for debug artifacts."""
@@ -77,6 +108,8 @@ class TeamEvidence:
             "goalkeeperEvidence": self.goalkeeper_evidence,
             "observationCount": self.observation_count,
             "trackedShare": round(self.tracked_share, 4),
+            "opponentShare": round(self.opponent_share, 4),
+            "diagnostics": list(self.diagnostics),
         }
 
 
@@ -298,7 +331,7 @@ def _label_vote(label: str, spec: TeamClassificationSpec) -> tuple[TeamClass | N
 
 
 class TeamClassifier:
-    """Weighted vote classifier over tracklet observations near the event time.
+    """Weighted vote classifier over all observations of a tracklet.
 
     Detector labels carry a lower weight than head-zone HSV votes (``LABEL_VOTE_WEIGHT`` vs
     ``HSV_VOTE_WEIGHT``) because the detector frequently mislabels cap colors. Without frames
@@ -307,12 +340,10 @@ class TeamClassifier:
 
     def __init__(
         self,
-        window_half_sec: float = TEAM_WINDOW_HALF_SEC,
         min_pixel_share: float = MIN_COLOR_PIXEL_SHARE,
         opponent_share: float = OPPONENT_EXCLUSION_SHARE,
         tracked_share: float = TRACKED_CONFIRM_SHARE,
     ) -> None:
-        self._window_half_sec = window_half_sec
         self._min_pixel_share = min_pixel_share
         self._opponent_share = opponent_share
         self._tracked_share = tracked_share
@@ -320,50 +351,64 @@ class TeamClassifier:
     def classify(
         self,
         tracklet: Tracklet,
-        event_time_sec: float,
         frames_by_index: Mapping[int, ExtractedFrame] | None,
         spec: TeamClassificationSpec,
     ) -> TeamEvidence:
-        """Classify ``tracklet`` from observations within the window around ``event_time_sec``.
+        """Classify one tracklet from all its observations (see :meth:`classify_tracklets`)."""
+        return self.classify_tracklets((tracklet,), frames_by_index, spec)[tracklet.track_id]
+
+    def classify_tracklets(
+        self,
+        tracklets: Sequence[Tracklet],
+        frames_by_index: Mapping[int, ExtractedFrame] | None,
+        spec: TeamClassificationSpec,
+    ) -> dict[int, TeamEvidence]:
+        """Classify every tracklet from all of its observations in the Pass 2 window.
+
+        Frames are visited in index order and each native frame is decoded at most once for all
+        tracklets, then released, so a full-window vote costs one decode per window frame.
 
         Args:
-            tracklet: Candidate player tracklet.
-            event_time_sec: Event time used to select observations.
+            tracklets: Tracklets of one Pass 2 window.
             frames_by_index: Frames keyed by index for HSV voting; ``None`` disables HSV.
             spec: Colors, goalkeeper token and head-zone geometry to vote against.
 
         Returns:
-            Structured :class:`TeamEvidence`; ``UNKNOWN`` when no signal is available.
+            :class:`TeamEvidence` per track id; ``UNKNOWN`` when no signal is available.
         """
-        observations = self._window_observations(tracklet, event_time_sec)
+        tallies = {t.track_id: _VoteTally(observations=len(t.observations)) for t in tracklets}
+        by_frame: dict[int, list[tuple[_VoteTally, TrackletObservation]]] = {}
+        for tracklet in tracklets:
+            tally = tallies[tracklet.track_id]
+            for obs in tracklet.observations:
+                self._add_label_vote(tally, obs, spec)
+                by_frame.setdefault(obs.frame_index, []).append((tally, obs))
         palette = spec.hsv_palette()
+        if frames_by_index is not None and palette:
+            for frame_index in sorted(by_frame):
+                self._add_frame_hsv_votes(
+                    frames_by_index.get(frame_index), by_frame[frame_index], palette, spec
+                )
+        return {track_id: self._resolve(tally) for track_id, tally in tallies.items()}
+
+    def _add_frame_hsv_votes(
+        self,
+        frame: ExtractedFrame | None,
+        items: list[tuple[_VoteTally, TrackletObservation]],
+        palette: dict[str, TeamClass],
+        spec: TeamClassificationSpec,
+    ) -> None:
+        """Cast the HSV vote of every observation on one frame, decoding the frame once."""
+        if frame is None:
+            return
+        native = frame.native_bgr()
         panel_color = spec.goalkeeper_panel_color()
-        native_cache: dict[int, np.ndarray | None] = {}
-        tally = _VoteTally(observations=len(observations))
-        for obs in observations:
-            self._add_label_vote(tally, obs, spec)
-            native = self._native_frame(obs, frames_by_index, native_cache)
-            if native is None or not palette:
-                continue
+        for tally, obs in items:
             tally.hsv_observations += 1
             hsv = self._hsv_vote(native, obs, palette, panel_color, spec)
             if hsv.team_class is not None:
                 tally.hsv_votes[hsv.team_class] += 1
             tally.goalkeeper_hsv_flags += int(hsv.goalkeeper_flag)
-        return self._resolve(tally)
-
-    def _window_observations(
-        self, tracklet: Tracklet, event_time_sec: float
-    ) -> list[TrackletObservation]:
-        in_window = [
-            obs
-            for obs in tracklet.observations
-            if abs(obs.video_time_sec - event_time_sec) <= self._window_half_sec
-        ]
-        if in_window:
-            return in_window
-        nearest = tracklet.observation_nearest_to(event_time_sec)
-        return [nearest] if nearest is not None else []
 
     @staticmethod
     def _add_label_vote(
@@ -373,21 +418,6 @@ class TeamClassifier:
         if team_vote is not None:
             tally.label_votes[team_vote] += 1
         tally.goalkeeper_label_flags += int(is_goalkeeper)
-
-    @staticmethod
-    def _native_frame(
-        obs: TrackletObservation,
-        frames_by_index: Mapping[int, ExtractedFrame] | None,
-        native_cache: dict[int, np.ndarray | None],
-    ) -> np.ndarray | None:
-        if frames_by_index is None:
-            return None
-        frame = frames_by_index.get(obs.frame_index)
-        if frame is None:
-            return None
-        if obs.frame_index not in native_cache:
-            native_cache[obs.frame_index] = frame.native_bgr()
-        return native_cache[obs.frame_index]
 
     def _hsv_vote(
         self,
@@ -435,6 +465,7 @@ class TeamClassifier:
             goalkeeper_evidence=goalkeeper_evidence,
             observation_count=tally.observations,
             tracked_share=tracked_share,
+            opponent_share=opponent_share,
         )
 
     def _pick_class(

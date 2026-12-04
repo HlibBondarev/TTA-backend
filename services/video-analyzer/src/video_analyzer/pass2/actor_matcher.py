@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from math import hypot
 
@@ -12,10 +12,10 @@ from video_analyzer.pass2.auto_confirm_gates import runner_up_margin
 from video_analyzer.pass2.failure_reasons import Pass2FailureReason
 from video_analyzer.pass2.refined_matching import (
     MIN_REFINED_SCORE,
-    EventHint,
     FrameEvidence,
     RefinedMatch,
     SceneEvidence,
+    TimeRefinement,
     build_frame_evidence,
     refine_match,
 )
@@ -26,6 +26,7 @@ from video_analyzer.pass2.team_classifier import (
     TeamEvidence,
     observation_head_zone,
 )
+from video_analyzer.pass2.time_anchoring import event_hint
 from video_analyzer.pass2.tracker import (
     BBox,
     FrameDetection,
@@ -92,6 +93,21 @@ class CandidateBreakdown:
     time_penalty: float = 0.0
     exclusion_reason: str | None = None
     final_score: float | None = None
+
+    def with_team(self, evidence: TeamEvidence) -> CandidateBreakdown:
+        """Return a copy of this breakdown carrying the tracklet's team evidence."""
+        return CandidateBreakdown(
+            track_id=self.track_id,
+            team_evidence=evidence,
+            iou=self.iou,
+            proximity=self.proximity,
+            spatial_score=self.spatial_score,
+            team_bonus=self.team_bonus,
+            ball_bonus=self.ball_bonus,
+            time_penalty=self.time_penalty,
+            exclusion_reason=self.exclusion_reason,
+            final_score=self.final_score,
+        )
 
     def with_exclusion(self, reason: str) -> CandidateBreakdown:
         """Return a copy of this breakdown excluded for ``reason``."""
@@ -191,11 +207,27 @@ class _MatchInputs:
     diag: float
     is_goalkeeper_event: bool
     event_time_sec: float
+    """The anchored time (#205): the ball release, else the Pass 1 time."""
     spec: TeamClassificationSpec
     frames_by_index: dict[int, ExtractedFrame] | None
     ball_window: list[FrameDetection]
     all_ball_detections: tuple[FrameDetection, ...] = ()
     scene: SceneEvidence | None = None
+    time_anchor: TimeRefinement | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _SpatialCheck:
+    """Spatial gate of one tracklet, decided before any team classification."""
+
+    tracklet: Tracklet
+    breakdown: CandidateBreakdown
+    observation: TrackletObservation | None = None
+
+    @property
+    def passed(self) -> bool:
+        """The tracklet is spatially eligible and goes on to team and score evaluation."""
+        return self.breakdown.exclusion_reason is None
 
 
 class ActorMatcher:
@@ -243,6 +275,7 @@ class ActorMatcher:
         ball_detections: Sequence[FrameDetection] | None = None,
         collect_frame_evidence: bool = False,
         scene: SceneEvidence | None = None,
+        time_anchor: TimeRefinement | None = None,
     ) -> ActorMatchResult:
         """Match the actor and report why a tracklet was chosen, excluded or absent.
 
@@ -257,38 +290,50 @@ class ActorMatcher:
             collect_frame_evidence: Attach the per-frame evidence for the debug JSON even when
                 refinement is disabled. It never changes the selected tracklet.
             scene: Scene-filter evidence persisted with the per-frame evidence (#204).
+            time_anchor: Anchored event time and role window (#205). The nearest observation,
+                time penalty and ball sub-window centre on its time; ``None`` keeps the Pass 1
+                time.
 
         Returns:
             :class:`ActorMatchResult`. Opponent tracklets are never selected.
         """
+        event_time = _matching_time(candidate, time_anchor)
         if frame_width <= 0 or frame_height <= 0:
             return ActorMatchResult(
                 None,
                 Pass2FailureReason.NO_PLAYER_TRACKLET_MATCHED,
-                ball_detections_in_window=len(
-                    _ball_window(ball_detections, candidate.video_time_sec)
-                ),
+                ball_detections_in_window=len(_ball_window(ball_detections, event_time)),
             )
         inputs = self._build_inputs(
-            candidate, context, frame_width, frame_height, frames, ball_detections, scene
+            candidate,
+            context,
+            frame_width,
+            frame_height,
+            frames,
+            ball_detections,
+            scene,
+            time_anchor,
+        )
+        collect = self._refinement_enabled or collect_frame_evidence
+        checks = [self._spatial_check(t, inputs) for t in tracklets if t.observations]
+        # One full-window classification per tracklet, shared with the frame evidence (#205).
+        teams = self._classifier.classify_tracklets(
+            [check.tracklet for check in checks if collect or check.passed],
+            inputs.frames_by_index,
+            inputs.spec,
         )
         geometry = inputs.spec.geometry
-        breakdowns = [
-            self._evaluate(tracklet, inputs, geometry)
-            for tracklet in tracklets
-            if tracklet.observations
-        ]
+        breakdowns = [self._evaluate(check, teams, inputs, geometry) for check in checks]
         result = self._finalize(
-            candidate,
             tracklets,
             breakdowns,
             inputs,
             has_spatial_hint=inputs.target_bbox_px is not None,
         )
-        if not (self._refinement_enabled or collect_frame_evidence):
+        if not collect:
             return result
         return self._with_frame_evidence(
-            result, candidate, context, tracklets, inputs, (frame_width, frame_height)
+            result, candidate, context, tracklets, inputs, (frame_width, frame_height), teams
         )
 
     def _with_frame_evidence(
@@ -299,53 +344,26 @@ class ActorMatcher:
         tracklets: list[Tracklet],
         inputs: _MatchInputs,
         frame_size: tuple[int, int],
+        teams: Mapping[int, TeamEvidence],
     ) -> ActorMatchResult:
         """Attach the per-frame evidence and, when enabled, apply the refined re-ranking."""
-        teams = self._team_evidence_by_track(tracklets, result.breakdowns, inputs)
-        hint = EventHint(
-            event_time_sec=candidate.video_time_sec,
-            pass1_confidence=candidate.confidence,
-            target_bbox_normalized=_normalized_box(candidate.actor_bbox_normalized),
-            is_shot=candidate.definition.is_shot,
-            is_ball_action=context.profile.is_ball_action_event(
-                candidate.definition.event_definition_id
-            ),
-            is_goalkeeper_event=inputs.is_goalkeeper_event,
-        )
+        anchor = inputs.time_anchor
+        hint = event_hint(candidate, context.profile, anchor.window if anchor else None)
         evidence = build_frame_evidence(
             hint,
             frame_size[0],
             frame_size[1],
             tracklets,
             inputs.all_ball_detections,
-            {
-                track_id: (team.team_class, team.tracked_share, team.goalkeeper_evidence)
-                for track_id, team in teams.items()
-            },
+            teams,
             inputs.scene,
+            anchor,
         )
         if not self._refinement_enabled:
             return result.with_evidence(evidence)
         refined = refine_match(evidence)
         matched = _refined_matched(refined, tracklets, teams, inputs.target_bbox_px is not None)
         return result.with_evidence(evidence, refined, matched)
-
-    def _team_evidence_by_track(
-        self,
-        tracklets: list[Tracklet],
-        breakdowns: list[CandidateBreakdown],
-        inputs: _MatchInputs,
-    ) -> dict[int, TeamEvidence]:
-        """Team evidence of every tracklet, classifying those the single-frame pass skipped."""
-        known = {b.track_id: b.team_evidence for b in breakdowns if _was_classified(b)}
-        return {
-            tracklet.track_id: known.get(tracklet.track_id)
-            or self._classifier.classify(
-                tracklet, inputs.event_time_sec, inputs.frames_by_index, inputs.spec
-            )
-            for tracklet in tracklets
-            if tracklet.observations
-        }
 
     def _build_inputs(
         self,
@@ -356,6 +374,7 @@ class ActorMatcher:
         frames: Sequence[ExtractedFrame] | None,
         ball_detections: Sequence[FrameDetection] | None,
         scene: SceneEvidence | None = None,
+        time_anchor: TimeRefinement | None = None,
     ) -> _MatchInputs:
         target_bbox_px: BBox | None = None
         if candidate.actor_bbox_normalized is not None:
@@ -366,7 +385,7 @@ class ActorMatcher:
                 nx2 * frame_width,
                 ny2 * frame_height,
             )
-        event_time = candidate.video_time_sec
+        event_time = _matching_time(candidate, time_anchor)
         return _MatchInputs(
             target_bbox_px=target_bbox_px,
             diag=hypot(frame_width, frame_height),
@@ -379,44 +398,42 @@ class ActorMatcher:
             ball_window=_ball_window(ball_detections, event_time),
             all_ball_detections=tuple(ball_detections or ()),
             scene=scene,
+            time_anchor=time_anchor,
         )
 
-    def _evaluate(
-        self, tracklet: Tracklet, inputs: _MatchInputs, geometry: CapZoneGeometry
-    ) -> CandidateBreakdown:
+    def _spatial_check(self, tracklet: Tracklet, inputs: _MatchInputs) -> _SpatialCheck:
+        """Spatial components on the observation nearest the anchored time, and the gate."""
         obs = tracklet.observation_nearest_to(inputs.event_time_sec)
         if obs is None:
-            return CandidateBreakdown(
+            excluded = CandidateBreakdown(
                 track_id=tracklet.track_id, exclusion_reason=EXCLUDED_LOW_SPATIAL
             )
+            return _SpatialCheck(tracklet, excluded)
         iou, proximity, spatial = self._spatial_components(obs, inputs)
-        has_overlap = iou > 0.0
-        if (
-            inputs.target_bbox_px is not None
-            and not has_overlap
-            and spatial < self._min_spatial_score
-        ):
-            return CandidateBreakdown(
-                track_id=tracklet.track_id,
-                iou=iou,
-                proximity=proximity,
-                spatial_score=spatial,
-                exclusion_reason=EXCLUDED_LOW_SPATIAL,
-            )
-        evidence = self._classifier.classify(
-            tracklet, inputs.event_time_sec, inputs.frames_by_index, inputs.spec
+        breakdown = CandidateBreakdown(
+            track_id=tracklet.track_id, iou=iou, proximity=proximity, spatial_score=spatial
         )
-        base = CandidateBreakdown(
-            track_id=tracklet.track_id,
-            team_evidence=evidence,
-            iou=iou,
-            proximity=proximity,
-            spatial_score=spatial,
-        )
+        if inputs.target_bbox_px is not None and iou <= 0.0 and spatial < self._min_spatial_score:
+            breakdown = breakdown.with_exclusion(EXCLUDED_LOW_SPATIAL)
+        return _SpatialCheck(tracklet, breakdown, obs)
+
+    def _evaluate(
+        self,
+        check: _SpatialCheck,
+        teams: Mapping[int, TeamEvidence],
+        inputs: _MatchInputs,
+        geometry: CapZoneGeometry,
+    ) -> CandidateBreakdown:
+        """Team exclusion and score of a spatially eligible tracklet."""
+        if not check.passed or check.observation is None:
+            return check.breakdown
+        evidence = teams[check.tracklet.track_id]
+        base = check.breakdown.with_team(evidence)
         exclusion = _team_exclusion(evidence, inputs.is_goalkeeper_event)
         if exclusion is not None:
             return base.with_exclusion(exclusion)
-        return self._score(tracklet, obs, base, inputs, geometry, has_overlap)
+        has_overlap = base.iou > 0.0
+        return self._score(check.tracklet, check.observation, base, inputs, geometry, has_overlap)
 
     def _score(
         self,
@@ -468,7 +485,6 @@ class ActorMatcher:
 
     def _finalize(
         self,
-        candidate: Pass1EventCandidate,
         tracklets: list[Tracklet],
         breakdowns: list[CandidateBreakdown],
         inputs: _MatchInputs,
@@ -489,7 +505,7 @@ class ActorMatcher:
             )
         best = max(scored, key=lambda b: b.final_score or 0.0)
         tracklet = by_id[best.track_id]
-        obs = tracklet.observation_nearest_to(candidate.video_time_sec) or tracklet.observations[0]
+        obs = tracklet.observation_nearest_to(inputs.event_time_sec) or tracklet.observations[0]
         is_tied = sum(b.final_score == best.final_score for b in scored) > 1
         matched = MatchedTracklet(
             tracklet=tracklet,
@@ -509,22 +525,15 @@ class ActorMatcher:
         )
 
 
-def _was_classified(breakdown: CandidateBreakdown) -> bool:
-    """True when the single-frame pass ran the team classifier on this tracklet."""
-    evidence = breakdown.team_evidence
-    return evidence.observation_count > 0 or evidence.team_class != TeamClass.UNKNOWN
-
-
-def _normalized_box(box: Sequence[float] | None) -> tuple[float, float, float, float] | None:
-    if box is None or len(box) != 4:
-        return None
-    return float(box[0]), float(box[1]), float(box[2]), float(box[3])
+def _matching_time(candidate: Pass1EventCandidate, time_anchor: TimeRefinement | None) -> float:
+    """The time the single-frame matcher centres on: the anchored time, else Pass 1's."""
+    return time_anchor.refined_time_sec if time_anchor is not None else candidate.video_time_sec
 
 
 def _refined_matched(
     refined: RefinedMatch,
     tracklets: list[Tracklet],
-    teams: dict[int, TeamEvidence],
+    teams: Mapping[int, TeamEvidence],
     has_spatial_hint: bool,
 ) -> MatchedTracklet | None:
     """The refined pick as a :class:`MatchedTracklet`, or ``None`` when it is too weak."""
