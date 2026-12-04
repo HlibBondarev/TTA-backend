@@ -6,10 +6,12 @@ confidence is its ``eventConfidence``, and its period side comes from the draft'
 ``diagnostics.orientation.defendedSideByPeriod``. An explicit period-1 defended side overrides
 the draft's own side.
 
-Pass 1 label-conflict groups, which gate the ``Save`` / ``Steal`` pair, come from the run's
-debug directory. ``pass1/merged_candidates.json`` names the groups' candidates, and
-``pipeline/stages.json`` links those candidates to draft event ids. Without the debug directory
-no conflict group is known, so a ``Save`` / ``Steal`` pair is always kept.
+Two inputs come only from the run's debug directory. ``pass1/merged_candidates.json`` holds the
+Pass 1 label-conflict groups, which gate the ``Save`` / ``Steal`` pair, and each candidate's
+observed ``goal_side``, which the draft does not carry. ``pipeline/stages.json`` links those
+candidates to draft event ids. Without the debug directory no conflict group is known, so a
+``Save`` / ``Steal`` pair is always kept. The observed goal sides are then unavailable as well:
+only the zone hints place an event at a goal, and the summary reports this limitation.
 
 Events created by goal back-tracking are never touched: in the pipeline they are created after
 the suppression. The returned draft is a copy without the removed events, plus a
@@ -41,6 +43,9 @@ if TYPE_CHECKING:
 SIDE_SOURCE_DRAFT: str = "draft_orientation"
 SIDE_SOURCE_HINT: str = "period1_hint"
 SIDE_SOURCE_NONE: str = "unresolved"
+GOAL_SIDES_UNAVAILABLE: str = (
+    "observed goal sides unavailable (no --debug-dir): only zone hints place events at a goal"
+)
 _EVENTS_KEY = "events"
 
 
@@ -87,6 +92,8 @@ class DuplicateReplay:
     side_source: str
     events_before: int
     conflict_groups: int = 0
+    # Events whose Pass 1 observed goal side was restored; ``None`` when none were available.
+    goal_sides_restored: int | None = None
     duplicates: list[ReplayedDuplicate] = field(default_factory=list)
 
     @property
@@ -97,16 +104,23 @@ class DuplicateReplay:
         return {
             "sideSource": self.side_source,
             "conflictGroups": self.conflict_groups,
+            "goalSidesRestored": self.goal_sides_restored,
             "eventsBefore": self.events_before,
             "eventsAfter": self.events_after,
             "suppressed": [item.to_dict() for item in self.duplicates],
         }
 
     def render_lines(self) -> list[str]:
+        goal_sides = (
+            GOAL_SIDES_UNAVAILABLE
+            if self.goal_sides_restored is None
+            else f"{self.goal_sides_restored} observed goal side(s) restored"
+        )
         return [
             "Duplicate suppression replay",
             f"  Events: {self.events_before} -> {self.events_after} (sides from "
             f"{self.side_source}, {self.conflict_groups} conflict group(s))",
+            f"  Note: {goal_sides}",
             *(f"    {item.render()}" for item in self.duplicates),
         ]
 
@@ -117,6 +131,7 @@ def replay_duplicates(
     *,
     orientation: MatchOrientation | None = None,
     conflict_groups: Sequence[Sequence[UUID]] = (),
+    goal_sides: Mapping[UUID, str] | None = None,
 ) -> DuplicateReplay:
     """Suppress the near-duplicates of a copy of ``draft``.
 
@@ -124,6 +139,8 @@ def replay_duplicates(
         orientation: Overrides the draft's own period sides when given.
         conflict_groups: Pass 1 label-conflict groups as draft event ids (see
             :func:`artifact_conflict_groups`); ids missing from the draft are ignored.
+        goal_sides: Pass 1 observed goal side per draft event id (see
+            :func:`artifact_goal_sides`); ``None`` when the run's artifacts are unavailable.
 
     Raises:
         ValueError: When ``draft`` is not draft-shaped.
@@ -133,6 +150,7 @@ def replay_duplicates(
     items: list[dict[str, Any]] = replayed.get(_EVENTS_KEY, [])
     events = [draft_event_candidate(item) for item in items]
     side_source = _annotate_sides(events, replayed, orientation)
+    restored = None if goal_sides is None else _restore_goal_sides(events, goal_sides)
     groups = _groups_of(events, conflict_groups)
     suppression = suppress_duplicates(events, groups, profile)
     replay = DuplicateReplay(
@@ -140,6 +158,7 @@ def replay_duplicates(
         side_source=side_source,
         events_before=len(events),
         conflict_groups=len(groups),
+        goal_sides_restored=restored,
         duplicates=_replayed(events, suppression),
     )
     _apply_to_draft(replayed, items, events, suppression)
@@ -156,6 +175,29 @@ def artifact_conflict_groups(
     return [
         [links[member] for member in group if member in links] for group in merged.conflict_groups
     ]
+
+
+def artifact_goal_sides(
+    merged: MergedCandidatesArtifact | None, stages: StagesArtifact | None
+) -> dict[UUID, str] | None:
+    """Pass 1 observed goal side per draft event id, or ``None`` without both artifacts."""
+    if merged is None or stages is None:
+        return None
+    links = stages.draft_event_ids
+    return {
+        links[record.candidate_id]: record.goal_side
+        for record in merged.candidates
+        if record.goal_side is not None and record.candidate_id in links
+    }
+
+
+def _restore_goal_sides(
+    events: Sequence[Pass1EventCandidate], goal_sides: Mapping[UUID, str]
+) -> int:
+    """Give each event its observed goal side; return how many got one."""
+    for event in events:
+        event.goal_side = as_goal_side(goal_sides.get(event.event_id))
+    return sum(1 for event in events if event.goal_side is not None)
 
 
 def _annotate_sides(

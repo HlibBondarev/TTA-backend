@@ -33,6 +33,7 @@ from video_analyzer.eval.anchor_replay import (
 from video_analyzer.eval.duplicate_replay import (
     DuplicateReplay,
     artifact_conflict_groups,
+    artifact_goal_sides,
     replay_duplicates,
 )
 from video_analyzer.eval.full_match import (
@@ -839,7 +840,7 @@ def _run_replay_duplicates(args: argparse.Namespace) -> int:
         return 2
     try:
         replay = _replay_duplicates(args, inputs[0])
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError, OSError) as exc:
         print(f"Error: cannot replay the duplicate suppression: {exc}", file=sys.stderr)
         return 2
     print("\n".join(replay.render_lines()))
@@ -850,26 +851,30 @@ def _run_replay_duplicates(args: argparse.Namespace) -> int:
 
 
 def _replay_duplicates(args: argparse.Namespace, draft_path: Path) -> DuplicateReplay:
-    """Replay ``--draft`` with the conflict groups of ``--debug-dir``.
+    """Replay ``--draft`` with the conflict groups and observed goal sides of ``--debug-dir``.
 
     Raises:
         ValueError: When the draft or the replay bundle cannot be read.
+        OSError: When the draft file cannot be opened.
     """
     draft = json.loads(draft_path.read_text(encoding="utf-8"))
     profile = WaterPoloProfile()
     groups: list[list[UUID]] = []
+    goal_sides: dict[UUID, str] | None = None
     if args.debug_dir is not None:
         # Imported here: importing the debug package first would close a debug <-> verifier cycle.
         from video_analyzer.debug import load_replay_bundle
 
         bundle = load_replay_bundle(Path(args.debug_dir))
         groups = artifact_conflict_groups(bundle.merged_candidates, bundle.stages)
+        goal_sides = artifact_goal_sides(bundle.merged_candidates, bundle.stages)
     side = args.period1_defended_side
     return replay_duplicates(
         draft,
         profile,
         orientation=hinted_orientation(profile, side) if side else None,
         conflict_groups=groups,
+        goal_sides=goal_sides,
     )
 
 

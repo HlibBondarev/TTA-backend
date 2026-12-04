@@ -80,7 +80,9 @@ def suppress_duplicates(
     """Remove verified near-duplicates from ``events`` (the input is not modified).
 
     Candidate pairs are settled closest first, so in a chain of three detections the two nearest
-    collapse before the survivor is compared with the third.
+    collapse before the survivor is compared with the third. A merged group keeps the first known
+    goal side of its members, so a chain can never join events at opposite goals; every record
+    names the group's final survivor as the kept event.
 
     Args:
         events: Verified events; ``UNVERIFIED`` and back-tracked events are never touched.
@@ -97,16 +99,42 @@ def suppress_duplicates(
     eligible = sorted(
         (event for event in events if _is_eligible(event)), key=lambda e: e.video_time_sec
     )
-    removed: dict[int, SuppressedDuplicate] = {}
-    for first, second in sorted(_duplicate_pairs(eligible, rules, group_of), key=_pair_order):
-        if id(first) in removed or id(second) in removed:
-            continue
-        kept, loser = _rank(first, second)
-        removed[id(loser)] = SuppressedDuplicate(removed=loser, kept=kept)
+    pairs = sorted(_duplicate_pairs(eligible, rules, group_of), key=_pair_order)
+    removed = _settle_pairs(pairs, eligible)
     return DuplicateSuppression(
         events=[event for event in events if id(event) not in removed],
-        suppressed=sorted(removed.values(), key=lambda item: item.removed.video_time_sec),
+        suppressed=_final_records(removed),
     )
+
+
+def _settle_pairs(
+    pairs: Sequence[tuple[Pass1EventCandidate, Pass1EventCandidate]],
+    events: Sequence[Pass1EventCandidate],
+) -> dict[int, SuppressedDuplicate]:
+    """Merge the pairs in order; a merge whose groups name different goals is skipped."""
+    group_sides = {id(event): goal_side_key(event) for event in events}
+    removed: dict[int, SuppressedDuplicate] = {}
+    for first, second in pairs:
+        if id(first) in removed or id(second) in removed:
+            continue
+        left, right = group_sides[id(first)], group_sides[id(second)]
+        if left is not None and right is not None and left != right:
+            continue
+        kept, loser = _rank(first, second)
+        group_sides[id(kept)] = left if left is not None else right
+        removed[id(loser)] = SuppressedDuplicate(removed=loser, kept=kept)
+    return removed
+
+
+def _final_records(removed: Mapping[int, SuppressedDuplicate]) -> list[SuppressedDuplicate]:
+    """Records in time order, each naming the surviving event its group was merged into."""
+    records: list[SuppressedDuplicate] = []
+    for item in removed.values():
+        kept = item.kept
+        while id(kept) in removed:
+            kept = removed[id(kept)].kept
+        records.append(SuppressedDuplicate(removed=item.removed, kept=kept))
+    return sorted(records, key=lambda record: record.removed.video_time_sec)
 
 
 def _is_eligible(event: Pass1EventCandidate) -> bool:

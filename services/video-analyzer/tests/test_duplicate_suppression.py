@@ -244,8 +244,20 @@ def test_the_closest_pair_settles_first_and_a_removed_event_is_never_compared_ag
     assert result.events == [best]
     assert [(item.removed, item.kept) for item in result.suppressed] == [
         (first, best),
-        (removed_first, first),
+        (removed_first, best),
     ]
+    assert all(f"id {best.event_id}" in warning for warning in result.warnings)
+
+
+def test_a_chain_never_joins_events_at_opposite_goals() -> None:
+    left = _event("Save", 100.0, zone="left_goal", confidence=0.5)
+    unknown = _event("Save", 100.25, zone=None, confidence=0.75)
+    right = _event("Save", 100.75, zone="right_goal", confidence=1.0)
+
+    result = suppress_duplicates([left, unknown, right], [], PROFILE)
+
+    assert result.events == [unknown, right]
+    assert [(item.removed, item.kept) for item in result.suppressed] == [(left, unknown)]
 
 
 def test_kept_events_stay_in_input_order_and_the_input_is_not_modified() -> None:

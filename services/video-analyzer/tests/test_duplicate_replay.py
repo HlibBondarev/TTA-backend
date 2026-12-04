@@ -12,6 +12,7 @@ import pytest
 
 from video_analyzer.cli import main as cli_main
 from video_analyzer.debug.models import (
+    MergedCandidateRecord,
     MergedCandidatesArtifact,
     StagesArtifact,
     merged_candidates_path,
@@ -22,6 +23,7 @@ from video_analyzer.eval.duplicate_replay import (
     SIDE_SOURCE_HINT,
     SIDE_SOURCE_NONE,
     artifact_conflict_groups,
+    artifact_goal_sides,
     replay_duplicates,
 )
 from video_analyzer.eval.orientation_replay import hinted_orientation
@@ -175,6 +177,64 @@ def test_artifact_conflict_groups_map_candidate_ids_to_draft_event_ids() -> None
     assert artifact_conflict_groups(merged, None) == []
 
 
+def _two_steals_at_opposite_goals() -> dict[str, Any]:
+    """Two center-zone steals 0.5 s apart; only Pass 1's goal sides tell them apart."""
+    draft = _draft()
+    draft["events"] = [
+        _event(wp.STEAL, 100.0, "center"),
+        _event(wp.STEAL, 100.5, "center"),
+    ]
+    return draft
+
+
+def test_restored_observed_goal_sides_keep_events_at_opposite_goals() -> None:
+    draft = _two_steals_at_opposite_goals()
+    first, second = (UUID(item["id"]) for item in draft["events"])
+
+    replay = replay_duplicates(draft, PROFILE, goal_sides={first: "left", second: "right"})
+
+    assert replay.duplicates == []
+    assert replay.goal_sides_restored == 2
+    assert replay.to_dict()["goalSidesRestored"] == 2
+
+
+def test_without_observed_goal_sides_the_replay_reports_the_limitation() -> None:
+    replay = replay_duplicates(_two_steals_at_opposite_goals(), PROFILE)
+
+    assert len(replay.duplicates) == 1
+    assert replay.goal_sides_restored is None
+    assert any("observed goal sides unavailable" in line for line in replay.render_lines())
+
+
+def _record(candidate_id: str, goal_side: str | None) -> MergedCandidateRecord:
+    return MergedCandidateRecord(
+        candidate_id=candidate_id,
+        video_time_sec=100.0,
+        period_number=1,
+        event_definition_id=wp.STEAL,
+        prompt_code="EVT",
+        acting_team="tracked",
+        tracked_attack_direction="unknown",
+        goal_side=goal_side,
+        confidence=0.9,
+        needs_review=False,
+    )
+
+
+def test_artifact_goal_sides_map_candidate_sides_to_draft_event_ids() -> None:
+    first, second = uuid4(), uuid4()
+    merged = MergedCandidatesArtifact(
+        job_id=JOB_ID,
+        raw_event_count=3,
+        candidates=[_record("cand001", "left"), _record("cand002", None), _record("x", "right")],
+    )
+    stages = StagesArtifact(job_id=JOB_ID, draft_event_ids={"cand001": first, "cand002": second})
+
+    assert artifact_goal_sides(merged, stages) == {first: "left"}
+    assert artifact_goal_sides(None, stages) is None
+    assert artifact_goal_sides(merged, None) is None
+
+
 def test_replay_rejects_a_payload_that_is_not_a_draft() -> None:
     with pytest.raises(ValueError, match="events"):
         replay_duplicates({"events": "nope"}, PROFILE)
@@ -258,6 +318,22 @@ def test_cli_rejects_bad_inputs(
 
     assert cli_main([COMMAND, "--draft", str(draft), "--draft-out", out, *args]) == 2
     assert message in capsys.readouterr().err
+
+
+def test_cli_reports_an_unreadable_draft_without_a_traceback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    draft = _write(tmp_path / "draft.json", _draft())
+
+    def _denied(*args: Any, **kwargs: Any) -> str:
+        raise PermissionError("access denied")
+
+    monkeypatch.setattr(Path, "read_text", _denied)
+
+    status = cli_main([COMMAND, "--draft", str(draft), "--draft-out", str(tmp_path / "o.json")])
+
+    assert status == 2
+    assert "cannot replay the duplicate suppression: access denied" in capsys.readouterr().err
 
 
 def test_cli_never_overwrites_the_input_draft(

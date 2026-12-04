@@ -316,7 +316,7 @@ Pass 1 deduplication merges only cross-chunk events with the same label and matc
 
 The event with the higher verifier confidence is kept, then the earlier one. `UNVERIFIED` events are never touched. Each removal adds a `DUPLICATE_SUPPRESSED` warning with the kept event's draft id. The windows and pairs live in the sport profile (`duplicate_suppression_rules`), keyed by system definition ids.
 
-`replay-duplicates` re-applies the step to an existing draft, fully offline. The period sides come from the draft's `diagnostics.orientation`, or from `--period1-defended-side`. With `--debug-dir`, the run's label-conflict groups gate the Save / Steal pair; without it, every Save / Steal pair is kept. Events created by goal back-tracking are skipped: in the pipeline they appear after the step.
+`replay-duplicates` re-applies the step to an existing draft, fully offline. The period sides come from the draft's `diagnostics.orientation`, or from `--period1-defended-side`. With `--debug-dir`, the run's label-conflict groups gate the Save / Steal pair, and each event gets back the goal side Pass 1 observed, which the draft does not carry. Without it, every Save / Steal pair is kept and only zone hints place events at a goal; the replay prints this limitation. Events created by goal back-tracking are skipped: in the pipeline they appear after the step.
 
 ```powershell
 tta-video-analyzer replay-duplicates --draft .\output\full_match_v4_draft.json --debug-dir .\debug\full_match_v4 --draft-out .\output\full_match_v4_dedup.json --json-out .\output\full_match_v4_dedup_summary.json
