@@ -33,6 +33,7 @@ from video_analyzer.pass2.scene_filter import (
     FrameWarp,
     RejectReason,
     SceneFilter,
+    WaterMask,
     WaterMaskSource,
     apply,
     build_water_mask,
@@ -319,6 +320,16 @@ def test_water_mask_is_unusable_without_enough_water() -> None:
     assert build_water_mask([], WATER) is None
 
 
+def test_thin_band_on_a_4k_frame_never_collapses_to_an_empty_region() -> None:
+    """A 5 px band of a 4K frame is under one 480 px mask pixel; it must still be measured."""
+    all_water = WaterMask(np.ones((270, 480), dtype=bool), 3840, 2160, WaterMaskSource.FRAMES)
+    far_player = (96.0, 95.0, 120.0, 115.0)
+
+    assert all_water.bottom_band_share(far_player, 0.25) == 1.0
+    assert all_water.region_share((-50.0, 10.0, -10.0, 20.0)) == 0.0
+    assert all_water.region_share((3850.0, 10.0, 3900.0, 20.0)) == 0.0
+
+
 def test_pool_roi_takes_precedence_over_the_color_mask() -> None:
     upper_half = ((0.0, 0.0), (1.0, 0.0), (1.0, 0.5), (0.0, 0.5))
 
@@ -455,6 +466,26 @@ def test_bad_v2_candidates_are_rejected(key: str, value: object, message: str) -
     payload["ballCandidates"][0][key] = value
 
     with pytest.raises(ValueError, match=message):
+        FrameEvidence.from_dict(payload)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("ballCandidates", [None]),
+        ("ballCandidates", "abc"),
+        ("excludedPlayers", [7]),
+        ("schemaVersion", []),
+        ("schemaVersion", {}),
+        ("schemaVersion", True),
+        ("schemaVersion", 2.5),
+    ],
+)
+def test_malformed_v2_blocks_raise_value_error(key: str, value: object) -> None:
+    payload = FrameEvidence.from_dict(_v1_block()).to_dict()
+    payload[key] = value
+
+    with pytest.raises(ValueError):
         FrameEvidence.from_dict(payload)
 
 

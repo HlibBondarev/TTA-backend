@@ -436,7 +436,8 @@ def test_debug_records_persist_per_frame_evidence_without_refinement_by_default(
     evidence = payload["frameEvidence"]
     assert evidence["schemaVersion"] == FRAME_EVIDENCE_SCHEMA_VERSION
     assert len(evidence["frameWarps"]) == len(evidence["tracks"][0]["observations"])
-    assert "ballCandidates" in evidence and "ball" not in evidence
+    assert "ballCandidates" in evidence
+    assert "ball" not in evidence
     assert evidence["tracks"][0]["teamClass"] == "tracked"
     assert evidence["tracks"][0]["observations"]
     assert "refinedMatch" not in payload

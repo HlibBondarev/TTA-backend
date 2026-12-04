@@ -177,6 +177,8 @@ class CandidateSample:
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> CandidateSample:
+        if not isinstance(payload, Mapping):
+            raise ValueError(f"candidate must be an object, got {type(payload).__name__}.")
         reason = payload.get(_KEY_REJECT_REASON)
         return cls(
             sample=BoxSample.from_dict(payload),
@@ -331,7 +333,11 @@ class FrameEvidence:
             ValueError: On an unknown schema version or a malformed block.
         """
         version = payload.get("schemaVersion")
-        if version not in SUPPORTED_FRAME_EVIDENCE_SCHEMA_VERSIONS:
+        if (
+            isinstance(version, bool)
+            or not isinstance(version, int)
+            or version not in SUPPORTED_FRAME_EVIDENCE_SCHEMA_VERSIONS
+        ):
             raise ValueError(f"unsupported frameEvidence schemaVersion: {version!r}")
         try:
             scene = None

@@ -24,7 +24,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from math import hypot
+from math import ceil, floor, hypot
 
 import cv2
 import numpy as np
@@ -204,10 +204,11 @@ class WaterMask:
     def _to_mask(self, box: BBox) -> tuple[int, int, int, int]:
         sx, sy = self._scale()
         height, width = self.mask.shape[:2]
-        x1 = min(width, max(0, int(round(box[0] * sx))))
-        y1 = min(height, max(0, int(round(box[1] * sy))))
-        x2 = min(width, max(0, int(round(box[2] * sx))))
-        y2 = min(height, max(0, int(round(box[3] * sy))))
+        # Outward rounding: a box thinner than one mask pixel still covers that pixel.
+        x1 = min(width, max(0, floor(box[0] * sx)))
+        y1 = min(height, max(0, floor(box[1] * sy)))
+        x2 = min(width, max(0, ceil(box[2] * sx)))
+        y2 = min(height, max(0, ceil(box[3] * sy)))
         return x1, y1, max(x1, x2), max(y1, y2)
 
 
@@ -439,10 +440,11 @@ def select_balls(
             for index, sighting in enumerate(sightings)
             if sighting.frame_index == frame_index and result[index] is None
         ]
-        ranked = sorted(
-            eligible,
-            key=lambda index: _rank_key(sightings[index], centers[index], previous, spec, diagonal),
-        )
+        keys = {
+            index: _rank_key(sightings[index], centers[index], previous, spec, diagonal)
+            for index in eligible
+        }
+        ranked = sorted(eligible, key=keys.__getitem__)
         for rank, index in enumerate(ranked):
             if rank >= max_per_frame:
                 result[index] = RejectReason.NOT_SELECTED

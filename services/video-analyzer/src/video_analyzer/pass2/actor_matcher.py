@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from math import hypot
 
 from video_analyzer.media.ffmpeg_client import ExtractedFrame
@@ -269,11 +269,8 @@ class ActorMatcher:
                     _ball_window(ball_detections, candidate.video_time_sec)
                 ),
             )
-        inputs = replace(
-            self._build_inputs(
-                candidate, context, frame_width, frame_height, frames, ball_detections
-            ),
-            scene=scene,
+        inputs = self._build_inputs(
+            candidate, context, frame_width, frame_height, frames, ball_detections, scene
         )
         geometry = inputs.spec.geometry
         breakdowns = [
@@ -358,6 +355,7 @@ class ActorMatcher:
         frame_height: int,
         frames: Sequence[ExtractedFrame] | None,
         ball_detections: Sequence[FrameDetection] | None,
+        scene: SceneEvidence | None = None,
     ) -> _MatchInputs:
         target_bbox_px: BBox | None = None
         if candidate.actor_bbox_normalized is not None:
@@ -380,6 +378,7 @@ class ActorMatcher:
             frames_by_index={f.index: f for f in frames} if frames is not None else None,
             ball_window=_ball_window(ball_detections, event_time),
             all_ball_detections=tuple(ball_detections or ()),
+            scene=scene,
         )
 
     def _evaluate(

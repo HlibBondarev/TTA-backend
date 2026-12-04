@@ -682,9 +682,10 @@ def test_cli_rejects_an_unknown_ball_filter(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     draft, debug_dir, labels = _write_inputs(tmp_path)
+    args = _args(draft, debug_dir, labels, "--ball-filter", "magic")
 
     with pytest.raises(SystemExit) as exc:
-        cli_main(_args(draft, debug_dir, labels, "--ball-filter", "magic"))
+        cli_main(args)
 
     assert exc.value.code == 2
     assert "invalid choice: 'magic'" in capsys.readouterr().err
