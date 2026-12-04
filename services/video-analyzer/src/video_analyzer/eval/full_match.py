@@ -473,13 +473,16 @@ def top_candidate_caps(candidates: Sequence[EvalDraftCandidate] | None, k: int) 
 
 
 def reviewer_caps(event: EvalDraftEvent, k: int) -> frozenset[int]:
-    """The resolved cap (rank 1) plus the unambiguous top-``k`` candidate caps of ``event``."""
-    resolved = (
-        frozenset({event.resolved_cap_number}) if event.resolved_cap_number is not None else None
-    )
-    if resolved is not None and k <= 1:
-        return resolved
-    return (resolved or frozenset()) | top_candidate_caps(event.candidate_lineup_ids, k)
+    """At most ``k`` caps a reviewer sees first for ``event``.
+
+    The resolved cap, when present, takes the first slot; the remaining ``k - 1`` slots go to
+    the unambiguous top other candidates. Without a resolved cap all ``k`` slots are candidates.
+    """
+    resolved = event.resolved_cap_number
+    if resolved is None:
+        return top_candidate_caps(event.candidate_lineup_ids, k)
+    others = [c for c in event.candidate_lineup_ids or () if c.cap_number != resolved]
+    return frozenset({resolved}) | top_candidate_caps(others, k - 1)
 
 
 def score_candidate_caps(
@@ -598,7 +601,7 @@ def _unpaired_details(
     """Return the false draft anchors and the missed ground-truth anchors, in time order."""
     paired_predicted = {pred_idx for pred_idx, _ in pairs}
     paired_labeled = {label_idx for _, label_idx in pairs}
-    false = tuple(
+    false = (
         AnchorDetail(
             video_time_sec=anchor.video_time_sec,
             type=anchor.type,
@@ -608,7 +611,7 @@ def _unpaired_details(
         for idx, anchor in enumerate(predicted)
         if idx not in paired_predicted
     )
-    missed = tuple(
+    missed = (
         AnchorDetail(
             video_time_sec=anchor.scored_time_sec,
             type=str(anchor.type),

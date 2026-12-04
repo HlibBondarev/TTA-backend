@@ -102,6 +102,23 @@ def test_reviewer_caps_put_the_resolved_cap_first() -> None:
     assert reviewer_caps(event, 3) == {7, 6, 3}
 
 
+def test_resolved_cap_takes_one_of_the_k_slots() -> None:
+    # The resolved cap is not among the ranked candidates: only k - 1 candidates follow it.
+    event = EvalDraftEvent(
+        video_time_sec=1.0,
+        event_definition_id=STEAL_ID,
+        resolved_cap_number=7,
+        candidate_lineup_ids=_candidates((9, 0.9), (6, 0.8), (3, 0.7)),
+    )
+    assert reviewer_caps(event, 1) == {7}
+    assert reviewer_caps(event, 3) == {7, 9, 6}
+    # A tie for the last remaining slot is never a hit.
+    tied = event.model_copy(
+        update={"candidate_lineup_ids": _candidates((9, 0.9), (6, 0.8), (3, 0.8))}
+    )
+    assert reviewer_caps(tied, 3) == {7, 9}
+
+
 def test_candidate_cap_metrics_share_the_cap_accuracy_denominator() -> None:
     truth = _truth(
         [
