@@ -9,8 +9,11 @@ comes from the lineup role, not from spatial matching, crops or cap OCR:
   goal, so a person has to decide.
 * **Two or more goalkeepers**: the candidates are the goalkeepers only and the event stays in
   review (``MULTIPLE_GOALKEEPERS_IN_LINEUP``). The lineup has no starter flag and goalkeepers
-  may rotate, so no cap number is ever assumed. The optional starting-goalkeeper hint only ranks
-  that goalkeeper first.
+  may rotate, so the event is never auto-confirmed. Without a starting-goalkeeper hint no cap is
+  resolved. With a hint that matches a goalkeeper, that goalkeeper is ranked first and resolved
+  (``STARTING_GOALKEEPER_ASSUMED``, still in review, #201), unless the same guardrails as the
+  single-goalkeeper case block it: a recent exclusion of the hinted goalkeeper
+  (``GOALKEEPER_RECENTLY_EXCLUDED``) or an ``OPPONENT_GOALKEEPER_SIDE`` violation.
 * **No goalkeeper**: review (``NO_GOALKEEPER_IN_LINEUP``) with no candidates.
 
 Event-level review reasons from Pass 1 (low event confidence, verifier notes) and the existing
@@ -30,6 +33,7 @@ from video_analyzer.pass2.failure_reasons import (
     REVIEW_MULTIPLE_GOALKEEPERS_IN_LINEUP,
     REVIEW_NO_GOALKEEPER_IN_LINEUP,
     REVIEW_OPPONENT_GOALKEEPER_SIDE,
+    REVIEW_STARTING_GOALKEEPER_ASSUMED,
 )
 from video_analyzer.schemas.draft import CandidateLineup
 from video_analyzer.schemas.request import LineupEntry
@@ -56,6 +60,7 @@ GOALKEEPER_ATTRIBUTION_REASONS: frozenset[str] = frozenset(
         REVIEW_GOALKEEPER_RECENTLY_EXCLUDED,
         REVIEW_MULTIPLE_GOALKEEPERS_IN_LINEUP,
         REVIEW_NO_GOALKEEPER_IN_LINEUP,
+        REVIEW_STARTING_GOALKEEPER_ASSUMED,
     }
 )
 """Reason codes :func:`attribute_goalkeeper` derives from the lineup; a replay recomputes them."""
@@ -121,7 +126,7 @@ class GoalkeeperAttribution:
     needs_review: bool
     review_reasons: list[str]
     reason_code: str | None
-    """Goalkeeper-specific review reason, ``None`` when the single goalkeeper is confirmed."""
+    """Goalkeeper-specific decision reason, ``None`` when the single goalkeeper is confirmed."""
 
     @property
     def auto_confirmed(self) -> bool:
@@ -132,6 +137,7 @@ class GoalkeeperAttribution:
         return {
             "reasonCode": self.reason_code,
             "matchLineupId": str(self.match_lineup_id) if self.match_lineup_id else None,
+            "resolvedCapNumber": self.resolved_cap_number,
             "candidateCaps": [item.cap_number for item in self.candidate_lineup_ids],
             "autoConfirmed": self.auto_confirmed,
         }
@@ -199,12 +205,12 @@ def attribute_goalkeeper(
     if side_violation:
         _add_reason(reasons, REVIEW_OPPONENT_GOALKEEPER_SIDE)
     goalkeepers = goalkeeper_entries(context.lineup, profile)
-    if len(goalkeepers) != 1:
-        reason_code = (
-            REVIEW_MULTIPLE_GOALKEEPERS_IN_LINEUP if goalkeepers else REVIEW_NO_GOALKEEPER_IN_LINEUP
+    if not goalkeepers:
+        return _review([], reasons, REVIEW_NO_GOALKEEPER_IN_LINEUP)
+    if len(goalkeepers) > 1:
+        return _attribute_among_goalkeepers(
+            goalkeepers, candidate, context, reasons, side_violation
         )
-        candidates = ranked_goalkeeper_candidates(goalkeepers, context.starting_goalkeeper_cap)
-        return _review(candidates, reasons, reason_code)
     goalkeeper = goalkeepers[0]
     if recently_excluded(goalkeeper, candidate, context):
         candidates = [_goalkeeper_candidate(goalkeeper, GOALKEEPER_CANDIDATE_SCORE)]
@@ -231,6 +237,46 @@ def collect_attributed_exclusions(
         for event, lineup_id in events
         if lineup_id is not None and rules.is_exclusion(event.definition.event_definition_id)
     ]
+
+
+def _attribute_among_goalkeepers(
+    goalkeepers: Sequence[LineupEntry],
+    candidate: Pass1EventCandidate,
+    context: GoalkeeperContext,
+    reasons: list[str],
+    side_violation: bool,
+) -> GoalkeeperAttribution:
+    """Two or more goalkeepers: resolve the hinted starter in review, unless a guardrail blocks.
+
+    The hint never auto-confirms: goalkeepers may rotate and the lineup has no starter flag.
+    """
+    candidates = ranked_goalkeeper_candidates(goalkeepers, context.starting_goalkeeper_cap)
+    hinted = _hinted_goalkeeper(goalkeepers, context.starting_goalkeeper_cap)
+    if hinted is None or side_violation:
+        return _review(candidates, reasons, REVIEW_MULTIPLE_GOALKEEPERS_IN_LINEUP)
+    if recently_excluded(hinted, candidate, context):
+        _add_reason(reasons, REVIEW_MULTIPLE_GOALKEEPERS_IN_LINEUP)
+        return _review(candidates, reasons, REVIEW_GOALKEEPER_RECENTLY_EXCLUDED)
+    _add_reason(reasons, REVIEW_STARTING_GOALKEEPER_ASSUMED)
+    _add_reason(reasons, REVIEW_MULTIPLE_GOALKEEPERS_IN_LINEUP)
+    return GoalkeeperAttribution(
+        match_lineup_id=hinted.id,
+        resolved_cap_number=hinted.number,
+        candidate_lineup_ids=candidates,
+        needs_review=True,
+        review_reasons=reasons,
+        reason_code=REVIEW_STARTING_GOALKEEPER_ASSUMED,
+    )
+
+
+def _hinted_goalkeeper(
+    goalkeepers: Sequence[LineupEntry], starting_goalkeeper_cap: int | None
+) -> LineupEntry | None:
+    """The goalkeeper whose cap matches the hint; ``None`` without a hint or a unique match."""
+    if starting_goalkeeper_cap is None:
+        return None
+    hinted = [entry for entry in goalkeepers if entry.number == starting_goalkeeper_cap]
+    return hinted[0] if len(hinted) == 1 else None
 
 
 def _review(

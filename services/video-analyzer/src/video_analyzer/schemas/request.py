@@ -164,9 +164,10 @@ class RuntimeHints(CamelCaseModel):
     # Goal the tracked team defends in period 1. When provided it is authoritative for the
     # match orientation; the sport's end-swap rule derives every later period from it.
     period1_defended_side: Literal["left", "right"] | None = None
-    # Cap number of the goalkeeper who starts the match. It only ranks that goalkeeper first
-    # among the candidates of conceded goals and saves; with several goalkeepers in the lineup
-    # those events still need review. Must match a goalkeeper lineup entry.
+    # Cap number of the goalkeeper who starts the match. With several goalkeepers in the lineup
+    # it ranks that goalkeeper first among the candidates of conceded goals and saves and
+    # resolves it, but those events still need review (STARTING_GOALKEEPER_ASSUMED). Must match
+    # a goalkeeper lineup entry.
     starting_goalkeeper_cap_number: int | None = Field(default=None, ge=0)
 
 

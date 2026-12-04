@@ -102,6 +102,8 @@ class GoalkeeperRow:
     caps_after: tuple[int, ...]
     needs_review_after: bool
     reason_code: str | None
+    resolved_cap_after: int | None = None
+    """Cap the replay resolved on this row (in review or not), ``None`` when unresolved."""
 
     def render(self) -> str:
         before = (
@@ -110,6 +112,8 @@ class GoalkeeperRow:
             else f"review {_caps(self.caps_before)}"
         )
         after = "review" if self.needs_review_after else "auto-confirmed"
+        if self.resolved_cap_after is not None and self.needs_review_after:
+            after = f"review resolved #{self.resolved_cap_after}"
         return (
             f"e{self.event_index:02d} {self.event_name} {self.video_time_sec:.1f}s: {before} -> "
             f"{after} {_caps(self.caps_after)} ({self.reason_code or 'single goalkeeper'})"
@@ -124,6 +128,7 @@ class GoalkeeperRow:
             "autoConfirmedBefore": self.auto_confirmed_before,
             "capsAfter": list(self.caps_after),
             "needsReviewAfter": self.needs_review_after,
+            "resolvedCapAfter": self.resolved_cap_after,
             "reasonCode": self.reason_code,
         }
 
@@ -173,6 +178,16 @@ class GoalkeeperReplay:
         return all(row.needs_review_after for row in self.rows)
 
     @property
+    def resolved_to_starting_goalkeeper(self) -> list[GoalkeeperRow]:
+        """Rows resolved to the hinted starting goalkeeper (#201), always in review."""
+        start = self.starting_goalkeeper_cap
+        return [
+            row
+            for row in self.rows
+            if start is not None and row.resolved_cap_after == start and row.needs_review_after
+        ]
+
+    @property
     def field_player_auto_confirms_before(self) -> list[GoalkeeperRow]:
         """Rows the draft had auto-confirmed on a player who is not a goalkeeper."""
         caps = set(self.goalkeeper_caps)
@@ -198,6 +213,8 @@ class GoalkeeperReplay:
             f"  Goalkeepers in lineup: {_caps(self.goalkeeper_caps)}; starting hint: {hint}",
             f"  Goalkeeper rows: {len(self.rows)}; goalkeeper-only candidates: "
             f"{self.goalkeeper_only}; all in review: {self.all_in_review}",
+            f"  Resolved to the starting goalkeeper: "
+            f"{len(self.resolved_to_starting_goalkeeper)}/{len(self.rows)}",
             f"  Field-player auto-confirms before: {len(self.field_player_auto_confirms_before)}",
         ]
         lines.extend(f"    {row.render()}" for row in self.rows)
@@ -223,6 +240,9 @@ class GoalkeeperReplay:
             "startingGoalkeeperCap": self.starting_goalkeeper_cap,
             "goalkeeperOnly": self.goalkeeper_only,
             "allInReview": self.all_in_review,
+            "resolvedToStartingGoalkeeper": [
+                row.event_index for row in self.resolved_to_starting_goalkeeper
+            ],
             "fieldPlayerAutoConfirmsBefore": [
                 row.event_index for row in self.field_player_auto_confirms_before
             ],
@@ -311,6 +331,7 @@ def _row(
         caps_after=tuple(c.cap_number for c in attribution.candidate_lineup_ids),
         needs_review_after=attribution.needs_review,
         reason_code=attribution.reason_code,
+        resolved_cap_after=attribution.resolved_cap_number,
     )
 
 

@@ -156,8 +156,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=(
-            "Optional runtime hint: cap number of the starting goalkeeper. It only ranks that "
-            "goalkeeper first for conceded goals and saves; it must match a goalkeeper lineup "
+            "Optional runtime hint: cap number of the starting goalkeeper. With two or more "
+            "goalkeepers it ranks that goalkeeper first for conceded goals and saves and "
+            "resolves it in review (never auto-confirmed); it must match a goalkeeper lineup "
             "entry."
         ),
     )
@@ -310,7 +311,10 @@ def _add_replay_goalkeepers_parser(subparsers: argparse._SubParsersAction) -> No
         "--starting-gk-cap",
         type=int,
         default=None,
-        help="Starting goalkeeper cap, ranked first (must match a goalkeeper lineup entry).",
+        help=(
+            "Starting goalkeeper cap, ranked first and resolved in review (must match a "
+            "goalkeeper lineup entry)."
+        ),
     )
     replay_cmd.add_argument(
         "--labels", default=None, help="Full-match ground truth used to score the rows."
