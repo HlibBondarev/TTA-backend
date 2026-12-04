@@ -476,21 +476,24 @@ class _TwoPlayerDetector(MockDetector):
 
 
 def _draft_bytes(request, tmp_path: Path, monkeypatch, *, debug: bool) -> tuple[bytes, int, int]:
-    """Deterministic draft bytes, team-classifier calls and paid cap-resolver calls of one run."""
+    """Deterministic draft bytes, classified tracklets and paid cap-resolver calls of one run."""
     counter = itertools.count(1)
     for target in (
         "video_analyzer.pipeline.orchestrator.uuid4",
         "video_analyzer.pass1.models.uuid4",
     ):
         monkeypatch.setattr(target, lambda: UUID(int=next(counter)))
-    classify_calls = []
-    original = TeamClassifier.classify
+    classify_calls: list[int] = []
+    original = TeamClassifier.classify_tracklets
 
-    def spy(self, *args, **kwargs):
-        classify_calls.append(args[0].track_id)
-        return original(self, *args, **kwargs)
+    def spy(self, tracklets, *args, **kwargs):
+        ids = [tracklet.track_id for tracklet in tracklets]
+        # One full-window classification per tracklet, shared by matching and evidence (#205).
+        assert len(ids) == len(set(ids))
+        classify_calls.extend(ids)
+        return original(self, tracklets, *args, **kwargs)
 
-    monkeypatch.setattr(TeamClassifier, "classify", spy)
+    monkeypatch.setattr(TeamClassifier, "classify_tracklets", spy)
     resolver = _AlwaysSevenCapResolver()
     tmp_path.mkdir(exist_ok=True)
     request = request.model_copy(update={"video_start_utc": FIXED_START_UTC})

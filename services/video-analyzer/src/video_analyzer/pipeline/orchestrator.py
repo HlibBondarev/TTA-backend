@@ -79,9 +79,10 @@ from video_analyzer.pass2.goalkeeper_attribution import (
     collect_attributed_exclusions,
 )
 from video_analyzer.pass2.lineup_matcher import ActorEvidence, LineupMatcher, LineupMatchOutcome
-from video_analyzer.pass2.refined_matching import scene_evidence
+from video_analyzer.pass2.refined_matching import TimeRefinement, scene_evidence
 from video_analyzer.pass2.scene_filter import SceneFilter
 from video_analyzer.pass2.team_classifier import TeamClass
+from video_analyzer.pass2.time_anchoring import anchor_event_time, event_hint
 from video_analyzer.pass2.tracker import BoTSortTracker, TrackingResult
 from video_analyzer.pipeline.anchor_refinement import refine_segmented_anchors
 from video_analyzer.pipeline.budget_scaling import ScaledJobLimits, scale_job_limits
@@ -104,6 +105,7 @@ from video_analyzer.schemas.draft import (
 )
 from video_analyzer.schemas.request import AnalyzeJobRequest
 from video_analyzer.sport.context import AnalysisContext, build_analysis_context
+from video_analyzer.sport.profile import Pass2Window
 from video_analyzer.usage import build_gemini_usage_diagnostics
 from video_analyzer.verifier.base import BaseEventVerifier
 from video_analyzer.verifier.models import VerificationResult
@@ -165,6 +167,16 @@ class _PreparedEvent:
     match_result: ActorMatchResult | None = None
     matched_summary: dict[str, object] | None = None
     crop_report: list[dict[str, object]] = field(default_factory=list)
+    # Role window the frames were extracted for and the anchored event time (#205).
+    pass2_window: Pass2Window | None = None
+    time_anchor: TimeRefinement | None = None
+
+    @property
+    def matching_time_sec(self) -> float:
+        """Time matching, crops and the overlay centre on: the anchored, else the Pass 1 time."""
+        if self.time_anchor is not None:
+            return self.time_anchor.refined_time_sec
+        return self.candidate.video_time_sec
 
 
 @dataclass(slots=True)
@@ -1027,7 +1039,7 @@ class VideoAnalysisOrchestrator:
         ctx: _Pass2Context,
     ) -> None:
         """Write the all-detections overlay, also for unmatched and no-crop events."""
-        frame = nearest_frame(frames, prepared.candidate.video_time_sec)
+        frame = nearest_frame(frames, prepared.matching_time_sec)
         if ctx.debug_dir is None or frame is None or prepared.tracking is None:
             return
         write_detection_overlay(
@@ -1041,13 +1053,19 @@ class VideoAnalysisOrchestrator:
 
     def _extract_frames(self, prepared: _PreparedEvent, ctx: _Pass2Context) -> list[ExtractedFrame]:
         opts = ctx.request.analysis_options
+        default = Pass2Window.symmetric(opts.pass2_window_half_sec)
+        window = ctx.analysis.profile.pass2_window(
+            prepared.candidate.definition.event_definition_id, default
+        )
+        prepared.pass2_window = window
         with self._extraction_slot(ctx.cancel_event):
             # Timed inside the slot so queueing behind other windows is not counted as decoding.
             started = time.monotonic()
             frames = self._ffmpeg.extract_window_frames(
                 video_path=ctx.video_path,
-                center_sec=prepared.candidate.video_time_sec,
-                half_window_sec=opts.pass2_window_half_sec,
+                # An asymmetric role window is the symmetric window around its own centre.
+                center_sec=prepared.candidate.video_time_sec + window.center_offset_sec,
+                half_window_sec=window.span_sec / 2.0,
                 total_duration_sec=ctx.probe.duration_sec,
                 sample_fps=opts.pass2_sample_fps,
                 frame_width=ctx.probe.width,
@@ -1057,6 +1075,8 @@ class VideoAnalysisOrchestrator:
                 cancel_event=ctx.cancel_event,
             )
             prepared.timings.extraction_sec = time.monotonic() - started
+        if window != default:
+            _log_role_window(prepared, window, default, len(frames), opts.pass2_sample_fps)
         return frames
 
     def _track_and_match(
@@ -1078,6 +1098,7 @@ class VideoAnalysisOrchestrator:
         prepared.tracking = tracking
         prepared.timings.detection_sec = timed_detector.elapsed_sec
         prepared.timings.tracking_sec = max(0.0, elapsed - timed_detector.elapsed_sec)
+        prepared.time_anchor = self._anchor_time(prepared, tracking, frames[0], ctx)
 
         match_result = self._actor_matcher.match_detailed(
             candidate=prepared.candidate,
@@ -1089,6 +1110,7 @@ class VideoAnalysisOrchestrator:
             ball_detections=tracking.ball_detections,
             collect_frame_evidence=ctx.debug_dir is not None,
             scene=scene_evidence(tracking),
+            time_anchor=prepared.time_anchor,
         )
         prepared.match_result = match_result
         matched = match_result.matched
@@ -1104,8 +1126,33 @@ class VideoAnalysisOrchestrator:
                 "teamClass": str(matched.team_class),
                 "isTied": matched.is_tied,
                 "runnerUpMargin": matched.runner_up_margin,
+                "teamDiagnostics": list(
+                    matched.team_evidence.diagnostics if matched.team_evidence else ()
+                ),
             }
         return matched
+
+    def _anchor_time(
+        self,
+        prepared: _PreparedEvent,
+        tracking: TrackingResult,
+        frame: ExtractedFrame,
+        ctx: _Pass2Context,
+    ) -> TimeRefinement:
+        """Time anchoring stage (#205): the ball release in the role window, before matching.
+
+        Runs on the kept ball detections and the Pass 1 hint only, whatever
+        ``PASS2_REFINED_ACTOR_MATCHING`` says. With ``PASS2_TIME_ANCHORING=false`` or without a
+        detectable release, the Pass 1 time is kept.
+        """
+        hint = event_hint(prepared.candidate, ctx.analysis.profile, prepared.pass2_window)
+        return anchor_event_time(
+            hint,
+            tracking.ball_detections,
+            frame.native_width,
+            frame.native_height,
+            enabled=self._settings.pass2_time_anchoring,
+        )
 
     def _scene_filter(self, ctx: _Pass2Context) -> SceneFilter | None:
         """#204 water and world-static suppression of this job, or ``None`` when disabled."""
@@ -1160,7 +1207,7 @@ class VideoAnalysisOrchestrator:
         profile = analysis.profile
         tracklets = prepared.tracking.tracklets if prepared.tracking else []
         return CropSelectionContext(
-            event_time_sec=prepared.candidate.video_time_sec,
+            event_time_sec=prepared.matching_time_sec,
             geometry=profile.cap_zone_geometry,
             expected_color=profile.expected_actor_cap_color(
                 prepared.candidate.definition.event_definition_id, analysis.tracked_cap_color_hint
@@ -1537,6 +1584,30 @@ class VideoAnalysisOrchestrator:
     ) -> None:
         if callback is not None:
             callback(stage, progress)
+
+
+def _log_role_window(
+    prepared: _PreparedEvent,
+    window: Pass2Window,
+    default: Pass2Window,
+    frame_count: int,
+    sample_fps: float,
+) -> None:
+    """Log the frames a role window extracted and its delta to the default window (#205)."""
+    delta = round((window.span_sec - default.span_sec) * sample_fps)
+    candidate = prepared.candidate
+    logger.info(
+        "Pass 2 event #%d (%s at %.1fs): role window [-%.1fs, +%.1fs] extracted %d frame(s), "
+        "%+d vs. the +-%.1fs default window.",
+        prepared.event_index,
+        candidate.definition.short_name,
+        candidate.video_time_sec,
+        window.before_sec,
+        window.after_sec,
+        frame_count,
+        delta,
+        default.before_sec,
+    )
 
 
 def _append_reason(reasons: list[str], reason: str) -> None:

@@ -18,6 +18,16 @@ Schema versions of the persisted block:
   ``rejectReason`` (``null`` for a kept ball), plus the per-frame camera ``frameWarps``, the
   ``excludedPlayers`` and the ``waterMask`` source. Later ball filtering can therefore be
   replayed offline. Version 1 blocks are still read; their scene evidence is unknown.
+
+  #205 adds optional keys to version 2 blocks: the event's role window ``pass2Window``, the
+  time anchoring result (``pass1TimeSec``, ``anchoredTimeSec``, ``timeSource``) and, per track,
+  the full-window vote shares (``opponentShare``) and ``diagnostics`` such as
+  ``TEAM_VOTE_MIXED``. Blocks without them are still read; their window is then unknown.
+
+Event-time refinement searches the event's role window (#205): ``[t - 4.0 s, t + 1.5 s]`` for
+shot-class events and goals, the symmetric job window otherwise. The same search runs before
+actor matching as the time anchoring stage (:mod:`~video_analyzer.pass2.time_anchoring`),
+independently of the re-ranking switch.
 """
 
 from __future__ import annotations
@@ -30,7 +40,7 @@ from typing import Any
 from video_analyzer.detectors.base import CanonicalRole
 from video_analyzer.pass2.auto_confirm_gates import runner_up_margin
 from video_analyzer.pass2.scene_filter import Affine, FrameWarp, RejectReason
-from video_analyzer.pass2.team_classifier import TeamClass
+from video_analyzer.pass2.team_classifier import TeamClass, TeamEvidence
 from video_analyzer.pass2.tracker import (
     BBox,
     FrameDetection,
@@ -39,6 +49,7 @@ from video_analyzer.pass2.tracker import (
     _bbox_center,
     _bbox_iou,
 )
+from video_analyzer.sport.profile import Pass2Window
 
 FRAME_EVIDENCE_SCHEMA_VERSION: int = 2
 """Version of the written ``frameEvidence`` block; bump it on any incompatible change."""
@@ -49,12 +60,9 @@ SUPPORTED_FRAME_EVIDENCE_SCHEMA_VERSIONS: frozenset[int] = frozenset(
 )
 
 # --- Event-time refinement (provisional) ---------------------------------------------------
-REFINE_HALF_WINDOW_SEC: float = 1.5
-"""Search half-window around the Pass 1 time when Pass 1 is confident."""
-REFINE_WIDE_HALF_WINDOW_SEC: float = 2.5
-"""Search half-window when Pass 1 confidence is low (the whole default Pass 2 window)."""
-LOW_PASS1_CONFIDENCE: float = 0.6
-"""Pass 1 confidence below which the wide refinement window is used."""
+DEFAULT_SEARCH_HALF_WINDOW_SEC: float = 2.5
+"""Search half-window of a block without a role window: the default Pass 2 window."""
+DEFAULT_SEARCH_WINDOW: Pass2Window = Pass2Window.symmetric(DEFAULT_SEARCH_HALF_WINDOW_SEC)
 MIN_REFINE_BALL_SAMPLES: int = 3
 """Ball samples needed inside the search window before the time is refined."""
 MAX_BALL_SAMPLE_GAP_SEC: float = 0.75
@@ -98,6 +106,10 @@ _KEY_CONFIDENCE = "confidence"
 _KEY_TRACK_ID = "trackId"
 _KEY_TEAM_CLASS = "teamClass"
 _KEY_REJECT_REASON = "rejectReason"
+_KEY_PASS2_WINDOW = "pass2Window"
+_KEY_PASS1_TIME = "pass1TimeSec"
+_KEY_ANCHORED_TIME = "anchoredTimeSec"
+_KEY_TIME_SOURCE = "timeSource"
 _KEY_WARP = "warp"
 _AFFINE_VALUES = 6
 COVERAGE_DIGITS = 4
@@ -143,13 +155,19 @@ class TrackEvidence:
     team_class: TeamClass = TeamClass.UNKNOWN
     tracked_share: float = 0.0
     goalkeeper_evidence: bool = False
+    opponent_share: float = 0.0
+    """Full-window opponent vote share (#205); 0 in blocks written before #205."""
+    diagnostics: tuple[str, ...] = ()
+    """Team-vote diagnostics such as ``TEAM_VOTE_MIXED`` (#205); debug only."""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             _KEY_TRACK_ID: self.track_id,
             _KEY_TEAM_CLASS: str(self.team_class),
             "trackedShare": float(self.tracked_share),
+            "opponentShare": float(self.opponent_share),
             "goalkeeperEvidence": self.goalkeeper_evidence,
+            "diagnostics": list(self.diagnostics),
             "observations": [sample.to_dict() for sample in self.samples],
         }
 
@@ -161,6 +179,8 @@ class TrackEvidence:
             team_class=TeamClass(str(payload.get(_KEY_TEAM_CLASS) or TeamClass.UNKNOWN)),
             tracked_share=float(payload.get("trackedShare") or 0.0),
             goalkeeper_evidence=bool(payload.get("goalkeeperEvidence")),
+            opponent_share=float(payload.get("opponentShare") or 0.0),
+            diagnostics=tuple(str(item) for item in payload.get("diagnostics") or ()),
         )
 
 
@@ -273,11 +293,18 @@ class EventHint:
     is_shot: bool
     is_ball_action: bool
     is_goalkeeper_event: bool
+    window: Pass2Window | None = None
+    """Role window of the event (#205); ``None`` in blocks written before #205."""
 
     @property
     def refines_time(self) -> bool:
         """Event-time refinement applies to shot-class and possession events only."""
         return self.is_shot or self.is_ball_action
+
+    @property
+    def search_window(self) -> Pass2Window:
+        """Span searched for the ball release: the role window, else the default window."""
+        return self.window or DEFAULT_SEARCH_WINDOW
 
 
 @dataclass(frozen=True, slots=True)
@@ -295,6 +322,8 @@ class FrameEvidence:
     tracks: tuple[TrackEvidence, ...] = ()
     ball: tuple[BoxSample, ...] = ()
     scene: SceneEvidence | None = None
+    anchor: TimeRefinement | None = None
+    """Time the live matcher used (#205); ``None``: the Pass 1 time, as before #205."""
 
     @property
     def diagonal(self) -> float:
@@ -312,6 +341,8 @@ class FrameEvidence:
         return {
             "schemaVersion": FRAME_EVIDENCE_SCHEMA_VERSION,
             "eventTimeSec": hint.event_time_sec,
+            _KEY_PASS2_WINDOW: hint.window.to_dict() if hint.window is not None else None,
+            **self._anchor_dict(),
             "pass1Confidence": hint.pass1_confidence,
             "targetBboxNormalized": (
                 list(hint.target_bbox_normalized) if hint.target_bbox_normalized else None
@@ -323,6 +354,16 @@ class FrameEvidence:
             "frameHeight": self.frame_height,
             "tracks": [track.to_dict() for track in self.tracks],
             **scene.to_dict(),
+        }
+
+    def _anchor_dict(self) -> dict[str, Any]:
+        """The time anchoring keys (#205); empty when the matcher was given no anchor."""
+        if self.anchor is None:
+            return {}
+        return {
+            _KEY_PASS1_TIME: self.anchor.pass1_time_sec,
+            _KEY_ANCHORED_TIME: self.anchor.refined_time_sec,
+            _KEY_TIME_SOURCE: self.anchor.source,
         }
 
     @classmethod
@@ -346,19 +387,22 @@ class FrameEvidence:
             else:
                 scene = SceneEvidence.from_dict(payload)
                 ball = scene.kept_balls
+            hint = _hint_from_dict(payload)
             return cls(
-                hint=_hint_from_dict(payload),
+                hint=hint,
                 frame_width=int(payload["frameWidth"]),
                 frame_height=int(payload["frameHeight"]),
                 tracks=tuple(TrackEvidence.from_dict(item) for item in payload.get("tracks", [])),
                 ball=ball,
                 scene=scene,
+                anchor=_anchor_from_dict(payload, hint),
             )
         except (KeyError, TypeError) as exc:
             raise ValueError(f"malformed frameEvidence block: {exc}") from exc
 
 
 def _hint_from_dict(payload: Mapping[str, Any]) -> EventHint:
+    window = payload.get(_KEY_PASS2_WINDOW)
     return EventHint(
         event_time_sec=float(payload["eventTimeSec"]),
         pass1_confidence=float(payload["pass1Confidence"]),
@@ -366,16 +410,41 @@ def _hint_from_dict(payload: Mapping[str, Any]) -> EventHint:
         is_shot=bool(payload.get("isShot")),
         is_ball_action=bool(payload.get("isBallAction")),
         is_goalkeeper_event=bool(payload.get("isGoalkeeperEvent")),
+        window=Pass2Window.from_dict(window) if isinstance(window, Mapping) else None,
+    )
+
+
+def _anchor_from_dict(payload: Mapping[str, Any], hint: EventHint) -> TimeRefinement | None:
+    """The persisted time anchor (#205); ``None`` for a block written before #205."""
+    if payload.get(_KEY_ANCHORED_TIME) is None:
+        return None
+    return TimeRefinement(
+        pass1_time_sec=float(payload.get(_KEY_PASS1_TIME, hint.event_time_sec)),
+        refined_time_sec=float(payload[_KEY_ANCHORED_TIME]),
+        source=str(payload.get(_KEY_TIME_SOURCE) or TIME_SOURCE_PASS1),
+        window=hint.search_window,
     )
 
 
 @dataclass(frozen=True, slots=True)
 class TimeRefinement:
-    """Refined action time and how it was found."""
+    """Refined (anchored) action time, how it was found and the span that was searched."""
 
+    pass1_time_sec: float
     refined_time_sec: float
     source: str
-    search_half_window_sec: float
+    window: Pass2Window
+    """Searched span around ``pass1_time_sec``: the event's role window."""
+
+    @classmethod
+    def at_pass1(cls, hint: EventHint) -> TimeRefinement:
+        """Keep the Pass 1 time (no release found, not a ball event, or anchoring off)."""
+        return cls(hint.event_time_sec, hint.event_time_sec, TIME_SOURCE_PASS1, hint.search_window)
+
+    @property
+    def shift_sec(self) -> float:
+        """Anchored minus Pass 1 time (negative: the release precedes the Pass 1 time)."""
+        return self.refined_time_sec - self.pass1_time_sec
 
 
 @dataclass(frozen=True, slots=True)
@@ -448,7 +517,8 @@ class RefinedMatch:
         return {
             "refinedTimeSec": round(self.time.refined_time_sec, SCORE_DIGITS),
             "timeSource": self.time.source,
-            "searchHalfWindowSec": self.time.search_half_window_sec,
+            "searchBeforeSec": self.time.window.before_sec,
+            "searchAfterSec": self.time.window.after_sec,
             "ballFrames": self.ball_frames,
             _KEY_TRACK_ID: self.track_id,
             "isTied": self.is_tied,
@@ -471,27 +541,36 @@ def build_frame_evidence(
     frame_height: int,
     tracklets: Sequence[Tracklet],
     ball_detections: Sequence[FrameDetection],
-    team_by_track: Mapping[int, tuple[TeamClass, float, bool]],
+    team_by_track: Mapping[int, TeamEvidence],
     scene: SceneEvidence | None = None,
+    anchor: TimeRefinement | None = None,
 ) -> FrameEvidence:
     """Collect per-frame boxes of every tracklet and the ball from a live tracking result.
 
     Args:
-        hint: Pass 1 event time, confidence, actor box and event class.
+        hint: Pass 1 event time, confidence, actor box, event class and role window.
         frame_width: Native frame width in pixels.
         frame_height: Native frame height in pixels.
         tracklets: Tracklets of the Pass 2 window.
         ball_detections: Ball detections of the window; rejected ones are skipped.
-        team_by_track: ``(team_class, tracked_share, goalkeeper_evidence)`` per track id.
+        team_by_track: Full-window team evidence per track id, shared with the single-frame
+            matcher (#205).
         scene: Scene-filter evidence of the window (see :func:`scene_evidence`).
+        anchor: Time the live matcher used (#205), persisted for the debug record.
     """
     tracks = tuple(
         _track_evidence(tracklet, team_by_track.get(tracklet.track_id, _UNKNOWN_TEAM))
         for tracklet in tracklets
         if tracklet.observations
     )
-    ball = tuple(_box_sample(det) for det in ball_detections if not det.suppressed)
-    return FrameEvidence(hint, frame_width, frame_height, tracks, ball, scene)
+    return FrameEvidence(
+        hint, frame_width, frame_height, tracks, kept_ball_samples(ball_detections), scene, anchor
+    )
+
+
+def kept_ball_samples(ball_detections: Iterable[FrameDetection]) -> tuple[BoxSample, ...]:
+    """Ball boxes the scene filter kept, as samples; rejected (suppressed) balls are skipped."""
+    return tuple(_box_sample(det) for det in ball_detections if not det.suppressed)
 
 
 def scene_evidence(tracking: TrackingResult) -> SceneEvidence:
@@ -530,20 +609,21 @@ def _box_sample(det: FrameDetection) -> BoxSample:
     return BoxSample(det.frame_index, det.video_time_sec, det.bbox_xyxy, det.confidence)
 
 
-_UNKNOWN_TEAM: tuple[TeamClass, float, bool] = (TeamClass.UNKNOWN, 0.0, False)
+_UNKNOWN_TEAM = TeamEvidence()
 
 
-def _track_evidence(tracklet: Tracklet, team: tuple[TeamClass, float, bool]) -> TrackEvidence:
-    team_class, tracked_share, goalkeeper_evidence = team
+def _track_evidence(tracklet: Tracklet, team: TeamEvidence) -> TrackEvidence:
     return TrackEvidence(
         track_id=tracklet.track_id,
         samples=tuple(
             BoxSample(obs.frame_index, obs.video_time_sec, obs.bbox_xyxy, obs.confidence)
             for obs in tracklet.observations
         ),
-        team_class=team_class,
-        tracked_share=tracked_share,
-        goalkeeper_evidence=goalkeeper_evidence,
+        team_class=team.team_class,
+        tracked_share=team.tracked_share,
+        goalkeeper_evidence=team.goalkeeper_evidence,
+        opponent_share=team.opponent_share,
+        diagnostics=team.diagnostics,
     )
 
 
@@ -568,31 +648,28 @@ def refine_match(evidence: FrameEvidence) -> RefinedMatch:
 
 
 def refine_event_time(evidence: FrameEvidence) -> TimeRefinement:
-    """Return the ball-release / motion-onset time near the Pass 1 time, if one is visible.
+    """Return the ball-release / motion-onset time inside the event's role window, if visible.
 
-    The search window is wider when Pass 1 confidence is low. Without enough ball samples, or
-    for events that are neither shot-class nor possession events, the Pass 1 time is kept.
+    The search spans ``[t - before, t + after]`` of the hint's role window (#205), so a shot that
+    Pass 1 timed at the impact still finds the release up to 4 s earlier. Without enough ball
+    samples, or for events that are neither shot-class nor possession events, the Pass 1 time is
+    kept.
     """
     hint = evidence.hint
-    half = (
-        REFINE_WIDE_HALF_WINDOW_SEC
-        if hint.pass1_confidence < LOW_PASS1_CONFIDENCE
-        else REFINE_HALF_WINDOW_SEC
-    )
-    keep = TimeRefinement(hint.event_time_sec, TIME_SOURCE_PASS1, half)
+    keep = TimeRefinement.at_pass1(hint)
     if not hint.refines_time:
         return keep
+    start = hint.event_time_sec - keep.window.before_sec
+    end = hint.event_time_sec + keep.window.after_sec
     samples = _best_ball_per_frame(
-        sample
-        for sample in evidence.ball
-        if abs(sample.video_time_sec - hint.event_time_sec) <= half
+        sample for sample in evidence.ball if start <= sample.video_time_sec <= end
     )
     if len(samples) < MIN_REFINE_BALL_SAMPLES:
         return keep
     onset = _motion_onset(samples, evidence.diagonal)
     if onset is None:
         return keep
-    return TimeRefinement(onset, TIME_SOURCE_BALL_RELEASE, half)
+    return TimeRefinement(hint.event_time_sec, onset, TIME_SOURCE_BALL_RELEASE, keep.window)
 
 
 def _best_ball_per_frame(samples: Iterable[BoxSample]) -> list[BoxSample]:

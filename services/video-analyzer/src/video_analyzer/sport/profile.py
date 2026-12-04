@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from video_analyzer.schemas.draft import TimeAnchorType
 from video_analyzer.sport import water_polo_ids as wp
@@ -60,6 +60,10 @@ _WATER_POLO_GOAL_STOPPAGE_POST_SEC: float = 5.0
 # A goal whose stoppage the verifier rejected at or above this confidence is dropped; a weaker
 # rejection only sends the goal to review.
 _WATER_POLO_GOAL_STOPPAGE_DROP_CONFIDENCE: float = 0.8
+# Pass 2 role window of shot-class events and goals (#205). Pass 1 times them 1.5-2.0 s late, at
+# the impact, rebound or save, so the window reaches back far enough to hold the ball release.
+_WATER_POLO_SHOT_PASS2_BEFORE_SEC: float = 4.0
+_WATER_POLO_SHOT_PASS2_AFTER_SEC: float = 1.5
 # Goal back-tracking clip (#182): the action that caused a goal happens in the 10 s before it.
 _WATER_POLO_GOAL_BACKTRACK_PRE_SEC: float = 10.0
 _WATER_POLO_GOAL_BACKTRACK_POST_SEC: float = 1.0
@@ -284,6 +288,41 @@ DEFAULT_ANCHOR_CLIP_WINDOW = ClipWindow(_DEFAULT_ANCHOR_PRE_SEC, _DEFAULT_ANCHOR
 
 def _clip_length(window: ClipWindow) -> float:
     return window.pre_sec + window.post_sec
+
+
+@dataclass(frozen=True, slots=True)
+class Pass2Window:
+    """Seconds of 4K video Pass 2 inspects before and after an event's Pass 1 time (#205).
+
+    The same span bounds the ball-release search of the event-time anchoring.
+    """
+
+    before_sec: float
+    after_sec: float
+
+    @classmethod
+    def symmetric(cls, half_sec: float) -> Pass2Window:
+        """The window ``[t - half_sec, t + half_sec]``."""
+        return cls(half_sec, half_sec)
+
+    @property
+    def span_sec(self) -> float:
+        """Length of the window in seconds."""
+        return self.before_sec + self.after_sec
+
+    @property
+    def center_offset_sec(self) -> float:
+        """Offset of the window centre from the Pass 1 time (negative: centred earlier)."""
+        return (self.after_sec - self.before_sec) / 2.0
+
+    def to_dict(self) -> dict[str, float]:
+        """JSON-serializable form, as persisted in the ``frameEvidence`` block."""
+        return {"beforeSec": float(self.before_sec), "afterSec": float(self.after_sec)}
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> Pass2Window:
+        """Parse the form written by :meth:`to_dict`."""
+        return cls(float(payload["beforeSec"]), float(payload["afterSec"]))
 
 
 @dataclass(frozen=True, slots=True)
@@ -627,6 +666,22 @@ class SportProfile(ABC):
         return DEFAULT_ANCHOR_CLIP_WINDOW
 
     @property
+    def pass2_event_windows(self) -> Mapping[EventDefinitionId, Pass2Window]:
+        """Event definitions with a Pass 2 role window (#205); the others use the default."""
+        return {}
+
+    def pass2_window(
+        self, event_definition_id: EventDefinitionId, default: Pass2Window
+    ) -> Pass2Window:
+        """Pass 2 window of an event definition: its role window, else ``default``.
+
+        Args:
+            event_definition_id: Definition of the Pass 1 event.
+            default: The job's symmetric window (``pass2WindowHalfSec``).
+        """
+        return self.pass2_event_windows.get(event_definition_id, default)
+
+    @property
     def verifier_retime_anchor_types(self) -> frozenset[TimeAnchorType]:
         """Anchor types the verifier may move forward in time (``retime`` verdict)."""
         return frozenset({TimeAnchorType.STOPPAGE_END, TimeAnchorType.PERIOD_START})
@@ -861,6 +916,17 @@ class WaterPoloProfile(SportProfile):
         TimeAnchorType.STOPPAGE_END: ClipWindow(
             _WATER_POLO_STOPPAGE_END_CLIP_PRE_SEC, _WATER_POLO_STOPPAGE_END_CLIP_POST_SEC
         ),
+    }
+    # Shot-class events and goals reach back to the ball release Pass 1 timed too late (#205).
+    _SHOT_PASS2_WINDOW = Pass2Window(
+        _WATER_POLO_SHOT_PASS2_BEFORE_SEC, _WATER_POLO_SHOT_PASS2_AFTER_SEC
+    )
+    _PASS2_EVENT_WINDOWS: Mapping[EventDefinitionId, Pass2Window] = {
+        wp.SHOT_ON_GOAL: _SHOT_PASS2_WINDOW,
+        wp.MISSED_SHOT: _SHOT_PASS2_WINDOW,
+        wp.GOAL: _SHOT_PASS2_WINDOW,
+        wp.GOAL_CONCEDED: _SHOT_PASS2_WINDOW,
+        wp.OWN_GOAL: _SHOT_PASS2_WINDOW,
     }
     _GOAL_BACKTRACK_WINDOW = ClipWindow(
         _WATER_POLO_GOAL_BACKTRACK_PRE_SEC, _WATER_POLO_GOAL_BACKTRACK_POST_SEC
@@ -1187,6 +1253,10 @@ class WaterPoloProfile(SportProfile):
 
     def verifier_anchor_window(self, anchor_type: TimeAnchorType) -> ClipWindow:
         return self._ANCHOR_CLIP_WINDOWS.get(anchor_type, DEFAULT_ANCHOR_CLIP_WINDOW)
+
+    @property
+    def pass2_event_windows(self) -> Mapping[EventDefinitionId, Pass2Window]:
+        return self._PASS2_EVENT_WINDOWS
 
     @property
     def goal_stoppage_rules(self) -> GoalStoppageRules | None:

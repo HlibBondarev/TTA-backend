@@ -1150,17 +1150,19 @@ def _actor_refinement_report(
     """The plain replay, or the before/after comparison when a ball filter is requested."""
     truth = _load_full_match_truth(Path(args.labels).resolve() if args.labels else None)
     records = load_pass2_records(Path(args.debug_dir))
+    profile = _replay_profile(truth)
     if args.ball_filter == BALL_FILTER_NONE:
         return replay_actor_refinement(
-            draft, records, truth=truth, tolerance_sec=args.tolerance_sec
+            draft, records, truth=truth, tolerance_sec=args.tolerance_sec, profile=profile
         )
     return compare_ball_filter(
         draft,
         records,
         mode=args.ball_filter,
-        ball_filter=static_ball_filter(_replay_profile(truth).ball_filter_spec),
+        ball_filter=static_ball_filter(profile.ball_filter_spec),
         truth=truth,
         tolerance_sec=args.tolerance_sec,
+        profile=profile,
     )
 
 

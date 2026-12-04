@@ -27,6 +27,11 @@ goalkeeper events (#180) never run actor matching and are skipped.
 It only removes samples: a version 1 block holds no rejected candidates to restore, and no
 camera warps, so positions are compared in raw pixels (a version 2 block uses its warps).
 :func:`compare_ball_filter` reports the #183 metrics before and after the removal.
+
+**Role windows (#205).** Refinement searches the event's Pass 2 role window. Blocks written
+since #205 persist it; for older blocks, a given sport profile supplies the role window the live
+pipeline would use now (``[t - 4.0 s, t + 1.5 s]`` for water polo shots and goals). Such a block
+only holds the frames of its own, symmetric window, so the search cannot reach earlier than that.
 """
 
 from __future__ import annotations
@@ -40,6 +45,7 @@ from video_analyzer.eval.full_match import Ratio
 from video_analyzer.eval.period_replay import validate_draft
 from video_analyzer.eval.schema import FullMatchGroundTruth, GroundTruthEvent
 from video_analyzer.pass2.refined_matching import (
+    DEFAULT_SEARCH_WINDOW,
     MIN_REFINED_SCORE,
     TIME_SOURCE_BALL_RELEASE,
     BoxSample,
@@ -52,7 +58,8 @@ from video_analyzer.pass2.scene_filter import (
     reference_transforms,
     static_reject_reasons,
 )
-from video_analyzer.sport.profile import BallFilterSpec
+from video_analyzer.sport.ids import EventDefinitionId
+from video_analyzer.sport.profile import BallFilterSpec, SportProfile
 
 DEFAULT_TOLERANCE_SEC: float = 5.0
 
@@ -408,6 +415,7 @@ def replay_actor_refinement(
     truth: FullMatchGroundTruth | None = None,
     tolerance_sec: float = DEFAULT_TOLERANCE_SEC,
     ball_filter: BallFilter | None = None,
+    profile: SportProfile | None = None,
 ) -> ActorRefinementReplay:
     """Re-run the refined actor matching on every draft event's persisted frame evidence.
 
@@ -417,6 +425,8 @@ def replay_actor_refinement(
         truth: Ground truth used to score the picks and event times; ``None`` skips scoring.
         tolerance_sec: Time tolerance between a draft event and its labelled event.
         ball_filter: Optional filter applied to each record's evidence before refinement.
+        profile: Supplies the role window of blocks written before #205; ``None`` searches
+            them with the default symmetric window.
 
     Raises:
         ValueError: When ``draft`` is not a draft-shaped JSON object.
@@ -427,7 +437,7 @@ def replay_actor_refinement(
     for position, item in enumerate(draft.get("events", [])):
         record = records.get(position + 1)
         label = _label_match(item, labels, tolerance_sec) if truth is not None else None
-        replay.rows.append(_replay_row(position + 1, item, record, label, ball_filter))
+        replay.rows.append(_replay_row(position + 1, item, record, label, ball_filter, profile))
     return replay
 
 
@@ -437,11 +447,14 @@ def _replay_row(
     record: Mapping[str, Any] | None,
     label: LabelMatch | None,
     ball_filter: BallFilter | None = None,
+    profile: SportProfile | None = None,
 ) -> RefinementRow:
     status, evidence = _record_evidence(record)
     picks = _NO_PICKS
     if record is not None and status != STATUS_GOALKEEPER_ROLE:
         picks = _record_picks(record)
+    if evidence is not None and profile is not None:
+        evidence = with_role_window(evidence, item, profile)
     removal = None
     if evidence is not None and ball_filter is not None:
         evidence, removal = ball_filter(evidence)
@@ -459,6 +472,20 @@ def _replay_row(
         label=label,
         ball_removal=removal,
     )
+
+
+def with_role_window(
+    evidence: FrameEvidence, item: Mapping[str, Any], profile: SportProfile
+) -> FrameEvidence:
+    """Give a block written before #205 the role window of its draft event's definition.
+
+    A block that persisted its window keeps it: that is the window its live run searched.
+    """
+    if evidence.hint.window is not None:
+        return evidence
+    definition_id = EventDefinitionId(UUID(str(item["eventDefinitionId"])))
+    window = profile.pass2_window(definition_id, DEFAULT_SEARCH_WINDOW)
+    return replace(evidence, hint=replace(evidence.hint, window=window))
 
 
 def _record_evidence(record: Mapping[str, Any] | None) -> tuple[str, FrameEvidence | None]:
@@ -598,11 +625,19 @@ def compare_ball_filter(
     ball_filter: BallFilter,
     truth: FullMatchGroundTruth | None = None,
     tolerance_sec: float = DEFAULT_TOLERANCE_SEC,
+    profile: SportProfile | None = None,
 ) -> BallFilterComparison:
     """Replay the refinement without and with ``ball_filter`` on the same records."""
-    before = replay_actor_refinement(draft, records, truth=truth, tolerance_sec=tolerance_sec)
+    before = replay_actor_refinement(
+        draft, records, truth=truth, tolerance_sec=tolerance_sec, profile=profile
+    )
     after = replay_actor_refinement(
-        draft, records, truth=truth, tolerance_sec=tolerance_sec, ball_filter=ball_filter
+        draft,
+        records,
+        truth=truth,
+        tolerance_sec=tolerance_sec,
+        ball_filter=ball_filter,
+        profile=profile,
     )
     return BallFilterComparison(mode=mode, before=before, after=after)
 

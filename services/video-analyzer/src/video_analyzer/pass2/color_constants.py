@@ -18,8 +18,17 @@ import re
 from dataclasses import dataclass
 
 # --- Team classification thresholds -------------------------------------------------------
-TEAM_WINDOW_HALF_SEC: float = 1.0
-"""Half-width of the window around the event time used for team-evidence voting."""
+TEAM_VOTE_MIXED_MIN_SHARE: float = 0.30
+"""Lowest tracked-team vote share that still counts as a mixed (two-team) vote (#205)."""
+
+TEAM_VOTE_MIXED_MAX_SHARE: float = 0.70
+"""Highest tracked-team vote share that still counts as a mixed (two-team) vote (#205)."""
+
+MIN_MIXED_VOTE_OBSERVATIONS: int = 2
+"""Observations a tracklet needs before a mixed vote hints at a tracker ID switch.
+
+One observation can only show a label/cap-color disagreement, never two different players.
+"""
 
 OPPONENT_EXCLUSION_SHARE: float = 0.60
 """Opponent vote share at or above which a tracklet is hard-excluded."""

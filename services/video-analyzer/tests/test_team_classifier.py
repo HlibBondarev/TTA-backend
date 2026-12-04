@@ -10,10 +10,13 @@ from tests.support import make_context
 from video_analyzer.media.ffmpeg_client import ExtractedFrame
 from video_analyzer.pass2.color_constants import (
     OPPONENT_EXCLUSION_SHARE,
+    TEAM_VOTE_MIXED_MAX_SHARE,
+    TEAM_VOTE_MIXED_MIN_SHARE,
     canonical_color,
     colors_match,
 )
 from video_analyzer.pass2.team_classifier import (
+    TEAM_VOTE_MIXED,
     TeamClass,
     TeamClassificationSpec,
     TeamClassifier,
@@ -75,7 +78,7 @@ def _classify(labels: list[str], colors=None, spec=None):
     frames = None
     if colors is not None:
         frames = {i: _frame(i, color) for i, color in enumerate(colors)}
-    return TeamClassifier().classify(_tracklet(labels), EVENT_TIME, frames, spec or _spec())
+    return TeamClassifier().classify(_tracklet(labels), frames, spec or _spec())
 
 
 # --------------------------------------------------------------------- detector label votes
@@ -135,7 +138,8 @@ def test_team_colors_come_from_hints_not_from_hardcoded_names() -> None:
     assert _classify(["White team"] * 2, spec=spec).team_class is TeamClass.UNKNOWN
 
 
-def test_only_observations_near_event_time_vote() -> None:
+def test_every_observation_of_the_window_votes() -> None:
+    # Before #205 only the +-1.0 s around the event time voted, so this was TRACKED on 1 vote.
     tracklet = Tracklet(
         1,
         [
@@ -145,10 +149,93 @@ def test_only_observations_near_event_time_vote() -> None:
         ],
     )
 
-    evidence = TeamClassifier().classify(tracklet, EVENT_TIME, None, _spec())
+    evidence = TeamClassifier().classify(tracklet, None, _spec())
 
-    assert evidence.team_class is TeamClass.TRACKED
-    assert evidence.observation_count == 1
+    assert evidence.team_class is TeamClass.OPPONENT
+    assert evidence.observation_count == 3
+    assert evidence.opponent_share == pytest.approx(2 / 3)
+    assert evidence.tracked_share == pytest.approx(1 / 3)
+
+
+def test_class_is_the_same_for_event_times_at_either_end_of_the_tracklet() -> None:
+    # A track active at 35.0-37.8 s: release at 37.0 s, Pass 1 at 39.0 s (event_002). The old
+    # +-1.0 s window classified it on its last observation only when centred on 39.0 s.
+    labels = ["White team"] * 10 + ["Blue team"]
+    tracklet = Tracklet(
+        1, [_observation(i, label, time_sec=35.0 + 0.25 * i) for i, label in enumerate(labels)]
+    )
+    classifier = TeamClassifier()
+
+    first = classifier.classify(tracklet, None, _spec())
+    batched = classifier.classify_tracklets([tracklet], None, _spec())[tracklet.track_id]
+
+    assert first.team_class is TeamClass.TRACKED
+    assert first.observation_count == len(labels)
+    assert batched == first
+
+
+def test_batch_classification_decodes_each_frame_once_for_all_tracklets() -> None:
+    decodes: list[int] = []
+
+    class _CountingFrame(ExtractedFrame):
+        def native_bgr(self) -> np.ndarray:
+            decodes.append(self.index)
+            return super().native_bgr()
+
+    frames = {}
+    for i in range(3):
+        base = _frame(i, WHITE)
+        frames[i] = _CountingFrame(
+            index=i, video_time_sec=base.video_time_sec, image_bgr=base.image_bgr
+        )
+    first = Tracklet(1, [_observation(i, "Player") for i in range(3)])
+    second = Tracklet(2, [_observation(i, "Player") for i in range(3)])
+
+    teams = TeamClassifier().classify_tracklets([first, second], frames, _spec())
+
+    assert sorted(decodes) == [0, 1, 2]
+    assert teams[1].team_class is TeamClass.TRACKED
+    assert teams[1] == teams[2]
+
+
+def test_split_vote_is_reported_as_team_vote_mixed() -> None:
+    # Two players under one track id: half white caps, half blue caps.
+    labels = ["White team"] * 3 + ["Blue team"] * 3
+
+    evidence = TeamClassifier().classify(_tracklet(labels), None, _spec())
+
+    assert evidence.tracked_share == pytest.approx(0.5)
+    assert evidence.opponent_share == pytest.approx(0.5)
+    assert evidence.vote_mixed is True
+    assert evidence.diagnostics == (TEAM_VOTE_MIXED,)
+    assert evidence.to_debug_dict()["diagnostics"] == [TEAM_VOTE_MIXED]
+    assert evidence.to_debug_dict()["opponentShare"] == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        ["White team"] * 4,
+        ["White team"] * 4 + ["Blue team"],
+        ["Player"] * 4,
+    ],
+    ids=["unanimous", "clear-majority", "no-team-votes"],
+)
+def test_clear_or_absent_votes_are_not_mixed(labels: list[str]) -> None:
+    evidence = TeamClassifier().classify(_tracklet(labels), None, _spec())
+
+    assert evidence.vote_mixed is False
+    assert evidence.diagnostics == ()
+
+
+def test_a_single_observation_is_never_mixed() -> None:
+    # One frame where label and cap color disagree is no evidence of two players.
+    frames = {0: _frame(0, BLUE)}
+
+    evidence = TeamClassifier().classify(_tracklet(["White team"]), frames, _spec())
+
+    assert TEAM_VOTE_MIXED_MIN_SHARE <= evidence.tracked_share <= TEAM_VOTE_MIXED_MAX_SHARE
+    assert evidence.vote_mixed is False
 
 
 # -------------------------------------------------------------------- HSV cap-color voting
@@ -202,7 +289,7 @@ def test_unknown_color_names_are_skipped_silently() -> None:
 
 
 def test_hsv_is_disabled_without_frames() -> None:
-    evidence = TeamClassifier().classify(_tracklet(["Player"] * 3), EVENT_TIME, None, _spec())
+    evidence = TeamClassifier().classify(_tracklet(["Player"] * 3), None, _spec())
 
     assert evidence.team_class is TeamClass.UNKNOWN
 
@@ -214,7 +301,7 @@ def test_detected_cap_box_is_preferred_over_estimated_head_zone() -> None:
         0, EVENT_TIME, PLAYER_BOX, 0.9, "Player", cap_bbox_xyxy=(70.0, 120.0, 130.0, 150.0)
     )
 
-    evidence = TeamClassifier().classify(Tracklet(1, [obs]), EVENT_TIME, {0: frame}, _spec())
+    evidence = TeamClassifier().classify(Tracklet(1, [obs]), {0: frame}, _spec())
 
     assert evidence.team_class is TeamClass.OPPONENT
 
@@ -289,7 +376,7 @@ def _zone_frame(index: int, base, panel=None) -> ExtractedFrame:
 
 def _classify_zone(labels, base, panel=None, spec=None) -> TeamEvidence:
     frames = {i: _zone_frame(i, base, panel) for i in range(len(labels))}
-    return TeamClassifier().classify(_tracklet(labels), EVENT_TIME, frames, spec or _spec())
+    return TeamClassifier().classify(_tracklet(labels), frames, spec or _spec())
 
 
 def test_white_labeled_tracklet_with_blue_cap_color_is_classified_as_opponent() -> None:
@@ -309,7 +396,7 @@ def test_navy_cap_mislabeled_white_is_opponent_on_dim_footage_colors() -> None:
 
 
 def test_label_only_classification_is_unchanged_without_frames() -> None:
-    labeled = TeamClassifier().classify(_tracklet(["White team"] * 4), EVENT_TIME, None, _spec())
+    labeled = TeamClassifier().classify(_tracklet(["White team"] * 4), None, _spec())
 
     assert labeled.team_class is TeamClass.TRACKED
     assert labeled.confidence == pytest.approx(1.0)
@@ -320,7 +407,7 @@ def test_sparse_opponent_hsv_votes_do_not_flip_a_consistently_labeled_tracklet()
     frames = {0: _frame(0, BLUE), 1: _frame(1, BLUE), 2: _frame(2, None)}
     tracklet = Tracklet(1, [_observation(i, label) for i, label in enumerate(labels)])
 
-    evidence = TeamClassifier().classify(tracklet, EVENT_TIME, frames, _spec())
+    evidence = TeamClassifier().classify(tracklet, frames, _spec())
 
     assert evidence.hsv_votes == {"opponent": 2}
     assert evidence.team_class is TeamClass.TRACKED
@@ -364,7 +451,7 @@ def test_cap_color_is_sampled_in_the_top_center_of_the_box_only() -> None:
     frame = ExtractedFrame(index=0, video_time_sec=EVENT_TIME, image_bgr=image)
     tracklet = Tracklet(1, [_observation(0, "Player")])
 
-    evidence = TeamClassifier().classify(tracklet, EVENT_TIME, {0: frame}, _spec())
+    evidence = TeamClassifier().classify(tracklet, {0: frame}, _spec())
 
     assert evidence.hsv_votes == {"tracked": 1}
 
@@ -463,7 +550,7 @@ def test_one_hsv_tracked_frame_next_to_an_opponent_label_on_other_frames_stays_u
     frames = {0: _frame(0, WHITE), 1: _frame(1, None), 2: _frame(2, None)}
     tracklet = Tracklet(1, [_observation(i, label) for i, label in enumerate(labels)])
 
-    evidence = TeamClassifier().classify(tracklet, EVENT_TIME, frames, _spec())
+    evidence = TeamClassifier().classify(tracklet, frames, _spec())
 
     assert evidence.team_class is TeamClass.UNKNOWN
     assert evidence.tracked_share == pytest.approx(0.65)
@@ -474,7 +561,7 @@ def test_many_opponent_labels_with_one_tracked_hsv_frame_remain_opponent() -> No
     frames = {0: _frame(0, WHITE), 1: _frame(1, None), 2: _frame(2, None)}
     tracklet = Tracklet(1, [_observation(i, label) for i, label in enumerate(labels)])
 
-    evidence = TeamClassifier().classify(tracklet, EVENT_TIME, frames, _spec())
+    evidence = TeamClassifier().classify(tracklet, frames, _spec())
 
     assert evidence.team_class is TeamClass.OPPONENT
 
@@ -493,7 +580,7 @@ def test_hsv_opponent_still_overrules_a_tracked_label_even_for_a_single_frame() 
 
 
 def test_label_only_opponent_is_unaffected_by_the_guard() -> None:
-    evidence = TeamClassifier().classify(_tracklet(["Blue team"]), EVENT_TIME, None, _spec())
+    evidence = TeamClassifier().classify(_tracklet(["Blue team"]), None, _spec())
 
     assert evidence.team_class is TeamClass.OPPONENT
 

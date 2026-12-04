@@ -149,6 +149,7 @@ All values are environment variables (see `.env.example`). Defaults target a sin
 | `PASS2_MIN_ACTOR_MARGIN` (optional `LOW_ACTOR_MARGIN` auto-confirm gate; empty = off) | off | `0.035` |
 | `PASS2_REFINED_ACTOR_MATCHING` (#183 multi-frame actor matching with event-time refinement and ball-carrier evidence; provisional thresholds) | `false` | `true` |
 | `PASS2_SCENE_FILTER` (#204 water mask, world-static ball suppression and temporal ball selection; thresholds live in the sport profile) | `true` | same |
+| `PASS2_TIME_ANCHORING` (#205 ball-release time anchoring before actor matching; independent of `PASS2_REFINED_ACTOR_MATCHING`) | `true` | same |
 | `DETECTOR_MAX_CONCURRENCY` (global semaphore across all Phase A tasks) | `4` | `1` |
 | `DETECTOR_INPUT_WIDTH` | `1280` | same |
 | `ROBOFLOW_MAX_RETRIES`, `ROBOFLOW_RETRY_BASE_SEC` | `3`, `1.0` | same |
@@ -375,7 +376,7 @@ To enable the `LOW_ACTOR_MARGIN` gate, append `--min-actor-margin 0.035`; the op
 
 The default actor matcher scores every tracklet on the single frame nearest the Pass 1 time. `pass2/refined_matching.py` adds a re-ranking that is **off by default** (`PASS2_REFINED_ACTOR_MATCHING=false`). Its thresholds are provisional until they are tuned on the per-frame evidence of the v4 control run.
 
-- **Event-time refinement:** for shot-class events and the profile's possession events (`ball_action_event_ids`), the action time moves to the ball's motion onset or release. The search window is +-1.5 s, or the whole +-2.5 s Pass 2 window when Pass 1 confidence is below 0.6.
+- **Event-time refinement:** for shot-class events and the profile's possession events (`ball_action_event_ids`), the action time moves to the ball's motion onset or release. Since #205 the search spans the event's Pass 2 role window (see [Pass 2 role windows and time anchoring](#pass-2-role-windows-and-time-anchoring-205)), whatever the Pass 1 confidence.
 - **Multi-frame matching:** spatial evidence is averaged over the frames in `[t - 1.0 s, t + 0.5 s]` around the refined time, instead of being read from one frame.
 - **Ball-carrier evidence:** possession before release and the trajectory origin. For shots it is weighted above box proximity. Opponent tracklets are never eligible, and goalkeeper events need goalkeeper evidence. Role-attributed goalkeeper events (#180) never reach the matcher.
 
@@ -395,6 +396,17 @@ How the replay scores each event:
 - **Event-time error:** reported both before and after refinement, including for cap-less labels.
 
 Records written before #183 have no `frameEvidence`. Those events are reported as `NO_FRAME_EVIDENCE` and the replay warns that it is incomplete. The replay never overwrites the draft, the labels or a consumed record, including through a symlink or hard link.
+
+### Pass 2 role windows and time anchoring (#205)
+
+Pass 1 times shots and goals 1.5-2.0 s late, at the impact, rebound or save rather than the ball release.
+
+- **Role windows.** The sport profile gives event definitions a Pass 2 window `Pass2Window(before_sec, after_sec)`, keyed by definition like the verifier `ClipWindow`s. In water polo, Shot on Goal, Missed Shot, Goal (scored and conceded) and Own Goal use `[t - 4.0 s, t + 1.5 s]`; every other event keeps `+-pass2WindowHalfSec`. Each role window logs the frames it extracted and the delta to the default window.
+- **Time anchoring.** Before actor matching, `pass2/time_anchoring.py` searches the role window for the ball release, using only the kept ball detections and the Pass 1 hint (the same `refine_event_time` the #183 re-ranking and the replay use). The anchored time re-centres the single-frame matcher's nearest frame and time penalty, its ball sub-window (`[t - 1.0 s, t + 0.5 s]`), the crop selection window and the debug overlay. Without a detectable release everything stays on the Pass 1 time. `PASS2_TIME_ANCHORING` (on by default) is independent of `PASS2_REFINED_ACTOR_MATCHING`. The draft's event times are unchanged.
+- **Full-window team classification.** Each tracklet is classified once from all its observations in the window (a cap colour cannot change within it), so the class no longer depends on the event time. The single-frame matcher and `frameEvidence` share that one result. Every frame is decoded at most once per window. The vote shares (`trackedShare`, `opponentShare`) are recorded, and a split vote (tracked share 0.3-0.7 over at least two observations) adds `TEAM_VOTE_MIXED` to the candidate's `team.diagnostics`, the track's `diagnostics` in `frameEvidence` and `matchedTracklet.teamDiagnostics`. It is a debug hint of a tracker ID switch, never a decision.
+- **Debug output.** `frameEvidence` records `pass2Window`, `pass1TimeSec`, `anchoredTimeSec` and `timeSource` (`BALL_RELEASE` or `PASS1`). These are optional keys of the version 2 block.
+
+`replay-actor-refinement` searches the role window too. A block written before #205 has no `pass2Window`, so the replay takes the role window of the draft event's definition from the sport profile; such a block only holds frames from its own +-2.5 s window, so the search cannot reach further back than that.
 
 ### Pass 2 scene filter (#204)
 

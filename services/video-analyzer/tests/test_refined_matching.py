@@ -11,10 +11,9 @@ from tests.support import make_candidate, make_context
 from video_analyzer.config import Settings
 from video_analyzer.pass2.actor_matcher import ActorMatcher
 from video_analyzer.pass2.refined_matching import (
+    DEFAULT_SEARCH_WINDOW,
     FRAME_EVIDENCE_SCHEMA_VERSION,
     MIN_REFINED_SCORE,
-    REFINE_HALF_WINDOW_SEC,
-    REFINE_WIDE_HALF_WINDOW_SEC,
     TIME_SOURCE_BALL_RELEASE,
     TIME_SOURCE_PASS1,
     BoxSample,
@@ -27,7 +26,7 @@ from video_analyzer.pass2.refined_matching import (
 from video_analyzer.pass2.team_classifier import TeamClass
 from video_analyzer.pass2.tracker import FrameDetection, Tracklet, TrackletObservation
 from video_analyzer.sport import water_polo_ids as wp
-from video_analyzer.sport.profile import WaterPoloProfile
+from video_analyzer.sport.profile import Pass2Window, WaterPoloProfile
 
 FRAME_W, FRAME_H = 400, 300
 EVENT_TIME = 20.0
@@ -63,10 +62,15 @@ def _ball_box(x: float, y: float) -> tuple[float, float, float, float]:
     return (x, y, x + BALL_SIZE, y + BALL_SIZE)
 
 
-def _ball_path(release_time: float = RELEASE_TIME) -> tuple[BoxSample, ...]:
+SHOT_WINDOW = Pass2Window(4.0, 1.5)
+
+
+def _ball_path(
+    release_time: float = RELEASE_TIME, start: float = EVENT_TIME - 2.5
+) -> tuple[BoxSample, ...]:
     """Ball held by the shooter, then flying right fast after ``release_time``."""
     samples = []
-    for time_sec in _times(EVENT_TIME - 2.5, EVENT_TIME + 2.5):
+    for time_sec in _times(start, EVENT_TIME + 2.5):
         flight = max(0.0, time_sec - release_time)
         samples.append(_sample(time_sec, _ball_box(HELD_BALL_X + flight * 400.0, HELD_BALL_Y)))
     return tuple(samples)
@@ -118,20 +122,47 @@ def test_refined_time_is_the_ball_release_onset() -> None:
 
     assert refinement.source == TIME_SOURCE_BALL_RELEASE
     assert refinement.refined_time_sec == pytest.approx(RELEASE_TIME)
-    assert refinement.search_half_window_sec == REFINE_HALF_WINDOW_SEC
+    assert refinement.pass1_time_sec == EVENT_TIME
+    assert refinement.shift_sec == pytest.approx(RELEASE_TIME - EVENT_TIME)
+    assert refinement.window == DEFAULT_SEARCH_WINDOW
 
 
-def test_low_pass1_confidence_widens_the_search_window() -> None:
+def test_role_window_finds_a_release_long_before_the_pass1_time() -> None:
+    # Pass 1 timed the shot at the impact, 3 s after the release: outside +-2.5 s.
+    early_release = EVENT_TIME - 3.0
+    ball = _ball_path(early_release, start=EVENT_TIME - 4.0)
+
+    symmetric = refine_event_time(_evidence(ball=ball))
+    role = refine_event_time(_evidence(hint=_hint(window=SHOT_WINDOW), ball=ball))
+
+    assert symmetric.source == TIME_SOURCE_PASS1
+    assert role.source == TIME_SOURCE_BALL_RELEASE
+    assert role.refined_time_sec == pytest.approx(early_release)
+    assert role.window == SHOT_WINDOW
+
+
+def test_role_window_does_not_search_past_its_end() -> None:
     late_release = EVENT_TIME + 2.0
-    narrow = refine_event_time(_evidence(ball=_ball_path(late_release)))
-    wide = refine_event_time(
+    ball = _ball_path(late_release)
+
+    symmetric = refine_event_time(_evidence(ball=ball))
+    role = refine_event_time(_evidence(hint=_hint(window=SHOT_WINDOW), ball=ball))
+
+    assert symmetric.source == TIME_SOURCE_BALL_RELEASE
+    assert symmetric.refined_time_sec == pytest.approx(late_release)
+    assert role.source == TIME_SOURCE_PASS1
+    assert role.refined_time_sec == EVENT_TIME
+
+
+def test_pass1_confidence_no_longer_narrows_the_search() -> None:
+    late_release = EVENT_TIME + 2.0
+    confident = refine_event_time(_evidence(ball=_ball_path(late_release)))
+    unsure = refine_event_time(
         _evidence(hint=_hint(pass1_confidence=0.3), ball=_ball_path(late_release))
     )
 
-    assert narrow.source == TIME_SOURCE_PASS1
-    assert wide.source == TIME_SOURCE_BALL_RELEASE
-    assert wide.refined_time_sec == pytest.approx(late_release)
-    assert wide.search_half_window_sec == REFINE_WIDE_HALF_WINDOW_SEC
+    assert confident == unsure
+    assert confident.source == TIME_SOURCE_BALL_RELEASE
 
 
 def test_too_few_ball_samples_keep_the_pass1_time() -> None:
