@@ -28,6 +28,7 @@ from video_analyzer.pass1.models import (
     Pass1EventCandidate,
 )
 from video_analyzer.pass1.stoppage_plausibility import (
+    StoppageEndJudgement,
     StoppageRules,
     close_orphaned_stoppage_starts,
 )
@@ -635,10 +636,12 @@ class GeminiClipVerifier(BaseEventVerifier):
 
         events, settle_warnings = settle_conflict_groups(events, conflict_groups)
         # A start whose end was dropped is kept with an inferred end unless it is contradicted.
+        dropped_ends = GeminiClipVerifier._dropped_stoppage_end_items(items, anchors)
         anchors, superseded_warnings = close_orphaned_stoppage_starts(
             anchors,
             StoppageRules.for_profile(context.profile),
-            GeminiClipVerifier._dropped_stoppage_ends(items, anchors),
+            [item.anchor for item in dropped_ends if item.anchor is not None],
+            GeminiClipVerifier._dropped_end_judgements(dropped_ends, verdicts),
         )
         anchors, orphan_warnings = prune_orphan_stoppage_ends(anchors)
         warnings.extend(settle_warnings)
@@ -652,17 +655,32 @@ class GeminiClipVerifier(BaseEventVerifier):
         )
 
     @staticmethod
-    def _dropped_stoppage_ends(
+    def _dropped_stoppage_end_items(
         items: Sequence[ClipItem], kept: Sequence[Pass1AnchorCandidate]
-    ) -> list[Pass1AnchorCandidate]:
-        """``StoppageEnd`` anchors the verifier removed."""
+    ) -> list[ClipItem]:
+        """Items of the ``StoppageEnd`` anchors the verifier removed."""
         kept_ids = {id(anchor) for anchor in kept}
         return [
-            item.anchor
+            item
             for item in items
             if item.anchor is not None
             and item.anchor.type == TimeAnchorType.STOPPAGE_END
             and id(item.anchor) not in kept_ids
+        ]
+
+    @staticmethod
+    def _dropped_end_judgements(
+        dropped_ends: Sequence[ClipItem], verdicts: dict[int, VerifierVerdict]
+    ) -> list[StoppageEndJudgement]:
+        """Live-play judgements of the dropped ``StoppageEnd`` items that got a verdict."""
+        return [
+            StoppageEndJudgement(
+                video_time_sec=item.time_sec,
+                is_live_play=verdict.is_live_play,
+                confidence=verdict.confidence,
+            )
+            for item in dropped_ends
+            if (verdict := verdicts.get(item.item_id)) is not None
         ]
 
     @staticmethod
