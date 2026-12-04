@@ -126,6 +126,9 @@ class Settings(BaseSettings):
     # Multi-frame actor matching with event-time refinement and ball-carrier evidence (#183).
     # Off by default: its thresholds are provisional until tuned on v4 per-frame evidence.
     pass2_refined_actor_matching: bool = Field(default=False)
+    # Water-ROI and world-static suppression of Pass 2 ball and player detections (#204).
+    # Thresholds live in the sport profile; this switch only turns the whole filter off.
+    pass2_scene_filter: bool = Field(default=True)
 
     # Pluggable Object Detector
     detector_provider: Literal["roboflow", "local_yolo", "onnx"] = Field(default="roboflow")

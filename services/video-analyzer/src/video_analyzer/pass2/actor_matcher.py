@@ -15,6 +15,7 @@ from video_analyzer.pass2.refined_matching import (
     EventHint,
     FrameEvidence,
     RefinedMatch,
+    SceneEvidence,
     build_frame_evidence,
     refine_match,
 )
@@ -194,6 +195,7 @@ class _MatchInputs:
     frames_by_index: dict[int, ExtractedFrame] | None
     ball_window: list[FrameDetection]
     all_ball_detections: tuple[FrameDetection, ...] = ()
+    scene: SceneEvidence | None = None
 
 
 class ActorMatcher:
@@ -240,6 +242,7 @@ class ActorMatcher:
         frames: Sequence[ExtractedFrame] | None = None,
         ball_detections: Sequence[FrameDetection] | None = None,
         collect_frame_evidence: bool = False,
+        scene: SceneEvidence | None = None,
     ) -> ActorMatchResult:
         """Match the actor and report why a tracklet was chosen, excluded or absent.
 
@@ -253,6 +256,7 @@ class ActorMatcher:
             ball_detections: Ball detections of the window for the soft proximity bonus.
             collect_frame_evidence: Attach the per-frame evidence for the debug JSON even when
                 refinement is disabled. It never changes the selected tracklet.
+            scene: Scene-filter evidence persisted with the per-frame evidence (#204).
 
         Returns:
             :class:`ActorMatchResult`. Opponent tracklets are never selected.
@@ -266,7 +270,7 @@ class ActorMatcher:
                 ),
             )
         inputs = self._build_inputs(
-            candidate, context, frame_width, frame_height, frames, ball_detections
+            candidate, context, frame_width, frame_height, frames, ball_detections, scene
         )
         geometry = inputs.spec.geometry
         breakdowns = [
@@ -318,6 +322,7 @@ class ActorMatcher:
                 track_id: (team.team_class, team.tracked_share, team.goalkeeper_evidence)
                 for track_id, team in teams.items()
             },
+            inputs.scene,
         )
         if not self._refinement_enabled:
             return result.with_evidence(evidence)
@@ -350,6 +355,7 @@ class ActorMatcher:
         frame_height: int,
         frames: Sequence[ExtractedFrame] | None,
         ball_detections: Sequence[FrameDetection] | None,
+        scene: SceneEvidence | None = None,
     ) -> _MatchInputs:
         target_bbox_px: BBox | None = None
         if candidate.actor_bbox_normalized is not None:
@@ -372,6 +378,7 @@ class ActorMatcher:
             frames_by_index={f.index: f for f in frames} if frames is not None else None,
             ball_window=_ball_window(ball_detections, event_time),
             all_ball_detections=tuple(ball_detections or ()),
+            scene=scene,
         )
 
     def _evaluate(

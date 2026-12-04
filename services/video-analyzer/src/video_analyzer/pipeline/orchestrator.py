@@ -79,6 +79,8 @@ from video_analyzer.pass2.goalkeeper_attribution import (
     collect_attributed_exclusions,
 )
 from video_analyzer.pass2.lineup_matcher import ActorEvidence, LineupMatcher, LineupMatchOutcome
+from video_analyzer.pass2.refined_matching import scene_evidence
+from video_analyzer.pass2.scene_filter import SceneFilter
 from video_analyzer.pass2.team_classifier import TeamClass
 from video_analyzer.pass2.tracker import BoTSortTracker, TrackingResult
 from video_analyzer.pipeline.anchor_refinement import refine_segmented_anchors
@@ -1070,6 +1072,7 @@ class VideoAnalysisOrchestrator:
             timed_detector,
             ctx.analysis.profile.cap_zone_geometry,
             ctx.analysis.profile.max_balls_per_frame,
+            self._scene_filter(ctx),
         )
         elapsed = time.monotonic() - started
         prepared.tracking = tracking
@@ -1085,6 +1088,7 @@ class VideoAnalysisOrchestrator:
             frames=frames,
             ball_detections=tracking.ball_detections,
             collect_frame_evidence=ctx.debug_dir is not None,
+            scene=scene_evidence(tracking),
         )
         prepared.match_result = match_result
         matched = match_result.matched
@@ -1102,6 +1106,18 @@ class VideoAnalysisOrchestrator:
                 "runnerUpMargin": matched.runner_up_margin,
             }
         return matched
+
+    def _scene_filter(self, ctx: _Pass2Context) -> SceneFilter | None:
+        """#204 water and world-static suppression of this job, or ``None`` when disabled."""
+        if not self._settings.pass2_scene_filter:
+            return None
+        profile = ctx.analysis.profile
+        pool_roi = ctx.request.runtime_hints.pool_roi
+        return SceneFilter(
+            ball=profile.ball_filter_spec,
+            water=profile.water_mask_spec,
+            pool_roi=tuple(pool_roi) if pool_roi else None,
+        )
 
     def _select_crops(
         self,

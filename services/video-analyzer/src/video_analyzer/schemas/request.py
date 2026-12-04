@@ -156,6 +156,10 @@ class MatchSnapshot(CamelCaseModel):
         return self
 
 
+MIN_POOL_ROI_POINTS = 3
+"""A pool polygon needs at least a triangle."""
+
+
 class RuntimeHints(CamelCaseModel):
     """Optional visual hints supplied per job or CLI run, separate from the DB snapshot."""
 
@@ -169,6 +173,22 @@ class RuntimeHints(CamelCaseModel):
     # resolves it, but those events still need review (STARTING_GOALKEEPER_ASSUMED). Must match
     # a goalkeeper lineup entry.
     starting_goalkeeper_cap_number: int | None = Field(default=None, ge=0)
+    # Normalized pool polygon ``[[x, y], ...]`` (fractions of the frame width and height). When
+    # given it replaces the Pass 2 water-color mask (#204); only meaningful for a fixed camera.
+    pool_roi: list[tuple[float, float]] | None = None
+
+    @field_validator("pool_roi")
+    @classmethod
+    def _validate_pool_roi(
+        cls, value: list[tuple[float, float]] | None
+    ) -> list[tuple[float, float]] | None:
+        if value is None:
+            return None
+        if len(value) < MIN_POOL_ROI_POINTS:
+            raise ValueError(f"poolRoi needs at least {MIN_POOL_ROI_POINTS} points.")
+        if not all(0.0 <= coordinate <= 1.0 for point in value for coordinate in point):
+            raise ValueError("poolRoi coordinates must be fractions within [0, 1].")
+        return value
 
 
 class AnalysisOptions(CamelCaseModel):

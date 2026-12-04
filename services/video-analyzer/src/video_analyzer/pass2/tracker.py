@@ -4,20 +4,33 @@ from __future__ import annotations
 
 import math
 from collections import Counter
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
 
 import cv2
 import numpy as np
 
 from video_analyzer.detectors.base import BaseObjectDetector, CanonicalRole, Detection
 from video_analyzer.media.ffmpeg_client import ExtractedFrame
+from video_analyzer.pass2.scene_filter import (
+    BallSighting,
+    FrameWarp,
+    RejectReason,
+    SceneFilter,
+    WaterMask,
+    affine_from_matrix,
+    ball_in_water,
+    build_water_mask,
+    filter_ball_sightings,
+    player_in_water,
+)
 from video_analyzer.sport.profile import DEFAULT_CAP_ZONE_GEOMETRY, CapZoneGeometry
 
 _MIN_GMC_POINTS = 6
 DEFAULT_TRACK_BIRTH_CONF = 0.30
 """Minimum detector confidence for an unmatched player detection to start a new tracklet."""
 DEFAULT_MAX_BALLS_PER_FRAME = 1
-"""A match has one ball in play: keep only the most confident ball detection per frame."""
+"""A match has one ball in play: keep only the best ball detection per frame."""
 DEFAULT_HIGH_CONF_THRESH = 0.45
 """Confidence boundary between first-stage (high) and recovery-stage (low) association."""
 
@@ -91,8 +104,14 @@ class FrameDetection:
     confidence: float
     raw_class_name: str
     role: str = ""
-    suppressed: bool = False
-    """True for a raw detection dropped by a per-frame filter (kept for debug overlays only)."""
+    reject_reason: str | None = None
+    """Why a ball or player detection was dropped (#204); such a detection is kept only for
+    debug overlays and the persisted evidence, never for tracking or actor scoring."""
+
+    @property
+    def suppressed(self) -> bool:
+        """True for a raw detection dropped by a filter."""
+        return self.reject_reason is not None
 
 
 @dataclass(slots=True)
@@ -107,7 +126,11 @@ class TrackingResult:
     ball_detections: list[FrameDetection] = field(default_factory=list)
     goal_detections: list[FrameDetection] = field(default_factory=list)
     all_detections: list[FrameDetection] = field(default_factory=list)
-    """Every raw detection per frame for debug overlays; filtered ones are ``suppressed``."""
+    """Every raw detection per frame for debug overlays; filtered ones carry a reject reason."""
+    frame_warps: list[FrameWarp] = field(default_factory=list)
+    """Camera-motion warp of every processed frame, in native pixels."""
+    water_mask: WaterMask | None = None
+    """Water region of the window when the scene filter found a usable one."""
 
 
 class _TrackState:
@@ -234,6 +257,7 @@ class BoTSortTracker:
         detector: BaseObjectDetector,
         geometry: CapZoneGeometry = DEFAULT_CAP_ZONE_GEOMETRY,
         max_balls_per_frame: int = DEFAULT_MAX_BALLS_PER_FRAME,
+        scene_filter: SceneFilter | None = None,
     ) -> TrackingResult:
         """Track players across a window and also preserve per-frame ball/goal detections.
 
@@ -244,25 +268,31 @@ class BoTSortTracker:
             frames: Extracted window frames in temporal order.
             detector: Object detector applied to every frame.
             geometry: Sport-specific head/cap zone used for cap crops and ambiguity checks.
-            max_balls_per_frame: Ball detections kept per frame, highest confidence first.
+            max_balls_per_frame: Ball detections kept per frame.
+            scene_filter: #204 water and world-static suppression. ``None`` keeps every player
+                and the most confident balls of each frame.
         """
         result = TrackingResult()
         if not frames:
             return result
 
         gmc = SparseOpticalFlowGMC()
+        scene = _SceneState.start(frames, scene_filter)
+        result.water_mask = scene.water
         active_tracks: list[_TrackState] = []
         archived_tracks: list[Tracklet] = []
         next_track_id = 1
 
         for frame in frames:
             warp = _scale_warp_translation(gmc.compute_warp(frame.image_bgr), frame)
+            result.frame_warps.append(
+                FrameWarp(frame.index, frame.video_time_sec, affine_from_matrix(warp))
+            )
             for track in active_tracks:
                 track.predict(warp)
 
             detections = _detect_in_native_coordinates(detector, frame)
-            _collect_scene_detections(result, frame, detections, max_balls_per_frame)
-            player_dets = [d for d in detections if d.role == CanonicalRole.PLAYER]
+            player_dets = _collect_scene_detections(result, frame, detections, scene)
             cap_dets = [d for d in detections if d.role == CanonicalRole.CAP]
             cap_assignments = _match_caps_to_players(player_dets, cap_dets, geometry)
 
@@ -307,6 +337,7 @@ class BoTSortTracker:
 
         archived_tracks.sort(key=lambda t: t.track_id)
         result.tracklets = archived_tracks
+        _decide_balls(result, scene, max_balls_per_frame, frames[0])
         return result
 
     def _archive_expired_tracks(
@@ -417,20 +448,45 @@ def _detect_in_native_coordinates(
     ]
 
 
+@dataclass(slots=True)
+class _SceneState:
+    """Scene-filter state of one window: its water mask and the ball candidates so far."""
+
+    scene_filter: SceneFilter | None
+    water: WaterMask | None
+    ball_candidates: list[FrameDetection] = field(default_factory=list)
+
+    @classmethod
+    def start(
+        cls, frames: Sequence[ExtractedFrame], scene_filter: SceneFilter | None
+    ) -> _SceneState:
+        if scene_filter is None:
+            return cls(None, None)
+        return cls(
+            scene_filter, build_water_mask(frames, scene_filter.water, scene_filter.pool_roi)
+        )
+
+    def player_reason(self, det: Detection) -> RejectReason | None:
+        spec = self.scene_filter.water if self.scene_filter is not None else None
+        if player_in_water(self.water, det.bbox_xyxy, spec):
+            return None
+        return RejectReason.OUTSIDE_WATER
+
+
 def _collect_scene_detections(
     result: TrackingResult,
     frame: ExtractedFrame,
     detections: list[Detection],
-    max_balls_per_frame: int = DEFAULT_MAX_BALLS_PER_FRAME,
-) -> None:
-    """Record scene detections, keeping at most ``max_balls_per_frame`` balls per frame.
+    scene: _SceneState,
+) -> list[Detection]:
+    """Record the frame's detections and return the players that may be tracked.
 
-    Every raw detection lands in ``all_detections`` (balls dropped by the limit are marked
-    ``suppressed``); only kept balls reach ``ball_detections`` and thus actor scoring.
+    Every raw detection lands in ``all_detections``; a player standing outside the water is
+    recorded with ``OUTSIDE_WATER`` and not returned. Ball detections are only collected here:
+    :func:`_decide_balls` keeps or rejects them once the whole window is known.
     """
-    kept_balls = _top_ball_ids(detections, max_balls_per_frame)
+    players: list[Detection] = []
     for det in detections:
-        is_dropped_ball = det.role == CanonicalRole.BALL and id(det) not in kept_balls
         record = FrameDetection(
             frame_index=frame.index,
             video_time_sec=frame.video_time_sec,
@@ -438,22 +494,71 @@ def _collect_scene_detections(
             confidence=det.confidence,
             raw_class_name=det.raw_class_name,
             role=str(det.role),
-            suppressed=is_dropped_ball,
         )
-        result.all_detections.append(record)
-        if is_dropped_ball:
-            continue
         if det.role == CanonicalRole.BALL:
-            result.ball_detections.append(record)
-        elif det.role == CanonicalRole.GOAL:
+            scene.ball_candidates.append(record)
+            continue
+        if det.role == CanonicalRole.PLAYER:
+            reason = scene.player_reason(det)
+            if reason is not None:
+                record = replace(record, reject_reason=str(reason))
+            else:
+                players.append(det)
+        result.all_detections.append(record)
+        if det.role == CanonicalRole.GOAL:
             result.goal_detections.append(record)
+    return players
 
 
-def _top_ball_ids(detections: list[Detection], limit: int) -> set[int]:
-    """Return ``id()`` of the ``limit`` most confident ball detections (stable on ties)."""
-    balls = [det for det in detections if det.role == CanonicalRole.BALL]
-    balls.sort(key=lambda det: det.confidence, reverse=True)
-    return {id(det) for det in balls[: max(0, limit)]}
+def _decide_balls(
+    result: TrackingResult,
+    scene: _SceneState,
+    max_balls_per_frame: int,
+    frame: ExtractedFrame,
+) -> None:
+    """Keep or reject every ball candidate of the window; only kept ones reach actor scoring."""
+    candidates = scene.ball_candidates
+    if scene.scene_filter is None:
+        reasons = _confidence_top_reasons(candidates, max_balls_per_frame)
+    else:
+        water_spec = scene.scene_filter.water
+        sightings = [
+            BallSighting(
+                frame_index=det.frame_index,
+                video_time_sec=det.video_time_sec,
+                bbox=det.bbox_xyxy,
+                confidence=det.confidence,
+                in_water=ball_in_water(scene.water, det.bbox_xyxy, water_spec),
+            )
+            for det in candidates
+        ]
+        reasons = filter_ball_sightings(
+            sightings,
+            result.frame_warps,
+            spec=scene.scene_filter.ball,
+            diagonal=math.hypot(frame.native_width, frame.native_height),
+            max_per_frame=max_balls_per_frame,
+        )
+    for det, reason in zip(candidates, reasons, strict=True):
+        record = det if reason is None else replace(det, reject_reason=str(reason))
+        result.all_detections.append(record)
+        if reason is None:
+            result.ball_detections.append(record)
+
+
+def _confidence_top_reasons(
+    candidates: Sequence[FrameDetection], limit: int
+) -> list[RejectReason | None]:
+    """Keep the ``limit`` most confident balls of every frame (stable on ties)."""
+    by_frame: dict[int, list[int]] = {}
+    for index, det in enumerate(candidates):
+        by_frame.setdefault(det.frame_index, []).append(index)
+    reasons: list[RejectReason | None] = [None] * len(candidates)
+    for indices in by_frame.values():
+        ranked = sorted(indices, key=lambda index: candidates[index].confidence, reverse=True)
+        for index in ranked[max(0, limit) :]:
+            reasons[index] = RejectReason.NOT_SELECTED
+    return reasons
 
 
 def compute_cap_crop_box(

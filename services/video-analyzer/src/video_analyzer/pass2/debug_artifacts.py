@@ -23,6 +23,8 @@ _COLOR_DETECTION = (0, 200, 255)
 _COLOR_TARGET = (255, 128, 0)
 _COLOR_CHOSEN = (0, 255, 0)
 _COLOR_SUPPRESSED = (160, 160, 160)
+_COLOR_WATER = (255, 255, 0)
+_WATER_THICKNESS = 1
 _FONT = cv2.FONT_HERSHEY_SIMPLEX
 _DETECTION_THICKNESS = 2
 _HIGHLIGHT_THICKNESS = 4
@@ -79,6 +81,12 @@ def _draw_label(image: np.ndarray, box: BBox, text: str, color: tuple[int, int, 
     )
 
 
+def detection_label(det: FrameDetection) -> str:
+    """Overlay label of a detection; a rejected one carries its reject reason."""
+    suffix = f" ({det.reject_reason})" if det.reject_reason is not None else ""
+    return f"{det.role}:{det.raw_class_name} {det.confidence:.2f}{suffix}"
+
+
 def _detections_for_frame(tracking: TrackingResult, frame_index: int) -> list[FrameDetection]:
     return [det for det in tracking.all_detections if det.frame_index == frame_index]
 
@@ -93,6 +101,9 @@ def write_detection_overlay(
 ) -> Path:
     """Draw every detection of the event frame plus the Pass 1 target and chosen tracklet.
 
+    Rejected balls and players are drawn in gray with their reject reason (#204), and the
+    window's water mask, when one was used, is outlined.
+
     Args:
         debug_dir: Output directory (created when missing).
         event_idx: One-based event index used in the file name.
@@ -106,16 +117,12 @@ def write_detection_overlay(
     """
     debug_dir.mkdir(parents=True, exist_ok=True)
     image = frame.native_bgr().copy()
+    if tracking.water_mask is not None:
+        cv2.polylines(image, tracking.water_mask.outline(), True, _COLOR_WATER, _WATER_THICKNESS)
     for det in _detections_for_frame(tracking, frame.index):
         color = _COLOR_SUPPRESSED if det.suppressed else _COLOR_DETECTION
-        suffix = " (suppressed)" if det.suppressed else ""
         _draw_box(image, det.bbox_xyxy, color, _DETECTION_THICKNESS)
-        _draw_label(
-            image,
-            det.bbox_xyxy,
-            f"{det.role}:{det.raw_class_name} {det.confidence:.2f}{suffix}",
-            color,
-        )
+        _draw_label(image, det.bbox_xyxy, detection_label(det), color)
     if target_bbox_normalized is not None:
         height, width = image.shape[:2]
         nx1, ny1, nx2, ny2 = target_bbox_normalized
