@@ -1,0 +1,393 @@
+{
+  "schemaVersion": "1.0-ground-truth",
+  "videoFile": "SYNTHETIC_FULL_MATCH.mp4",
+  "matchId": "00000000-0000-4000-8000-000000000900",
+  "trackedTeamId": "00000000-0000-4000-8000-000000000901",
+  "sportId": "00000000-0000-4000-8000-000000000902",
+  "trackedCapColor": "white",
+  "opponentCapColor": "blue",
+  "videoDurationSec": 610.0,
+  "domainRules": {
+    "note": "Synthetic fixture used only by unit tests. Not real match data."
+  },
+  "periods": [
+    {
+      "periodNumber": 1,
+      "whistleStartSec": 9.0,
+      "clockStartFirstTouchSec": 15.0,
+      "periodEndSec": 300.0,
+      "trackedDefendedGoalSide": "left",
+      "trackedAttackedGoalSide": "right"
+    },
+    {
+      "periodNumber": 2,
+      "whistleStartSec": 320.0,
+      "clockStartFirstTouchSec": 326.0,
+      "periodEndSec": 600.0,
+      "trackedDefendedGoalSide": "right",
+      "trackedAttackedGoalSide": "left"
+    }
+  ],
+  "groundTruthTimeAnchors": [
+    {
+      "periodNumber": 1,
+      "type": "PeriodStart",
+      "videoTimeSec": 9.0,
+      "modelVideoTimeSec": 9.0,
+      "wasMissedByV3": false,
+      "evidence": "Synthetic model text; never scored.",
+      "coachNote": null,
+      "whistleVideoTimeSec": 9.0,
+      "firstBallTouchVideoTimeSec": 15.0
+    },
+    {
+      "periodNumber": 1,
+      "type": "StoppageStart",
+      "videoTimeSec": 80.5,
+      "modelVideoTimeSec": 80.5,
+      "wasMissedByV3": false,
+      "evidence": "Synthetic model text; never scored.",
+      "coachNote": null
+    },
+    {
+      "periodNumber": 1,
+      "type": "StoppageEnd",
+      "videoTimeSec": 100.0,
+      "modelVideoTimeSec": 103.0,
+      "wasMissedByV3": false,
+      "evidence": "Synthetic model text; never scored.",
+      "coachNote": null
+    },
+    {
+      "periodNumber": 1,
+      "type": "PeriodEnd",
+      "videoTimeSec": 300.0,
+      "modelVideoTimeSec": null,
+      "wasMissedByV3": true,
+      "evidence": "Synthetic model text; never scored.",
+      "coachNote": null
+    },
+    {
+      "periodNumber": 2,
+      "type": "PeriodStart",
+      "videoTimeSec": 326.0,
+      "modelVideoTimeSec": 325.8,
+      "wasMissedByV3": false,
+      "evidence": "Synthetic model text; never scored.",
+      "coachNote": null,
+      "whistleVideoTimeSec": 320.0,
+      "firstBallTouchVideoTimeSec": 326.0
+    },
+    {
+      "periodNumber": 2,
+      "type": "StoppageStart",
+      "videoTimeSec": 342.0,
+      "modelVideoTimeSec": 342.0,
+      "wasMissedByV3": false,
+      "evidence": "Synthetic model text; never scored.",
+      "coachNote": null
+    },
+    {
+      "periodNumber": 2,
+      "type": "StoppageEnd",
+      "videoTimeSec": 370.0,
+      "modelVideoTimeSec": 390.0,
+      "wasMissedByV3": false,
+      "evidence": "Synthetic model text; never scored.",
+      "coachNote": null
+    },
+    {
+      "periodNumber": 2,
+      "type": "PeriodEnd",
+      "videoTimeSec": 600.0,
+      "modelVideoTimeSec": 600.3,
+      "wasMissedByV3": false,
+      "evidence": "Synthetic model text; never scored.",
+      "coachNote": null
+    }
+  ],
+  "v3FalsePositiveTimeAnchors": [
+    {
+      "modelAnchorIndex": 3,
+      "modelVideoTimeSec": 200.0,
+      "type": "StoppageStart",
+      "realPeriodNumber": 1,
+      "reason": "Synthetic false anchor."
+    }
+  ],
+  "groundTruthEvents": [
+    {
+      "source": "v3_row_01_e01",
+      "videoTimeSec": 20.0,
+      "periodNumber": 1,
+      "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f62",
+      "shortName": null,
+      "isPositive": null,
+      "capColor": "white",
+      "capNumber": 12,
+      "capNumberCandidates": null,
+      "isLeadToGoal": false,
+      "note": null
+    },
+    {
+      "source": "v3_row_02_e02",
+      "videoTimeSec": 50.0,
+      "periodNumber": 1,
+      "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f51",
+      "shortName": null,
+      "isPositive": null,
+      "capColor": "white",
+      "capNumber": 4,
+      "capNumberCandidates": null,
+      "isLeadToGoal": true,
+      "note": null
+    },
+    {
+      "source": "v3_row_03_e03",
+      "videoTimeSec": 80.0,
+      "periodNumber": 1,
+      "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f57",
+      "shortName": null,
+      "isPositive": null,
+      "capColor": "white",
+      "capNumber": 7,
+      "capNumberCandidates": null,
+      "isLeadToGoal": false,
+      "note": null
+    },
+    {
+      "source": "missed_fn_01",
+      "videoTimeSec": 120.0,
+      "periodNumber": 1,
+      "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f64",
+      "shortName": null,
+      "isPositive": null,
+      "capColor": "white",
+      "capNumber": 3,
+      "capNumberCandidates": null,
+      "isLeadToGoal": true,
+      "note": null
+    },
+    {
+      "source": "v3_row_05_e05",
+      "videoTimeSec": 340.0,
+      "periodNumber": 2,
+      "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f72",
+      "shortName": null,
+      "isPositive": null,
+      "capColor": null,
+      "capNumber": null,
+      "capNumberCandidates": null,
+      "isLeadToGoal": false,
+      "note": null
+    },
+    {
+      "source": "v3_row_06_e06",
+      "videoTimeSec": 400.0,
+      "periodNumber": 2,
+      "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f51",
+      "shortName": null,
+      "isPositive": null,
+      "capColor": "white",
+      "capNumber": null,
+      "capNumberCandidates": [
+        5,
+        9
+      ],
+      "isLeadToGoal": false,
+      "note": null
+    },
+    {
+      "source": "v3_row_07_e07",
+      "videoTimeSec": 450.0,
+      "periodNumber": 2,
+      "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f64",
+      "shortName": null,
+      "isPositive": null,
+      "capColor": "white",
+      "capNumber": 2,
+      "capNumberCandidates": null,
+      "isLeadToGoal": false,
+      "note": null
+    },
+    {
+      "source": "missed_fn_02",
+      "videoTimeSec": 500.0,
+      "periodNumber": 2,
+      "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f57",
+      "shortName": null,
+      "isPositive": null,
+      "capColor": "white",
+      "capNumber": 10,
+      "capNumberCandidates": null,
+      "isLeadToGoal": false,
+      "note": null
+    }
+  ],
+  "v3ModelComparisons": [
+    {
+      "row": 1,
+      "debugId": "e01",
+      "draftEventId": "00000000-0000-4000-8000-000000000001",
+      "model": {
+        "videoTimeSec": 21.0,
+        "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f62"
+      },
+      "groundTruth": {
+        "isFalsePositive": false,
+        "videoTimeSec": 20.0,
+        "periodNumber": 1,
+        "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f62",
+        "shortName": null,
+        "isPositive": null,
+        "capColor": "white",
+        "capNumber": 12,
+        "capNumberCandidates": null,
+        "isLeadToGoal": false,
+        "rawCoachEntry": "synthetic",
+        "coachNote": null
+      }
+    },
+    {
+      "row": 2,
+      "debugId": "e02",
+      "draftEventId": "00000000-0000-4000-8000-000000000002",
+      "model": {
+        "videoTimeSec": 58.0,
+        "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f51"
+      },
+      "groundTruth": {
+        "isFalsePositive": false,
+        "videoTimeSec": 50.0,
+        "periodNumber": 1,
+        "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f51",
+        "shortName": null,
+        "isPositive": null,
+        "capColor": "white",
+        "capNumber": 4,
+        "capNumberCandidates": null,
+        "isLeadToGoal": true,
+        "rawCoachEntry": "synthetic",
+        "coachNote": null
+      }
+    },
+    {
+      "row": 3,
+      "debugId": "e03",
+      "draftEventId": "00000000-0000-4000-8000-000000000003",
+      "model": {
+        "videoTimeSec": 80.0,
+        "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f72"
+      },
+      "groundTruth": {
+        "isFalsePositive": false,
+        "videoTimeSec": 80.0,
+        "periodNumber": 1,
+        "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f57",
+        "shortName": null,
+        "isPositive": null,
+        "capColor": "white",
+        "capNumber": 7,
+        "capNumberCandidates": null,
+        "isLeadToGoal": false,
+        "rawCoachEntry": "synthetic",
+        "coachNote": null
+      }
+    },
+    {
+      "row": 4,
+      "debugId": "e04",
+      "draftEventId": "00000000-0000-4000-8000-000000000004",
+      "model": {
+        "videoTimeSec": 200.0,
+        "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f64"
+      },
+      "groundTruth": {
+        "isFalsePositive": true,
+        "videoTimeSec": 200.0,
+        "periodNumber": 1,
+        "eventDefinitionId": null,
+        "shortName": null,
+        "isPositive": null,
+        "capColor": null,
+        "capNumber": null,
+        "capNumberCandidates": null,
+        "isLeadToGoal": false,
+        "rawCoachEntry": "not an event",
+        "coachNote": null
+      }
+    },
+    {
+      "row": 5,
+      "debugId": "e05",
+      "draftEventId": "00000000-0000-4000-8000-000000000005",
+      "model": {
+        "videoTimeSec": 341.0,
+        "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f72"
+      },
+      "groundTruth": {
+        "isFalsePositive": false,
+        "videoTimeSec": 340.0,
+        "periodNumber": 2,
+        "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f72",
+        "shortName": null,
+        "isPositive": null,
+        "capColor": null,
+        "capNumber": null,
+        "capNumberCandidates": null,
+        "isLeadToGoal": false,
+        "rawCoachEntry": "synthetic",
+        "coachNote": null
+      }
+    },
+    {
+      "row": 6,
+      "debugId": "e06",
+      "draftEventId": "00000000-0000-4000-8000-000000000006",
+      "model": {
+        "videoTimeSec": 402.0,
+        "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f51"
+      },
+      "groundTruth": {
+        "isFalsePositive": false,
+        "videoTimeSec": 400.0,
+        "periodNumber": 2,
+        "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f51",
+        "shortName": null,
+        "isPositive": null,
+        "capColor": "white",
+        "capNumber": null,
+        "capNumberCandidates": [
+          5,
+          9
+        ],
+        "isLeadToGoal": false,
+        "rawCoachEntry": "synthetic",
+        "coachNote": null
+      }
+    },
+    {
+      "row": 7,
+      "debugId": "e07",
+      "draftEventId": "00000000-0000-4000-8000-000000000007",
+      "model": {
+        "videoTimeSec": 450.0,
+        "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f64"
+      },
+      "groundTruth": {
+        "isFalsePositive": false,
+        "videoTimeSec": 450.0,
+        "periodNumber": 2,
+        "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f64",
+        "shortName": null,
+        "isPositive": null,
+        "capColor": "white",
+        "capNumber": 2,
+        "capNumberCandidates": null,
+        "isLeadToGoal": false,
+        "rawCoachEntry": "synthetic",
+        "coachNote": null
+      }
+    }
+  ]
+}

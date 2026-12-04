@@ -1,0 +1,183 @@
+"""Verdict models and result containers for the clip-based Pass 1 verifier."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import StrEnum
+from uuid import UUID
+
+from pydantic import BaseModel, Field
+
+# UNVERIFIED_REASON is re-exported: it lives with the candidate models so Pass 1 stages can use
+# it without importing the verifier package.
+from video_analyzer.pass1.models import (
+    ACTING_TEAM_UNKNOWN,
+    ActingTeam,
+    Pass1AnchorCandidate,
+    Pass1EventCandidate,
+)
+from video_analyzer.pass1.models import UNVERIFIED_REASON as UNVERIFIED_REASON
+from video_analyzer.schemas.draft import GeminiTokenUsage
+
+RELABEL_REJECTED_REASON: str = "VERIFIER_RELABEL_REJECTED"
+LOW_VERIFIER_CONFIDENCE_REASON: str = "LOW_VERIFIER_CONFIDENCE"
+LOW_VERIFIER_CONFIDENCE_THRESHOLD: float = 0.6
+RETIME_REJECTED_REASON: str = "VERIFIER_RETIME_REJECTED"
+GOAL_WITHOUT_STOPPAGE_REASON: str = "GOAL_WITHOUT_STOPPAGE"
+# A tracked-team action created from a goal back-tracking clip (#182).
+GOAL_CAUSE_BACKTRACKED_REASON: str = "GOAL_CAUSE_BACKTRACKED"
+
+
+class VerdictKind(StrEnum):
+    """Decision the verifier returns for one candidate clip."""
+
+    KEEP = "keep"
+    DROP = "drop"
+    RELABEL = "relabel"
+    RETIME = "retime"
+
+
+class VerifierVerdict(BaseModel):
+    """Structured verdict for one candidate of a verification batch."""
+
+    item_id: int = Field(description="Identifier of the clip this verdict refers to.")
+    verdict: VerdictKind
+    relabel_prompt_code: str | None = Field(
+        default=None,
+        description="Allowed alternative promptCode; only meaningful when verdict is relabel.",
+    )
+    retime_offset_sec: float | None = Field(
+        default=None,
+        description="Seconds the anchor really happens after its claimed moment; only "
+        "meaningful when verdict is retime.",
+    )
+    acting_team: ActingTeam = Field(default=ACTING_TEAM_UNKNOWN)
+    is_live_play: bool = Field(default=True)
+    actor_cap_color: str | None = Field(default=None)
+    confidence: float = Field(ge=0.0, le=1.0)
+    reason: str | None = Field(default=None)
+
+
+class VerifierBatchResponse(BaseModel):
+    """Structured JSON response expected from Gemini for one verification batch."""
+
+    verdicts: list[VerifierVerdict] = Field(default_factory=list)
+
+
+class VerdictStatus(StrEnum):
+    """Whether a verification item received a verdict."""
+
+    VERDICT = "verdict"
+    MISSING = "missing"
+    SKIPPED = "skipped"
+
+
+@dataclass(slots=True)
+class VerdictRecord:
+    """Machine-readable account of one verified item, kept for replayable debug artifacts.
+
+    ``label`` and ``event_definition_id`` describe the candidate as submitted; the ``final_*``
+    fields describe it after the verdict was applied. ``survived`` is False when the verdict or
+    the post-verification pruning removed the item.
+    """
+
+    item_id: int
+    is_anchor: bool
+    video_time_sec: float
+    period_number: int
+    label: str
+    clip_start_sec: float
+    clip_end_sec: float
+    fps: int
+    status: VerdictStatus
+    event_definition_id: UUID | None = None
+    verdict: VerdictKind | None = None
+    relabel_prompt_code: str | None = None
+    relabel_event_definition_id: UUID | None = None
+    retime_offset_sec: float | None = None
+    acting_team: ActingTeam | None = None
+    is_live_play: bool | None = None
+    actor_cap_color: str | None = None
+    confidence: float | None = None
+    rationale: str | None = None
+    final_label: str | None = None
+    final_event_definition_id: UUID | None = None
+    # Time of the candidate after the verdict (differs from ``video_time_sec`` after a retime).
+    final_video_time_sec: float | None = None
+    survived: bool = True
+    # ``id()`` of the verified candidate object: links the record to upstream debug ids within
+    # the running process only and is never persisted.
+    subject_object_id: int = 0
+
+
+class GoalCauseVerdict(BaseModel):
+    """Answer for one goal back-tracking clip: the tracked-team action that caused the goal."""
+
+    item_id: int = Field(description="Identifier of the clip this answer refers to.")
+    cause_prompt_code: str | None = Field(
+        default=None,
+        description="promptCode of the causing action from the clip's eligible list; null when "
+        "no eligible tracked-team action caused the goal.",
+    )
+    cause_offset_sec: float | None = Field(
+        default=None,
+        ge=0.0,
+        description="Seconds from the clip start to the causing action (before the goal).",
+    )
+    confidence: float = Field(ge=0.0, le=1.0)
+    reason: str | None = Field(default=None)
+
+
+class GoalCauseBatchResponse(BaseModel):
+    """Structured JSON response expected from Gemini for one back-tracking batch."""
+
+    verdicts: list[GoalCauseVerdict] = Field(default_factory=list)
+
+
+class GoalCauseStatus(StrEnum):
+    """What a goal back-tracking clip changed."""
+
+    CREATED = "created"
+    CONFIRMED = "confirmed"
+    NO_CAUSE = "no_cause"
+    REJECTED = "rejected"
+    LOW_CONFIDENCE = "low_confidence"
+    MISSING = "missing"
+
+
+@dataclass(slots=True)
+class GoalCauseOutcome:
+    """Machine-readable account of one goal back-tracking clip.
+
+    ``goal_object_id`` and ``cause_object_id`` are the ``id()`` of the goal and of the created or
+    confirmed candidate within the running process (0 when none); they are never persisted.
+    """
+
+    item_id: int
+    goal_video_time_sec: float
+    goal_event_definition_id: UUID
+    clip_start_sec: float
+    clip_end_sec: float
+    status: GoalCauseStatus
+    cause_prompt_code: str | None = None
+    cause_event_definition_id: UUID | None = None
+    cause_video_time_sec: float | None = None
+    confidence: float | None = None
+    detail: str | None = None
+    goal_object_id: int = 0
+    cause_object_id: int = 0
+
+
+@dataclass(slots=True)
+class VerificationResult:
+    """Verified events and anchors plus the accounting data of the verification stage."""
+
+    events: list[Pass1EventCandidate]
+    anchors: list[Pass1AnchorCandidate]
+    usages: list[GeminiTokenUsage | None] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    # One record per verification item; empty when the stage did not run or failed open.
+    verdicts: list[VerdictRecord] = field(default_factory=list)
+    # One outcome per goal back-tracking clip (#182) and the candidates it created.
+    goal_causes: list[GoalCauseOutcome] = field(default_factory=list)
+    goal_cause_candidates: list[Pass1EventCandidate] = field(default_factory=list)

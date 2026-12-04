@@ -1,0 +1,43 @@
+{
+  "schemaVersion": "1.0",
+  "jobId": "00000000-0000-0000-0000-000000000001",
+  "status": "completed",
+  "timeAnchors": [
+    { "type": "PeriodStart", "periodNumber": 1, "videoTimeSec": 3.0, "confidence": 0.9 },
+    { "type": "PeriodEnd", "periodNumber": 1, "videoTimeSec": 210.0, "confidence": 0.9 }
+  ],
+  "events": [
+    {
+      "id": "00000000-0000-0000-0000-0000000000a1",
+      "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f57",
+      "periodNumber": 1,
+      "videoTimeSec": 11.5,
+      "resolvedCapNumber": 7,
+      "needsReview": false
+    },
+    {
+      "id": "00000000-0000-0000-0000-0000000000a2",
+      "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f51",
+      "periodNumber": 1,
+      "videoTimeSec": 41.0,
+      "resolvedCapNumber": null,
+      "needsReview": true
+    },
+    {
+      "id": "00000000-0000-0000-0000-0000000000a3",
+      "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f64",
+      "periodNumber": 1,
+      "videoTimeSec": 75.5,
+      "resolvedCapNumber": null,
+      "needsReview": true
+    },
+    {
+      "id": "00000000-0000-0000-0000-0000000000a4",
+      "eventDefinitionId": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f57",
+      "periodNumber": 2,
+      "videoTimeSec": 300.0,
+      "resolvedCapNumber": 5,
+      "needsReview": false
+    }
+  ]
+}

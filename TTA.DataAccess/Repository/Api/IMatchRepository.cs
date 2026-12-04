@@ -40,12 +40,30 @@ public interface IMatchRepository : IEntityRepositoryBase<Guid, Match>
     Task<dynamic?> GetMatchByIdWithDetailsAsync(Guid matchId, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Provisions JIT quick match infrastructure (teams, tournament, rosters), creates a match record using client-generated match ID,
-    /// and automatically tracks the selected team for the user based on <paramref name="isGuestTeam"/>.
+    /// Retrieves everything required to build a match analysis snapshot for a match and a tracked team:
+    /// match context, participating teams, sport, the actual sport configuration, the tracked team lineup
+    /// and the active system-level event definitions of the sport.
+    /// </summary>
+    /// <param name="matchId">The unique identifier of the match.</param>
+    /// <param name="teamId">The unique identifier of the tracked team.</param>
+    /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
+    /// <returns>
+    /// The snapshot projection (with an empty lineup when the team has no lineup entries);
+    /// or <c>null</c> when the match does not exist or the team does not participate in it.
+    /// </returns>
+    Task<MatchAnalysisSnapshotProjection?> GetMatchAnalysisSnapshotAsync(
+        Guid matchId,
+        Guid teamId,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Creates a quick match record using the client-generated match ID on top of the seeded quick match sandbox
+    /// (teams, JIT tournament and rosters for the sport configuration), and automatically tracks the selected team
+    /// for the user based on <paramref name="isGuestTeam"/>. No teams, tournaments or rosters are created.
     /// </summary>
     /// <param name="matchId">The client-generated unique identifier for the match.</param>
     /// <param name="sportId">The unique identifier of the sport.</param>
-    /// <param name="userId">The requesting user identifier for tournament ownership.</param>
+    /// <param name="userId">The requesting user identifier used for tracking and JIT garbage collection.</param>
     /// <param name="configurationId">The mandatory unique identifier of the sport configuration.</param>
     /// <param name="isGuestTeam">Flag indicating whether to track the guest team (<c>true</c>) or home team (<c>false</c>).</param>
     /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>

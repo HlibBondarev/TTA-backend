@@ -69,10 +69,10 @@ BEGIN
         true, 
         4, 
         8, 
-        '25x20 sq.m.', 
-        15, 
-        13, 
-        7, 
+        '25x20 sq.m.',
+        15,
+        15,
+        7,
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 250"><defs><linearGradient id="poolWater" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#38bdf8"/><stop offset="50%" stop-color="#0284c7"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient></defs><rect x="0" y="0" width="200" height="250" fill="url(#poolWater)" rx="4"/><rect x="0" y="0" width="200" height="250" fill="none" stroke="#0369a1" stroke-width="3"/><g id="opponent-goal"><rect x="85" y="-8" width="30" height="8" fill="#e0f2fe" fill-opacity="0.3" stroke="#ffffff" stroke-width="1.5"/><line x1="85" y1="0" x2="115" y2="0" stroke="#ef4444" stroke-width="2.5" stroke-linecap="round"/></g><g id="home-goal"><rect x="85" y="250" width="30" height="8" fill="#e0f2fe" fill-opacity="0.3" stroke="#ffffff" stroke-width="1.5"/><line x1="85" y1="250" x2="115" y2="250" stroke="#3b82f6" stroke-width="2.5" stroke-linecap="round"/></g><line x1="0" y1="125" x2="200" y2="125" stroke="#ffffff" stroke-width="2" stroke-dasharray="4 2" opacity="0.9"/><circle cx="100" cy="125" r="3" fill="#ffffff"/><line x1="0" y1="20" x2="200" y2="20" stroke="#ef4444" stroke-width="1.5" stroke-dasharray="3 2" opacity="0.8"/><line x1="65" y1="0" x2="65" y2="20" stroke="#ef4444" stroke-width="1.5" stroke-dasharray="3 2" opacity="0.8"/><line x1="135" y1="0" x2="135" y2="20" stroke="#ef4444" stroke-width="1.5" stroke-dasharray="3 2" opacity="0.8"/><line x1="0" y1="50" x2="200" y2="50" stroke="#eab308" stroke-width="1.5" stroke-dasharray="3 2" opacity="0.8"/><line x1="0" y1="60" x2="200" y2="60" stroke="#22c55e" stroke-width="1.5" stroke-dasharray="3 2" opacity="0.8"/><line x1="0" y1="190" x2="200" y2="190" stroke="#22c55e" stroke-width="1.5" stroke-dasharray="3 2" opacity="0.8"/><line x1="0" y1="200" x2="200" y2="200" stroke="#eab308" stroke-width="1.5" stroke-dasharray="3 2" opacity="0.8"/><line x1="0" y1="230" x2="200" y2="230" stroke="#ef4444" stroke-width="1.5" stroke-dasharray="3 2" opacity="0.8"/><line x1="65" y1="250" x2="65" y2="230" stroke="#ef4444" stroke-width="1.5" stroke-dasharray="3 2" opacity="0.8"/><line x1="135" y1="250" x2="135" y2="230" stroke="#ef4444" stroke-width="1.5" stroke-dasharray="3 2" opacity="0.8"/><g id="side-markers" opacity="0.9"><rect x="0" y="18" width="4" height="4" fill="#ef4444"/><rect x="196" y="18" width="4" height="4" fill="#ef4444"/><rect x="0" y="48" width="4" height="4" fill="#eab308"/><rect x="196" y="48" width="4" height="4" fill="#eab308"/><rect x="0" y="58" width="4" height="4" fill="#22c55e"/><rect x="196" y="58" width="4" height="4" fill="#22c55e"/><rect x="0" y="123" width="4" height="4" fill="#ffffff"/><rect x="196" y="123" width="4" height="4" fill="#ffffff"/><rect x="0" y="188" width="4" height="4" fill="#22c55e"/><rect x="196" y="188" width="4" height="4" fill="#22c55e"/><rect x="0" y="198" width="4" height="4" fill="#eab308"/><rect x="196" y="198" width="4" height="4" fill="#eab308"/><rect x="0" y="228" width="4" height="4" fill="#ef4444"/><rect x="196" y="228" width="4" height="4" fill="#ef4444"/></g></svg>',
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 615 247.5"><rect x="0" y="0" width="615" height="247.5" fill="#0284c7" fill-opacity="0.15" stroke="#0284c7" stroke-width="2"/><rect x="157.5" y="157.5" width="300" height="90" fill="#ffffff" fill-opacity="0.25" stroke="#ffffff" stroke-width="2"/><line x1="157.5" y1="150" x2="457.5" y2="150" stroke="#ef4444" stroke-width="7.5" stroke-linecap="square"/><line x1="153.75" y1="150" x2="153.75" y2="247.5" stroke="#ef4444" stroke-width="7.5"/><line x1="461.25" y1="150" x2="461.25" y2="247.5" stroke="#ef4444" stroke-width="7.5"/></svg>',
         25.00,
@@ -91,10 +91,10 @@ BEGIN
         true, 
         4, 
         7, 
-        '25x15 sq.m.', 
-        13, 
-        11, 
-        6, 
+        '25x15 sq.m.',
+        15,
+        15,
+        6,
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 150 250"><defs><linearGradient id="poolWaterAlt" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#38bdf8"/><stop offset="50%" stop-color="#0284c7"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient></defs><rect x="0" y="0" width="150" height="250" fill="url(#poolWaterAlt)" rx="4"/><rect x="0" y="0" width="150" height="250" fill="none" stroke="#0369a1" stroke-width="3"/><g id="opponent-goal"><rect x="60" y="-8" width="30" height="8" fill="#e0f2fe" fill-opacity="0.3" stroke="#ffffff" stroke-width="1.5"/><line x1="60" y1="0" x2="90" y2="0" stroke="#ef4444" stroke-width="2.5" stroke-linecap="round"/></g><g id="home-goal"><rect x="60" y="250" width="30" height="8" fill="#e0f2fe" fill-opacity="0.3" stroke="#ffffff" stroke-width="1.5"/><line x1="60" y1="250" x2="90" y2="250" stroke="#3b82f6" stroke-width="2.5" stroke-linecap="round"/></g><line x1="0" y1="125" x2="150" y2="125" stroke="#ffffff" stroke-width="2" stroke-dasharray="4 2" opacity="0.9"/><circle cx="75" cy="125" r="3" fill="#ffffff"/><line x1="0" y1="20" x2="150" y2="20" stroke="#ef4444" stroke-width="1.5" stroke-dasharray="3 2" opacity="0.8"/><line x1="40" y1="0" x2="40" y2="20" stroke="#ef4444" stroke-width="1.5" stroke-dasharray="3 2" opacity="0.8"/><line x1="110" y1="0" x2="110" y2="20" stroke="#ef4444" stroke-width="1.5" stroke-dasharray="3 2" opacity="0.8"/><line x1="0" y1="50" x2="150" y2="50" stroke="#eab308" stroke-width="1.5" stroke-dasharray="3 2" opacity="0.8"/><line x1="0" y1="60" x2="150" y2="60" stroke="#22c55e" stroke-width="1.5" stroke-dasharray="3 2" opacity="0.8"/><line x1="0" y1="190" x2="150" y2="190" stroke="#22c55e" stroke-width="1.5" stroke-dasharray="3 2" opacity="0.8"/><line x1="0" y1="200" x2="150" y2="200" stroke="#eab308" stroke-width="1.5" stroke-dasharray="3 2" opacity="0.8"/><line x1="0" y1="230" x2="150" y2="230" stroke="#ef4444" stroke-width="1.5" stroke-dasharray="3 2" opacity="0.8"/><line x1="40" y1="250" x2="40" y2="230" stroke="#ef4444" stroke-width="1.5" stroke-dasharray="3 2" opacity="0.8"/><line x1="110" y1="250" x2="110" y2="230" stroke="#ef4444" stroke-width="1.5" stroke-dasharray="3 2" opacity="0.8"/><g id="side-markers" opacity="0.9"><rect x="0" y="18" width="4" height="4" fill="#ef4444"/><rect x="146" y="18" width="4" height="4" fill="#ef4444"/><rect x="0" y="48" width="4" height="4" fill="#eab308"/><rect x="146" y="48" width="4" height="4" fill="#eab308"/><rect x="0" y="58" width="4" height="4" fill="#22c55e"/><rect x="146" y="58" width="4" height="4" fill="#22c55e"/><rect x="0" y="123" width="4" height="4" fill="#ffffff"/><rect x="146" y="123" width="4" height="4" fill="#ffffff"/><rect x="0" y="188" width="4" height="4" fill="#22c55e"/><rect x="146" y="188" width="4" height="4" fill="#22c55e"/><rect x="0" y="198" width="4" height="4" fill="#eab308"/><rect x="146" y="198" width="4" height="4" fill="#eab308"/><rect x="0" y="228" width="4" height="4" fill="#ef4444"/><rect x="146" y="228" width="4" height="4" fill="#ef4444"/></g></svg>',
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 615 247.5"><rect x="0" y="0" width="615" height="247.5" fill="#0284c7" fill-opacity="0.15" stroke="#0284c7" stroke-width="2"/><rect x="157.5" y="157.5" width="300" height="90" fill="#ffffff" fill-opacity="0.25" stroke="#ffffff" stroke-width="2"/><line x1="157.5" y1="150" x2="457.5" y2="150" stroke="#ef4444" stroke-width="7.5" stroke-linecap="square"/><line x1="153.75" y1="150" x2="153.75" y2="247.5" stroke="#ef4444" stroke-width="7.5"/><line x1="461.25" y1="150" x2="461.25" y2="247.5" stroke="#ef4444" stroke-width="7.5"/></svg>',
         25.00,
@@ -275,4 +275,62 @@ BEGIN
     ON CONFLICT DO NOTHING;
 
     RAISE NOTICE 'Seed for 100 Home and 100 Guest static players in TTA Training Club completed successfully.';
+END $$;
+
+-- ======================================================
+-- 6. QUICK MATCH SANDBOXES (Per Sport)
+-- ======================================================
+-- Static sandbox consumed by public.create_quick_match: it only verifies and references these rows.
+-- Per sport: two shared teams (Home Squad / Opponent Squad) and one JIT tournament per sport configuration,
+-- with a full roster for each team built from the static club players of section 5.
+
+DO $$
+DECLARE
+    v_club_id uuid := '11111111-1111-1111-1111-000000000001';
+    v_city_id uuid := 'c0000000-0000-0000-0000-000000000005';
+    v_owner_id varchar := 'auth0|69cf7ec5eff8f1358a0b9ae0';
+
+    -- Waterpolo
+    wp_sport_id uuid := '6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f5f';
+    wp_config_id uuid := '6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f70';
+    wp_config_alt_id uuid := '6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f71';
+    wp_goalkeeper_id uuid := '6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f61';
+    wp_utility_id uuid := '6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f66';
+    wp_home_team_id uuid := '22222222-2222-2222-1111-000000000001';
+    wp_guest_team_id uuid := '22222222-2222-2222-2222-000000000001';
+    wp_tournament_id uuid := '33333333-3333-3333-3333-000000000070';
+    wp_tournament_alt_id uuid := '33333333-3333-3333-3333-000000000071';
+BEGIN
+    -- A. WATERPOLO TEAMS (shared by both configurations)
+    INSERT INTO public.teams (id, clubid, sportid, name, gender, createdat) VALUES
+    (wp_home_team_id, v_club_id, wp_sport_id, 'Home Squad', 0, NOW()),
+    (wp_guest_team_id, v_club_id, wp_sport_id, 'Opponent Squad', 0, NOW())
+    ON CONFLICT DO NOTHING;
+
+    -- B. WATERPOLO JIT TOURNAMENTS (one per configuration)
+    INSERT INTO public.tournaments (id, sportid, configurationid, cityid, ownerid, name, isjit, startdate, createdat) VALUES
+    (wp_tournament_id, wp_sport_id, wp_config_id, v_city_id, v_owner_id, 'Training & Friendly Matches', TRUE, NOW(), NOW()),
+    (wp_tournament_alt_id, wp_sport_id, wp_config_alt_id, v_city_id, v_owner_id, 'Training & Friendly Matches', TRUE, NOW(), NOW())
+    ON CONFLICT DO NOTHING;
+
+    -- C. WATERPOLO ROSTERS (15 per team and configuration): caps 1 and 13 are goalkeepers, all other caps are utility players
+    INSERT INTO public.playerrosters (id, playerid, tournamentid, teamid, number, positionid, createdat)
+    SELECT
+        ('55555555-5555-5555-' || r.id_prefix || '-' || LPAD(i::text, 12, '0'))::uuid,
+        (r.player_prefix || LPAD(i::text, 12, '0'))::uuid,
+        r.tournament_id,
+        r.team_id,
+        i,
+        CASE WHEN i IN (1, 13) THEN wp_goalkeeper_id ELSE wp_utility_id END,
+        NOW()
+    FROM (VALUES
+        ('7011', '44444444-4444-4444-1111-', wp_tournament_id, wp_home_team_id),
+        ('7022', '44444444-4444-4444-2222-', wp_tournament_id, wp_guest_team_id),
+        ('7111', '44444444-4444-4444-1111-', wp_tournament_alt_id, wp_home_team_id),
+        ('7122', '44444444-4444-4444-2222-', wp_tournament_alt_id, wp_guest_team_id)
+    ) AS r(id_prefix, player_prefix, tournament_id, team_id)
+    CROSS JOIN generate_series(1, 15) AS i
+    ON CONFLICT DO NOTHING;
+
+    RAISE NOTICE 'Quick Match sandbox seeding for Waterpolo completed successfully.';
 END $$;

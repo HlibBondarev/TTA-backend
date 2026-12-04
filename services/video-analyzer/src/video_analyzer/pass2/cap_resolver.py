@@ -1,0 +1,527 @@
+"""Pluggable cap-number recognition strategies (Gemini 4K crop grid + local OCR fallback)."""
+
+from __future__ import annotations
+
+import logging
+import re
+import threading
+from abc import ABC, abstractmethod
+from collections import defaultdict
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from video_analyzer.config import DEFAULT_GEMINI_PASS2_MODEL, Settings
+from video_analyzer.gemini.request_config import build_generate_content_config
+from video_analyzer.gemini.resilience import GENERATE_CONTENT_LABEL, GeminiResilience
+from video_analyzer.pass2.color_constants import colors_match
+from video_analyzer.pass2.crop_selector import SelectedCrops
+from video_analyzer.schemas.draft import GeminiTokenUsage
+from video_analyzer.usage import extract_usage_metadata
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_CROP_SUBJECT = "cropped player head/cap frames"
+DEFAULT_OCCLUSION_HINT = "blur, occlusion, or a bad viewing angle"
+
+
+def _build_cap_grid_response_schema(types_module: Any) -> Any:
+    """Build a default-free Gemini schema for Pass 2 cap-grid recognition."""
+    tile_schema = types_module.Schema(
+        type=types_module.Type.OBJECT,
+        properties={
+            "tile_index": types_module.Schema(type=types_module.Type.INTEGER),
+            "cap_number": types_module.Schema(
+                type=types_module.Type.INTEGER,
+                nullable=True,
+            ),
+            "confidence": types_module.Schema(type=types_module.Type.NUMBER),
+            "cap_color": types_module.Schema(
+                type=types_module.Type.STRING,
+                nullable=True,
+            ),
+        },
+        required=["tile_index", "confidence"],
+    )
+    cand_schema = types_module.Schema(
+        type=types_module.Type.OBJECT,
+        properties={
+            "cap_number": types_module.Schema(type=types_module.Type.INTEGER),
+            "score": types_module.Schema(type=types_module.Type.NUMBER),
+        },
+        required=["cap_number", "score"],
+    )
+    return types_module.Schema(
+        type=types_module.Type.OBJECT,
+        properties={
+            "tile_readings": types_module.Schema(
+                type=types_module.Type.ARRAY,
+                items=tile_schema,
+            ),
+            "consensus_cap_number": types_module.Schema(
+                type=types_module.Type.INTEGER,
+                nullable=True,
+            ),
+            "confidence": types_module.Schema(type=types_module.Type.NUMBER),
+            "candidate_numbers": types_module.Schema(
+                type=types_module.Type.ARRAY,
+                items=cand_schema,
+            ),
+            "observed_cap_color": types_module.Schema(
+                type=types_module.Type.STRING,
+                nullable=True,
+            ),
+            "reasoning": types_module.Schema(type=types_module.Type.STRING),
+        },
+        required=[
+            "tile_readings",
+            "confidence",
+            "candidate_numbers",
+            "reasoning",
+        ],
+    )
+
+
+class CapResolutionError(RuntimeError):
+    """Raised when Pass 2 cap resolution fails after receiving a Gemini response."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        token_usage: GeminiTokenUsage | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.token_usage = token_usage
+
+
+class CapResolutionResult(BaseModel):
+    """Consensus cap-number reading returned by a CapResolver."""
+
+    resolved_cap_number: int | None = None
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    candidate_scores: dict[int, float] = Field(default_factory=dict)
+    reasoning: str = ""
+    observed_cap_color: str | None = None
+    """Cap color the model saw on the tracklet (``None`` when not reported or unsupported)."""
+    tile_cap_colors: tuple[str | None, ...] = ()
+    """Per-tile cap colors in tile order (``None`` if unreported); empty if unsupported."""
+    token_usage: GeminiTokenUsage | None = Field(default=None, exclude=True)
+    raw_response: dict[str, Any] | None = Field(default=None, exclude=True)
+    """Parsed model response kept for Pass 2 debug artifacts only."""
+
+
+class _GeminiTileReading(BaseModel):
+    tile_index: int
+    cap_number: int | None = None
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    cap_color: str | None = None
+
+
+class _GeminiCandidateNumber(BaseModel):
+    cap_number: int
+    score: float = Field(ge=0.0, le=1.0)
+
+
+class _GeminiCapGridResponse(BaseModel):
+    tile_readings: list[_GeminiTileReading] = Field(default_factory=list)
+    consensus_cap_number: int | None = None
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    candidate_numbers: list[_GeminiCandidateNumber] = Field(default_factory=list)
+    observed_cap_color: str | None = None
+    reasoning: str = ""
+
+
+class BaseCapResolver(ABC):
+    """Interface for resolving a player's cap number from selected native-4K crops."""
+
+    @abstractmethod
+    def resolve(
+        self,
+        selected_crops: SelectedCrops,
+        allowed_cap_numbers: list[int],
+        cap_color_hint: str | None = None,
+        crop_subject: str | None = None,
+        occlusion_hint: str | None = None,
+        opponent_cap_color: str | None = None,
+        goalkeeper_cap_color: str | None = None,
+    ) -> CapResolutionResult:
+        """Read cap number(s) from crops constrained to the team lineup roster.
+
+        ``cap_color_hint`` is the cap color the actor is expected to wear and
+        ``opponent_cap_color`` the opposing team's cap color. ``goalkeeper_cap_color`` is the
+        sport's goalkeeper cap color, which may appear solid or as panels on a team-color base.
+        ``crop_subject`` and ``occlusion_hint`` are sport-specific prompt wording supplied by
+        the sport profile. Resolvers that do not prompt a model may ignore the prompt-only
+        arguments.
+        """
+
+
+class GeminiCropGridCapResolver(BaseCapResolver):
+    """Default cap resolver sending a native-4K contact sheet to Gemini Vision.
+
+    Requests go through a shared :class:`GeminiResilience` (RPM pacing, classified retries,
+    circuit and budget breakers). When a breaker is open, ``resolve`` raises
+    ``GeminiCallBlockedError`` without calling the API so callers can fall back or fail fast.
+    """
+
+    def __init__(
+        self,
+        api_key: str,
+        model_name: str = DEFAULT_GEMINI_PASS2_MODEL,
+        timeout_sec: float = 180.0,
+        client: Any = None,
+        thinking_level: str | None = None,
+        resilience: GeminiResilience | None = None,
+    ) -> None:
+        self._api_key = api_key.strip()
+        self._model_name = model_name
+        self._timeout_sec = timeout_sec
+        self._client = client
+        self._thinking_level = thinking_level
+        self._resilience = resilience or GeminiResilience("pass2", model_name)
+
+    def resolve(
+        self,
+        selected_crops: SelectedCrops,
+        allowed_cap_numbers: list[int],
+        cap_color_hint: str | None = None,
+        crop_subject: str | None = None,
+        occlusion_hint: str | None = None,
+        opponent_cap_color: str | None = None,
+        goalkeeper_cap_color: str | None = None,
+    ) -> CapResolutionResult:
+        if not self._api_key and self._client is None:
+            raise RuntimeError(
+                "GEMINI_API_KEY must be set when CAP_RESOLVER_PROVIDER=gemini_crop_grid."
+            )
+
+        from google.genai import types
+
+        client = self._get_client()
+        prompt = build_cap_grid_prompt(
+            allowed_cap_numbers=allowed_cap_numbers,
+            expected_cap_color=cap_color_hint,
+            opponent_cap_color=opponent_cap_color,
+            goalkeeper_cap_color=goalkeeper_cap_color,
+            crop_subject=crop_subject,
+            occlusion_hint=occlusion_hint,
+        )
+
+        image_part = types.Part.from_bytes(
+            data=selected_crops.contact_sheet_jpeg,
+            mime_type="image/jpeg",
+        )
+        config = build_generate_content_config(
+            types,
+            thinking_level=self._thinking_level,
+            response_mime_type="application/json",
+            response_schema=_build_cap_grid_response_schema(types),
+            temperature=0.0,
+        )
+        response = self._resilience.call(
+            lambda: client.models.generate_content(
+                model=self._model_name,
+                contents=[image_part, prompt],
+                config=config,
+            ),
+            label=GENERATE_CONTENT_LABEL,
+        )
+        usage = extract_usage_metadata(response)
+        try:
+            parsed = self._parse_cap_grid_response(response)
+            result = self._to_result(parsed, set(allowed_cap_numbers))
+        except Exception as exc:
+            raise CapResolutionError(str(exc), token_usage=usage) from exc
+        return result.model_copy(update={"token_usage": usage})
+
+    @staticmethod
+    def _parse_cap_grid_response(response: Any) -> _GeminiCapGridResponse:
+        parsed = getattr(response, "parsed", None)
+        if isinstance(parsed, _GeminiCapGridResponse):
+            return parsed
+        if isinstance(parsed, dict):
+            return _GeminiCapGridResponse.model_validate(parsed)
+        raw_text = getattr(response, "text", None)
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            raise RuntimeError("Gemini Pass 2 cap resolver returned an empty response.")
+        return _GeminiCapGridResponse.model_validate_json(raw_text)
+
+    def _get_client(self) -> Any:
+        if self._client is None:
+            from google import genai
+            from google.genai import types
+
+            timeout_ms = max(1, int(round(self._timeout_sec * 1000.0)))
+            self._client = genai.Client(
+                api_key=self._api_key,
+                http_options=types.HttpOptions(timeout=timeout_ms),
+            )
+        return self._client
+
+    @staticmethod
+    def _to_result(
+        parsed: _GeminiCapGridResponse,
+        allowed_numbers: set[int],
+    ) -> CapResolutionResult:
+        scores = _collect_candidate_scores(parsed, allowed_numbers)
+        resolved = _confirm_consensus(parsed, allowed_numbers, scores)
+        resolved_conf = (
+            parsed.confidence if resolved is not None else max(scores.values(), default=0.0)
+        )
+        return CapResolutionResult(
+            resolved_cap_number=resolved,
+            confidence=resolved_conf,
+            candidate_scores=scores,
+            reasoning=parsed.reasoning,
+            observed_cap_color=_clean_color(parsed.observed_cap_color),
+            tile_cap_colors=tuple(_clean_color(tile.cap_color) for tile in parsed.tile_readings),
+            raw_response=parsed.model_dump(),
+        )
+
+
+def _clean_color(value: str | None) -> str | None:
+    """Strip a model-reported color; blank values become ``None``."""
+    cleaned = (value or "").strip()
+    return cleaned or None
+
+
+def build_cap_grid_prompt(
+    allowed_cap_numbers: list[int],
+    expected_cap_color: str | None = None,
+    opponent_cap_color: str | None = None,
+    crop_subject: str | None = None,
+    occlusion_hint: str | None = None,
+    goalkeeper_cap_color: str | None = None,
+) -> str:
+    """Build the Gemini contact-sheet prompt, including the cap-color verification rule.
+
+    Args:
+        allowed_cap_numbers: Roster cap numbers the model may return.
+        expected_cap_color: Cap color the actor is expected to wear.
+        opponent_cap_color: Cap color of the opposing team.
+        goalkeeper_cap_color: Sport goalkeeper cap color. When it is also the expected color,
+            the prompt explains that goalkeeper caps may be bi-colored.
+        crop_subject: Sport-specific description of the cropped subject.
+        occlusion_hint: Sport-specific description of what hides cap numbers.
+
+    Returns:
+        The full prompt text.
+    """
+    allowed_str = ", ".join(str(n) for n in sorted(set(allowed_cap_numbers)))
+    subject = crop_subject or DEFAULT_CROP_SUBJECT
+    obstruction = occlusion_hint or DEFAULT_OCCLUSION_HINT
+    color_lines = _cap_color_lines(expected_cap_color, opponent_cap_color)
+    color_lines += _goalkeeper_cap_lines(
+        expected_cap_color, opponent_cap_color, goalkeeper_cap_color
+    )
+    return (
+        f"You are inspecting a contact sheet of {subject} "
+        "from the SAME player tracklet (#1..#N).\n"
+        f"Valid cap numbers on the team lineup roster: [{allowed_str}].\n"
+        f"{color_lines}"
+        "Rules:\n"
+        "1. Inspect each numbered tile carefully and read any clearly visible cap digit(s).\n"
+        f"2. NEVER guess if {obstruction} hides the number: set "
+        "`consensus_cap_number` to null and lower `confidence`.\n"
+        "3. Only return numbers present in the valid lineup roster list above.\n"
+        "4. Provide ranked `candidate_numbers` when partially readable.\n"
+        "5. Report the cap color of each tile in `cap_color` and the dominant cap color of "
+        "the player in `observed_cap_color` (null when unclear).\n"
+        "6. If the observed cap color does NOT match the expected cap color, set "
+        "`consensus_cap_number` to null."
+    )
+
+
+def _goalkeeper_cap_lines(
+    expected: str | None, opponent: str | None, goalkeeper: str | None
+) -> str:
+    """Explain bi-colored goalkeeper caps when the expected actor is the goalkeeper."""
+    if not (expected and goalkeeper and colors_match(expected, goalkeeper)):
+        return ""
+    lines = (
+        f"Goalkeeper caps may be solid {goalkeeper} or bi-colored ({goalkeeper} panels or "
+        "ear-guards on a team-color base). When goalkeeper panels are visible next to the "
+        f"tracked team's base color, report `observed_cap_color` as '{goalkeeper}' and do NOT "
+        "treat it as a mismatch.\n"
+    )
+    if opponent:
+        lines += (
+            f"A {goalkeeper} cap on the opponent's {opponent} base belongs to the opponent "
+            "goalkeeper: set `consensus_cap_number` to null and report the base color.\n"
+        )
+    return lines
+
+
+def _cap_color_lines(expected: str | None, opponent: str | None) -> str:
+    lines = ""
+    if expected:
+        lines += f"Expected cap color of the acting player: {expected}.\n"
+    if opponent:
+        lines += f"Opponent team cap color (must NOT be accepted): {opponent}.\n"
+    return lines
+
+
+def _collect_candidate_scores(
+    parsed: _GeminiCapGridResponse,
+    allowed_numbers: set[int],
+) -> dict[int, float]:
+    """Merge candidate and tile-reading scores for allowed numbers, keeping the best per cap."""
+    scores: dict[int, float] = {}
+    for cand in parsed.candidate_numbers:
+        if cand.cap_number in allowed_numbers:
+            scores[cand.cap_number] = max(scores.get(cand.cap_number, 0.0), cand.score)
+
+    for tile in parsed.tile_readings:
+        if tile.cap_number in allowed_numbers:
+            scores[tile.cap_number] = max(scores.get(tile.cap_number, 0.0), tile.confidence * 0.9)
+    return scores
+
+
+def _sole_top_candidate(scores: dict[int, float]) -> int | None:
+    """Return the cap number holding the unique highest score, or None when tied or empty."""
+    top_score = max(scores.values(), default=0.0)
+    top_candidates = [num for num, score in scores.items() if score == top_score]
+    return top_candidates[0] if len(top_candidates) == 1 else None
+
+
+def _confirm_consensus(
+    parsed: _GeminiCapGridResponse,
+    allowed_numbers: set[int],
+    scores: dict[int, float],
+) -> int | None:
+    """Accept the model's consensus cap only if it also stays the unique top-scoring candidate.
+
+    Mutates ``scores`` by folding the consensus confidence into the accepted cap's score.
+    """
+    consensus = parsed.consensus_cap_number
+    if consensus not in allowed_numbers:
+        return None
+    if scores and _sole_top_candidate(scores) != consensus:
+        return None
+    scores[consensus] = max(scores.get(consensus, 0.0), parsed.confidence)
+    if max(scores.values()) <= 0.0 or _sole_top_candidate(scores) != consensus:
+        return None
+    return consensus
+
+
+class LocalOcrCapResolver(BaseCapResolver):
+    """Optional local EasyOCR fallback adapter performing multi-frame digit voting."""
+
+    def __init__(self, languages: list[str] | None = None, reader: Any = None) -> None:
+        self._languages = languages or ["en"]
+        self._reader = reader
+        # Guards lazy reader creation only; ``readtext`` stays unsynchronized by design.
+        self._reader_lock = threading.Lock()
+
+    def resolve(
+        self,
+        selected_crops: SelectedCrops,
+        allowed_cap_numbers: list[int],
+        cap_color_hint: str | None = None,
+        crop_subject: str | None = None,
+        occlusion_hint: str | None = None,
+        opponent_cap_color: str | None = None,
+        goalkeeper_cap_color: str | None = None,
+    ) -> CapResolutionResult:
+        reader = self._get_reader()
+        allowed_set = set(allowed_cap_numbers)
+        votes: dict[int, list[float]] = defaultdict(list)
+
+        for crop in selected_crops.crops:
+            results = reader.readtext(crop.crop_bgr, allowlist="0123456789")
+            crop_best: dict[int, float] = {}
+            for _, text, conf in results:
+                digits = re.sub(r"\D", "", str(text))
+                if not digits:
+                    continue
+                number = int(digits)
+                if number in allowed_set:
+                    bounded_conf = max(0.0, min(1.0, float(conf)))
+                    crop_best[number] = max(crop_best.get(number, 0.0), bounded_conf)
+            for number, best_conf in crop_best.items():
+                votes[number].append(best_conf)
+
+        if not votes:
+            return CapResolutionResult(
+                resolved_cap_number=None,
+                confidence=0.0,
+                candidate_scores={},
+                reasoning="Local OCR found no valid roster digits across crops.",
+            )
+
+        total_crops = max(1, len(selected_crops.crops))
+        candidate_scores: dict[int, float] = {}
+        for num, confs in votes.items():
+            mean_conf = sum(confs) / len(confs)
+            vote_ratio = min(1.0, len(confs) / total_crops)
+            candidate_scores[num] = round(min(1.0, mean_conf * 0.7 + vote_ratio * 0.3), 4)
+
+        best_score = max(candidate_scores.values())
+        top_candidates = sorted(
+            num for num, score in candidate_scores.items() if score == best_score
+        )
+        if len(top_candidates) > 1:
+            tied_labels = ", ".join(f"#{num}" for num in top_candidates)
+            return CapResolutionResult(
+                resolved_cap_number=None,
+                confidence=best_score,
+                candidate_scores=candidate_scores,
+                reasoning=(
+                    f"Local OCR tied at {best_score:.4f} across caps [{tied_labels}]; "
+                    "leaving unresolved for review."
+                ),
+            )
+
+        best_num = top_candidates[0]
+        return CapResolutionResult(
+            resolved_cap_number=best_num,
+            confidence=best_score,
+            candidate_scores=candidate_scores,
+            reasoning=(
+                f"Local OCR matched cap #{best_num} in {len(votes[best_num])}/{total_crops} crops."
+            ),
+        )
+
+    def _get_reader(self) -> Any:
+        if self._reader is not None:
+            return self._reader
+        with self._reader_lock:
+            if self._reader is None:
+                self._reader = self._create_reader()
+        return self._reader
+
+    def _create_reader(self) -> Any:
+        try:
+            import easyocr
+        except ImportError as exc:
+            raise RuntimeError(
+                "easyocr is required when CAP_RESOLVER_PROVIDER=local_ocr. "
+                "Install it with: pip install '.[ocr]'"
+            ) from exc
+        return easyocr.Reader(self._languages, gpu=False, verbose=False)
+
+
+class CapResolverFactory:
+    """Factory creating the configured CapResolver strategy."""
+
+    @staticmethod
+    def create(
+        settings: Settings,
+        resilience: GeminiResilience | None = None,
+    ) -> BaseCapResolver:
+        provider = settings.cap_resolver_provider.strip().lower()
+        if provider == "gemini_crop_grid":
+            return GeminiCropGridCapResolver(
+                api_key=settings.gemini_api_key,
+                model_name=settings.gemini_pass2_model,
+                timeout_sec=settings.gemini_request_timeout_sec,
+                thinking_level=settings.gemini_pass2_thinking_level,
+                resilience=resilience or GeminiResilience.from_settings(settings, "pass2"),
+            )
+        if provider == "local_ocr":
+            return LocalOcrCapResolver(languages=settings.ocr_languages)
+        raise ValueError(
+            f"Unsupported CAP_RESOLVER_PROVIDER '{settings.cap_resolver_provider}'. "
+            "Supported providers: 'gemini_crop_grid', 'local_ocr'."
+        )

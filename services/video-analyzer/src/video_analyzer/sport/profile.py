@@ -1,0 +1,1037 @@
+"""Sport profiles isolating sport-specific vocabulary and role logic from the core pipeline."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
+
+from video_analyzer.schemas.draft import TimeAnchorType
+from video_analyzer.sport import water_polo_ids as wp
+from video_analyzer.sport.events import EventDefinition, build_event_catalog
+from video_analyzer.sport.ids import EventDefinitionId, PositionId, SportId
+
+if TYPE_CHECKING:
+    from video_analyzer.schemas.request import EventDefinitionSnapshot
+
+
+_DEFAULT_PERIOD_BREAK_SEC: float = 120.0
+_WATER_POLO_HALF_TIME_BREAK_SEC: float = 180.0
+_WATER_POLO_SWIM_OFF_LEAD_SEC: float = 15.0
+# The period clock starts on the first ball touch, about 7-8 s after the sprint whistle.
+_WATER_POLO_FIRST_TOUCH_OFFSET_SEC: float = 7.5
+# v3 ground truth: real stoppages last at least 15.5 s; fake Pass 1 pairs lasted 5-6 s.
+_WATER_POLO_MIN_STOPPAGE_SEC: float = 7.0
+_WATER_POLO_SUSPECT_STOPPAGE_SEC: float = 15.0
+# World Aquatics: teams change ends at half-time, i.e. after period 2.
+_WATER_POLO_ENDS_SWAP_AFTER_PERIOD: int = 2
+# isLeadToGoal windows in active play time (#178). The disciplinary window absorbs foul-call
+# delays, the 5 m penalty setup and Pass 1 timestamp jitter; a 4-minute red card keeps its
+# numerical advantage for the whole penalty time.
+_WATER_POLO_LIVE_PLAY_LEAD_SEC: float = 12.0
+_WATER_POLO_DISCIPLINARY_LEAD_SEC: float = 25.0
+_WATER_POLO_LONG_DISCIPLINARY_LEAD_SEC: float = 240.0
+# An excluded player sits out 20 s of active play; a goalkeeper excluded that recently is not
+# the one guarding the goal, so its conceded goals and saves go to review (#180).
+_WATER_POLO_EXCLUSION_LOOKBACK_SEC: float = 20.0
+# Verifier clip windows (#181). Generic clips: events are judged mostly by what led up to them,
+# anchors by what follows.
+_DEFAULT_EVENT_PRE_SEC: float = 3.0
+_DEFAULT_EVENT_POST_SEC: float = 2.0
+_DEFAULT_ANCHOR_PRE_SEC: float = 2.0
+_DEFAULT_ANCHOR_POST_SEC: float = 3.0
+# A goal clip runs on to the centre restart, which reveals who conceded.
+_WATER_POLO_GOAL_CLIP_POST_SEC: float = 12.0
+# Steal, save and other possession changes: who controls the ball afterwards decides the label.
+_WATER_POLO_POSSESSION_CLIP_POST_SEC: float = 4.0
+# PeriodStart: from the sprint whistle to the first ball touch.
+_WATER_POLO_PERIOD_START_CLIP_POST_SEC: float = 12.0
+# StoppageEnd: long enough to see a restart that Pass 1 timed too early.
+_WATER_POLO_STOPPAGE_END_CLIP_PRE_SEC: float = 3.0
+_WATER_POLO_STOPPAGE_END_CLIP_POST_SEC: float = 15.0
+# Largest forward re-timing of an anchor by the verifier.
+_DEFAULT_MAX_RETIME_SEC: float = 30.0
+# A goal's own stoppage starts within this window around the goal (the goal whistle).
+_WATER_POLO_GOAL_STOPPAGE_PRE_SEC: float = 1.0
+_WATER_POLO_GOAL_STOPPAGE_POST_SEC: float = 5.0
+# A goal whose stoppage the verifier rejected at or above this confidence is dropped; a weaker
+# rejection only sends the goal to review.
+_WATER_POLO_GOAL_STOPPAGE_DROP_CONFIDENCE: float = 0.8
+# Goal back-tracking clip (#182): the action that caused a goal happens in the 10 s before it.
+_WATER_POLO_GOAL_BACKTRACK_PRE_SEC: float = 10.0
+_WATER_POLO_GOAL_BACKTRACK_POST_SEC: float = 1.0
+
+
+class UnsupportedSnapshotError(ValueError):
+    """The snapshot references a sport or event definitions outside the system catalog."""
+
+
+@dataclass(frozen=True, slots=True)
+class CapZoneGeometry:
+    """Fractions describing where a player's cap/head sits inside the detector box.
+
+    Attributes:
+        top_fraction: Share of the box height, measured from the top, covered by the zone.
+        horizontal_inset: Share of the box width trimmed from each side before padding.
+        padding: Extra margin added around the zone, relative to the zone size.
+    """
+
+    top_fraction: float
+    horizontal_inset: float
+    padding: float
+
+
+DEFAULT_CAP_ZONE_GEOMETRY = CapZoneGeometry(top_fraction=0.45, horizontal_inset=0.10, padding=0.20)
+"""Neutral head/cap zone used when a sport profile does not override the geometry."""
+
+WATER_POLO_CAP_ZONE_GEOMETRY = CapZoneGeometry(
+    top_fraction=0.75, horizontal_inset=0.15, padding=0.10
+)
+"""Head-and-shoulders safe zone: water polo caps sit low in the detector box."""
+
+_SIDE_LEFT: Literal["left"] = "left"
+_SIDE_RIGHT: Literal["right"] = "right"
+
+ExpectedGoal = Literal["attacked", "defended"]
+"""Goal of the tracked team an event is expected at: the one it attacks or the one it defends."""
+
+
+@dataclass(frozen=True, slots=True)
+class GoalSideRule:
+    """Where an event must happen relative to the tracked team's goals.
+
+    Attributes:
+        expected_goal: The tracked-team goal the event belongs to.
+        counterpart: Event definition that replaces the event when it is observed at the other
+            goal, or ``None`` when such an observation cannot be a tracked-team event at all
+            (the event is dropped).
+    """
+
+    expected_goal: ExpectedGoal
+    counterpart: EventDefinitionId | None
+
+
+@dataclass(frozen=True, slots=True)
+class LeadToGoalWindow:
+    """How far before a goal a cause event may be linked to it as ``isLeadToGoal``.
+
+    Attributes:
+        cause_class: Short label of the cause class, e.g. ``live_play``.
+        max_active_sec: Largest active play time (stoppages excluded) from cause to goal.
+        stoppage_allowed: Whether a stoppage between the cause and the goal keeps the link.
+    """
+
+    cause_class: str
+    max_active_sec: float
+    stoppage_allowed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ClipWindow:
+    """Seconds of video the verifier sees before and after a candidate's claimed moment."""
+
+    pre_sec: float
+    post_sec: float
+
+
+DEFAULT_EVENT_CLIP_WINDOW = ClipWindow(_DEFAULT_EVENT_PRE_SEC, _DEFAULT_EVENT_POST_SEC)
+DEFAULT_ANCHOR_CLIP_WINDOW = ClipWindow(_DEFAULT_ANCHOR_PRE_SEC, _DEFAULT_ANCHOR_POST_SEC)
+
+
+def _clip_length(window: ClipWindow) -> float:
+    return window.pre_sec + window.post_sec
+
+
+@dataclass(frozen=True, slots=True)
+class GoalStoppageRules:
+    """How a goal is tied to its own stoppage for the goal-stoppage cross-check (#181).
+
+    Attributes:
+        pre_sec: Seconds before the goal a ``StoppageStart`` may sit and still be its whistle.
+        post_sec: Seconds after the goal its ``StoppageStart`` may sit.
+        drop_confidence: Smallest verifier confidence of the stoppage rejection that drops the
+            goal; a weaker rejection only sends it to review.
+    """
+
+    pre_sec: float
+    post_sec: float
+    drop_confidence: float
+
+
+LIVE_PLAY_CAUSE: str = "live_play"
+DISCIPLINARY_CAUSE: str = "disciplinary"
+LONG_DISCIPLINARY_CAUSE: str = "disciplinary_long"
+
+
+@dataclass(frozen=True, slots=True)
+class PromptRuleBlock:
+    """A titled group of sport-specific rules rendered into the Pass 1 prompt."""
+
+    title: str
+    rules: tuple[str, ...]
+
+    def format(self) -> str:
+        """Render the block as a markdown section for a prompt."""
+        return f"### {self.title}\n" + "\n".join(f"- {rule}" for rule in self.rules)
+
+
+@dataclass(frozen=True, slots=True)
+class Pass1PromptText:
+    """Sport-specific wording fragments consumed by the Pass 1 prompt builder."""
+
+    conceded_events_clause: str
+    active_players_label: str
+    audio_cues: str
+    period_start_cue: str
+    period_end_cue: str
+    stoppage_start_cue: str
+    stoppage_end_cue: str
+
+
+class SportProfile(ABC):
+    """Sport-specific behavior consumed by an otherwise sport-agnostic pipeline."""
+
+    @property
+    @abstractmethod
+    def key(self) -> str:
+        """Stable profile identifier, e.g. ``water_polo``."""
+
+    @property
+    @abstractmethod
+    def pass1_text(self) -> Pass1PromptText:
+        """Wording fragments for the Pass 1 prompt."""
+
+    @property
+    def goalkeeper_label_token(self) -> str | None:
+        """Lower-case detector class substring that marks a goalkeeper, if the sport has one."""
+        return None
+
+    @property
+    def goalkeeper_cap_color(self) -> str | None:
+        """Cap color worn by goalkeepers regardless of team, if the sport mandates one."""
+        return None
+
+    @property
+    def sport_id(self) -> SportId | None:
+        """System ``sportId`` served by this profile (``None`` for the neutral profile)."""
+        return None
+
+    @property
+    def system_event_definition_ids(self) -> frozenset[EventDefinitionId]:
+        """Allowlist of the system event definitions this profile accepts on intake."""
+        return frozenset()
+
+    @property
+    def goalkeeper_position_ids(self) -> frozenset[PositionId]:
+        """``positionId`` values of the goalkeeper position."""
+        return frozenset()
+
+    @property
+    def goalkeeper_event_ids(self) -> frozenset[EventDefinitionId]:
+        """Ids of events normally performed by the goalkeeper."""
+        return frozenset()
+
+    @property
+    def field_only_event_ids(self) -> frozenset[EventDefinitionId]:
+        """Ids of events a goalkeeper can never perform.
+
+        Only structurally impossible goalkeeper actions belong here. Rare-but-legal goalkeeper
+        actions (passes, assists, turnovers, fouls) must stay out of this set, otherwise the
+        review-only role gate raises false flags.
+        """
+        return frozenset()
+
+    @property
+    def strict_goalkeeper_event_ids(self) -> frozenset[EventDefinitionId]:
+        """Ids of events that only the goalkeeper performs, attributed from the lineup role.
+
+        A subset of :attr:`goalkeeper_event_ids`. These events skip spatial actor matching and
+        cap OCR (#180); the rare field-player case (a goal-line save) is ignored.
+        """
+        return frozenset()
+
+    @property
+    def goalkeeper_exclusion_event_ids(self) -> frozenset[EventDefinitionId]:
+        """Ids of events that remove their actor from play (exclusions and red cards)."""
+        return frozenset()
+
+    @property
+    def ball_action_event_ids(self) -> frozenset[EventDefinitionId]:
+        """Ids of possession events whose actor holds or releases the ball (#183).
+
+        Together with shot-class definitions, these are the events whose Pass 2 time may be
+        refined from ball motion when refined actor matching is enabled.
+        """
+        return frozenset()
+
+    @property
+    def goalkeeper_exclusion_lookback_sec(self) -> float:
+        """Active play time after an exclusion of the goalkeeper during which it is not credited."""
+        return 0.0
+
+    @property
+    def conceded_event_ids(self) -> frozenset[EventDefinitionId]:
+        """Ids of events attributed to the tracked team although the opponent acts first."""
+        return frozenset()
+
+    @property
+    def polarity_example_ids(self) -> tuple[EventDefinitionId, EventDefinitionId] | None:
+        """``(positive, negative)`` pair quoted in the Pass 1 prompt as a polarity example."""
+        return None
+
+    @property
+    def pass1_rules(self) -> tuple[PromptRuleBlock, ...]:
+        """Sport-specific rule blocks appended to the Pass 1 prompt."""
+        return ()
+
+    @property
+    def verifier_rules(self) -> tuple[PromptRuleBlock, ...]:
+        """Sport-specific rule blocks appended to the verifier prompt."""
+        return ()
+
+    @property
+    def verifier_confusable_sets(self) -> tuple[frozenset[EventDefinitionId], ...]:
+        """Groups of event definition ids the verifier may relabel between."""
+        return ()
+
+    @property
+    def pass2_crop_subject(self) -> str:
+        """Description of the cropped subject used by the Pass 2 cap-number prompt."""
+        return "cropped player head/cap frames"
+
+    @property
+    def pass2_occlusion_hint(self) -> str:
+        """Typical visual obstruction that hides a cap number in Pass 2 crops."""
+        return "blur, occlusion, or a bad viewing angle"
+
+    @property
+    def cap_zone_geometry(self) -> CapZoneGeometry:
+        """Head/cap zone geometry used for crops, team-color sampling and ambiguity checks."""
+        return DEFAULT_CAP_ZONE_GEOMETRY
+
+    @property
+    def max_balls_per_frame(self) -> int:
+        """Most ball detections kept per frame (highest confidence first).
+
+        A match has one ball in play, so extra detections are false positives such as deck
+        cones or fence artifacts.
+        """
+        return 1
+
+    @property
+    def period_start_lead_sec(self) -> float:
+        """Seconds before an observed ``PeriodStart`` that still belong to that period.
+
+        Covers actions that legitimately precede the anchored period start, such as a
+        swim-off contested between the start whistle and the first ball touch.
+        """
+        return 0.0
+
+    @property
+    def first_touch_event_ids(self) -> frozenset[EventDefinitionId]:
+        """Events that mark the first ball touch after a period-start whistle (none: disabled)."""
+        return frozenset()
+
+    @property
+    def first_touch_window_sec(self) -> float:
+        """Seconds after a ``PeriodStart`` whistle searched for a first-touch event."""
+        return 0.0
+
+    @property
+    def first_touch_offset_sec(self) -> float:
+        """Estimated delay from the whistle to the first ball touch when no event marks it."""
+        return 0.0
+
+    @property
+    def min_stoppage_sec(self) -> float:
+        """Stoppage pairs shorter than this are implausible and dropped (0 disables)."""
+        return 0.0
+
+    @property
+    def suspect_stoppage_sec(self) -> float:
+        """Stoppage pairs shorter than this have a possibly early end and are flagged."""
+        return 0.0
+
+    @property
+    def inferred_stoppage_sec(self) -> float:
+        """Duration given to a stoppage whose end was dropped (0 prunes such a start instead)."""
+        return 0.0
+
+    def break_after_period_sec(self, period_number: int, periods_count: int) -> float:
+        """Nominal break in seconds that follows ``period_number`` of ``periods_count``.
+
+        Only bounds how far an inferred period boundary may sit from its neighbouring period.
+        """
+        return _DEFAULT_PERIOD_BREAK_SEC
+
+    @property
+    def ends_swap_after_period(self) -> int | None:
+        """Last period before the teams change ends, or ``None`` when ends never change.
+
+        Periods up to and including this number share the period-1 orientation; every later
+        period uses the opposite one.
+        """
+        return None
+
+    @property
+    def goal_side_rules(self) -> Mapping[EventDefinitionId, GoalSideRule]:
+        """Side-dependent events and the goal each must happen at (see :class:`GoalSideRule`)."""
+        return {}
+
+    @property
+    def orientation_twin_pairs(self) -> tuple[tuple[EventDefinitionId, EventDefinitionId], ...]:
+        """Opposite-polarity pairs that cannot both happen at the same moment (goal twins)."""
+        return ()
+
+    @property
+    def goal_event_ids(self) -> frozenset[EventDefinitionId]:
+        """Goal-role definitions (scored and conceded); never flagged ``isLeadToGoal``."""
+        return frozenset()
+
+    def verifier_event_window(self, event_definition_id: EventDefinitionId) -> ClipWindow:
+        """Verifier clip window of an event definition."""
+        return DEFAULT_EVENT_CLIP_WINDOW
+
+    @property
+    def verifier_event_windows(self) -> Mapping[EventDefinitionId, ClipWindow]:
+        """Event definitions with a window other than the default (empty: all default)."""
+        return {}
+
+    def longest_verifier_event_window(self) -> tuple[EventDefinitionId | None, ClipWindow]:
+        """The longest event clip window of the profile and a definition that uses it.
+
+        ``None`` as the definition means the default window is the longest.
+        """
+        longest: tuple[EventDefinitionId | None, ClipWindow] = (None, DEFAULT_EVENT_CLIP_WINDOW)
+        for definition_id, window in self.verifier_event_windows.items():
+            if _clip_length(window) > _clip_length(longest[1]):
+                longest = (definition_id, window)
+        return longest
+
+    def verifier_anchor_window(self, anchor_type: TimeAnchorType) -> ClipWindow:
+        """Verifier clip window of a time anchor type."""
+        return DEFAULT_ANCHOR_CLIP_WINDOW
+
+    @property
+    def verifier_retime_anchor_types(self) -> frozenset[TimeAnchorType]:
+        """Anchor types the verifier may move forward in time (``retime`` verdict)."""
+        return frozenset({TimeAnchorType.STOPPAGE_END, TimeAnchorType.PERIOD_START})
+
+    @property
+    def verifier_max_retime_sec(self) -> float:
+        """Largest forward offset of a ``retime`` verdict."""
+        return _DEFAULT_MAX_RETIME_SEC
+
+    @property
+    def goal_stoppage_rules(self) -> GoalStoppageRules | None:
+        """Goal-stoppage cross-check rules, or ``None`` to disable the cross-check."""
+        return None
+
+    @property
+    def goal_backtrack_window(self) -> ClipWindow | None:
+        """Clip around each verified goal asking which action caused it (``None``: disabled)."""
+        return None
+
+    def event_polarity(self, event_definition_id: EventDefinitionId) -> bool | None:
+        """``isPositive`` of a system definition, or ``None`` when the profile does not know it."""
+        return None
+
+    @property
+    def lead_to_goal_windows(self) -> Mapping[EventDefinitionId, LeadToGoalWindow]:
+        """Definitions that can cause a goal, with their link window (empty: no linking).
+
+        A scored goal links only to a positive definition and a conceded goal only to a
+        negative one, so the polarity of each definition decides which goals it can cause.
+        """
+        return {}
+
+    def goalkeeper_side_violation(
+        self,
+        event_definition_id: EventDefinitionId,
+        tracked_attack_direction: str | None,
+        pool_zone_hint: str | None,
+    ) -> bool:
+        """Return True when a goalkeeper event occurs on the wrong side for the tracked team.
+
+        Review-only hook: callers block auto-confirmation, they never reassign the actor.
+        The neutral implementation never reports a violation.
+        """
+        return False
+
+    def is_goalkeeper(self, position_id: PositionId) -> bool:
+        """Return True when ``position_id`` is the goalkeeper position."""
+        return position_id in self.goalkeeper_position_ids
+
+    def is_goalkeeper_event(self, event_definition_id: EventDefinitionId) -> bool:
+        """Return True when the event is normally performed by the goalkeeper."""
+        return event_definition_id in self.goalkeeper_event_ids
+
+    def is_strict_goalkeeper_event(self, event_definition_id: EventDefinitionId) -> bool:
+        """Return True when the event is attributed from the goalkeeper role (#180)."""
+        return event_definition_id in self.strict_goalkeeper_event_ids
+
+    def is_ball_action_event(self, event_definition_id: EventDefinitionId) -> bool:
+        """Return True for a possession event whose actor holds or releases the ball."""
+        return event_definition_id in self.ball_action_event_ids
+
+    def is_field_only_event(self, event_definition_id: EventDefinitionId) -> bool:
+        """Return True when the event can never be performed by a goalkeeper."""
+        return event_definition_id in self.field_only_event_ids
+
+    def is_conceded_event(self, event_definition_id: EventDefinitionId) -> bool:
+        """Return True for events credited to the tracked team although the opponent acts."""
+        return event_definition_id in self.conceded_event_ids
+
+    def are_confusable(self, first: EventDefinitionId, second: EventDefinitionId) -> bool:
+        """Return True when the verifier may relabel ``first`` as ``second`` (or vice versa)."""
+        if first == second:
+            return False
+        return any(first in group and second in group for group in self.verifier_confusable_sets)
+
+    def relabel_changes_actor(
+        self, previous: EventDefinitionId, relabeled: EventDefinitionId
+    ) -> bool:
+        """Return True when relabeling ``previous`` as ``relabeled`` implies a different actor.
+
+        The acting player changes when the goalkeeper-event status differs (for example
+        ``Steal`` <-> ``Save``) or when the conceded-event status differs, i.e. the acting team
+        flips with the goal polarity (``Goal`` POSITIVE <-> ``Goal`` NEGATIVE). Same-actor
+        relabels such as ``Shot on Goal`` <-> ``Missed Shot`` return False.
+        """
+        return self.is_goalkeeper_event(previous) != self.is_goalkeeper_event(
+            relabeled
+        ) or self.is_conceded_event(previous) != self.is_conceded_event(relabeled)
+
+    def expected_actor_cap_color(
+        self, event_definition_id: EventDefinitionId, tracked_hint: str | None
+    ) -> str | None:
+        """Cap color the acting player of the event is expected to wear.
+
+        Goalkeeper-only events use the sport's goalkeeper cap color; every other event falls
+        back to the tracked team's cap color hint.
+        """
+        if self.goalkeeper_cap_color and self.is_goalkeeper_event(event_definition_id):
+            return self.goalkeeper_cap_color
+        return tracked_hint
+
+    def build_event_catalog(
+        self, definitions: Sequence[EventDefinitionSnapshot]
+    ) -> list[EventDefinition]:
+        """Build the internal event catalog with deterministic prompt codes."""
+        return build_event_catalog(definitions)
+
+
+class DefaultProfile(SportProfile):
+    """Neutral profile without sport-specific roles.
+
+    It is never resolved from a snapshot (unknown sports are rejected on intake); callers and
+    tests pass it explicitly to run the pipeline without any role rules.
+    """
+
+    _TEXT = Pass1PromptText(
+        conceded_events_clause="(plus negative events conceded by the tracked team) ",
+        active_players_label="Active players per team on the field",
+        audio_cues="(referee whistles, period horn/buzzer)",
+        period_start_cue="period start whistle",
+        period_end_cue="end-of-period buzzer/horn",
+        stoppage_start_cue="timeout/score/review pause",
+        stoppage_end_cue="play restart whistle",
+    )
+
+    @property
+    def key(self) -> str:
+        return "default"
+
+    @property
+    def pass1_text(self) -> Pass1PromptText:
+        return self._TEXT
+
+
+class WaterPoloProfile(SportProfile):
+    """Water polo conventions preserved verbatim from the pre-profile baseline."""
+
+    _GOALKEEPER_POSITION_IDS: frozenset[PositionId] = frozenset({wp.GOALKEEPER_POSITION_ID})
+    _GOALKEEPER_CAP_COLOR = "red"
+    _GOALKEEPER_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
+        {wp.GOAL_CONCEDED, wp.SAVE, wp.GOALKEEPER_ERROR}
+    )
+    # Goalkeeper Error keeps the spatial matcher: it is not attributed from the role (#180).
+    _STRICT_GOALKEEPER_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
+        {wp.GOAL_CONCEDED, wp.SAVE}
+    )
+    _GOALKEEPER_EXCLUSION_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
+        {wp.EXCLUSION, wp.RED_CARD_18S, wp.RED_CARD_4MIN}
+    )
+    _CONCEDED_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.GOAL_CONCEDED})
+    # Possession events whose actor holds or releases the ball (#183 event-time refinement).
+    _BALL_ACTION_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
+        {wp.GOAL, wp.KEY_PASS, wp.ASSIST, wp.DRIBBLE_ADVANCE, wp.TURNOVER, wp.BAD_PASS}
+    )
+    # Goalkeepers never contest the period-start swim-off.
+    _FIELD_ONLY_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.SPRINT_WON, wp.SPRINT_LOST})
+    # Whoever wins the swim-off makes the first ball touch that starts the period clock.
+    _FIRST_TOUCH_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
+        {wp.SPRINT_WON, wp.SPRINT_LOST}
+    )
+    # A save or a conceded goal happens at the goal the tracked team defends; a shot on goal,
+    # a scored goal or a missed shot at the goal it attacks. A missed shot at the tracked team's
+    # own goal is an opponent shot and is dropped.
+    _GOAL_SIDE_RULES: Mapping[EventDefinitionId, GoalSideRule] = {
+        wp.SAVE: GoalSideRule("defended", wp.SHOT_ON_GOAL),
+        wp.SHOT_ON_GOAL: GoalSideRule("attacked", wp.SAVE),
+        wp.GOAL_CONCEDED: GoalSideRule("defended", wp.GOAL),
+        wp.GOAL: GoalSideRule("attacked", wp.GOAL_CONCEDED),
+        wp.MISSED_SHOT: GoalSideRule("attacked", None),
+    }
+    _TWIN_PAIRS: tuple[tuple[EventDefinitionId, EventDefinitionId], ...] = (
+        (wp.GOAL, wp.GOAL_CONCEDED),
+    )
+    _LIVE_PLAY_WINDOW = LeadToGoalWindow(
+        LIVE_PLAY_CAUSE, _WATER_POLO_LIVE_PLAY_LEAD_SEC, stoppage_allowed=False
+    )
+    # Exclusion -> Timeout -> Goal is a standard 6v5 pattern, so a stoppage keeps the link.
+    _DISCIPLINARY_WINDOW = LeadToGoalWindow(
+        DISCIPLINARY_CAUSE, _WATER_POLO_DISCIPLINARY_LEAD_SEC, stoppage_allowed=True
+    )
+    _LONG_DISCIPLINARY_WINDOW = LeadToGoalWindow(
+        LONG_DISCIPLINARY_CAUSE, _WATER_POLO_LONG_DISCIPLINARY_LEAD_SEC, stoppage_allowed=True
+    )
+    _LEAD_TO_GOAL_WINDOWS: Mapping[EventDefinitionId, LeadToGoalWindow] = {
+        wp.PLAYER_BEATEN: _LIVE_PLAY_WINDOW,
+        wp.TURNOVER: _LIVE_PLAY_WINDOW,
+        wp.BAD_PASS: _LIVE_PLAY_WINDOW,
+        wp.BALL_UNDER: _LIVE_PLAY_WINDOW,
+        wp.GOALKEEPER_ERROR: _LIVE_PLAY_WINDOW,
+        wp.ASSIST: _LIVE_PLAY_WINDOW,
+        wp.KEY_PASS: _LIVE_PLAY_WINDOW,
+        wp.STEAL: _LIVE_PLAY_WINDOW,
+        wp.EXCLUSION: _DISCIPLINARY_WINDOW,
+        wp.EXCLUSION_EARNED: _DISCIPLINARY_WINDOW,
+        wp.PENALTY_COMMITTED: _DISCIPLINARY_WINDOW,
+        wp.PENALTY_EARNED: _DISCIPLINARY_WINDOW,
+        wp.RED_CARD_18S: _DISCIPLINARY_WINDOW,
+        wp.RED_CARD_PENALTY: _DISCIPLINARY_WINDOW,
+        wp.RED_CARD_4MIN: _LONG_DISCIPLINARY_WINDOW,
+    }
+    _CONFUSABLE_SETS: tuple[frozenset[EventDefinitionId], ...] = (
+        frozenset({wp.SHOT_ON_GOAL, wp.MISSED_SHOT}),
+        frozenset({wp.STEAL, wp.SAVE}),
+        frozenset({wp.GOAL, wp.GOAL_CONCEDED}),
+        frozenset({wp.SPRINT_WON, wp.SPRINT_LOST}),
+    )
+    _GOAL_CLIP_WINDOW = ClipWindow(_DEFAULT_EVENT_PRE_SEC, _WATER_POLO_GOAL_CLIP_POST_SEC)
+    _POSSESSION_CLIP_WINDOW = ClipWindow(
+        _DEFAULT_EVENT_PRE_SEC, _WATER_POLO_POSSESSION_CLIP_POST_SEC
+    )
+    _EVENT_CLIP_WINDOWS: Mapping[EventDefinitionId, ClipWindow] = {
+        wp.GOAL: _GOAL_CLIP_WINDOW,
+        wp.GOAL_CONCEDED: _GOAL_CLIP_WINDOW,
+        wp.STEAL: _POSSESSION_CLIP_WINDOW,
+        wp.SAVE: _POSSESSION_CLIP_WINDOW,
+        wp.TURNOVER: _POSSESSION_CLIP_WINDOW,
+        wp.BAD_PASS: _POSSESSION_CLIP_WINDOW,
+        wp.BALL_UNDER: _POSSESSION_CLIP_WINDOW,
+        wp.COUNTER_ATTACK_STOPPED: _POSSESSION_CLIP_WINDOW,
+        wp.SPRINT_WON: _POSSESSION_CLIP_WINDOW,
+        wp.SPRINT_LOST: _POSSESSION_CLIP_WINDOW,
+    }
+    _ANCHOR_CLIP_WINDOWS: Mapping[TimeAnchorType, ClipWindow] = {
+        TimeAnchorType.PERIOD_START: ClipWindow(
+            _DEFAULT_ANCHOR_PRE_SEC, _WATER_POLO_PERIOD_START_CLIP_POST_SEC
+        ),
+        TimeAnchorType.STOPPAGE_END: ClipWindow(
+            _WATER_POLO_STOPPAGE_END_CLIP_PRE_SEC, _WATER_POLO_STOPPAGE_END_CLIP_POST_SEC
+        ),
+    }
+    _GOAL_BACKTRACK_WINDOW = ClipWindow(
+        _WATER_POLO_GOAL_BACKTRACK_PRE_SEC, _WATER_POLO_GOAL_BACKTRACK_POST_SEC
+    )
+    _GOAL_STOPPAGE_RULES = GoalStoppageRules(
+        pre_sec=_WATER_POLO_GOAL_STOPPAGE_PRE_SEC,
+        post_sec=_WATER_POLO_GOAL_STOPPAGE_POST_SEC,
+        drop_confidence=_WATER_POLO_GOAL_STOPPAGE_DROP_CONFIDENCE,
+    )
+    _PASS1_RULES: tuple[PromptRuleBlock, ...] = (
+        PromptRuleBlock(
+            title="Pool Orientation And Goal Side",
+            rules=(
+                "When the Clip Context states the resolved match orientation, it is "
+                "authoritative: the tracked team defends that goal and attacks the opposite one "
+                "for the whole period. Never contradict it.",
+                "Otherwise, at the start of the chunk, locate the two goals and decide whether "
+                "the TRACKED TEAM attacks the LEFT or the RIGHT goal (use the cap colors and the "
+                "goalkeepers). Report it as `tracked_attack_direction` (`left`, `right` or "
+                "`unknown`).",
+                "Set `goal_side` on every event to the goal NEAREST the action as seen in the "
+                "frame: `left` or `right`, or null when the action is not near either goal. "
+                "`goal_side` is absolute: never derive it from team-relative wording such as "
+                "`tracked_goal_area` or `opponent_goal_area`.",
+                "Set `acting_team` on every event to `tracked`, `opponent` or `unknown`, based on "
+                "the cap color of the acting player.",
+            ),
+        ),
+        PromptRuleBlock(
+            title="Goalkeeper Red Cap Rule",
+            rules=(
+                "Goalkeepers of BOTH teams wear RED caps. Never use the red cap to decide which "
+                "team a player belongs to.",
+                "A red cap defending near the goal the tracked team defends is the tracked "
+                "team's goalkeeper.",
+                "A red cap near the goal the tracked team attacks is the OPPONENT goalkeeper. "
+                "When that goalkeeper stops a shot, the tracked team's event is a "
+                "`Shot on Goal` and NOT a `Save`; never report a `Save` for the opponent "
+                "goalkeeper.",
+            ),
+        ),
+        PromptRuleBlock(
+            title="Event Disambiguation",
+            rules=(
+                "`Shot on Goal` vs `Missed Shot`: a shot stopped by the goalkeeper or hitting the "
+                "goal frame is a `Shot on Goal`; a shot that clearly misses the goal frame or is "
+                "blocked by a field player is a `Missed Shot`.",
+                "`Steal` vs `Save`: a `Steal` takes the ball from a field player; a `Save` is a "
+                "stop by the tracked team's own goalkeeper of an opponent shot.",
+                "Opponent misses: an opponent shot that misses the goal defended by the tracked "
+                "team (wide, over the bar, or off the frame without a touch) is NOT a `Save`, NOT "
+                "a NEGATIVE `Goal` and NOT a `Steal`. Report it only as the opponent's action "
+                "with `acting_team` `opponent`, unless the tracked goalkeeper or a tracked player "
+                "actually touches the ball.",
+                "`Goal` POSITIVE vs `Goal` NEGATIVE: decide the polarity from the goal the ball "
+                "ENTERED, never from the referee signal alone. A ball that enters "
+                "the goal defended by the tracked team (the goal of the tracked team's red-cap "
+                "goalkeeper) is ALWAYS the NEGATIVE `Goal`, even when the pool zone is the "
+                "tracked team's own goal. A ball that enters the opponent's goal is ALWAYS the "
+                "POSITIVE `Goal`.",
+                "After a goal the team that CONCEDED it restarts play from the center. If the "
+                "tracked team restarts from the center, the tracked team conceded: report the "
+                "NEGATIVE "
+                "`Goal`. If the opponent restarts from the center, the tracked team scored: "
+                "report the POSITIVE `Goal`.",
+            ),
+        ),
+        PromptRuleBlock(
+            title="Exclusions",
+            rules=(
+                "An exclusion is signalled by a LONG referee whistle, the referee's arm pointing "
+                "toward the re-entry corner, and the excluded player swimming to the re-entry "
+                "area next to the goal line of their own team.",
+                "`Exclusion` (NEGATIVE): a TRACKED-team player is excluded. `Exclusion Earned` "
+                "(POSITIVE): an OPPONENT player is excluded after a tracked player drew the foul. "
+                "Decide by the cap color of the player who swims to the re-entry area.",
+                "An exclusion is NEVER a `Save` and NEVER a `Goal` of either polarity, even when "
+                "it happens in front of a goal. Report the exclusion, not a goalkeeper action.",
+                "The long exclusion whistle does NOT stop the play: never report a "
+                "`StoppageStart` / `StoppageEnd` pair for it; play continues with a numerical "
+                "advantage.",
+            ),
+        ),
+        PromptRuleBlock(
+            title="Dead Time",
+            rules=(
+                "Do NOT report gameplay events during dead time: after a goal until the restart, "
+                "during timeouts, injuries, review pauses, and between periods.",
+                "A `StoppageStart` anchor marks the whistle that stops the play; report events "
+                "that happened before that whistle, never after it.",
+            ),
+        ),
+        PromptRuleBlock(
+            title="Conceded Goals",
+            rules=(
+                "A conceded goal (`Goal` NEGATIVE) is scored by the opponent into the goal "
+                "defended by the tracked team. The acting player for a conceded goal is the "
+                "tracked team's goalkeeper (red cap, near the tracked team's own goal). "
+                "Provide `actor_bbox_normalized` around that goalkeeper whenever visible.",
+            ),
+        ),
+    )
+    _VERIFIER_RULES: tuple[PromptRuleBlock, ...] = (
+        PromptRuleBlock(
+            title="Goal Polarity Check",
+            rules=(
+                "Goalkeepers of BOTH teams wear RED caps; use the position of the red-cap "
+                "goalkeeper to find which goal the tracked team defends. When a clip states the "
+                "resolved match orientation of its period, trust it: the tracked team defends "
+                "that goal and attacks the opposite one.",
+                "A goal scored into the tracked team's DEFENDING goal (where its red-cap "
+                "goalkeeper stands) MUST be the NEGATIVE `Goal` (conceded goal), NEVER the "
+                "POSITIVE `Goal`. If a clip is labeled with the POSITIVE `Goal` but the ball "
+                "entered the defended goal, answer `relabel` with the NEGATIVE `Goal`.",
+                "A goal scored into the OPPONENT's goal MUST be the POSITIVE `Goal`. If it is "
+                "labeled NEGATIVE, answer `relabel` with the POSITIVE `Goal`.",
+                "After a goal the team that CONCEDED it restarts play from the center: the "
+                "tracked team restarting from the center means a conceded (NEGATIVE) `Goal`; "
+                "the opponent restarting from the center means the tracked team scored "
+                "(POSITIVE) `Goal`.",
+                "For a conceded goal the scorer belongs to the opponent (`acting_team` "
+                "`opponent`) and the actor cap color is the tracked goalkeeper's red.",
+                "Goal clips run on past the goal so the centre restart is visible; judge the "
+                "goal from the whole clip, including that restart.",
+            ),
+        ),
+        PromptRuleBlock(
+            title="Sprint Swim-Off Check",
+            rules=(
+                "`Sprint Won` vs `Sprint Lost`: the team whose swimmer gains control of the "
+                "ball wins the sprint.",
+                "A candidate labeled `Sprint Won` whose sprint the opponent's swimmer won is "
+                "wrongly labeled: the tracked team LOST the sprint, so answer `relabel` with "
+                "`Sprint Lost` (`acting_team` `tracked`, the tracked-team swimmer), never "
+                "`drop`.",
+                "A candidate labeled `Sprint Lost` whose sprint the opponent's swimmer won is "
+                "correct: answer `keep`. Relabel a sprint only to a target listed in the clip's "
+                "allowed relabel targets.",
+            ),
+        ),
+    )
+    _TEXT = Pass1PromptText(
+        conceded_events_clause=(
+            "(plus negative events conceded by the tracked team, such as a conceded goal) "
+        ),
+        active_players_label="Active players per team in water",
+        audio_cues="(referee whistles, period horn/buzzer, goal whistle, shot-clock horn)",
+        period_start_cue=(
+            "the period clock starts at the first ball touch after the sprint swim-off whistle; "
+            "report this anchor at the sprint swim-off WHISTLE, the pipeline moves it to the "
+            "first touch"
+        ),
+        period_end_cue="end-of-period buzzer/horn",
+        stoppage_start_cue="timeout/goal/review pause",
+        stoppage_end_cue=(
+            "the restart whistle that RESUMES play after the pause, NOT the first whistle after "
+            "a goal"
+        ),
+    )
+
+    @property
+    def key(self) -> str:
+        return "water_polo"
+
+    @property
+    def pass1_text(self) -> Pass1PromptText:
+        return self._TEXT
+
+    @property
+    def goalkeeper_label_token(self) -> str | None:
+        return "goalkeeper"
+
+    @property
+    def goalkeeper_cap_color(self) -> str | None:
+        return self._GOALKEEPER_CAP_COLOR
+
+    @property
+    def sport_id(self) -> SportId | None:
+        return wp.SPORT_ID
+
+    @property
+    def system_event_definition_ids(self) -> frozenset[EventDefinitionId]:
+        return wp.SYSTEM_EVENT_DEFINITION_IDS
+
+    @property
+    def goalkeeper_position_ids(self) -> frozenset[PositionId]:
+        return self._GOALKEEPER_POSITION_IDS
+
+    @property
+    def goalkeeper_event_ids(self) -> frozenset[EventDefinitionId]:
+        return self._GOALKEEPER_EVENT_IDS
+
+    @property
+    def field_only_event_ids(self) -> frozenset[EventDefinitionId]:
+        return self._FIELD_ONLY_EVENT_IDS
+
+    @property
+    def strict_goalkeeper_event_ids(self) -> frozenset[EventDefinitionId]:
+        return self._STRICT_GOALKEEPER_EVENT_IDS
+
+    @property
+    def goalkeeper_exclusion_event_ids(self) -> frozenset[EventDefinitionId]:
+        return self._GOALKEEPER_EXCLUSION_EVENT_IDS
+
+    @property
+    def ball_action_event_ids(self) -> frozenset[EventDefinitionId]:
+        return self._BALL_ACTION_EVENT_IDS
+
+    @property
+    def goalkeeper_exclusion_lookback_sec(self) -> float:
+        return _WATER_POLO_EXCLUSION_LOOKBACK_SEC
+
+    @property
+    def conceded_event_ids(self) -> frozenset[EventDefinitionId]:
+        return self._CONCEDED_EVENT_IDS
+
+    @property
+    def polarity_example_ids(self) -> tuple[EventDefinitionId, EventDefinitionId] | None:
+        return (wp.GOAL, wp.GOAL_CONCEDED)
+
+    @property
+    def pass1_rules(self) -> tuple[PromptRuleBlock, ...]:
+        return self._PASS1_RULES
+
+    @property
+    def verifier_rules(self) -> tuple[PromptRuleBlock, ...]:
+        return self._VERIFIER_RULES
+
+    @property
+    def verifier_confusable_sets(self) -> tuple[frozenset[EventDefinitionId], ...]:
+        return self._CONFUSABLE_SETS
+
+    @property
+    def pass2_crop_subject(self) -> str:
+        return "cropped Water Polo player head/cap frames"
+
+    @property
+    def pass2_occlusion_hint(self) -> str:
+        return "water splash, blur, or angle"
+
+    @property
+    def cap_zone_geometry(self) -> CapZoneGeometry:
+        return WATER_POLO_CAP_ZONE_GEOMETRY
+
+    @property
+    def period_start_lead_sec(self) -> float:
+        # The sprint swim-off is contested between the start whistle and the first ball touch
+        # (about 7-8 s); a PeriodStart anchored on the first touch must still own the sprint.
+        return _WATER_POLO_SWIM_OFF_LEAD_SEC
+
+    @property
+    def first_touch_event_ids(self) -> frozenset[EventDefinitionId]:
+        return self._FIRST_TOUCH_EVENT_IDS
+
+    @property
+    def first_touch_window_sec(self) -> float:
+        return _WATER_POLO_SWIM_OFF_LEAD_SEC
+
+    @property
+    def first_touch_offset_sec(self) -> float:
+        return _WATER_POLO_FIRST_TOUCH_OFFSET_SEC
+
+    @property
+    def min_stoppage_sec(self) -> float:
+        return _WATER_POLO_MIN_STOPPAGE_SEC
+
+    @property
+    def suspect_stoppage_sec(self) -> float:
+        return _WATER_POLO_SUSPECT_STOPPAGE_SEC
+
+    @property
+    def inferred_stoppage_sec(self) -> float:
+        # A stoppage that lost its end is closed at the shortest plausible real duration.
+        return _WATER_POLO_SUSPECT_STOPPAGE_SEC
+
+    def break_after_period_sec(self, period_number: int, periods_count: int) -> float:
+        # World Aquatics: a short interval between periods and a longer half-time break.
+        is_half_time = periods_count % 2 == 0 and period_number == periods_count // 2
+        return _WATER_POLO_HALF_TIME_BREAK_SEC if is_half_time else _DEFAULT_PERIOD_BREAK_SEC
+
+    @property
+    def ends_swap_after_period(self) -> int | None:
+        return _WATER_POLO_ENDS_SWAP_AFTER_PERIOD
+
+    @property
+    def goal_side_rules(self) -> Mapping[EventDefinitionId, GoalSideRule]:
+        return self._GOAL_SIDE_RULES
+
+    @property
+    def orientation_twin_pairs(self) -> tuple[tuple[EventDefinitionId, EventDefinitionId], ...]:
+        return self._TWIN_PAIRS
+
+    @property
+    def goal_event_ids(self) -> frozenset[EventDefinitionId]:
+        return wp.GOAL_ROLE_EVENT_DEFINITION_IDS
+
+    def verifier_event_window(self, event_definition_id: EventDefinitionId) -> ClipWindow:
+        return self._EVENT_CLIP_WINDOWS.get(event_definition_id, DEFAULT_EVENT_CLIP_WINDOW)
+
+    @property
+    def verifier_event_windows(self) -> Mapping[EventDefinitionId, ClipWindow]:
+        return self._EVENT_CLIP_WINDOWS
+
+    def verifier_anchor_window(self, anchor_type: TimeAnchorType) -> ClipWindow:
+        return self._ANCHOR_CLIP_WINDOWS.get(anchor_type, DEFAULT_ANCHOR_CLIP_WINDOW)
+
+    @property
+    def goal_stoppage_rules(self) -> GoalStoppageRules | None:
+        return self._GOAL_STOPPAGE_RULES
+
+    @property
+    def goal_backtrack_window(self) -> ClipWindow | None:
+        return self._GOAL_BACKTRACK_WINDOW
+
+    def event_polarity(self, event_definition_id: EventDefinitionId) -> bool | None:
+        if event_definition_id in wp.POSITIVE_EVENT_DEFINITION_IDS:
+            return True
+        if event_definition_id in wp.NEGATIVE_EVENT_DEFINITION_IDS:
+            return False
+        return None
+
+    @property
+    def lead_to_goal_windows(self) -> Mapping[EventDefinitionId, LeadToGoalWindow]:
+        return self._LEAD_TO_GOAL_WINDOWS
+
+    def goalkeeper_side_violation(
+        self,
+        event_definition_id: EventDefinitionId,
+        tracked_attack_direction: str | None,
+        pool_zone_hint: str | None,
+    ) -> bool:
+        """Flag goalkeeper events located on the goal the tracked team attacks.
+
+        The tracked goalkeeper defends the goal opposite to the attack direction, so a
+        goalkeeper event on the attacked side belongs to the opponent goalkeeper.
+        ``pool_zone_hint`` may be an absolute zone hint or a bare goal side (``left``/``right``,
+        the candidate's observed goal side).
+        """
+        if not self.is_goalkeeper_event(event_definition_id):
+            return False
+        attack_side = (tracked_attack_direction or "").strip().casefold()
+        if attack_side not in (_SIDE_LEFT, _SIDE_RIGHT):
+            return False
+        return zone_side(pool_zone_hint) == attack_side
+
+
+def zone_side(pool_zone_hint: str | None) -> Literal["left", "right"] | None:
+    """Return ``left``/``right`` when the zone hint names exactly one side, else ``None``.
+
+    Only absolute hints (``left_goal``, ``right_attack_zone``) name a side; relative hints such
+    as ``tracked_goal`` or ``opponent_goal_area`` return ``None``.
+    """
+    hint = (pool_zone_hint or "").casefold()
+    has_left, has_right = _SIDE_LEFT in hint, _SIDE_RIGHT in hint
+    if has_left == has_right:
+        return None
+    return _SIDE_LEFT if has_left else _SIDE_RIGHT
+
+
+_PROFILE_FACTORIES: Mapping[SportId, Callable[[], SportProfile]] = {
+    wp.SPORT_ID: WaterPoloProfile,
+}
+"""Sport profile registry keyed by the system ``sportId``."""
+
+
+def resolve_sport_profile(sport_id: SportId) -> SportProfile:
+    """Resolve the profile registered for a system ``sportId``.
+
+    Args:
+        sport_id: ``sport.id`` of the snapshot.
+
+    Returns:
+        A fresh profile instance for the sport.
+
+    Raises:
+        UnsupportedSnapshotError: When no profile is registered for ``sport_id``.
+    """
+    factory = _PROFILE_FACTORIES.get(sport_id)
+    if factory is None:
+        supported = ", ".join(sorted(str(item) for item in _PROFILE_FACTORIES))
+        raise UnsupportedSnapshotError(
+            f"sport.id {sport_id} is not a supported system sport (supported: {supported})."
+        )
+    return factory()
+
+
+def find_non_system_event_definition_ids(
+    profile: SportProfile, event_definition_ids: Sequence[EventDefinitionId]
+) -> list[EventDefinitionId]:
+    """Return the ids, in input order, that are not system definitions of ``profile``."""
+    allowlist = profile.system_event_definition_ids
+    return [item for item in event_definition_ids if item not in allowlist]

@@ -1,0 +1,468 @@
+# TTA Video Analyzer (Phase 1 MVP)
+
+Isolated Python microservice (`FastAPI` + `FFmpeg` + pluggable object detector + `BoT-SORT` + `Gemini API`) implementing hybrid two-pass post-match video analysis for TTA Water Polo.
+
+## Architecture Overview
+
+1. **Pass 1 — Global Event & Timing Detection (Gemini VLM)**:
+   - Transcodes the source **once** into a 720p, 4 fps (`mezzanineFps`) H.264 mezzanine (hardware-accelerated when available, mono 16 kHz AAC audio kept for whistles and period buzzers) with a forced keyframe interval (1-5 s) that evenly divides the chunk duration, the overlap and the chunk step. Overlapping chunks are then cut from the mezzanine with `-c copy`, so the 4K source is never re-decoded per chunk. A trailing window shorter than half a chunk is folded into the previous window (a 240.24 s clip yields `[0, 120]` and `[105, 240.24]`) instead of adding a heavily overlapping chunk. Prompts tell the model to return times relative to the start of the clip; if a chunk nevertheless comes back on the global timeline it is normalized (with a warning) before deduplication and anchor reconciliation.
+   - Analyzes chunks in parallel (`PASS1_MAX_CONCURRENCY`) and merges results by chunk index, so output order is deterministic.
+   - Prompts Gemini with deterministic, Python-generated internal `promptCode` values (e.g. `EVT_01_G_POS`) mapped one-to-one to the system `eventDefinitions[].id`, so duplicate names (e.g. positive `Goal` `G` vs. negative `Goal` `GC`) never collide. `.NET` does not send `promptCode` in the snapshot input; the serialized draft output does include it (per event) for downstream consumers.
+   - Deduplicates overlap-zone detections (dropping opponent-team events except conceded goals) and reconciles period/stoppage anchors (`PeriodStart`, `PeriodEnd`, paired `StoppageStart`/`StoppageEnd`; a trailing unpaired `StoppageStart` with no later `StoppageEnd`/`PeriodEnd` is kept and flagged for review). Cross-chunk candidates that overlap in time but disagree on the label are reported as conflict groups.
+   - Sport-specific wording and rules (goal orientation, goalkeeper cap color, label disambiguation, dead time) come from the `SportProfile`, not from the core pipeline.
+1b. **Verification — clip-based Gemini verifier** (`VERIFIER_ENABLED`): every candidate (bounded by `VERIFIER_MAX_CANDIDATES`) is re-checked on a short 4 fps clip cut from the mezzanine (`[t-3s, t+2s]` for events, `[t-2s, t+3s]` for anchors) and sent inline (`video/mp4`, `VideoMetadata(fps=4)`) in batches of `VERIFIER_BATCH_SIZE` (3-5) clips per call using `GEMINI_VERIFIER_MODEL`. The verdict is `keep`, `drop` or `relabel` (only inside the profile's confusable sets, e.g. `Shot on Goal`/`Missed Shot`, `Steal`/`Save`, `Goal` positive/negative) plus acting team, live-play flag and cap color. The stage **fails open**: when a breaker or budget limit stops it, candidates are kept with `needsReview = true` and the review reason `UNVERIFIED`. A deterministic dead-time filter then drops gameplay events inside `[StoppageStart + grace, StoppageEnd)` (goal events keep a longer post-goal grace window) before Pass 2.
+2. **Pass 2 — Targeted 4K Tracking & Cap Number Resolution**:
+   - **Phase A** (`PASS2_PHASE_A_MAX_CONCURRENCY`): for every Pass 1 event, streams a narrow window (`±2.5 s` at `4 fps`, about 20 frames) through an ffmpeg `rawvideo` pipe (no temp JPEGs), runs a pluggable object detector (`roboflow`, `local_yolo`, or `onnx`) on frames downscaled to `DETECTOR_INPUT_WIDTH` (boxes are rescaled to native pixels), tracks players with `BoT-SORT` + sparse optical-flow camera motion compensation, and selects the top-K sharpest **native-resolution** cap crops. Native frames are kept only as compact in-memory JPEG copies and decoded on demand for cap crops. Per-frame `BALL` and `GOAL` detections are preserved in the tracker output. Remote detector calls share one global `DETECTOR_MAX_CONCURRENCY` semaphore across all Phase A tasks; local providers run serially.
+   - **Phase B** (`PASS2_PHASE_B_MAX_CONCURRENCY`): resolves the cap number from the prepared items via Gemini Vision (`gemini_crop_grid`) or optional local OCR (`local_ocr`), constrained by `matchSnapshot.lineup`. If the Gemini circuit breaker opens, Phase A results are kept: remaining events use the local OCR fallback when `easyocr` is installed, otherwise they are marked with an explicit review reason.
+   - Leaves `matchLineupId = null` with ranked `candidateLineupIds` whenever confidence is below threshold (`minCapConfidence`) or duplicate jersey numbers exist.
+
+---
+
+## Local Windows Setup (Python 3.12 + PowerShell)
+
+### Prerequisites
+- **Python 3.12** (installed at `%LOCALAPPDATA%\Programs\Python\Python312\python.exe`)
+- **FFmpeg & FFprobe** on `PATH` (or set `FFMPEG_BIN` and `FFPROBE_BIN` in `.env`)
+- `GEMINI_API_KEY` and `ROBOFLOW_API_KEY` (when using the default `roboflow` provider)
+
+### Installation
+
+```powershell
+cd C:\Users\HlibBondarev\source\repos\TTA-backend\services\video-analyzer
+
+# Create and activate virtual environment using Python 3.12
+& "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe" -m venv .venv
+.\.venv\Scripts\Activate.ps1
+
+# Install core package + dev test dependencies
+python -m pip install --upgrade pip
+pip install -e ".[dev]"
+
+# Optional extras depending on which local providers you want to switch to:
+# pip install -e ".[yolo]"   # For DETECTOR_PROVIDER=local_yolo (ultralytics)
+# pip install -e ".[onnx]"   # For DETECTOR_PROVIDER=onnx (onnxruntime)
+# pip install -e ".[ocr]"    # For CAP_RESOLVER_PROVIDER=local_ocr (easyocr)
+```
+
+### Configure `.env`
+
+```powershell
+Copy-Item .env.example .env
+# Edit .env and set a unique INTERNAL_API_KEY (required for API server mode),
+# GEMINI_API_KEY, and ROBOFLOW_API_KEY
+```
+
+Three Gemini model slots are configured independently: `GEMINI_PASS1_MODEL` (default `gemini-4-hydrogen`), `GEMINI_VERIFIER_MODEL` (default `gemini-4-hydrogen`, used by the clip verifier and sharing the Pass 1 model's rate limit pacer) and `GEMINI_PASS2_MODEL` (default `gemini-3.5-flash-lite`). Each completed draft includes aggregated Gemini token counters (`promptTokens`, `candidatesTokens`, `thoughtsTokens`, `cachedContentTokens`, `totalTokens`) and an estimated USD cost breakdown (`diagnostics.geminiUsage`). You can override or extend per-1M-token USD pricing estimates via `GEMINI_MODEL_PRICING_USD_PER_1M` (JSON object or path to a JSON file).
+
+### Match Snapshot Contract
+
+The analyzer consumes the response of the `.NET` endpoint `GET api/matches/{matchId}/teams/{teamId}/analysis-snapshot` unchanged: `match`, `teams` (`home`, `guest`, `tracked`, `opponent`), `sport`, `sportConfiguration` (including the `playground` / `shotMap` SVG strings, kept on the model for future coordinate mapping and **never** sent to Gemini), the tracked-team-only `lineup` (`id`, `playerRosterId`, `number`, `positionId`, `positionName`, `positionShortName`) and the active system `eventDefinitions`. The snapshot carries no visual hints: cap colors are optional runtime hints (`runtimeHints.trackedCapColorHint` / `opponentCapColorHint` in the job payload, `--tracked-cap-color` / `--opponent-cap-color` in the CLI).
+
+- `matchLineupId` in the draft output is the snapshot's `lineup[].id`.
+- A snapshot with `lineup: []` parses, but analysis fails fast: `POST /v1/analysis/jobs` returns `422`, and `analyze` exits with code `2` and a clear message before any ffmpeg or Gemini work.
+- Sport-specific behavior lives in a `SportProfile` resolved from `sport.id` (`WaterPoloProfile` for the seeded water polo sport). Every role check is keyed by system UUIDs only: goalkeeper detection by `lineup[].positionId`, goalkeeper / conceded / field-only / confusable events by `eventDefinitions[].id`. Names and short names appear only in logs and prompt text. Event, sport and position ids are distinct types because the seed reuses some UUIDs across kinds (for example `...4f61` is both the Goalkeeper position and the Counter-Attack Stopped event).
+- Only system snapshots are accepted. An unknown `sport.id`, or any `eventDefinitions[*].id` outside the sport profile's system allowlist (custom definitions), is rejected: `POST /v1/analysis/jobs` returns `422` and the CLI snapshot loaders raise `SnapshotSourceError` naming the offending ids. This is defense in depth alongside `.NET`, which already serves system definitions only.
+
+### Run CLI Analysis on a Local 4K Match Video
+
+```powershell
+tta-video-analyzer analyze `
+  --video "C:\Users\HlibBondarev\TTA\TTA-tests\4 min(4k).mov" `
+  --snapshot ".\sample_snapshots\waterpolo_default_snapshot.json" `
+  --out ".\output\4min_draft.json" `
+  --debug-dir ".\debug\4min"
+```
+
+Instead of a saved snapshot file you can fetch the snapshot directly from the `.NET` API (mutually exclusive with `--snapshot`):
+
+```powershell
+tta-video-analyzer analyze `
+  --video ".\match.mov" `
+  --match-id "<matchId>" --team-id "<trackedTeamId>" `
+  --api-base-url "http://127.0.0.1:5000" `
+  --out ".\output\draft.json"
+```
+
+`--api-base-url` defaults to `TTA_API_BASE_URL` (timeout `TTA_API_TIMEOUT_SEC`). HTTP and contract errors exit with code `2` and a one-line message.
+When `INTERNAL_API_KEY` is set it is sent as the `X-Internal-Api-Key` header, only over HTTPS or to a loopback host; set `TTA_API_ALLOW_INSECURE_HTTP=true` to opt in to plain HTTP for another host during development.
+
+Useful optional flags:
+- `--tracked-cap-color white` / `--opponent-cap-color blue`: Optional cap-color runtime hints (not part of the snapshot).
+- `--period1-defended-side left|right`: Optional runtime hint (`runtimeHints.period1DefendedSide` in the job payload): the goal the tracked team defends in period 1. It is authoritative for the match orientation; see [Match orientation](#match-orientation-and-polarity-repair).
+- `--starting-gk-cap 13`: Optional runtime hint (`runtimeHints.startingGoalkeeperCapNumber`): the cap of the goalkeeper who starts the match. It only ranks that goalkeeper first among the candidates of conceded goals and saves; see [Goalkeeper attribution](#goalkeeper-attribution). A cap that matches no goalkeeper lineup entry is rejected.
+- `--video-start-utc "2026-11-23T15:00:00Z"`: Align timestamps to a known recording start UTC time. If omitted, the pipeline automatically selects a safe past `T0` so `T0 + duration <= UtcNow`.
+- `--skip-pass2`: Quickly validate Pass 1 Gemini event detection and time anchors only.
+- `--generate-presences`: Opt in to emitting closed (`timeOut > timeIn`) player presence intervals for resolved players (disabled by default: `playerPresences: []`).
+- `--debug-dir <dir>`: Write debug artifacts. Besides the Pass 2 per-event dumps, this writes replayable JSON artifacts, each carrying `artifactSchemaVersion`:
+  - `pass1/chunk_NNN_raw.json`: the parsed Gemini Pass 1 response per chunk, before timeline normalization. Includes `tracked_attack_direction`, each event's `acting_team`, the model name, the prompt SHA-256 and token usage.
+  - `pass1/merged_candidates.json`: the deduplicated candidates (`candNNN`) with merge provenance (source chunks and raw event ids) and label-conflict groups.
+  - `pass1/anchor_reconciliation.json`: the input and output anchors, plus one decision per input anchor with its time, type and reason. Decisions are `kept`, `paired`, `collapsed`, `ignored_out_of_range`, `ignored_low_confidence` or `orphaned` (`ignored_out_of_bounds` only appears in artifacts from earlier versions: stoppages are now discarded after verification, in `pipeline/period_segmentation.json`).
+  - `verifier/verdicts.json`: one record per verified item. Each record has the clip window and fps, the status (`verdict` / `missing` / `skipped`), the verdict, the relabel target, the confidence and rationale, and whether the item survived.
+  - `pipeline/period_segmentation.json`: the chronological periods (observed or inferred boundaries, active play seconds), each anchor's and event's period before and after segmentation, and the discarded anchors with their reason.
+  - `pipeline/stages.json`: the ids and counts entering and leaving each stage (dedup, reconcile, verifier, period segmentation, dead-time filter, Pass 2), and the links from candidates to draft event ids.
+
+  `video_analyzer.debug.load_replay_bundle(debug_dir)` loads these artifacts into typed models. The artifacts never contain API keys or uploaded file URIs. Lineup names are redacted from free text. The draft is byte-identical with and without `--debug-dir`.
+
+### Start the Internal FastAPI Server
+
+Configure a unique, non-placeholder `INTERNAL_API_KEY` in `.env` (or environment variables) before starting the server. Local runs bind strictly to `127.0.0.1` by default:
+
+```powershell
+tta-video-analyzer serve --host 127.0.0.1 --port 8000
+```
+
+If remote access is needed over a trusted private network, configure a strong unique `INTERNAL_API_KEY` first (plus `CALLBACK_ALLOWED_ORIGINS` and `CALLBACK_API_KEY` when using webhook callbacks) before binding `--host 0.0.0.0`.
+
+Verify health:
+
+```powershell
+Invoke-RestMethod http://localhost:8000/health
+```
+
+---
+
+## Performance, Resilience & Gemini Configuration
+
+All values are environment variables (see `.env.example`). Defaults target a single 60-75 minute 4K match on **Gemini Paid Tier 1**; the last column lists the suggested **Free Tier** values.
+
+| Variable | Default | Free Tier note |
+|---|---|---|
+| `GEMINI_PASS1_MODEL` / `GEMINI_VERIFIER_MODEL` / `GEMINI_PASS2_MODEL` | `gemini-4-hydrogen` / `gemini-4-hydrogen` / `gemini-3.5-flash-lite` | same |
+| `GEMINI_PASS1_THINKING_LEVEL` | `LOW` | unset if the model has no thinking field |
+| `GEMINI_VERIFIER_THINKING_LEVEL` | `LOW` (unset = model default budget, ~10k thought tokens per batch) | same |
+| `GEMINI_PASS2_THINKING_LEVEL` | unset | same |
+| `GEMINI_PASS1_RPM` (shared by Pass 1 and the verifier) / `GEMINI_PASS2_RPM` | `10` / `120` | `5` / `15` |
+| `GEMINI_MAX_RETRIES`, `GEMINI_RETRY_BASE_SEC` | `6`, `5.0` | same |
+| `GEMINI_MAX_CALLS_PER_JOB` (floor; see duration scaling) | `120` | `20` |
+| `GEMINI_MAX_ESTIMATED_COST_USD` (floor; see duration scaling) | `3.00` | `0.50` (or empty = unlimited) |
+| `GEMINI_MAX_CALLS_PER_VIDEO_MINUTE` | `6.0` | `0` (no scaling) |
+| `GEMINI_MAX_COST_USD_PER_VIDEO_MINUTE` | `0.12` | `0` (no scaling) |
+| `PASS1_MAX_CONCURRENCY` | `3` | `1` |
+| `VERIFIER_ENABLED` | `true` | `false` to save calls |
+| `VERIFIER_MAX_CANDIDATES` (events + anchors verified per job; the rest stay `UNVERIFIED`; floor) | `80` | `20` |
+| `VERIFIER_MAX_CANDIDATES_PER_VIDEO_MINUTE` | `5.0` | `0` (no scaling) |
+| `VERIFIER_BATCH_SIZE` (clips per Gemini call, 3-5) | `4` | `5` |
+| `VERIFIER_MAX_CONCURRENCY` (shares the Pass 1 RPM pacer; 2 overlaps clip cutting with network waits) | `2` | `1` |
+| `PASS2_PHASE_A_MAX_CONCURRENCY` / `PASS2_PHASE_B_MAX_CONCURRENCY` | `4` / `4` | `1` / `1` |
+| `PASS2_BATCH_SIZE` (events per Phase A -> Phase B batch) | `48` | `48` |
+| `PASS2_MIN_ACTOR_MARGIN` (optional `LOW_ACTOR_MARGIN` auto-confirm gate; empty = off) | off | `0.035` |
+| `PASS2_REFINED_ACTOR_MATCHING` (#183 multi-frame actor matching with event-time refinement and ball-carrier evidence; provisional thresholds) | `false` | `true` |
+| `DETECTOR_MAX_CONCURRENCY` (global semaphore across all Phase A tasks) | `4` | `1` |
+| `DETECTOR_INPUT_WIDTH` | `1280` | same |
+| `ROBOFLOW_MAX_RETRIES`, `ROBOFLOW_RETRY_BASE_SEC` | `3`, `1.0` | same |
+| `FFMPEG_HWACCEL`, `FFMPEG_VIDEO_ENCODER` (Pass 1 mezzanine) | `auto`, `auto` | `none` for CI |
+| `FFMPEG_EXTRACTION_MAX_CONCURRENCY` (simultaneous 4K Pass 2 decoders) | `2` | `1` |
+| `FFMPEG_EXTRACTION_THREADS` (`-threads` per Pass 2 decoder, `0` = ffmpeg default) | `2` | same |
+| `FFMPEG_EXTRACTION_HWACCEL` (Pass 2 hardware decode) | `none` | `none` |
+
+**Thinking control.** A thinking level (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH`) is sent per slot as `thinking_level`. When a level is unset the whole `thinking_config` is omitted from the request (some models, such as `gemini-3.5-flash-lite`, reject the field with HTTP 400). `thinking_budget` is never sent and `include_thoughts` is never enabled. Automatic function calling is disabled on every `generate_content` call.
+
+**Encoder selection.** With `FFMPEG_VIDEO_ENCODER=auto` the mezzanine encoder candidates come from `ffmpeg -encoders` in the order `h264_nvenc`, `h264_qsv`, `h264_amf`, `libx264`. An encoder that fails at runtime (a listed encoder may have no matching GPU) is dropped and the **next** candidate is tried, ending with `libx264`; failed encoders are not retried for the life of the process. The selected encoder and the mezzanine build time are logged at `INFO`.
+
+**Keyframe-exact Pass 1 chunks.** Every encoder is asked to emit the forced keyframes as **IDR** frames (`-forced-idr 1` for `h264_nvenc`/`libx264`, `-forced_idr 1` for `h264_qsv`/`h264_amf`); without it QSV writes non-IDR I-frames that MP4 does not mark as sync samples, so `-c copy` chunks started up to a whole GOP early. As a defensive invariant, each stream-copied chunk's real video duration is probed: a chunk more than `1.0 s` longer than its nominal window is logged at `WARNING` and re-cut accurately (`libx264 -preset ultrafast`, 16 kHz mono AAC). An encoder whose mezzanine needed any re-cut is dropped for later jobs (`libx264` is never dropped). If the duration probe fails the copy cut is kept with a warning.
+
+**Duration-scaled budgets.** Right after probing, each job's limits become `max(floor, rate x video minutes)`: calls `max(GEMINI_MAX_CALLS_PER_JOB, ceil(6.0 x min))`, cost `max(GEMINI_MAX_ESTIMATED_COST_USD, 0.12 x min)`, verifier candidates `max(VERIFIER_MAX_CANDIDATES, ceil(5.0 x min))`. A 4-minute clip keeps `120` / `$3.00` / `80`; a ~40-minute match gets about `242` / `$4.84` / `202`; a 70-minute match `420` / `$8.40` / `350`. An empty (unlimited) static limit stays unlimited. Set a rate to `0` to disable its scaling.
+
+**Pass 1 transcode speed.** The mezzanine filter is `fps=...,scale=...` (decimate first, then downscale): on a 4K 30 fps HEVC clip, scaling every frame before dropping ~93% of them was about 4x slower. At 2 fps the encoder is never the bottleneck, so the cost is dominated by decoding the 4K source; on the 4-minute Clip 1 the mezzanine takes about 60 s on a laptop with only an Intel iGPU (QSV is picked after NVENC fails).
+
+**Pass 2 memory.** Each concurrent 4K decoder holds roughly 1-1.7 GB with default threading and hardware surface pools, so they are throttled by their own semaphore (`FFMPEG_EXTRACTION_MAX_CONCURRENCY`) rather than by `PASS2_PHASE_A_MAX_CONCURRENCY`, which can stay higher to overlap remote detector latency. With the defaults (2 decoders, 2 threads each, software decode) the 14-window Clip 1 benchmark peaks at about 1.2 GB for Python plus all ffmpeg processes (previously about 7 GB) with the same wall-clock time. Raw frames are read one at a time into a single reusable buffer, downscaled immediately, and only compact JPEG copies of native frames are kept until Phase A for that event finishes. Events are processed in batches of `PASS2_BATCH_SIZE`: Phase A and Phase B run per batch and each cap-crop bundle (crops plus contact sheet) is released as soon as its cap number is resolved, so peak crop memory is bounded by the batch size instead of the match length.
+
+**Error handling (shared by Pass 1 and Pass 2).**
+- Transient failures (HTTP 500/502/503/504, timeouts) and short per-minute `429`s (`retryDelay <= 60 s`, honoring the server delay) are retried with jittered exponential backoff.
+- Every retry is logged at `WARNING` and a final give-up at `ERROR`, both with the slot, operation (`files.upload` or `generate_content`), HTTP status, error kind, server `retryDelay` (or `none`), and the error detail truncated to 300 characters.
+- HTTP 400/401/403, daily (`PerDay`) `429 RESOURCE_EXHAUSTED`, or a `retryDelay > 60 s` get **zero retries** and open that slot's circuit breaker; later calls fail fast without touching the API.
+- `GEMINI_MAX_CALLS_PER_JOB` and `GEMINI_MAX_ESTIMATED_COST_USD` are enforced per job across all slots (every attempt counts; cost is estimated from `usage_metadata` and the pricing table, and unpriced models never trip the cost limit).
+- Each RPM pacer is per model and process-wide; breaker state and budget are per job.
+
+**Pass 2 failure reasons.** Events without a cap reading carry one explicit entry in `reviewReasons` instead of a blanket `NO_PLAYER_TRACKLET_MATCHED`:
+
+| Reason | Meaning |
+|---|---|
+| `NO_FRAMES_EXTRACTED` | ffmpeg returned no frames for the event window |
+| `NO_PLAYER_TRACKLET_MATCHED` | no tracked player matched the Pass 1 actor hint |
+| `NO_USABLE_CAP_CROPS` | the matched player had no usable cap crop |
+| `CAP_RESOLUTION_API_ERROR` | the cap resolver call or response failed |
+| `CAP_RESOLUTION_QUOTA_EXHAUSTED` | the Gemini quota breaker was open |
+| `CAP_RESOLUTION_BUDGET_EXCEEDED` | the per-job call/cost budget was reached |
+
+**Timers.** `diagnostics.timingsSec` keeps all earlier keys and adds `pass1Mezzanine`, `pass1ChunkSlicing`, `pass2FrameExtraction`, `pass2DetectorInference`, `pass2Tracking`, `pass2CropSelection` and `pass2CapOcr`. Pass 2 sub-stage values are cumulative seconds summed across events, so with parallel tasks they can exceed wall-clock time. `pass2DetectorInference` includes time queued on the global detector semaphore.
+
+---
+
+## Offline Evaluation Harness
+
+Score a generated draft against coach-provided ground truth without any network or paid API calls:
+
+```powershell
+tta-video-analyzer evaluate --draft .\output\clip1_draft.json --labels .\eval_labels\clip1.json --tolerance-sec 5
+```
+
+Metrics (events are matched one-to-one by time within `--tolerance-sec`, closest pair first):
+- **Event precision / recall**: matched events / predicted events and / labeled events.
+- **Label accuracy**: matched pairs with the same `eventDefinitionId` (the canonical system event id; names and internal prompt codes are never used) / matched pairs.
+- **Anchor accuracy**: labeled anchors matched by type (and period when both are known) within the tolerance / labeled anchors.
+- **Cap resolution accuracy**: matched pairs whose `resolvedCapNumber` equals the label's `capNumber` / matched pairs with a labeled `capNumber` (an unresolved cap counts as wrong).
+
+A ratio with a zero denominator is shown as `n/a`.
+
+**Label file schema** (`GroundTruthLabels`, camelCase JSON): `clipId` (required), optional `description`, `events[]` (`timeSec`, `eventDefinitionId`, optional `periodNumber`, `capNumber`, `notes`) and `anchors[]` (`timeSec`, `type` = `PeriodStart | PeriodEnd | StoppageStart | StoppageEnd`, optional `periodNumber`). `eval_labels/sample_labels.example.json` is a documented template with placeholder values.
+
+**Dev / holdout workflow.**
+1. Copy the template to `eval_labels/clip1.json` (dev clip) and `eval_labels/clip2.json` (unseen holdout clip) and fill in the coach's labels. `eval_labels/*` is git-ignored except the example, so real labels never enter the repository.
+2. Run `analyze` on each clip, then `evaluate` on each draft.
+3. Tune prompts, thinking levels and thresholds against the **dev** clip only; use the **holdout** clip to confirm the changes generalize and to catch overfitting.
+
+The default `--tolerance-sec` is **5.0 s** (the canonical tolerance).
+
+### Full-match ground truth
+
+Labels with `schemaVersion: "1.0-ground-truth"` (`periods`, `groundTruthEvents`, `groundTruthTimeAnchors`, `v3FalsePositiveTimeAnchors`, `v3ModelComparisons`) are scored by `video_analyzer.eval.full_match`. Unknown keys fail validation, so a renamed key never parses zero labels. Anchor `evidence` and `coachNote` text are never validated or scored.
+
+The local (gitignored) full-match labels live at `eval_labels/full_match_ground_truth.json`, a version-independent name kept up to date after each run's review. The `v3*` keys are legacy names. `v3ModelComparisons` still drives `mapped` mode and is validated at parse time, so these keys are kept as they are.
+
+```powershell
+tta-video-analyzer evaluate --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_ground_truth.json
+```
+
+Optional arguments:
+- `--tolerance-sec 5`: time tolerance in seconds (default `5`).
+- `--match-mode mapped` or `--match-mode time`: score a single mode (default: both when the mapping resolves, else `time`).
+- `--json-out .\output\full_match_v3_eval.json`: also write the full JSON report. The path must differ from `--draft` and `--labels`.
+
+For example:
+
+```powershell
+tta-video-analyzer evaluate --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_ground_truth.json --match-mode mapped --json-out .\output\full_match_v3_eval.json
+```
+
+- **Match modes**: `mapped` pairs draft events through the coach's `v3ModelComparisons[].draftEventId`; `time` matches greedily by time. Without `--match-mode`, both are reported when the mapping resolves against the draft, else only `time`.
+- **Events**: exact type at row level and strict (`abs(dt) <= tolerance`), exact recall, real-event precision, any-label recall, exact type per ground-truth period, and period-label accuracy.
+- **Auto-confirm precision** over **all** auto-confirmed draft events (unmatched ones count as wrong); **cap accuracy** accepts any value in `capNumberCandidates`.
+- **Candidate cap top-1 / top-3** score what a reviewer sees on the same denominator as cap accuracy. They use the resolved cap when there is one, plus the ranked `candidateLineupIds`. A candidate counts as top-k only when at most k candidates score at least as high, so a tie across the cut-off (for example the whole roster at the fallback score) is never a hit. Cap accuracy alone stays near zero while most events are in review.
+- **`isLeadToGoal`** precision and recall, plus a count of `isLeadToGoal=true` on Goal definitions (`...4f57`, `...4f72`).
+- **Back-tracked causes**: events flagged `GOAL_CAUSE_BACKTRACKED`, their precision (matched to a label of the same definition) and their recall of labelled `isLeadToGoal` causes.
+- **Anchors** are paired by type and time (period is a separate metric); `PeriodStart` is scored against `firstBallTouchVideoTimeSec` with the whistle offset reported separately. The report shows anchors within 0.5 s, signed offsets per type (mean, max), and the counts of missed and false anchors. Every false and missed anchor is also listed with its time, type, period and, for false anchors, the pipeline provenance tags found in its evidence (`STOPPAGE_END_INFERRED`, `VERIFIER_RETIMED`, `STOPPAGE_END_POSSIBLY_EARLY`, …).
+- **Review reasons**: how many draft events carry each review reason.
+
+### Period segmentation replay
+
+Period numbers are assigned chronologically after verification: the surviving `PeriodStart`/`PeriodEnd` anchors are ordered by time (raw Gemini period labels are ignored), a missing boundary is inferred from its neighbouring period and flagged `PERIOD_BOUNDARY_INFERRED`, and no emitted period can have zero active play time. `replay-periods` re-runs that stage on an existing draft, fully offline:
+
+```powershell
+# Draft anchors as they survived verification.
+tta-video-analyzer replay-periods --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_ground_truth.json --draft-out .\output\full_match_v3_replayed.json
+# Oracle: the labelled PeriodStart/PeriodEnd pairs replace the draft anchors.
+tta-video-analyzer replay-periods --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_ground_truth.json --oracle --draft-out .\output\full_match_v3_oracle.json
+```
+
+It prints observed versus inferred boundaries and each period's active time and clean-time factor `K` (`--json-out` writes the summary). Score the written draft with `evaluate`. `--periods-count` (default `4`) and `--period-minutes` (default `8`) describe the match.
+
+### Match orientation and polarity repair
+
+Teams change ends at half-time (water polo: `endsSwapAfterPeriod = 2`), so the analyzer resolves ONE match-level bit, the goal the tracked team defends in period 1, and derives every period from it. Resolution order:
+
+1. The runtime hint `period1DefendedSide` (`--period1-defended-side`), authoritative and free.
+2. Sprint line-up detection: the frames at +3/+5/+7 s after every `PeriodStart` are read from the local mezzanine by accurate seek (ffmpeg, no API call); tracked versus opponent cap-color pixel mass in the left and right water strips gives a score per period, and the periods are combined under the swap rule, weighted by score.
+3. Per-chunk Pass 1 directions break a line-up tie only; they never decide alone (a label vote picks the wrong side on v3).
+
+The verifier prompt states the resolved defended and attacked goal for each event's period, and the Pass 2 goalkeeper side gate uses it. After verification, period segmentation and the dead-time filter (which judges the verified labels, since its grace depends on the event type), an event whose absolute `poolZoneHint` (`left_goal`, `right_attack_zone`) contradicts the orientation is repaired: `Save` <-> `Shot on Goal`, `Goal` <-> `Goal` conceded, and a `Missed Shot` at the tracked team's own goal is dropped. Opposite-polarity goal twins within 1 s keep the twin consistent with the orientation. Each repair is listed in `diagnostics.orientation.repairs` and the repaired event carries `ORIENTATION_POLARITY_REPAIRED`. Without a resolved orientation, the draft warns `ORIENTATION_UNRESOLVED`, side-dependent logic keeps the Pass 1 behaviour and side-dependent events with an absolute zone are flagged for review.
+
+`replay-orientation` re-applies the orientation to an existing draft, fully offline:
+
+```powershell
+# Oracle: labelled periods, then the labelled period-1 side.
+tta-video-analyzer replay-orientation --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_ground_truth.json --oracle-periods --oracle-orientation --draft-out .\output\full_match_v3_oriented.json
+# A known side, on a draft whose periods are already chronological.
+tta-video-analyzer replay-orientation --draft .\output\full_match_v3_oracle.json --period1-defended-side left --draft-out .\output\full_match_v3_oriented.json
+```
+
+Pass `--snapshot <MatchSnapshot.json>` to take relabel targets from the full snapshot catalog, as the live pipeline does; without it only definitions already present in the draft can be relabel targets, and an event whose counterpart is missing is flagged `ORIENTATION_COUNTERPART_MISSING` instead. A relabel that changes the acting player (for example scored <-> conceded goal) clears the event's lineup attribution. The anchors are verified before the events, so each event's verifier prompt states the resolved side of its period placed on the verified anchors (it is withheld only when keeping or dropping the candidate events as boundary evidence would change the period, or while the orientation is unresolved); the per-chunk Pass 1 direction is never stated. If the provisional starts are closer than a nominal period (a likely false start), line-ups are not read.
+
+### Verifier relabel policy, clip windows and goal-stoppage cross-check
+
+The clip verifier runs in two phases: the anchors first, then (after a period segmentation of the verified anchors) the events with the resolved side of their own period.
+
+* **Relabel over drop.** The prompt asks for `relabel` whenever an allowed confusable counterpart fits the clip, and a `drop` that still names an allowed target is applied as that relabel. Confusable pairs (UUID-keyed): `Shot on Goal` <-> `Missed Shot`, `Steal` <-> `Save`, `Goal` <-> `Goal` conceded, `Sprint Won` <-> `Sprint Lost`.
+* **Per-role clip windows** (sport profile constants): goals t-3..t+12 s (the centre restart is visible), Steal / Save / Turnover / Bad Pass / Ball Under / Counter-attack Stopped / Sprint Won / Sprint Lost t-3..t+4 s, other events t-3..t+2 s; `PeriodStart` t-2..t+12 s, `StoppageEnd` t-3..t+15 s, other anchors t-2..t+3 s.
+* **Anchor re-timing.** A `StoppageEnd` or `PeriodStart` may get a `retime` verdict with a forward `retime_offset_sec`: at most 30 s, inside the clip and 0.5 s before the next anchor. An out-of-bounds retime keeps the anchor at its time, unverified and flagged (`VERIFIER_RETIME_REJECTED`). Stoppage ends of pairs shorter than 15 s (`STOPPAGE_END_POSSIBLY_EARLY`) are always sent, even above `VERIFIER_MAX_CANDIDATES`.
+* **Goal-stoppage cross-check.** A goal's own stoppage starts within 1 s before to 5 s after the goal. When the verifier dropped that `StoppageStart` or its `StoppageEnd`, the goal is dropped (rejection confidence >= 0.8) or sent to review (`GOAL_WITHOUT_STOPPAGE`).
+* **Clip budget.** Before verification the expected clip seconds, tokens and cost are logged (`Verifier clip budget: ...`); a draft warning `VERIFIER_CLIP_BUDGET_EXCEEDED` is added only when the estimate exceeds the remaining job budget.
+
+`replay-goal-stoppages` applies the cross-check to an existing draft, estimates its clip budget and scores the goals against a full-match ground truth, fully offline:
+
+```powershell
+tta-video-analyzer replay-goal-stoppages --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_ground_truth.json --tolerance-sec 5.0 --draft-out .\output\full_match_v3_goal_stoppages.json
+```
+
+With the run's `--debug-dir`, the judgements and their confidences come from `verifier/verdicts.json`. Older drafts have no verdict artifact, so the judgements are rebuilt from the draft's stoppage anchors and verifier warnings; a dropped anchor's confidence was not recorded there, so it is the explicit `--assumed-drop-confidence` (default `1.0`) and is reported in the summary.
+
+### Pass 1 prompt rules, clip context and goal back-tracking
+
+* **Prompt rules (water polo).** An `Exclusions` block describes the long whistle, the arm signal toward the re-entry corner and the excluded player swimming to the re-entry area; it separates `Exclusion` (tracked player excluded) from `Exclusion Earned` (opponent excluded), and says that an exclusion is never a `Save` or a goal and never a stoppage pair. An opponent shot that misses the tracked team's goal is never a `Save`, conceded `Goal` or `Steal` unless a tracked player touches the ball; it is reported with `acting_team = "opponent"`, which the deduplicator drops. The anchor cues say that the period clock starts at the first ball touch (Pass 1 still reports the sprint whistle, which the #177 resolver moves) and that `StoppageEnd` is the restart whistle that resumes play, not the first whistle after a goal.
+* **Absolute `goal_side`.** Every Pass 1 event reports the goal nearest the action, `left` / `right` / null (any other value fails schema validation). The polarity repair, the `GOAL_SIDE_INCONSISTENT` gate and the goalkeeper side check use it before an absolute `pool_zone_hint`; relative zones never name a side. `goal_side` is internal and not part of the draft contract.
+* **Clip context.** Each chunk prompt states the chunk's absolute time range (context only, `time_sec` stays clip-relative), the period that the #175 segmentation of earlier chunks' anchors places it in, and, with a `period1DefendedSide` runtime hint, the defended goal per period. Chunks run in parallel, so chunk *i* only sees chunks `0 .. i - PASS1_MAX_CONCURRENCY` and the prompt says "this period or a later one" when they end before the chunk starts. The prompts therefore depend only on the concurrency setting, never on thread timing. Pass 1 no longer re-detects the direction in every clip when an orientation is stated.
+* **Goal back-tracking.** After event verification and the goal-stoppage cross-check, every surviving goal gets one clip (t-10..t+1 s) asking which tracked-team action caused it. The answer must be one of the goal's #178 eligible causes (same polarity) with a time before the goal. A candidate with that label within 2 s is confirmed; otherwise a tracked-team candidate is created and flagged `GOAL_CAUSE_BACKTRACKED`. Answers below 0.6 confidence, outside the list or not before the goal change nothing. The #178 linker then decides the link as usual. The cost is part of the logged clip budget (`Plus N goal back-tracking clip(s) ...`), logged again before the clips run, and they are skipped with `GOAL_BACKTRACK_BUDGET_EXCEEDED` when they do not fit the remaining budget. Outcomes are written to `verifier/goal_causes.json` under `--debug-dir`.
+
+### `isLeadToGoal` goal links
+
+Gemini no longer reports `isLeadToGoal`. After the polarity repair and before Pass 2, `pass1/goal_linker.py` links each goal to **at most one** tracked-team cause. The cause is the nearest preceding event of the same period, after the previous goal, whose definition can cause a goal of that polarity: positive definitions for a scored goal, negative ones for a conceded goal. That cause is accepted only when it fits its class window, measured in active play time (stoppage intervals subtracted); otherwise the goal gets no link.
+
+| Cause class | Definitions | Max active time | Stoppage in between |
+|---|---|---|---|
+| Live play | Player Beaten, Turnover, Bad Pass, Ball Under, Goalkeeper Error, Assist, Key Pass, Steal | 12 s | Blocks the link |
+| Disciplinary | Exclusion, Exclusion Earned, Penalty Committed, Penalty Earned, Red Card (18s), Red Card (Penalty) | 25 s | Allowed |
+| Disciplinary, long | Red Card (4 Min) | 240 s | Allowed |
+
+A stoppage that starts less than 1 s before the goal, or after it, is the goal's own stoppage and never counts as intervening. Goals (`...4f57`, `...4f72`) are never flagged: a draft event that tries it fails validation with `GOAL_FLAGGED_AS_LEAD_TO_GOAL`. With `--debug-dir`, every decision is written to `pipeline/goal_links.json`.
+
+`replay-goal-links` re-derives the flags of a draft whose periods are already chronological, and/or replays the linker on the ground-truth events and anchors, fully offline:
+
+```powershell
+tta-video-analyzer replay-goal-links --draft .\output\full_match_v3_anchors.json --labels .\eval_labels\full_match_ground_truth.json --draft-out .\output\full_match_v3_linked.json
+```
+
+The draft does not record which `StoppageStart` anchors were verified, and the pipeline ignores an unverified trailing start. Pass the run's `--debug-dir` so the replay reads `verifier/verdicts.json`; without it, every trailing start is replayed as unverified. Ground-truth events without `isPositive` take the polarity of their system definition, and events whose polarity is still unknown are left out of the linking.
+
+### Pass 2 auto-confirm gates
+
+Spatial actor matching reads the cap of the chosen tracklet correctly but often chooses the wrong teammate. A cap reading therefore only auto-confirms a lineup entry when none of these gates blocks it; a blocked event keeps its ranked candidates and gets `needsReview = true` with the reason below:
+
+| Reason | Blocks when |
+|---|---|
+| `SHOT_ACTOR_AMBIGUOUS` | The snapshot definition has `isShot = true` |
+| `CONFLICTING_EVENT_NEARBY` | Another verified event lies within 1.0 s (both events go to review) |
+| `GOAL_SIDE_INCONSISTENT` | The event's absolute goal (`poolZoneHint`) contradicts the resolved match orientation; the per-chunk Pass 1 direction never decides |
+| `LOW_ACTOR_MARGIN` | Optional (`PASS2_MIN_ACTOR_MARGIN`, default off): the top-2 actor scores are closer than the threshold |
+
+Goalkeeper-role events (Save, Goal conceded, Goalkeeper error) bypass these gates; they keep the goalkeeper side and role checks. `replay-actor-gates` re-evaluates the gates on a draft's auto-confirms from its Pass 2 debug records and scores them against a full-match ground truth, fully offline:
+
+```powershell
+tta-video-analyzer replay-actor-gates --draft .\output\full_match_v3_draft.json --debug-dir .\debug\full_match_v3 --labels .\eval_labels\full_match_ground_truth.json --oracle-orientation
+```
+
+To enable the `LOW_ACTOR_MARGIN` gate, append `--min-actor-margin 0.035`; the option is off by default. An auto-confirm whose `event_NNN_pass2.json` record is missing is reported as not evaluated, and the replay warns that it is incomplete.
+
+### Refined actor matching (#183, phase 1)
+
+The default actor matcher scores every tracklet on the single frame nearest the Pass 1 time. `pass2/refined_matching.py` adds a re-ranking that is **off by default** (`PASS2_REFINED_ACTOR_MATCHING=false`). Its thresholds are provisional until they are tuned on the per-frame evidence of the v4 control run.
+
+- **Event-time refinement:** for shot-class events and the profile's possession events (`ball_action_event_ids`), the action time moves to the ball's motion onset or release. The search window is +-1.5 s, or the whole +-2.5 s Pass 2 window when Pass 1 confidence is below 0.6.
+- **Multi-frame matching:** spatial evidence is averaged over the frames in `[t - 1.0 s, t + 0.5 s]` around the refined time, instead of being read from one frame.
+- **Ball-carrier evidence:** possession before release and the trajectory origin. For shots it is weighted above box proximity. Opponent tracklets are never eligible, and goalkeeper events need goalkeeper evidence. Role-attributed goalkeeper events (#180) never reach the matcher.
+
+With the flag off, the draft is unchanged. The auto-confirm gates are unchanged in both modes: `SHOT_ACTOR_AMBIGUOUS` still blocks every shot. `carrierDecisive` is only reported, so the shot auto-confirm criteria can be decided on v4 evidence.
+
+Whenever `--debug-dir` is set, each `event_NNN_pass2.json` record gets a `frameEvidence` block. It holds the Pass 1 hint, the per-frame tracklet boxes with team evidence, and the ball boxes, at full precision so a replay reproduces the live decisions. With the flag on, the record also gets a `refinedMatch` block and a `singleFrameTrackId`: `matchedTracklet` and `ocr` then describe the refined pick, and `singleFrameTrackId` keeps the single-frame pick apart. `replay-actor-refinement` re-runs the refinement on those blocks fully offline and compares it with the single-frame picks:
+
+```powershell
+tta-video-analyzer replay-actor-refinement --draft .\output\full_match_v4_draft.json --debug-dir .\debug\full_match_v4 --labels .\eval_labels\full_match_ground_truth.json
+```
+
+How the replay scores each event:
+
+- **Baseline top-1:** the OCR cap of the single-frame pick is in `capNumber` / `capNumberCandidates` of a same-definition label within the tolerance. A missing cap read (OCR ran but resolved no cap) and a missing pick count as wrong. A single-frame pick that was never OCR'd (`ocr` is `null`, e.g. no usable crops, or refinement replaced it live) is unscored.
+- **Refined top-1:** uses the live acceptance rule (a best score below `MIN_REFINED_SCORE` keeps the single-frame pick) and is known only where the refined tracklet is the one that was OCR'd. Any other pick has no offline OCR, so it is listed as unscored.
+- **Labels without a cap** (no `capNumber` or `capNumberCandidates`) leave both picks unscored.
+- **Event-time error:** reported both before and after refinement, including for cap-less labels.
+
+Records written before #183 have no `frameEvidence`. Those events are reported as `NO_FRAME_EVIDENCE` and the replay warns that it is incomplete. The replay never overwrites the draft, the labels or a consumed record, including through a symlink or hard link.
+
+### Goalkeeper attribution
+
+A conceded goal and a save are always credited to the tracked team's goalkeeper (the rare goal-line save by a field player is ignored). `pass2/goalkeeper_attribution.py` attributes them from the lineup role (`positionId` of the goalkeeper position), after every other event of the job, so they skip frame extraction, tracking, crops, cap OCR and the auto-confirm gates. Goalkeeper Error keeps the spatial matcher.
+
+| Goalkeepers in the lineup | Result |
+|---|---|
+| One | Auto-confirmed to that goalkeeper, unless an Exclusion, Red Card (18s) or Red Card (4 Min) attributed to that goalkeeper lies within 20 s of active play time before the event (verified stoppages subtracted, same period): `needsReview = true`, `GOALKEEPER_RECENTLY_EXCLUDED` |
+| Two or more | Goalkeeper-only candidates in lineup order, `needsReview = true`, `MULTIPLE_GOALKEEPERS_IN_LINEUP`. `--starting-gk-cap` ranks that goalkeeper first and never confirms it |
+| None | `needsReview = true`, `NO_GOALKEEPER_IN_LINEUP`, no candidates |
+
+No cap number is ever assumed: the lineup has no starter flag and goalkeepers may rotate. Event-level review reasons (low event confidence, verifier notes) and the `OPPONENT_GOALKEEPER_SIDE` check still apply. The per-event debug JSON carries the decision under `goalkeeperAttribution`.
+
+`replay-goalkeepers` re-attributes the conceded goals and saves of an existing draft with the snapshot lineup, fully offline, and reports for every labelled goalkeeper event whether the paired row ranks the labelled cap first (coach mapping and ±5.0 s time pairing):
+
+```powershell
+tta-video-analyzer replay-goalkeepers --draft .\output\full_match_v3_oriented.json --snapshot .\sample_snapshots\waterpolo_default_snapshot.json --labels .\eval_labels\full_match_ground_truth.json --starting-gk-cap 1 --draft-out .\output\full_match_v3_goalkeepers.json
+```
+
+---
+
+## Zero-Code Provider & Model Switching
+
+Change `.env` or environment variables without modifying any Python code:
+
+### Switch to Local Ultralytics YOLO (`yolo11m.pt`)
+```env
+DETECTOR_PROVIDER=local_yolo
+DETECTOR_MODEL_PATH_OR_ID=yolo11m.pt
+DETECTOR_CLASS_MAP={"person":"player","sports ball":"ball"}
+```
+
+### Switch to Local ONNX Runtime Model
+```env
+DETECTOR_PROVIDER=onnx
+DETECTOR_MODEL_PATH_OR_ID=C:\models\waterpolo-yolo11m.onnx
+DETECTOR_CLASS_MAP={"0":"player","1":"ball","2":"goal"}
+```
+
+### Switch Cap Resolver to Local OCR Fallback
+```env
+CAP_RESOLVER_PROVIDER=local_ocr
+```
+
+---
+
+## Docker Usage
+
+```powershell
+cd C:\Users\HlibBondarev\source\repos\TTA-backend\services\video-analyzer
+docker build -t tta-video-analyzer:dev .
+
+# Run CLI against a mounted Windows folder
+docker run --rm --env-file .env `
+  -v "C:\Users\HlibBondarev\TTA\TTA-tests:/videos:ro" `
+  -v "${PWD}\output:/output" `
+  -v "${PWD}\debug:/debug" `
+  tta-video-analyzer:dev `
+  tta-video-analyzer analyze `
+    --video "/videos/4 min(4k).mov" `
+    --snapshot "/app/sample_snapshots/waterpolo_default_snapshot.json" `
+    --out "/output/4min_draft.json" `
+    --debug-dir "/debug/4min"
+```
+
+The image runs as an unprivileged `app` user and installs only hash-pinned wheels from
+`requirements/<extras>.txt` (`onnx` by default). `--build-arg INSTALL_EXTRAS=yolo,onnx` (or
+`onnx,yolo`) selects `requirements/yolo-onnx.txt` and `--build-arg INSTALL_EXTRAS=yolo` selects
+`requirements/yolo.txt`; any other value fails the build. Regenerate the lock files after changing
+`pyproject.toml`:
+
+```powershell
+uv pip compile pyproject.toml --extra onnx --python-version 3.12 --python-platform linux `
+  --generate-hashes --only-binary :all: --no-header -o requirements/onnx.txt
+uv pip compile pyproject.toml --extra yolo --python-version 3.12 --python-platform linux `
+  --generate-hashes --only-binary :all: --no-header -o requirements/yolo.txt
+uv pip compile pyproject.toml --extra yolo --extra onnx --python-version 3.12 --python-platform linux `
+  --generate-hashes --only-binary :all: --no-header -o requirements/yolo-onnx.txt
+```
+
+**Linux hosts:** the container user has UID/GID 10001 (not root), so bind-mounted output folders must be
+writable by it. Create them before `docker run`:
+
+```bash
+mkdir -p output debug && sudo chown 10001:10001 output debug
+```
+
+---
+
+## Running Tests
+
+```powershell
+cd C:\Users\HlibBondarev\source\repos\TTA-backend\services\video-analyzer
+.\.venv\Scripts\Activate.ps1
+pytest -v
+ruff check
+ruff format --check
+```
+
+All automated tests are fully offline: Gemini, Roboflow and ffmpeg are replaced with mocks and fakes, so no API keys or network access are needed.
