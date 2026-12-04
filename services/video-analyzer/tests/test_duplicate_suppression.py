@@ -260,6 +260,29 @@ def test_a_chain_never_joins_events_at_opposite_goals() -> None:
     assert [(item.removed, item.kept) for item in result.suppressed] == [(left, unknown)]
 
 
+def test_a_chain_never_merges_an_absorbed_save_into_a_steal_outside_its_conflict_group() -> None:
+    save = _event("Save", 100.0, confidence=0.9)
+    other_save = _event("Save", 100.125, confidence=0.8)
+    steal = _event("Steal", 100.5, confidence=1.0)
+    group = LabelConflictGroup(candidates=[save, steal])
+
+    result = suppress_duplicates([save, other_save, steal], [group], PROFILE)
+
+    assert result.events == [save, steal]
+    assert [(item.removed, item.kept) for item in result.suppressed] == [(other_save, save)]
+
+
+def test_a_chain_merges_only_members_within_the_window_of_the_survivor() -> None:
+    first = _event("Save", 100.0, confidence=0.8)
+    middle = _event("Save", 101.0, confidence=0.9)
+    last = _event("Save", 102.4, confidence=0.95)
+
+    result = suppress_duplicates([first, middle, last], [], PROFILE)
+
+    assert result.events == [middle, last]
+    assert [(item.removed, item.kept) for item in result.suppressed] == [(first, middle)]
+
+
 def test_kept_events_stay_in_input_order_and_the_input_is_not_modified() -> None:
     events = [_event("Save", 105.0), _event("Steal", 50.0), _event("Save", 104.0)]
     original = list(events)

@@ -81,8 +81,9 @@ def suppress_duplicates(
 
     Candidate pairs are settled closest first, so in a chain of three detections the two nearest
     collapse before the survivor is compared with the third. A merged group keeps the first known
-    goal side of its members, so a chain can never join events at opposite goals; every record
-    names the group's final survivor as the kept event.
+    goal side of its members, so a chain can never join events at opposite goals, and a merge
+    happens only when every member of both groups is a duplicate of the survivor under the rules.
+    Every record names the group's final survivor as the kept event.
 
     Args:
         events: Verified events; ``UNVERIFIED`` and back-tracked events are never touched.
@@ -100,7 +101,7 @@ def suppress_duplicates(
         (event for event in events if _is_eligible(event)), key=lambda e: e.video_time_sec
     )
     pairs = sorted(_duplicate_pairs(eligible, rules, group_of), key=_pair_order)
-    removed = _settle_pairs(pairs, eligible)
+    removed = _settle_pairs(pairs, eligible, rules, group_of)
     return DuplicateSuppression(
         events=[event for event in events if id(event) not in removed],
         suppressed=_final_records(removed),
@@ -110,9 +111,12 @@ def suppress_duplicates(
 def _settle_pairs(
     pairs: Sequence[tuple[Pass1EventCandidate, Pass1EventCandidate]],
     events: Sequence[Pass1EventCandidate],
+    rules: DuplicateSuppressionRules,
+    group_of: Mapping[int, int],
 ) -> dict[int, SuppressedDuplicate]:
-    """Merge the pairs in order; a merge whose groups name different goals is skipped."""
+    """Merge the pairs in order; a merge that would break a group's side or rules is skipped."""
     group_sides = {id(event): goal_side_key(event) for event in events}
+    absorbed: dict[int, list[Pass1EventCandidate]] = {}
     removed: dict[int, SuppressedDuplicate] = {}
     for first, second in pairs:
         if id(first) in removed or id(second) in removed:
@@ -121,7 +125,11 @@ def _settle_pairs(
         if left is not None and right is not None and left != right:
             continue
         kept, loser = _rank(first, second)
+        members = [loser, *absorbed.get(id(loser), ()), *absorbed.get(id(kept), ())]
+        if not all(_is_duplicate(member, kept, rules, group_of) for member in members):
+            continue
         group_sides[id(kept)] = left if left is not None else right
+        absorbed[id(kept)] = members
         removed[id(loser)] = SuppressedDuplicate(removed=loser, kept=kept)
     return removed
 
