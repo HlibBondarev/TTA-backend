@@ -25,7 +25,11 @@ from video_analyzer.eval.actor_gate_replay import (
     replay_actor_gates,
 )
 from video_analyzer.eval.actor_refinement_replay import replay_actor_refinement
-from video_analyzer.eval.anchor_replay import AnchorReplay, replay_anchor_refinement
+from video_analyzer.eval.anchor_replay import (
+    AnchorReplay,
+    artifact_end_judgements,
+    replay_anchor_refinement,
+)
 from video_analyzer.eval.full_match import (
     MatchMode,
     available_match_modes,
@@ -505,6 +509,14 @@ def _add_replay_anchors_parser(subparsers: argparse._SubParsersAction) -> None:
         default=None,
         help="Full-match ground truth; adds the PeriodStart error against the first ball touch.",
     )
+    replay_cmd.add_argument(
+        "--debug-dir",
+        default=None,
+        help=(
+            "The draft run's --debug-dir: its verifier verdicts remove inferred stoppages whose "
+            "dropped StoppageEnd the verifier judged live play."
+        ),
+    )
     replay_cmd.add_argument("--json-out", default=None, help=_REPLAY_SUMMARY_HELP)
 
 
@@ -692,7 +704,14 @@ def _run_replay_anchors(args: argparse.Namespace) -> int:
     try:
         draft = json.loads(inputs[0].read_text(encoding="utf-8"))
         truth = _load_full_match_truth(inputs[1] if len(inputs) > 1 else None)
-        replay = replay_anchor_refinement(draft, _replay_profile(truth), truth)
+        inputs = (*inputs, *_consumed_debug_artifacts(args.debug_dir))
+        verdicts = _replay_verdicts(args.debug_dir, _NO_VERDICTS_ANCHOR_NOTE)
+        replay = replay_anchor_refinement(
+            draft,
+            _replay_profile(truth),
+            truth,
+            end_judgements=artifact_end_judgements(verdicts) if verdicts is not None else (),
+        )
     except (KeyError, TypeError, ValueError) as exc:
         print(f"Error: cannot replay the anchor refinement: {exc}", file=sys.stderr)
         return 2
@@ -708,6 +727,7 @@ def _format_anchor_replay(replay: AnchorReplay) -> str:
         "Anchor refinement replay",
         f"  Dropped stoppages: {replay.dropped_stoppages or 'none'}",
         f"  Flagged stoppages: {replay.flagged_stoppages or 'none'}",
+        f"  Live-play contradicted stoppages: {replay.contradicted_stoppages or 'none'}",
     ]
     for item in replay.period_starts:
         error = f", error {item.after_error_sec:+.2f}s" if item.after_error_sec is not None else ""
@@ -779,8 +799,16 @@ def _consumed_debug_artifacts(debug_dir: str | None) -> tuple[Path, ...]:
     return tuple(path.resolve() for path in replay_bundle_paths(Path(debug_dir)))
 
 
-def _replay_verdicts(debug_dir: str | None) -> VerdictsArtifact | None:
+_NO_VERDICTS_GOAL_NOTE: str = "the judgements are rebuilt from the draft."
+_NO_VERDICTS_ANCHOR_NOTE: str = "the live-play contradiction is not replayed."
+
+
+def _replay_verdicts(
+    debug_dir: str | None, missing_note: str = _NO_VERDICTS_GOAL_NOTE
+) -> VerdictsArtifact | None:
     """The run's verifier verdicts, or ``None`` without a debug directory or verdicts in it.
+
+    ``missing_note`` tells the user what the replay does without verdicts.
 
     Raises:
         ValueError: When the replay bundle cannot be read (``ReplayBundleError``).
@@ -793,8 +821,7 @@ def _replay_verdicts(debug_dir: str | None) -> VerdictsArtifact | None:
     verdicts = load_replay_bundle(Path(debug_dir)).verdicts
     if verdicts is None:
         print(
-            "Note: the debug directory has no verifier verdicts; the judgements are rebuilt "
-            "from the draft.",
+            f"Note: the debug directory has no verifier verdicts; {missing_note}",
             file=sys.stderr,
         )
     return verdicts

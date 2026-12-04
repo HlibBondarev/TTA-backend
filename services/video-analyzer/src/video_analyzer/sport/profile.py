@@ -24,6 +24,8 @@ _WATER_POLO_FIRST_TOUCH_OFFSET_SEC: float = 7.5
 # v3 ground truth: real stoppages last at least 15.5 s; fake Pass 1 pairs lasted 5-6 s.
 _WATER_POLO_MIN_STOPPAGE_SEC: float = 7.0
 _WATER_POLO_SUSPECT_STOPPAGE_SEC: float = 15.0
+# v4: the verifier saw live play at 0.90-0.95 at the dropped ends of three fake stoppages.
+_WATER_POLO_LIVE_PLAY_CONTRADICTION_CONFIDENCE: float = 0.8
 # World Aquatics: teams change ends at half-time, i.e. after period 2.
 _WATER_POLO_ENDS_SWAP_AFTER_PERIOD: int = 2
 # isLeadToGoal windows in active play time (#178). The disciplinary window absorbs foul-call
@@ -356,6 +358,12 @@ class SportProfile(ABC):
     @property
     def inferred_stoppage_sec(self) -> float:
         """Duration given to a stoppage whose end was dropped (0 prunes such a start instead)."""
+        return 0.0
+
+    @property
+    def live_play_contradiction_confidence(self) -> float:
+        """Minimum confidence of a live-play verdict at a dropped ``StoppageEnd`` that removes
+        its orphaned ``StoppageStart`` instead of inferring an end (0 disables the rule)."""
         return 0.0
 
     def break_after_period_sec(self, period_number: int, periods_count: int) -> float:
@@ -917,6 +925,10 @@ class WaterPoloProfile(SportProfile):
     def inferred_stoppage_sec(self) -> float:
         # A stoppage that lost its end is closed at the shortest plausible real duration.
         return _WATER_POLO_SUSPECT_STOPPAGE_SEC
+
+    @property
+    def live_play_contradiction_confidence(self) -> float:
+        return _WATER_POLO_LIVE_PLAY_CONTRADICTION_CONFIDENCE
 
     def break_after_period_sec(self, period_number: int, periods_count: int) -> float:
         # World Aquatics: a short interval between periods and a longer half-time break.

@@ -286,12 +286,19 @@ The clip verifier runs in two phases: the anchors first, then (after a period se
 * **Per-role clip windows** (sport profile constants): goals t-3..t+12 s (the centre restart is visible), Steal / Save / Turnover / Bad Pass / Ball Under / Counter-attack Stopped / Sprint Won / Sprint Lost t-3..t+4 s, other events t-3..t+2 s; `PeriodStart` t-2..t+12 s, `StoppageEnd` t-3..t+15 s, other anchors t-2..t+3 s.
 * **Anchor re-timing.** A `StoppageEnd` or `PeriodStart` may get a `retime` verdict with a forward `retime_offset_sec`: at most 30 s, inside the clip and 0.5 s before the next anchor. An out-of-bounds retime keeps the anchor at its time, unverified and flagged (`VERIFIER_RETIME_REJECTED`). Stoppage ends of pairs shorter than 15 s (`STOPPAGE_END_POSSIBLY_EARLY`) are always sent, even above `VERIFIER_MAX_CANDIDATES`.
 * **Goal-stoppage cross-check.** A goal's own stoppage starts within 1 s before to 5 s after the goal. When the verifier dropped that `StoppageStart` or its `StoppageEnd`, the goal is dropped (rejection confidence >= 0.8) or sent to review (`GOAL_WITHOUT_STOPPAGE`).
+* **Orphaned stoppage starts.** A `StoppageStart` whose `StoppageEnd` was dropped is normally closed with an inferred end 15 s later (`STOPPAGE_END_INFERRED`). When the verifier saw live play at that dropped end (`isLivePlay = true`, confidence >= 0.8, within the 15 s of the start), the stoppage never happened: the start is dropped instead (`STOPPAGE_START_CONTRADICTED_BY_LIVE_PLAY`), so no fake interval removes events as dead time or blocks goal links. A low-confidence or later live-play end keeps the inference.
 * **Clip budget.** Before verification the expected clip seconds, tokens and cost are logged (`Verifier clip budget: ...`); a draft warning `VERIFIER_CLIP_BUDGET_EXCEEDED` is added only when the estimate exceeds the remaining job budget.
 
 `replay-goal-stoppages` applies the cross-check to an existing draft, estimates its clip budget and scores the goals against a full-match ground truth, fully offline:
 
 ```powershell
 tta-video-analyzer replay-goal-stoppages --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_ground_truth.json --tolerance-sec 5.0 --draft-out .\output\full_match_v3_goal_stoppages.json
+```
+
+`replay-anchors` re-applies the post-segmentation anchor refinement (stoppage plausibility, first-touch `PeriodStart`); with the run's `--debug-dir`, it first removes every inferred stoppage whose dropped end `verifier/verdicts.json` judged live play, fully offline:
+
+```powershell
+tta-video-analyzer replay-anchors --draft .\output\full_match_v4_draft.json --debug-dir .\debug\full_match_v4 --labels .\eval_labels\full_match_ground_truth.json --draft-out .\output\full_match_v4_anchors.json
 ```
 
 With the run's `--debug-dir`, the judgements and their confidences come from `verifier/verdicts.json`. Older drafts have no verdict artifact, so the judgements are rebuilt from the draft's stoppage anchors and verifier warnings; a dropped anchor's confidence was not recorded there, so it is the explicit `--assumed-drop-confidence` (default `1.0`) and is reported in the summary.

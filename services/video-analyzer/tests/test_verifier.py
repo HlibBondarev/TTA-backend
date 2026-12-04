@@ -19,6 +19,7 @@ from video_analyzer.pass1.models import (
     Pass1AnchorCandidate,
     Pass1EventCandidate,
 )
+from video_analyzer.pass1.stoppage_plausibility import STOPPAGE_START_CONTRADICTED_BY_LIVE_PLAY
 from video_analyzer.pass1.stoppage_pruning import (
     prune_orphan_stoppage_ends,
     prune_superseded_stoppage_starts,
@@ -114,6 +115,13 @@ def _verdict(item_id: int, **overrides: Any) -> Verdict:
     }
     verdict.update(overrides)
     return verdict
+
+
+def _dead_end_verdict(item_id: int, *, dropped_id: int) -> Verdict:
+    """Keep every item but ``dropped_id``, a ``StoppageEnd`` dropped while play was still dead."""
+    if item_id != dropped_id:
+        return _verdict(item_id)
+    return _verdict(item_id, verdict="drop", is_live_play=False)
 
 
 def _event(context: AnalysisContext, name: str, time_sec: float, positive: bool = True):
@@ -865,7 +873,8 @@ def test_dropped_stoppage_end_closes_the_start_instead_of_bridging_to_the_next_s
 ) -> None:
     def responder(ids, contents):
         # Items follow the input order: 1=Start1, 2=End1 (dropped), 3=Start2, 4=End2.
-        return [_verdict(i, verdict="drop" if i == 2 else "keep") for i in ids]
+        # The dropped end saw no live play: the stoppage went on, so its start is real.
+        return [_dead_end_verdict(i, dropped_id=2) for i in ids]
 
     verifier, _, _ = _verifier(responder)
     anchors = [
@@ -894,7 +903,7 @@ def test_dropped_end_of_the_last_stoppage_closes_the_trailing_start(
 ) -> None:
     def responder(ids, contents):
         # Items follow the input order: 1=Start1, 2=End1, 3=Start2, 4=End2 (dropped).
-        return [_verdict(i, verdict="drop" if i == 4 else "keep") for i in ids]
+        return [_dead_end_verdict(i, dropped_id=4) for i in ids]
 
     verifier, _, _ = _verifier(responder)
     anchors = [
@@ -919,7 +928,7 @@ def test_dropped_stoppage_end_prunes_a_start_with_no_room_for_a_stoppage(
     sample_context: AnalysisContext, tmp_path: Path
 ) -> None:
     def responder(ids, contents):
-        return [_verdict(i, verdict="drop" if i == 2 else "keep") for i in ids]
+        return [_dead_end_verdict(i, dropped_id=2) for i in ids]
 
     verifier, _, _ = _verifier(responder)
     anchors = [
@@ -936,3 +945,60 @@ def test_dropped_stoppage_end_prunes_a_start_with_no_room_for_a_stoppage(
         (TimeAnchorType.STOPPAGE_END, 40.0),
     ]
     assert any("no plausible stoppage fits" in w for w in result.warnings)
+
+
+def _live_end_responder(dropped_id: int, confidence: float):
+    def responder(ids, contents):
+        return [
+            _verdict(i, verdict="drop", is_live_play=True, confidence=confidence)
+            if i == dropped_id
+            else _verdict(i)
+            for i in ids
+        ]
+
+    return responder
+
+
+def test_dropped_end_judged_live_play_removes_its_start_instead_of_inferring_an_end(
+    sample_context: AnalysisContext, tmp_path: Path
+) -> None:
+    # v4 at 101 s: the start was kept, its end 11 s later was dropped with "play is live".
+    verifier, _, _ = _verifier(_live_end_responder(dropped_id=2, confidence=0.92))
+    anchors = [
+        _anchor(101.0, TimeAnchorType.STOPPAGE_START),
+        _anchor(112.0, TimeAnchorType.STOPPAGE_END),
+        _anchor(230.0, TimeAnchorType.STOPPAGE_START),
+        _anchor(255.0, TimeAnchorType.STOPPAGE_END),
+    ]
+
+    result = _run(verifier, sample_context, [], anchors, tmp_path=tmp_path)
+
+    assert [(a.type, a.video_time_sec) for a in result.anchors] == [
+        (TimeAnchorType.STOPPAGE_START, 230.0),
+        (TimeAnchorType.STOPPAGE_END, 255.0),
+    ]
+    assert any(STOPPAGE_START_CONTRADICTED_BY_LIVE_PLAY in w for w in result.warnings)
+    assert not any("STOPPAGE_END_INFERRED" in w for w in result.warnings)
+    start_record = next(r for r in result.verdicts if r.video_time_sec == 101.0)
+    assert start_record.survived is False
+
+
+def test_low_confidence_live_play_at_a_dropped_end_still_infers_the_end(
+    sample_context: AnalysisContext, tmp_path: Path
+) -> None:
+    verifier, _, _ = _verifier(_live_end_responder(dropped_id=2, confidence=0.6))
+    anchors = [
+        _anchor(101.0, TimeAnchorType.STOPPAGE_START),
+        _anchor(112.0, TimeAnchorType.STOPPAGE_END),
+        _anchor(230.0, TimeAnchorType.STOPPAGE_START),
+        _anchor(255.0, TimeAnchorType.STOPPAGE_END),
+    ]
+
+    result = _run(verifier, sample_context, [], anchors, tmp_path=tmp_path)
+
+    ordered = sorted(result.anchors, key=lambda a: a.video_time_sec)
+    assert [(a.type, a.video_time_sec) for a in ordered][:2] == [
+        (TimeAnchorType.STOPPAGE_START, 101.0),
+        (TimeAnchorType.STOPPAGE_END, 116.0),
+    ]
+    assert any("STOPPAGE_END_INFERRED" in w for w in result.warnings)
