@@ -1402,7 +1402,7 @@ class VideoAnalysisOrchestrator:
         is_lead_to_goal: bool = False,
     ) -> DraftEvent:
         return DraftEvent(
-            id=uuid4(),
+            id=cand.event_id,
             event_definition_id=cand.definition.event_definition_id,
             prompt_code=cand.definition.prompt_code,
             event_name=cand.definition.name,

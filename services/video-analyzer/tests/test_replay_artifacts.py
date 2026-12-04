@@ -204,10 +204,11 @@ def _deterministic_draft_bytes(
     debug_dir: Path | None,
 ) -> bytes:
     counter = itertools.count(1)
-    monkeypatch.setattr(
+    for target in (
         "video_analyzer.pipeline.orchestrator.uuid4",
-        lambda: UUID(int=next(counter)),
-    )
+        "video_analyzer.pass1.models.uuid4",
+    ):
+        monkeypatch.setattr(target, lambda: UUID(int=next(counter)))
     draft = _orchestrator(tmp_path).run(request, debug_dir=debug_dir)
     payload = draft.model_dump(mode="json", by_alias=True)
     payload["diagnostics"].pop("timingsSec")

@@ -6,7 +6,9 @@
 3. The events are verified with that orientation.
 4. Goals whose own stoppage the anchor phase rejected are dropped or sent to review
    (goal-stoppage cross-check, ``GOAL_WITHOUT_STOPPAGE``).
-5. Every surviving goal gets one back-tracking clip asking which tracked-team action caused it
+5. Verified near-duplicates are suppressed (#203, ``DUPLICATE_SUPPRESSED``), so a re-detected
+   goal can never invalidate the back-tracking of the real one.
+6. Every surviving goal gets one back-tracking clip asking which tracked-team action caused it
    (#182); the answer confirms an existing candidate or creates one for the #178 linker.
 
 Each phase fails open on its own: a crash keeps that phase's candidates, flagged ``UNVERIFIED``.
@@ -16,7 +18,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,12 +42,13 @@ from video_analyzer.verifier.clip_budget import (
     estimate_backtrack_budget,
     estimate_clip_budget,
 )
+from video_analyzer.verifier.duplicate_suppression import suppress_duplicates
 from video_analyzer.verifier.goal_backtrack import apply_goal_causes, build_backtrack_requests
 from video_analyzer.verifier.goal_stoppage import (
     cross_check_goal_stoppages,
     judgements_from_records,
 )
-from video_analyzer.verifier.models import VerificationResult
+from video_analyzer.verifier.models import VerdictRecord, VerificationResult
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +105,7 @@ class VerificationStage:
         merged = merge_phases(anchor_phase, event_phase)
         merged.warnings[:0] = budget_warnings
         self._cross_check_goals(job.analysis, merged, anchor_phase)
+        self._suppress_duplicates(job, merged)
         self._backtrack_goals(job, merged)
         return merged
 
@@ -205,10 +209,17 @@ class VerificationStage:
         )
         merged.events = check.events
         merged.warnings.extend(check.warnings)
-        dropped = {id(goal) for goal in check.dropped}
-        for record in merged.verdicts:
-            if record.subject_object_id in dropped:
-                record.survived = False
+        _mark_not_survived(merged.verdicts, check.dropped)
+
+    @staticmethod
+    def _suppress_duplicates(job: VerificationJob, merged: VerificationResult) -> None:
+        """Remove verified near-duplicates (#203) before any goal is back-tracked or linked."""
+        suppression = suppress_duplicates(
+            merged.events, job.dedup.conflict_groups, job.analysis.profile
+        )
+        merged.events = suppression.events
+        merged.warnings.extend(suppression.warnings)
+        _mark_not_survived(merged.verdicts, suppression.removed)
 
     def _backtrack_goals(self, job: VerificationJob, merged: VerificationResult) -> None:
         """Ask which tracked-team action caused each surviving goal (#182); fails open.
@@ -272,6 +283,14 @@ def merge_phases(
         warnings=[*anchor_phase.warnings, *event_phase.warnings],
         verdicts=[*anchor_phase.verdicts, *event_phase.verdicts],
     )
+
+
+def _mark_not_survived(records: Sequence[VerdictRecord], removed: Iterable[object]) -> None:
+    """Mark the verdict records of candidates removed after their verdict as not surviving."""
+    removed_ids = {id(item) for item in removed}
+    for record in records:
+        if record.subject_object_id in removed_ids:
+            record.survived = False
 
 
 def _failed_open(phase: _Phase, warning: str) -> VerificationResult:

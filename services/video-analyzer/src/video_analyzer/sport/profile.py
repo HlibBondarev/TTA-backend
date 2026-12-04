@@ -63,6 +63,12 @@ _WATER_POLO_GOAL_STOPPAGE_DROP_CONFIDENCE: float = 0.8
 # Goal back-tracking clip (#182): the action that caused a goal happens in the 10 s before it.
 _WATER_POLO_GOAL_BACKTRACK_PRE_SEC: float = 10.0
 _WATER_POLO_GOAL_BACKTRACK_POST_SEC: float = 1.0
+# Post-verification near-duplicate suppression (#203). v4: the same action re-detected 0.5-1.5 s
+# apart survived Pass 1 deduplication (same-chunk pairs, mixed relative/absolute zones).
+_WATER_POLO_DUPLICATE_WINDOW_SEC: float = 1.5
+# A goalkeeper save and a field player's steal of the rebound ~1 s later are two real actions:
+# they collapse only as one moment re-detected in overlapping chunks, at most this far apart.
+_WATER_POLO_SAVE_STEAL_DUPLICATE_WINDOW_SEC: float = 0.5
 
 
 class UnsupportedSnapshotError(ValueError):
@@ -159,6 +165,60 @@ class GoalStoppageRules:
     pre_sec: float
     post_sec: float
     drop_confidence: float
+
+
+@dataclass(frozen=True, slots=True)
+class DuplicatePairRule:
+    """Two different definitions that can be the same action detected twice (#203).
+
+    Attributes:
+        definitions: The two system event definition ids of the pair.
+        window_sec: Largest time difference at which the pair is one action.
+        same_conflict_group_only: Collapse the pair only when both events belong to the same
+            Pass 1 label-conflict group (the same moment re-detected in overlapping chunks).
+    """
+
+    definitions: frozenset[EventDefinitionId]
+    window_sec: float
+    same_conflict_group_only: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class DuplicateSuppressionRules:
+    """Which verified events are near-duplicates of each other (#203).
+
+    Attributes:
+        same_definition_window_sec: Largest time difference at which two events of the same
+            definition are one action.
+        pair_rules: Cross-definition pairs that may collapse; every other pair of different
+            definitions is never merged.
+    """
+
+    same_definition_window_sec: float
+    pair_rules: tuple[DuplicatePairRule, ...] = ()
+
+    @property
+    def longest_window_sec(self) -> float:
+        """The largest window of any rule."""
+        return max(
+            [self.same_definition_window_sec, *(rule.window_sec for rule in self.pair_rules)]
+        )
+
+    def window_sec(
+        self,
+        first: EventDefinitionId,
+        second: EventDefinitionId,
+        *,
+        same_conflict_group: bool,
+    ) -> float | None:
+        """Window within which ``first`` and ``second`` collapse, or ``None`` when they never do."""
+        if first == second:
+            return self.same_definition_window_sec
+        pair = frozenset({first, second})
+        rule = next((item for item in self.pair_rules if item.definitions == pair), None)
+        if rule is None or (rule.same_conflict_group_only and not same_conflict_group):
+            return None
+        return rule.window_sec
 
 
 LIVE_PLAY_CAUSE: str = "live_play"
@@ -441,6 +501,11 @@ class SportProfile(ABC):
         """Clip around each verified goal asking which action caused it (``None``: disabled)."""
         return None
 
+    @property
+    def duplicate_suppression_rules(self) -> DuplicateSuppressionRules | None:
+        """Post-verification near-duplicate suppression rules (``None``: disabled, #203)."""
+        return None
+
     def event_polarity(self, event_definition_id: EventDefinitionId) -> bool | None:
         """``isPositive`` of a system definition, or ``None`` when the profile does not know it."""
         return None
@@ -659,6 +724,19 @@ class WaterPoloProfile(SportProfile):
         pre_sec=_WATER_POLO_GOAL_STOPPAGE_PRE_SEC,
         post_sec=_WATER_POLO_GOAL_STOPPAGE_POST_SEC,
         drop_confidence=_WATER_POLO_GOAL_STOPPAGE_DROP_CONFIDENCE,
+    )
+    _DUPLICATE_SUPPRESSION_RULES = DuplicateSuppressionRules(
+        same_definition_window_sec=_WATER_POLO_DUPLICATE_WINDOW_SEC,
+        pair_rules=(
+            DuplicatePairRule(
+                frozenset({wp.SHOT_ON_GOAL, wp.MISSED_SHOT}), _WATER_POLO_DUPLICATE_WINDOW_SEC
+            ),
+            DuplicatePairRule(
+                frozenset({wp.SAVE, wp.STEAL}),
+                _WATER_POLO_SAVE_STEAL_DUPLICATE_WINDOW_SEC,
+                same_conflict_group_only=True,
+            ),
+        ),
     )
     _PASS1_RULES: tuple[PromptRuleBlock, ...] = (
         PromptRuleBlock(
@@ -968,6 +1046,10 @@ class WaterPoloProfile(SportProfile):
     @property
     def goal_backtrack_window(self) -> ClipWindow | None:
         return self._GOAL_BACKTRACK_WINDOW
+
+    @property
+    def duplicate_suppression_rules(self) -> DuplicateSuppressionRules | None:
+        return self._DUPLICATE_SUPPRESSION_RULES
 
     def event_polarity(self, event_definition_id: EventDefinitionId) -> bool | None:
         if event_definition_id in wp.POSITIVE_EVENT_DEFINITION_IDS:
