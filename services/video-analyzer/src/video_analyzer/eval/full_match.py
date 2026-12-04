@@ -21,6 +21,14 @@ Event metrics (a "row" is one draft event; every ratio's denominator is shown in
   whose cap is accepted (when the label has one) / **all** auto-confirmed rows.
 * ``cap_accuracy`` = matched rows whose ``resolvedCapNumber`` is the labeled cap or one of the
   ``capNumberCandidates`` / matched rows whose label has any cap.
+* ``candidate_cap_top1`` / ``candidate_cap_top_k`` score what a reviewer sees on the same
+  denominator: the resolved cap, else the ranked ``candidateLineupIds``. A candidate is in the
+  top k only when at most k candidates score at least as high as it, so a tie across the
+  cut-off (e.g. the whole roster at one fallback score) never counts as a hit.
+* ``backtracked_causes``: precision over rows flagged ``GOAL_CAUSE_BACKTRACKED`` (matched to a
+  label of the same definition), recall over labeled ``isLeadToGoal=true`` events recovered by
+  such a row.
+* ``review_reasons``: how many draft events carry each review reason.
 * ``lead_to_goal``: precision over rows with ``isLeadToGoal=true``, recall over labeled
   ``isLeadToGoal=true`` events, plus a hard count of ``isLeadToGoal=true`` on goal definitions.
 
@@ -30,13 +38,15 @@ Anchors are paired by ``type`` and time; period equality is a separate metric, n
 precondition. ``PeriodStart`` is scored against ``firstBallTouchVideoTimeSec`` and the whistle
 offset is reported separately. In ``mapped`` mode anchors are paired through the coach's
 ``modelVideoTimeSec``; in ``time`` mode by time within the tolerance. Offsets are signed
-(draft minus ground truth). Anchor ``evidence`` text is never compared.
+(draft minus ground truth). Anchor ``evidence`` text is never compared; its provenance tags
+(``STOPPAGE_END_INFERRED: ...``) are only listed next to each false anchor.
 """
 
 from __future__ import annotations
 
 import math
-from collections import defaultdict
+import re
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass
 from enum import StrEnum
@@ -46,6 +56,7 @@ from uuid import UUID
 from video_analyzer.eval.schema import (
     EvalDraft,
     EvalDraftAnchor,
+    EvalDraftCandidate,
     EvalDraftEvent,
     FullMatchGroundTruth,
     GroundTruthAnchor,
@@ -54,6 +65,7 @@ from video_analyzer.eval.schema import (
 )
 from video_analyzer.eval.scoring import DEFAULT_TOLERANCE_SEC, match_by_time
 from video_analyzer.schemas.draft import TimeAnchorType
+from video_analyzer.verifier.models import GOAL_CAUSE_BACKTRACKED_REASON
 
 GOAL_SCORED_DEFINITION_ID = UUID("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f57")
 GOAL_CONCEDED_DEFINITION_ID = UUID("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f72")
@@ -64,8 +76,12 @@ ANCHOR_PRECISE_WITHIN_SEC: float = 0.5
 """An anchor counts as precise when its signed offset is within this many seconds."""
 MAPPED_ANCHOR_EPSILON_SEC: float = 0.05
 """Max difference between a draft anchor time and the coach's ``modelVideoTimeSec``."""
+CANDIDATE_TOP_K: int = 3
+"""Rank cut-off of the candidate top-k cap metric."""
 _FLOAT_SLACK: float = 1e-9
 UNKNOWN_PERIOD_KEY = "unknown"
+_PROVENANCE_TAG = re.compile(r"\b([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+):")
+"""A pipeline provenance tag in anchor evidence, e.g. ``STOPPAGE_END_INFERRED:``."""
 
 
 class MatchMode(StrEnum):
@@ -141,6 +157,26 @@ class LeadToGoalMetrics:
 
 
 @dataclass(frozen=True, slots=True)
+class BacktrackedCauseMetrics:
+    """Precision and recall of the causes created or confirmed by goal back-tracking."""
+
+    flagged_events: int
+    precision: Ratio
+    recall: Ratio
+
+
+@dataclass(frozen=True, slots=True)
+class AnchorDetail:
+    """One unpaired anchor: a false draft anchor or a missed ground-truth anchor."""
+
+    video_time_sec: float
+    type: str
+    period_number: int | None
+    provenance: tuple[str, ...] = ()
+    """Pipeline tags found in a draft anchor's evidence (always empty for missed anchors)."""
+
+
+@dataclass(frozen=True, slots=True)
 class AnchorMetrics:
     """Timeline anchor pairing, precision and signed offset metrics."""
 
@@ -153,6 +189,8 @@ class AnchorMetrics:
     period_label: Ratio
     offsets_by_type: dict[str, OffsetStats]
     period_start_whistle_offset: OffsetStats
+    false_anchor_details: tuple[AnchorDetail, ...] = ()
+    missed_anchor_details: tuple[AnchorDetail, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,8 +204,13 @@ class FullMatchReport:
     events: EventMetrics
     auto_confirm_precision: Ratio
     cap_accuracy: Ratio
+    candidate_cap_top1: Ratio
+    candidate_cap_top_k: Ratio
     lead_to_goal: LeadToGoalMetrics
+    backtracked_causes: BacktrackedCauseMetrics
     anchors: AnchorMetrics
+    review_reasons: dict[str, int]
+    """Draft events per review reason, most frequent first."""
 
     def to_dict(self) -> dict[str, Any]:
         """Return the report as a JSON-serializable dictionary."""
@@ -413,6 +456,77 @@ def score_caps(draft: EvalDraft, truth: FullMatchGroundTruth, pairing: EventPair
     return Ratio.of(correct, len(capped))
 
 
+def top_candidate_caps(candidates: Sequence[EvalDraftCandidate] | None, k: int) -> frozenset[int]:
+    """Caps of the candidates that are in the top ``k`` whatever the tie-breaking.
+
+    A candidate qualifies when at most ``k`` candidates (itself included) score at least as
+    high, so a tie that straddles the cut-off never counts. A missing score ranks as 0.
+    """
+    ranked = [candidate for candidate in candidates or () if candidate.cap_number is not None]
+    scores = [candidate.score or 0.0 for candidate in ranked]
+    return frozenset(
+        candidate.cap_number
+        for candidate, score in zip(ranked, scores, strict=True)
+        if candidate.cap_number is not None
+        and sum(1 for other in scores if other >= score - _FLOAT_SLACK) <= k
+    )
+
+
+def reviewer_caps(event: EvalDraftEvent, k: int) -> frozenset[int]:
+    """The resolved cap (rank 1) plus the unambiguous top-``k`` candidate caps of ``event``."""
+    resolved = (
+        frozenset({event.resolved_cap_number}) if event.resolved_cap_number is not None else None
+    )
+    if resolved is not None and k <= 1:
+        return resolved
+    return (resolved or frozenset()) | top_candidate_caps(event.candidate_lineup_ids, k)
+
+
+def score_candidate_caps(
+    draft: EvalDraft, truth: FullMatchGroundTruth, pairing: EventPairing, k: int
+) -> Ratio:
+    """Matched rows whose labeled cap is among the reviewer's top-``k`` caps (cap denominator)."""
+    capped = [
+        (draft.events[d_idx], truth.ground_truth_events[t_idx].accepted_cap_numbers)
+        for d_idx, t_idx in pairing.pairs.items()
+        if truth.ground_truth_events[t_idx].accepted_cap_numbers
+    ]
+    correct = sum(1 for event, accepted in capped if reviewer_caps(event, k) & accepted)
+    return Ratio.of(correct, len(capped))
+
+
+def _is_backtracked(event: EvalDraftEvent) -> bool:
+    return GOAL_CAUSE_BACKTRACKED_REASON in (event.review_reasons or ())
+
+
+def score_backtracked_causes(
+    draft: EvalDraft, truth: FullMatchGroundTruth, pairing: EventPairing
+) -> BacktrackedCauseMetrics:
+    """Precision of back-tracked rows and their recall of labeled ``isLeadToGoal`` causes."""
+    labels = truth.ground_truth_events
+    exact_backtracked = {
+        d_idx: t_idx
+        for d_idx, t_idx in pairing.pairs.items()
+        if _is_backtracked(draft.events[d_idx]) and _is_exact(draft.events[d_idx], labels[t_idx])
+    }
+    flagged = sum(1 for event in draft.events if _is_backtracked(event))
+    lead_to_goal = sum(1 for label in labels if label.is_lead_to_goal)
+    recalled = sum(1 for t_idx in exact_backtracked.values() if labels[t_idx].is_lead_to_goal)
+    return BacktrackedCauseMetrics(
+        flagged_events=flagged,
+        precision=Ratio.of(len(exact_backtracked), flagged),
+        recall=Ratio.of(recalled, lead_to_goal),
+    )
+
+
+def count_review_reasons(draft: EvalDraft) -> dict[str, int]:
+    """Draft events per review reason, most frequent first (ties by name)."""
+    counts = Counter(
+        reason for event in draft.events for reason in dict.fromkeys(event.review_reasons or ())
+    )
+    return dict(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
+
+
 def score_lead_to_goal(
     draft: EvalDraft, truth: FullMatchGroundTruth, pairing: EventPairing
 ) -> LeadToGoalMetrics:
@@ -471,6 +585,44 @@ def _whistle_offsets(
     return OffsetStats.of(offsets)
 
 
+def provenance_tags(evidence: str | None) -> tuple[str, ...]:
+    """Pipeline tags (``STOPPAGE_END_INFERRED: ...``) in a draft anchor's evidence, in order."""
+    return tuple(dict.fromkeys(_PROVENANCE_TAG.findall(evidence or "")))
+
+
+def _unpaired_details(
+    pairs: Sequence[tuple[int, int]],
+    predicted: Sequence[EvalDraftAnchor],
+    labeled: Sequence[GroundTruthAnchor],
+) -> tuple[tuple[AnchorDetail, ...], tuple[AnchorDetail, ...]]:
+    """Return the false draft anchors and the missed ground-truth anchors, in time order."""
+    paired_predicted = {pred_idx for pred_idx, _ in pairs}
+    paired_labeled = {label_idx for _, label_idx in pairs}
+    false = tuple(
+        AnchorDetail(
+            video_time_sec=anchor.video_time_sec,
+            type=anchor.type,
+            period_number=anchor.period_number,
+            provenance=provenance_tags(anchor.evidence),
+        )
+        for idx, anchor in enumerate(predicted)
+        if idx not in paired_predicted
+    )
+    missed = tuple(
+        AnchorDetail(
+            video_time_sec=anchor.scored_time_sec,
+            type=str(anchor.type),
+            period_number=anchor.period_number,
+        )
+        for idx, anchor in enumerate(labeled)
+        if idx not in paired_labeled
+    )
+    return (
+        tuple(sorted(false, key=lambda detail: detail.video_time_sec)),
+        tuple(sorted(missed, key=lambda detail: detail.video_time_sec)),
+    )
+
+
 def score_anchors(
     draft: EvalDraft,
     truth: FullMatchGroundTruth,
@@ -498,6 +650,7 @@ def score_anchors(
         if labeled[label_idx].period_number is not None
         and predicted[pred_idx].period_number == labeled[label_idx].period_number
     )
+    false_details, missed_details = _unpaired_details(pairs, predicted, labeled)
     return AnchorMetrics(
         labeled_anchors=len(labeled),
         predicted_anchors=len(predicted),
@@ -508,6 +661,8 @@ def score_anchors(
         period_label=Ratio.of(period_correct, len(pairs)),
         offsets_by_type=_offsets_by_type(pairs, predicted, labeled),
         period_start_whistle_offset=_whistle_offsets(pairs, predicted, labeled),
+        false_anchor_details=false_details,
+        missed_anchor_details=missed_details,
     )
 
 
@@ -562,8 +717,12 @@ def evaluate_full_match(
         events=score_events(draft, truth, pairing, tolerance_sec),
         auto_confirm_precision=score_auto_confirm(draft, truth, pairing),
         cap_accuracy=score_caps(draft, truth, pairing),
+        candidate_cap_top1=score_candidate_caps(draft, truth, pairing, 1),
+        candidate_cap_top_k=score_candidate_caps(draft, truth, pairing, CANDIDATE_TOP_K),
         lead_to_goal=score_lead_to_goal(draft, truth, pairing),
+        backtracked_causes=score_backtracked_causes(draft, truth, pairing),
         anchors=score_anchors(draft, truth, match_mode, tolerance_sec),
+        review_reasons=count_review_reasons(draft),
     )
 
 
@@ -610,7 +769,31 @@ def _anchor_lines(anchors: AnchorMetrics) -> list[str]:
     lines.append(
         f"    {'PeriodStart vs whistle:':<26}{_format_offset(anchors.period_start_whistle_offset)}"
     )
+    lines += _detail_lines("False anchors:", anchors.false_anchor_details)
+    lines += _detail_lines("Missed anchors:", anchors.missed_anchor_details)
     return lines
+
+
+def _format_detail(detail: AnchorDetail) -> str:
+    period = f"Q{detail.period_number}" if detail.period_number is not None else "Q?"
+    text = f"    {period} {detail.type} {detail.video_time_sec:.1f}s"
+    if detail.provenance:
+        text += f" [{', '.join(detail.provenance)}]"
+    return text
+
+
+def _detail_lines(title: str, details: Sequence[AnchorDetail]) -> list[str]:
+    if not details:
+        return [f"  {title:<28}none"]
+    return [f"  {title}", *(_format_detail(detail) for detail in details)]
+
+
+def _review_reason_lines(review_reasons: dict[str, int]) -> list[str]:
+    if not review_reasons:
+        return [f"  {'Review reasons:':<28}none"]
+    return ["  Review reasons:"] + [
+        f"    {reason + ':':<34}{count}" for reason, count in review_reasons.items()
+    ]
 
 
 def format_full_match_report(report: FullMatchReport, label_id: str | None = None) -> str:
@@ -619,15 +802,23 @@ def format_full_match_report(report: FullMatchReport, label_id: str | None = Non
     if label_id:
         header += f" for '{label_id}'"
     ltg = report.lead_to_goal
+    backtracked = report.backtracked_causes
+    top_k_label = f"Candidate cap top-{CANDIDATE_TOP_K}:"
     lines = [
         header,
         f"  Mapping rows resolved:      {report.mapping_rows_resolved}/{report.mapping_rows_total}",
         *_event_lines(report.events),
         f"  Auto-confirm precision:     {report.auto_confirm_precision.render()}",
         f"  Cap accuracy:               {report.cap_accuracy.render()}",
+        f"  Candidate cap top-1:        {report.candidate_cap_top1.render()}",
+        f"  {top_k_label:<28}{report.candidate_cap_top_k.render()}",
         f"  isLeadToGoal precision:     {ltg.precision.render()}",
         f"  isLeadToGoal recall:        {ltg.recall.render()}",
         f"  isLeadToGoal on goals:      {ltg.set_on_goal_definitions}",
+        f"  Back-tracked causes:        {backtracked.flagged_events} flagged",
+        f"    {'precision:':<26}{backtracked.precision.render()}",
+        f"    {'recall (isLeadToGoal):':<26}{backtracked.recall.render()}",
         *_anchor_lines(report.anchors),
+        *_review_reason_lines(report.review_reasons),
     ]
     return "\n".join(lines)

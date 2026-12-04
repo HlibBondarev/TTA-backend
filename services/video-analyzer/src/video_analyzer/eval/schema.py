@@ -283,6 +283,13 @@ def parse_labels(text: str) -> GroundTruthLabels | FullMatchGroundTruth:
 # --------------------------------------------------------------------------------------------
 
 
+class EvalDraftCandidate(CamelCaseModel):
+    """One ranked lineup candidate of a draft event (only the fields the scorer needs)."""
+
+    cap_number: int | None = None
+    score: float | None = None
+
+
 class EvalDraftEvent(CamelCaseModel):
     """Only the draft event fields the scorer needs (unknown fields are ignored)."""
 
@@ -293,6 +300,8 @@ class EvalDraftEvent(CamelCaseModel):
     period_number: int | None = None
     needs_review: bool | None = None
     is_lead_to_goal: bool | None = None
+    review_reasons: list[str] | None = None
+    candidate_lineup_ids: list[EvalDraftCandidate] | None = None
 
 
 class EvalDraftAnchor(CamelCaseModel):
@@ -301,6 +310,8 @@ class EvalDraftAnchor(CamelCaseModel):
     video_time_sec: float
     type: str
     period_number: int | None = None
+    needs_review: bool | None = None
+    evidence: str | None = None
 
 
 class EvalDraft(CamelCaseModel):
