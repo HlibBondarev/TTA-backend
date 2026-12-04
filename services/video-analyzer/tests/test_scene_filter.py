@@ -268,6 +268,31 @@ def test_selection_without_a_recent_ball_falls_back_to_confidence() -> None:
     assert reasons == [None, RejectReason.NOT_SELECTED, None]
 
 
+def test_selection_ranks_a_single_frame_candidate_outside_the_water_lower() -> None:
+    """#204 step 2 (event_043): a deck cone at 0.71 must not beat the real ball at 0.55."""
+    sightings = [
+        _sighting(0, 300.0, 100.0, confidence=0.71, in_water=False),
+        _sighting(0, 200.0, 250.0, confidence=0.55, in_water=True),
+        _sighting(1, 300.0, 40.0, confidence=0.6, in_water=False),  # alone: a ball in flight
+    ]
+
+    reasons = select_balls(sightings, [None] * 3, {}, spec=SPEC, diagonal=734.0, max_per_frame=1)
+
+    assert reasons == [RejectReason.NOT_SELECTED, None, None]
+
+
+def test_tracker_prefers_the_ball_in_the_water_over_a_more_confident_deck_cone() -> None:
+    boxes = {0: [_ball(300.0, 100.0, 0.71), _ball(200.0, 250.0, 0.55)]}
+
+    tracking = BoTSortTracker().track_window_with_scene(
+        _pool_frames(1), _ScriptedDetector(boxes), scene_filter=SceneFilter(SPEC, WATER)
+    )
+
+    assert [d.confidence for d in tracking.ball_detections] == [0.55]
+    cone = next(d for d in tracking.all_detections if d.confidence == 0.71)
+    assert cone.reject_reason == RejectReason.NOT_SELECTED
+
+
 def test_selection_keeps_rejections_and_can_keep_nothing() -> None:
     sightings = [_sighting(0, 100.0, 100.0), _sighting(0, 200.0, 100.0)]
 

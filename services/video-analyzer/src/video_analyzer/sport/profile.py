@@ -199,6 +199,9 @@ class BallFilterSpec:
         max_ball_speed_diagonals_per_sec: Ball travel per second, in frame diagonals, that is
             still fully consistent with the previous accepted ball.
         consistency_max_gap_sec: A previous accepted ball older than this is ignored.
+        outside_water_rank_factor: Score factor of a candidate whose ring is not water (#204
+            step 2). It ranks such a candidate below an in-water one of the same frame without
+            rejecting it, because a ball in flight is often seen over the deck or the sky.
     """
 
     static_radius_box_sizes: float
@@ -208,6 +211,7 @@ class BallFilterSpec:
     consistency_floor: float
     max_ball_speed_diagonals_per_sec: float
     consistency_max_gap_sec: float
+    outside_water_rank_factor: float
 
 
 DEFAULT_BALL_FILTER_SPEC = BallFilterSpec(
@@ -218,12 +222,15 @@ DEFAULT_BALL_FILTER_SPEC = BallFilterSpec(
     consistency_floor=0.5,
     max_ball_speed_diagonals_per_sec=1.0,
     consistency_max_gap_sec=1.0,
+    outside_water_rank_factor=0.5,
 )
 """Calibrated on the v4 ``frameEvidence`` ball samples (4 fps, kept balls only).
 
 A 0.25 box-size radius holds deck-cone jitter (~6 px) and slow pans, but not a ball drifting
 ~8 px per frame. The thresholds remove the cone and tree samples of v4 events 040, 046, 051,
-065 and 067; a ball held still for a second is the known false positive.
+065 and 067; a ball held still for a second is the known false positive. The outside-water
+rank factor is provisional: v4 evidence holds no competing candidates, so it is tuned on the
+first rerun with schema v2 evidence (#206).
 """
 
 _SIDE_LEFT: Literal["left"] = "left"

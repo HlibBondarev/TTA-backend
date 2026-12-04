@@ -13,7 +13,8 @@ bleachers were tracked as players. This module removes that clutter:
   enough frames anywhere (``WORLD_STATIC``), or already on two frames outside the water
   (``OUTSIDE_WATER``).
 * **Selection** ranks the remaining candidates of a frame by confidence times consistency with
-  the previous accepted ball (``NOT_SELECTED`` for the rest).
+  the previous accepted ball, and ranks a candidate outside the water lower
+  (``NOT_SELECTED`` for the rest).
 
 The ball functions are pure and work on :class:`BallSighting`, so the live tracker and the
 offline replay share one implementation.
@@ -428,7 +429,8 @@ def select_balls(
     """Keep up to ``max_per_frame`` unrejected candidates per frame; mark the rest.
 
     Frames are visited in time order. A candidate scores its confidence times its consistency
-    with the previous accepted ball (see :func:`_consistency`). Ties go to the higher
+    with the previous accepted ball (see :func:`_consistency`), times
+    ``outside_water_rank_factor`` when its ring is not water. Ties go to the higher
     confidence, then to the box, so the result never depends on detection order.
     """
     result = list(reasons)
@@ -469,6 +471,8 @@ def _rank_key(
     diagonal: float,
 ) -> tuple[float, float, BBox]:
     factor = _consistency(center, sighting.video_time_sec, previous, spec, diagonal)
+    if sighting.in_water is False:
+        factor *= spec.outside_water_rank_factor
     return -sighting.confidence * factor, -sighting.confidence, sighting.bbox
 
 
