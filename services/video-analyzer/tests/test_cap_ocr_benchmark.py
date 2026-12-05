@@ -423,6 +423,40 @@ def test_unpriced_models_are_refused_before_any_call(tmp_path: Path) -> None:
     assert client.calls == []
 
 
+def test_labels_outside_the_roster_are_rejected_before_any_call(tmp_path: Path) -> None:
+    client = FakeGeminiClient(_never_called)
+    bench = _make(tmp_path, _labels(6, 9), client=client)
+    variants = [get_variant("flash_lite_default")]
+
+    with pytest.raises(BenchmarkConfigError, match=r"event_002_crops.jpg \(#9\)"):
+        bench.run(variants)
+
+    assert client.calls == []
+
+
+def test_a_clear_non_roster_reading_on_an_unreadable_sheet_scores_as_an_abstention(
+    tmp_path: Path,
+) -> None:
+    # The resolver only accepts roster caps, so the model's clear "#9" is dropped: that is the
+    # production behavior the benchmark measures, and "unreadable" is the matching label.
+    client = FakeGeminiClient(constant_reply(9, 0.95))
+    bench = _make(tmp_path, _labels(UNREADABLE), client=client)
+
+    (variant,) = bench.run([get_variant("flash_lite_default")]).variants
+
+    assert len(client.calls) == 1
+    assert variant.rows[0].predicted_cap is None
+    assert variant.rows[0].outcome == "abstained"
+
+
+def test_the_recorded_variant_needs_no_roster_so_any_label_is_scored(tmp_path: Path) -> None:
+    bench = _make(tmp_path, _labels(9), roster=None)
+
+    (variant,) = bench.run([get_variant("recorded")]).variants
+
+    assert variant.metrics["scoredSheets"] == 1
+
+
 def test_a_negative_max_cost_is_rejected(tmp_path: Path) -> None:
     bench = _make(tmp_path, _labels(6))
 

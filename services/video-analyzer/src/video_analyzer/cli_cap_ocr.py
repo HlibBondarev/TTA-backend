@@ -23,6 +23,7 @@ from video_analyzer.eval.cap_ocr_labels import (
     CropLabel,
     CropLabelError,
     init_labels,
+    list_sheet_names,
     list_unlabelled,
     load_crop_labels,
 )
@@ -84,8 +85,9 @@ def add_cap_ocr_parser(subparsers: argparse._SubParsersAction) -> None:
         "--max-cost",
         type=_non_negative_float,
         default=DEFAULT_MAX_COST_USD,
-        help=f"Hard USD ceiling over the whole run, enforced before every call "
-        f"(default {DEFAULT_MAX_COST_USD}).",
+        help="Estimated USD limit over the whole run: the next call is refused when its "
+        "conservative estimate would pass it, so one call that uses more tokens than "
+        f"estimated can still exceed it (default {DEFAULT_MAX_COST_USD}).",
     )
     cmd.add_argument("--json-out", default=None, help="Optional path for the full JSON report.")
     cmd.add_argument(
@@ -248,6 +250,9 @@ def _run_benchmark(
     inputs = _load_inputs(args, debug_dir, labels_path)
     if isinstance(inputs, str):
         return _fail(inputs)
+    conflict = _report_destination_conflict(args, debug_dir, labels_path)
+    if conflict is not None:
+        return _fail(conflict)
     resolved = _resolve_gemini_access(variants, args.env_file, load_settings, client)
     if resolved is None:
         return _USAGE_ERROR
@@ -258,6 +263,27 @@ def _run_benchmark(
         return _fail(str(exc))
     print("\n".join(report.format_table()))
     return _write_json_out(args.json_out, report)
+
+
+def _report_destination_conflict(
+    args: argparse.Namespace, debug_dir: Path, labels_path: Path
+) -> str | None:
+    """An error message when ``--json-out`` is one of the benchmark inputs, else ``None``.
+
+    Compared through symlinks and hard links, before any paid call is made.
+    """
+    if args.json_out is None:
+        return None
+    destination = Path(args.json_out).resolve()
+    if not destination.exists():
+        return None
+    inputs = [labels_path, *debug_dir.glob("event_*_pass2.json")]
+    inputs += [debug_dir / name for name in list_sheet_names(debug_dir)]
+    if args.snapshot is not None:
+        inputs.append(Path(args.snapshot))
+    if any(path.exists() and destination.samefile(path) for path in inputs):
+        return f"--json-out must not overwrite a benchmark input: {destination}"
+    return None
 
 
 def _write_json_out(json_out: str | None, report: Any) -> int:

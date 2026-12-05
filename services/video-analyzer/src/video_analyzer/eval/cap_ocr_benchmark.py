@@ -506,10 +506,28 @@ class CapOcrBenchmark:
             )
         if not self._access.api_key.strip() and self._access.client is None:
             raise BenchmarkConfigError("GEMINI_API_KEY must be set to run Gemini variants.")
+        self._require_labels_in_roster(self._inputs.allowed_cap_numbers)
         try:
             require_priced_models(gemini, self._pricing)
         except ValueError as exc:
             raise BenchmarkConfigError(str(exc)) from exc
+
+    def _require_labels_in_roster(self, roster: tuple[int, ...]) -> None:
+        """The resolver only accepts roster caps, so a label outside it could never be matched.
+
+        Label a sheet that shows a non-roster cap (for example the opponent's) as ``unreadable``:
+        abstaining is the correct production behavior there.
+        """
+        outside = [
+            f"{task.name} (#{task.label.visible_cap})"
+            for task in self._tasks
+            if isinstance(task.label.visible_cap, int) and task.label.visible_cap not in roster
+        ]
+        if outside:
+            raise BenchmarkConfigError(
+                "visibleCap outside the roster cannot be read by the roster-constrained OCR; "
+                f"label these sheets 'unreadable' instead: {', '.join(outside)}."
+            )
 
     def _run_variant(self, variant: BenchmarkVariant, guard: BudgetGuard) -> VariantReport:
         if not variant.uses_gemini:

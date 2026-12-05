@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -429,3 +430,75 @@ def test_an_unwritable_json_out_is_reported_after_the_table(
     captured = capsys.readouterr()
     assert "recorded" in captured.out
     assert "cannot write the report" in captured.err
+
+
+def _json_out_args(debug_dir: Path, labels: Path, json_out: Path, *extra: str) -> Any:
+    return _args(
+        "--debug-dir",
+        str(debug_dir),
+        "--crop-labels",
+        str(labels),
+        "--json-out",
+        str(json_out),
+        *extra,
+    )
+
+
+def test_json_out_must_not_overwrite_the_label_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    debug_dir, labels = _setup(tmp_path)
+    before = labels.read_text(encoding="utf-8")
+
+    code = run_benchmark_cap_ocr(_json_out_args(debug_dir, labels, labels), _no_settings)
+
+    assert code == 2
+    assert "must not overwrite" in capsys.readouterr().err
+    assert labels.read_text(encoding="utf-8") == before
+
+
+def test_json_out_must_not_overwrite_a_pass2_record_or_a_crop_sheet(tmp_path: Path) -> None:
+    debug_dir, labels = _setup(tmp_path)
+
+    for target in (debug_dir / "event_001_pass2.json", debug_dir / "event_001_crops.jpg"):
+        assert run_benchmark_cap_ocr(_json_out_args(debug_dir, labels, target), _no_settings) == 2
+
+
+def test_json_out_must_not_overwrite_the_snapshot_even_through_a_hard_link(
+    tmp_path: Path,
+) -> None:
+    debug_dir, labels = _setup(tmp_path)
+    snapshot = tmp_path / "snapshot.json"
+    snapshot.write_text(SAMPLE_SNAPSHOT_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+    alias = tmp_path / "alias.json"
+    os.link(snapshot, alias)
+    args = _json_out_args(debug_dir, labels, alias, "--snapshot", str(snapshot))
+
+    assert run_benchmark_cap_ocr(args, _no_settings) == 2
+
+
+def test_a_conflicting_json_out_stops_a_paid_run_before_any_call(tmp_path: Path) -> None:
+    debug_dir, labels = _setup(tmp_path)
+    client = FakeGeminiClient(constant_reply(6))
+    args = _json_out_args(
+        debug_dir,
+        labels,
+        labels,
+        "--snapshot",
+        str(SAMPLE_SNAPSHOT_PATH),
+        "--variant",
+        "flash_lite_default",
+    )
+
+    assert run_benchmark_cap_ocr(args, _settings, client) == 2
+
+    assert client.calls == []
+
+
+def test_max_cost_help_describes_an_estimated_limit(capsys: pytest.CaptureFixture) -> None:
+    with pytest.raises(SystemExit):
+        build_parser().parse_args([COMMAND, "--help"])
+
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "Estimated USD limit" in help_text
+    assert "can still exceed" in help_text

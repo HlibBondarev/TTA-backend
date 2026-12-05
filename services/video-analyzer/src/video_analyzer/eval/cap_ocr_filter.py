@@ -44,6 +44,7 @@ to whole 8x8 JPEG blocks so compression ringing around the badge edge is not rea
 """
 _JPEG_QUALITY = 95
 _STATUS_SELECTED = "selected"
+_BOX_VALUES = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,7 +120,12 @@ def decode_sheet(jpeg_bytes: bytes) -> np.ndarray:
     Raises:
         ValueError: When the bytes are not a decodable image.
     """
-    image = cv2.imdecode(np.frombuffer(jpeg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if not jpeg_bytes:
+        raise ValueError("the crop sheet is empty.")
+    try:
+        image = cv2.imdecode(np.frombuffer(jpeg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+    except cv2.error as exc:
+        raise ValueError(f"the crop sheet is not a decodable image: {exc}") from exc
     if image is None:
         raise ValueError("the crop sheet is not a decodable image.")
     return image
@@ -241,27 +247,43 @@ def _matched_track_boxes(
     if not isinstance(matched, dict) or not isinstance(evidence, dict):
         return None
     track_id = matched.get("trackId")
+    tracks = evidence.get("tracks")
     track = next(
         (
             t
-            for t in evidence.get("tracks", [])
+            for t in (tracks if isinstance(tracks, list) else [])
             if isinstance(t, dict) and t.get("trackId") == track_id
         ),
         None,
     )
     if track is None:
         return None
-    boxes = {
-        int(sample["frameIndex"]): _as_box(sample["bbox"])
-        for sample in track.get("observations", [])
-        if isinstance(sample, dict) and "frameIndex" in sample and "bbox" in sample
-    }
+    observations = track.get("observations")
+    boxes = _boxes_by_frame(observations if isinstance(observations, list) else [])
     frame_height = evidence.get("frameHeight")
     height = float(frame_height) if isinstance(frame_height, (int, float)) else None
     return boxes, height
 
 
-def _as_box(values: Any) -> tuple[float, float, float, float]:
+def _boxes_by_frame(
+    observations: list[Any],
+) -> dict[int, tuple[float, float, float, float]]:
+    """Valid player boxes by frame index; malformed samples are skipped (height stays unknown)."""
+    boxes: dict[int, tuple[float, float, float, float]] = {}
+    for sample in observations:
+        box = _as_box(sample.get("bbox")) if isinstance(sample, dict) else None
+        frame = sample.get("frameIndex") if isinstance(sample, dict) else None
+        if box is not None and isinstance(frame, int) and not isinstance(frame, bool):
+            boxes[frame] = box
+    return boxes
+
+
+def _as_box(values: Any) -> tuple[float, float, float, float] | None:
+    """Four finite numbers as a box, else ``None``."""
+    if not isinstance(values, (list, tuple)) or len(values) != _BOX_VALUES:
+        return None
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values):
+        return None
     x1, y1, x2, y2 = (float(value) for value in values)
     return x1, y1, x2, y2
 

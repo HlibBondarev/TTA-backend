@@ -244,3 +244,27 @@ def test_permissive_filter_keeps_every_tile() -> None:
     sheet = _sheet([sharp_crop(100, 80, 1), blurry_crop(100, 80)])
 
     assert apply_crop_filter(sheet, PERMISSIVE).kept_tiles == (1, 2)
+
+
+def test_decode_sheet_rejects_empty_bytes_with_a_value_error() -> None:
+    with pytest.raises(ValueError, match="empty"):
+        decode_sheet(b"")
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda r: r["frameEvidence"].update(tracks=None),
+        lambda r: r["frameEvidence"]["tracks"][1].update(observations=None),
+        lambda r: r["frameEvidence"]["tracks"][1].update(observations=["x", 3, None]),
+        lambda r: r["frameEvidence"]["tracks"][1]["observations"][0].update(bbox=None),
+        lambda r: r["frameEvidence"]["tracks"][1]["observations"][0].update(bbox=[1, 2, 3]),
+        lambda r: r["frameEvidence"]["tracks"][1]["observations"][0].update(bbox=["a", 2, 3, 4]),
+        lambda r: r["frameEvidence"]["tracks"][1]["observations"][0].update(frameIndex="10"),
+    ],
+)
+def test_native_cap_heights_treat_malformed_metadata_as_unknown(mutate: Any) -> None:
+    record = _record([10], {10: [0.0, 0.0, 100.0, 300.0]})
+    mutate(record)
+
+    assert native_cap_heights(record, 1) == [None]

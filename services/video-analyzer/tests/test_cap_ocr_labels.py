@@ -201,3 +201,27 @@ def test_init_labels_leaves_a_malformed_file_untouched(tmp_path: Path) -> None:
         init_labels(debug_dir, path)
 
     assert path.read_text(encoding="utf-8") == "{not json"
+
+
+def test_init_labels_keeps_existing_labels_when_the_write_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    debug_dir = write_debug_dir(tmp_path / "debug", {1: None, 2: None})
+    path = tmp_path / "crop_labels.json"
+    path.write_text(_labels_json({SHEET: {"visibleCap": 6, "capColor": "white"}}), encoding="utf-8")
+    before = path.read_text(encoding="utf-8")
+    real_write_text = Path.write_text
+
+    def failing_write_text(self: Path, *args: Any, **kwargs: Any) -> int:
+        if self.name.endswith(".tmp"):
+            real_write_text(self, "partial", encoding="utf-8")
+            raise OSError("disk full")
+        return real_write_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", failing_write_text)
+
+    with pytest.raises(OSError, match="disk full"):
+        init_labels(debug_dir, path)
+
+    assert path.read_text(encoding="utf-8") == before
+    assert list(tmp_path.glob("*.tmp")) == []

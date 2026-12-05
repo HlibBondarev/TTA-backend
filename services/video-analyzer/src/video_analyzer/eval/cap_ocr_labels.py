@@ -21,6 +21,7 @@ placeholder). ``capColor`` is an optional color name. Everything here is offline
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -163,8 +164,22 @@ def init_labels(debug_dir: Path, path: Path) -> InitLabelsResult:
     added = [name for name in list_sheet_names(debug_dir) if name not in existing]
     merged = {**existing, **{name: CropLabel() for name in added}}
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(_serialize(merged), encoding="utf-8")  # NOSONAR
+    _write_atomically(path, _serialize(merged))
     return InitLabelsResult(path=path, added=tuple(added), kept=len(existing))
+
+
+def _write_atomically(path: Path, text: str) -> None:
+    """Write ``text`` to a sibling file and replace ``path`` only once it is complete.
+
+    A failed write leaves the existing hand-entered labels untouched.
+    """
+    temporary = path.with_name(f"{path.name}.tmp")
+    try:
+        temporary.write_text(text, encoding="utf-8")  # NOSONAR
+        os.replace(temporary, path)
+    except OSError:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def _serialize(labels: dict[str, CropLabel]) -> str:
