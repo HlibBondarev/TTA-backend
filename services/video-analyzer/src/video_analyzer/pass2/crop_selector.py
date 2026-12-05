@@ -258,6 +258,10 @@ class CropSelector:
         chosen.sort(key=lambda c: c.frame_index)
         return chosen
 
+    def build_contact_sheet(self, crops: list[CropCandidate]) -> np.ndarray:
+        """Compose the numbered ``#1..#N`` contact sheet of ``crops`` (public entry point)."""
+        return self._build_contact_sheet(crops)
+
     def _build_contact_sheet(self, crops: list[CropCandidate]) -> np.ndarray:
         cols = min(3, max(1, len(crops)))
         rows = ceil(len(crops) / cols)
