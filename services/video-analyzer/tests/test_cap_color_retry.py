@@ -12,6 +12,7 @@ import pytest
 
 from tests.test_orchestrator_and_api import MockDetector, _orchestrator_with
 from video_analyzer.detectors.base import CanonicalRole, Detection
+from video_analyzer.gemini.resilience import BreakerReason, GeminiCallBlockedError
 from video_analyzer.pass2.actor_matcher import ActorMatchResult, CandidateBreakdown, MatchedTracklet
 from video_analyzer.pass2.assist_scorer_guard import RankedActor
 from video_analyzer.pass2.cap_color_retry import (
@@ -36,8 +37,14 @@ from video_analyzer.pass2.refined_matching import (
 )
 from video_analyzer.pass2.team_classifier import TeamClass, TeamEvidence
 from video_analyzer.pass2.tracker import Tracklet, TrackletObservation
-from video_analyzer.pipeline.orchestrator import _CapBreakerState, _CapOutcome
+from video_analyzer.pipeline.orchestrator import (
+    VideoAnalysisOrchestrator,
+    _CapBreakerState,
+    _CapOutcome,
+    _retry_identity,
+)
 from video_analyzer.schemas.request import AnalyzeJobRequest
+from video_analyzer.sport import WaterPoloProfile
 from video_analyzer.sport.profile import Pass2Window
 
 PICK_TRACK = 1
@@ -221,10 +228,16 @@ class _ScriptedColorResolver(BaseCapResolver):
     directly by its retry and the script alternates per call.
     """
 
-    def __init__(self, colors: tuple[str, ...], fail_on: frozenset[int] = frozenset()) -> None:
+    def __init__(
+        self,
+        colors: tuple[str, ...],
+        fail_on: frozenset[int] = frozenset(),
+        error: Exception | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._colors = colors
         self._fail_on = fail_on
+        self._error = error or RuntimeError("resolver failure")
         self.calls = 0
 
     def resolve(self, selected_crops, allowed_cap_numbers, cap_color_hint=None, **_hints):
@@ -232,7 +245,7 @@ class _ScriptedColorResolver(BaseCapResolver):
             call = self.calls
             self.calls += 1
         if call in self._fail_on:
-            raise RuntimeError("resolver failure")
+            raise self._error
         color = self._colors[call % len(self._colors)]
         return CapResolutionResult(
             resolved_cap_number=7,
@@ -326,6 +339,22 @@ def test_failed_retry_keeps_the_first_mismatch_outcome(
     assert REVIEW_OCR_CAP_COLOR_RETRY not in first["reviewReasons"]
 
 
+def test_retry_whose_primary_call_trips_the_breaker_never_falls_back(
+    sample_job_request: AnalyzeJobRequest, tmp_path: Path
+) -> None:
+    blocked = GeminiCallBlockedError("pass2", BreakerReason.QUOTA_EXHAUSTED, "HTTP 429")
+    primary = _ScriptedColorResolver((BLUE,), fail_on=frozenset({1}), error=blocked)
+    fallback = _ScriptedColorResolver((BLUE,))
+
+    _, debug_dir = _run(sample_job_request, tmp_path, primary, fallback_cap_resolver=fallback)
+
+    read = _ocr_events(debug_dir)
+    assert read[0]["capColorRetry"]["status"] == "FAILED"
+    assert primary.calls == 2
+    # Only the later events (breaker already open) use the fallback: one reading + one retry.
+    assert fallback.calls == 2 * (len(read) - 1)
+
+
 def test_no_retry_when_the_first_reading_has_the_expected_color(
     sample_job_request: AnalyzeJobRequest, tmp_path: Path
 ) -> None:
@@ -384,3 +413,83 @@ def test_skip_ocr_prepares_no_runner_up_crops(tmp_path: Path) -> None:
     orchestrator._select_retry_crops(prepared, [], SimpleNamespace(skip_ocr=True))  # noqa: SLF001
 
     assert prepared.retry_crops is None
+
+
+# ------------------------------------------------------------- assist-scorer identities
+
+
+ASSIST_TRACK, GOAL_TRACK, OPPONENT_TRACK = 2, 3, 1
+MIN_CAP_CONFIDENCE = 0.7
+
+
+def _window(*track_ids: int) -> SimpleNamespace:
+    return SimpleNamespace(tracklets=[_tracklet(track_id) for track_id in track_ids])
+
+
+def _accepted(track_id: int, cap_number: int) -> _CapOutcome:
+    cap = CapResolutionResult(resolved_cap_number=cap_number, confidence=0.95)
+    actor = RankedActor(track_id, 0.4, TeamClass.TRACKED)
+    return _CapOutcome(retry=CapColorRetry(actor, CapColorRetryStatus.ACCEPTED, cap))
+
+
+def _event(retry_track: int, event_index: int) -> SimpleNamespace:
+    return SimpleNamespace(
+        tracking=_window(OPPONENT_TRACK, retry_track),
+        match_result=ActorMatchResult(matched=_matched(OPPONENT_TRACK)),
+        event_index=event_index,
+    )
+
+
+def _decision(assist_cap: int, goal_cap: int):
+    prepared = [_event(ASSIST_TRACK, 1), _event(GOAL_TRACK, 2)]
+    outcomes = [_accepted(ASSIST_TRACK, assist_cap), _accepted(GOAL_TRACK, goal_cap)]
+    ctx = SimpleNamespace(
+        analysis=SimpleNamespace(profile=WaterPoloProfile()),
+        request=SimpleNamespace(
+            analysis_options=SimpleNamespace(min_cap_confidence=MIN_CAP_CONFIDENCE)
+        ),
+        scorer_pairs=[(0, 1)],
+    )
+    decisions = VideoAnalysisOrchestrator._assist_scorer_decisions(  # noqa: SLF001
+        prepared, outcomes, ctx
+    )
+    return decisions[0]
+
+
+def test_retry_identity_is_the_accepted_runner_up_and_its_reading() -> None:
+    identity = _retry_identity(_event(ASSIST_TRACK, 1), _accepted(ASSIST_TRACK, 9), 0.7)
+
+    assert identity is not None
+    assert identity.track_id == ASSIST_TRACK
+    assert identity.cap_number == 9
+    assert identity.boxes == ((10.0, BOX),)
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        _CapOutcome(),
+        _CapOutcome(
+            retry=CapColorRetry(
+                RankedActor(ASSIST_TRACK, 0.4, TeamClass.TRACKED), CapColorRetryStatus.REJECTED
+            )
+        ),
+        _accepted(99, 9),
+    ],
+)
+def test_no_retry_identity_without_an_accepted_retry_in_the_window(outcome) -> None:
+    assert _retry_identity(_event(ASSIST_TRACK, 1), outcome, MIN_CAP_CONFIDENCE) is None
+
+
+def test_assist_and_goal_that_shared_a_rejected_pick_are_judged_by_their_retries() -> None:
+    decision = _decision(assist_cap=9, goal_cap=5)
+
+    assert decision.flagged is False
+    assert decision.original_track_id == ASSIST_TRACK
+
+
+def test_assist_retry_reading_the_scorer_cap_is_still_flagged() -> None:
+    decision = _decision(assist_cap=5, goal_cap=5)
+
+    assert decision.flagged is True
+    assert decision.scorer_caps == frozenset({5})

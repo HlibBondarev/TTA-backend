@@ -53,8 +53,10 @@ from video_analyzer.pass2.actor_matcher import (
     MatchedTracklet,
 )
 from video_analyzer.pass2.assist_scorer_guard import (
+    ActorIdentity,
     AssistScorerDecision,
     RankedActor,
+    confident_cap,
     decide_assist,
     live_identity,
     ranked_actors,
@@ -1012,7 +1014,8 @@ class VideoAnalysisOrchestrator:
         """``ASSIST_SAME_AS_SCORER`` verdict of every linked assist, keyed by 0-based position.
 
         Runs once every event has its pick and cap reading, because an assist and its goal may
-        be resolved in different Pass 2 batches.
+        be resolved in different Pass 2 batches. An event with an accepted cap color retry
+        (#208) is identified by the runner-up it was resolved to, not by its rejected pick.
         """
         profile = ctx.analysis.profile
         min_confidence = ctx.request.analysis_options.min_cap_confidence
@@ -1020,11 +1023,19 @@ class VideoAnalysisOrchestrator:
         for cause, goal in ctx.scorer_pairs:
             assist = prepared[cause]
             tracklets = assist.tracking.tracklets if assist.tracking is not None else []
-            assist_cap = cls._color_checked_cap(assist.candidate, outcomes[cause], ctx)
-            goal_cap = cls._color_checked_cap(prepared[goal].candidate, outcomes[goal], ctx)
+            assist_identity = _retry_identity(assist, outcomes[cause], min_confidence)
+            if assist_identity is None:
+                assist_cap = cls._color_checked_cap(assist.candidate, outcomes[cause], ctx)
+                assist_identity = live_identity(assist.match_result, assist_cap, min_confidence)
+            goal_identity = _retry_identity(prepared[goal], outcomes[goal], min_confidence)
+            if goal_identity is None:
+                goal_cap = cls._color_checked_cap(prepared[goal].candidate, outcomes[goal], ctx)
+                goal_identity = scorer_identity(
+                    prepared[goal].match_result, goal_cap, min_confidence
+                )
             decisions[cause] = decide_assist(
-                live_identity(assist.match_result, assist_cap, min_confidence),
-                scorer_identity(prepared[goal].match_result, goal_cap, min_confidence),
+                assist_identity,
+                goal_identity,
                 ranked_actors(assist.match_result),
                 {tracklet.track_id: tracklet_boxes(tracklet) for tracklet in tracklets},
                 prepared[goal].event_index,
@@ -1541,7 +1552,9 @@ class VideoAnalysisOrchestrator:
     ) -> CapColorRetry:
         """One resolver call on the runner-up's crops; a failure keeps the first outcome."""
         try:
-            result, _ = self._invoke_cap_resolver(item, crops, ctx, state)
+            result, _ = self._invoke_cap_resolver(
+                item, crops, ctx, state, fallback_after_attempt=False
+            )
         except GeminiCallBlockedError as exc:
             state.block(exc.reason, exc.detail)
             return CapColorRetry(actor, CapColorRetryStatus.FAILED, error=str(exc.reason))
@@ -1564,15 +1577,21 @@ class VideoAnalysisOrchestrator:
         crops: SelectedCrops | None,
         ctx: _Pass2Context,
         state: _CapBreakerState,
+        *,
+        fallback_after_attempt: bool = True,
     ) -> tuple[CapResolutionResult, bool]:
-        """Call the primary resolver, or the local fallback once the Gemini breaker is open."""
+        """Call the primary resolver, or the local fallback once the Gemini breaker is open.
+
+        With ``fallback_after_attempt=False`` a failed primary call is re-raised instead of
+        falling back, so the call makes at most one resolver call (the #208 retry bound).
+        """
         assert crops is not None
         if state.reason is None:
             try:
                 return self._call_resolver(self._cap_resolver, item, crops, ctx), False
             except GeminiCallBlockedError as exc:
                 state.block(exc.reason, exc.detail)
-                if self._fallback_cap_resolver is None:
+                if self._fallback_cap_resolver is None or not fallback_after_attempt:
                     raise
         if self._fallback_cap_resolver is None:
             assert state.reason is not None
@@ -1978,6 +1997,20 @@ def _tracklet_by_id(tracklets: Sequence[Tracklet], actor: RankedActor | None) ->
     if actor is None:
         return None
     return next((t for t in tracklets if t.track_id == actor.track_id), None)
+
+
+def _retry_identity(
+    item: _PreparedEvent, outcome: _CapOutcome, min_confidence: float
+) -> ActorIdentity | None:
+    """The accepted cap color retry's tracklet and reading (#208); ``None`` without one."""
+    retry = outcome.retry
+    if retry is None or not retry.accepted or item.tracking is None:
+        return None
+    tracklet = _tracklet_by_id(item.tracking.tracklets, retry.actor)
+    if tracklet is None:
+        return None
+    cap = confident_cap(retry.cap_result, min_confidence)
+    return ActorIdentity(tracklet.track_id, tracklet_boxes(tracklet), cap)
 
 
 def _append_reason(reasons: list[str], reason: str) -> None:
