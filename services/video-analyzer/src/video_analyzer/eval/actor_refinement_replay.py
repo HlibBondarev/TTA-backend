@@ -46,7 +46,6 @@ from video_analyzer.eval.period_replay import validate_draft
 from video_analyzer.eval.schema import FullMatchGroundTruth, GroundTruthEvent
 from video_analyzer.pass2.refined_matching import (
     DEFAULT_SEARCH_WINDOW,
-    MIN_REFINED_SCORE,
     TIME_SOURCE_BALL_RELEASE,
     BoxSample,
     EventHint,
@@ -206,10 +205,10 @@ class RefinementRow:
     @property
     def refined_track_id(self) -> int | None:
         """The refined pick under the live rule: a weak or missing pick keeps the baseline."""
-        best = self.refined.best if self.refined is not None else None
-        if best is None or best.score < MIN_REFINED_SCORE:
+        accepted = self.refined.accepted if self.refined is not None else None
+        if accepted is None:
             return self.baseline_track_id
-        return best.track_id
+        return accepted.track_id
 
     @property
     def changed(self) -> bool:
@@ -389,7 +388,7 @@ class ActorRefinementReplay:
     def render_lines(self) -> list[str]:
         """Human-readable report lines."""
         lines = [
-            "Refined actor matching replay (#183, provisional thresholds)",
+            "Refined actor matching replay (#183)",
             f"  Evaluated events: {len(self.evaluated_rows)} "
             f"(pick changed on {len(self.changed_rows)})",
         ]

@@ -124,7 +124,8 @@ class Settings(BaseSettings):
     # Off by default (None) because on v3 it also blocks a correct auto-confirm (0.035 tested).
     pass2_min_actor_margin: float | None = Field(default=None, ge=0.0, le=1.0)
     # Multi-frame actor matching with event-time refinement and ball-carrier evidence (#183).
-    # Off by default: its thresholds are provisional until tuned on v4 per-frame evidence.
+    # Off by default: its OCR-free gain is measured on one labelled rerun, and the auto-confirm
+    # precision needs an OCR run (#214) before it can become the default.
     pass2_refined_actor_matching: bool = Field(default=False)
     # Ball-release time anchoring before actor matching (#205). Re-centres the single-frame
     # matcher, its ball sub-window and crop selection on the release time; independent of

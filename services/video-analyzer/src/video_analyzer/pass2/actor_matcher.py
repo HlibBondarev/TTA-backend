@@ -11,7 +11,6 @@ from video_analyzer.pass1.models import Pass1EventCandidate
 from video_analyzer.pass2.auto_confirm_gates import runner_up_margin
 from video_analyzer.pass2.failure_reasons import Pass2FailureReason
 from video_analyzer.pass2.refined_matching import (
-    MIN_REFINED_SCORE,
     FrameEvidence,
     RefinedMatch,
     SceneEvidence,
@@ -246,7 +245,7 @@ class ActorMatcher:
             min_spatial_score: Spatial score below which a non-overlapping tracklet is excluded.
             classifier: Team classifier (a default one when ``None``).
             refinement_enabled: Re-rank tracklets with multi-frame, ball-carrier evidence around
-                a refined event time (#183, provisional; off by default).
+                a refined event time (#183; off by default).
         """
         self._min_spatial_score = min_spatial_score
         self._classifier = classifier or TeamClassifier()
@@ -537,8 +536,8 @@ def _refined_matched(
     has_spatial_hint: bool,
 ) -> MatchedTracklet | None:
     """The refined pick as a :class:`MatchedTracklet`, or ``None`` when it is too weak."""
-    best = refined.best
-    if best is None or best.score < MIN_REFINED_SCORE:
+    best = refined.accepted
+    if best is None:
         return None
     tracklet = next(t for t in tracklets if t.track_id == best.track_id)
     obs = tracklet.observation_nearest_to(refined.time.refined_time_sec) or tracklet.observations[0]

@@ -1,10 +1,21 @@
 """Multi-frame actor matching with event-time refinement and ball-carrier evidence (#183).
 
-Phase 1 of #183. The single-frame :class:`~video_analyzer.pass2.actor_matcher.ActorMatcher`
-stays the default. This module adds a refined re-ranking that runs only when
-``Settings.pass2_refined_actor_matching`` is on. All thresholds below are **provisional**: they
-will be tuned on the persisted per-frame evidence of the v4 control run before the flag is
-enabled.
+The single-frame :class:`~video_analyzer.pass2.actor_matcher.ActorMatcher` stays the default.
+This module adds a refined re-ranking that runs only when
+``Settings.pass2_refined_actor_matching`` is on.
+
+**Scoring (phase 2).** A tracklet is scored on two evidence channels: the spatial match against
+the Pass 1 box and the ball-carrier evidence (possession before the release, trajectory origin).
+Their weights are renormalised over the channels that exist: without a Pass 1 box there is no
+spatial channel, and when no tracklet holds the ball there is no carrier channel. The team bonus
+then only adds to a tracklet's own evidence and scales with it, so a tracklet without spatial and
+without carrier evidence scores exactly 0. When no channel exists at all, every score is 0, the
+refinement makes no pick, and the single-frame result stands. A low spatial score never excludes
+a ball carrier: it is only a lower term.
+
+**Thresholds.** They were validated on the OCR-free actor-track labels of Rerun #1 (#206):
+the result is flat across the weights, the carrier window and ``MIN_REFINED_SCORE``. The one
+threshold added in phase 2, :data:`MAX_BALL_SPEED`, is a physical bound, not a fitted value.
 
 The functions here are pure and work on :class:`FrameEvidence`, which can be built either from a
 live :class:`~video_analyzer.pass2.tracker.TrackingResult` or from the ``frameEvidence`` block of
@@ -59,7 +70,7 @@ SUPPORTED_FRAME_EVIDENCE_SCHEMA_VERSIONS: frozenset[int] = frozenset(
     {LEGACY_FRAME_EVIDENCE_SCHEMA_VERSION, FRAME_EVIDENCE_SCHEMA_VERSION}
 )
 
-# --- Event-time refinement (provisional) ---------------------------------------------------
+# --- Event-time refinement -----------------------------------------------------------------
 DEFAULT_SEARCH_HALF_WINDOW_SEC: float = 2.5
 """Search half-window of a block without a role window: the default Pass 2 window."""
 DEFAULT_SEARCH_WINDOW: Pass2Window = Pass2Window.symmetric(DEFAULT_SEARCH_HALF_WINDOW_SEC)
@@ -69,8 +80,16 @@ MAX_BALL_SAMPLE_GAP_SEC: float = 0.75
 """Consecutive ball samples further apart than this are not linked into a motion segment."""
 MIN_RELEASE_SPEED: float = 0.25
 """Ball speed, in frame diagonals per second, that counts as a release / motion onset."""
+MAX_BALL_SPEED: float = 1.0
+"""Fastest speed, in frame diagonals per second, two consecutive ball samples may imply.
 
-# --- Multi-frame aggregation and ball-carrier evidence (provisional) ------------------------
+A faster pair is taken for a detection that jumped to another ball-like object (a spare ball, a
+float, a reflection), not for the ball in flight, and the link is cut like a sampling gap. On
+Rerun #1 only 4.6% of the ball segments reach this speed; most are single-sample spikes or
+out-and-back jumps. The bound is conservative: a real shot faster than it is treated like a
+sampling gap, so that event keeps the Pass 1 time instead of an anchored release."""
+
+# --- Multi-frame aggregation and ball-carrier evidence --------------------------------------
 AGGREGATE_BEFORE_SEC: float = 1.0
 AGGREGATE_AFTER_SEC: float = 0.5
 CARRIER_BEFORE_SEC: float = 1.0
@@ -84,12 +103,15 @@ SHOT_CARRIER_WEIGHT: float = 0.50
 """Ball-carrier evidence outweighs box proximity for shot-class events."""
 DEFAULT_SPATIAL_WEIGHT: float = 0.60
 DEFAULT_CARRIER_WEIGHT: float = 0.25
-NO_HINT_COVERAGE_WEIGHT: float = 0.30
-"""Without a Pass 1 box, frame coverage near the refined time replaces the spatial term."""
 IOU_WEIGHT: float = 0.55
 PROXIMITY_WEIGHT: float = 0.35
 PROXIMITY_DISTANCE_GAIN: float = 4.0
 TRACKED_TEAM_BONUS: float = 0.15
+TEAM_BONUS_FULL_EVIDENCE: float = 0.15
+"""Evidence at which the team bonus is credited in full; below it the bonus scales down.
+
+The bonus only separates teammates who are comparable on the real evidence. A track with no
+spatial and no carrier evidence earns none, so team membership alone can never win."""
 MIN_REFINED_SCORE: float = 0.15
 """A refined pick scoring below this keeps the single-frame result."""
 DECISIVE_CARRIER_SCORE: float = 0.6
@@ -486,9 +508,21 @@ class RefinedMatch:
 
     @property
     def best(self) -> RefinedCandidate | None:
+        """Top-scoring candidate; ``None`` when no candidate has any evidence (score 0)."""
         if not self.candidates:
             return None
-        return max(self.candidates, key=lambda c: (c.score, -c.track_id))
+        best = max(self.candidates, key=lambda c: (c.score, -c.track_id))
+        return best if best.score > 0.0 else None
+
+    @property
+    def accepted(self) -> RefinedCandidate | None:
+        """The pick that replaces the single-frame result: the best one if strong enough.
+
+        The live matcher and the offline replay both read this property, so they cannot drift
+        apart on the acceptance rule.
+        """
+        best = self.best
+        return best if best is not None and best.score >= MIN_REFINED_SCORE else None
 
     @property
     def track_id(self) -> int | None:
@@ -533,6 +567,11 @@ class _CarrierVotes:
     possession: dict[int, int] = field(default_factory=dict)
     origin_track: int | None = None
     ball_frames: int = 0
+
+    @property
+    def has_carrier(self) -> bool:
+        """At least one eligible tracklet held the ball, so carrier evidence exists."""
+        return bool(self.possession)
 
 
 def build_frame_evidence(
@@ -643,7 +682,10 @@ def refine_match(evidence: FrameEvidence) -> RefinedMatch:
         if _is_eligible(track, evidence.hint) and _aggregation_window(track, refined_time)
     ]
     votes = _carrier_votes(evidence, eligible, refined_time)
-    candidates = tuple(_score_candidate(track, evidence, refined_time, votes) for track in eligible)
+    weights = _channel_weights(evidence.hint, votes)
+    candidates = tuple(
+        _score_candidate(track, evidence, refined_time, votes, weights) for track in eligible
+    )
     return RefinedMatch(time=time, candidates=candidates, ball_frames=votes.ball_frames)
 
 
@@ -686,24 +728,34 @@ def _motion_onset(samples: Sequence[BoxSample], diagonal: float) -> float | None
     """Start time of the segment with the largest speed increase that reaches release speed.
 
     A speed increase is only measured against the previous *observed* segment: the first
-    segment, and the first one after a detection gap, have no known prior speed and can never
-    be an onset. A ball already moving through the whole window therefore keeps the Pass 1 time.
+    segment, and the first one after a detection gap or an implausibly fast jump, have no known
+    prior speed and can never be an onset. A ball already moving through the whole window
+    therefore keeps the Pass 1 time.
     """
     best_time: float | None = None
     best_jump = 0.0
     previous_speed: float | None = None
     for first, second in zip(samples, samples[1:], strict=False):
-        dt = second.video_time_sec - first.video_time_sec
-        if dt <= 0.0 or dt > MAX_BALL_SAMPLE_GAP_SEC:
-            previous_speed = None
-            continue
-        speed = _center_distance(first.bbox, second.bbox) / diagonal / dt
-        if previous_speed is not None and speed >= MIN_RELEASE_SPEED:
+        speed = _segment_speed(first, second, diagonal)
+        if speed is not None and previous_speed is not None and speed >= MIN_RELEASE_SPEED:
             jump = speed - previous_speed
             if jump > best_jump:
                 best_jump, best_time = jump, first.video_time_sec
         previous_speed = speed
     return best_time
+
+
+def _segment_speed(first: BoxSample, second: BoxSample, diagonal: float) -> float | None:
+    """Ball speed between two samples, or ``None`` when they are not one continuous flight.
+
+    There is no link across a sampling gap longer than :data:`MAX_BALL_SAMPLE_GAP_SEC`, nor
+    across a jump faster than :data:`MAX_BALL_SPEED`, which is a detection switching objects.
+    """
+    dt = second.video_time_sec - first.video_time_sec
+    if dt <= 0.0 or dt > MAX_BALL_SAMPLE_GAP_SEC:
+        return None
+    speed = _center_distance(first.bbox, second.bbox) / diagonal / dt
+    return speed if speed <= MAX_BALL_SPEED else None
 
 
 def _is_eligible(track: TrackEvidence, hint: EventHint) -> bool:
@@ -749,28 +801,66 @@ def _nearest_holder(ball: BoxSample, eligible: Sequence[TrackEvidence]) -> int |
 
 
 def _score_candidate(
-    track: TrackEvidence, evidence: FrameEvidence, refined_time: float, votes: _CarrierVotes
+    track: TrackEvidence,
+    evidence: FrameEvidence,
+    refined_time: float,
+    votes: _CarrierVotes,
+    weights: tuple[float, float],
 ) -> RefinedCandidate:
+    """Score one tracklet: weighted spatial and carrier evidence, then the team bonus.
+
+    The score is the evidence plus a team bonus that scales with that evidence, so a tracklet
+    without any evidence scores exactly 0 and can never be picked on its team class alone.
+    """
     window = _aggregation_window(track, refined_time)
     spatial = _mean_spatial(window, evidence)
     coverage = _coverage(window, evidence, refined_time)
     held = votes.possession.get(track.track_id, 0)
     possession = held / votes.ball_frames if votes.ball_frames else 0.0
     origin = 1.0 if votes.origin_track == track.track_id else 0.0
-    team_bonus = 0.0
-    if track.team_class in _TEAM_CLASSES_WITH_BONUS:
-        team_bonus = TRACKED_TEAM_BONUS * track.tracked_share
-    has_hint = evidence.hint.target_bbox_normalized is not None
-    spatial_term = spatial if has_hint else coverage * NO_HINT_COVERAGE_WEIGHT
-    spatial_weight, carrier_weight = _weights(evidence.hint)
     carrier = POSSESSION_WEIGHT * possession + ORIGIN_WEIGHT * origin
-    raw = spatial_weight * spatial_term + carrier_weight * carrier + team_bonus
+    spatial_weight, carrier_weight = weights
+    support = spatial_weight * spatial + carrier_weight * carrier
+    team_bonus = _team_bonus(track, support)
     return RefinedCandidate(
-        track.track_id, spatial, coverage, possession, origin, team_bonus, round(raw, SCORE_DIGITS)
+        track.track_id,
+        spatial,
+        coverage,
+        possession,
+        origin,
+        team_bonus,
+        round(support + team_bonus, SCORE_DIGITS),
     )
 
 
 _TEAM_CLASSES_WITH_BONUS = frozenset({TeamClass.TRACKED, TeamClass.GOALKEEPER})
+
+
+def _team_bonus(track: TrackEvidence, support: float) -> float:
+    """Bonus of a tracked-team tracklet, scaled down while its own evidence is thin."""
+    if track.team_class not in _TEAM_CLASSES_WITH_BONUS:
+        return 0.0
+    return TRACKED_TEAM_BONUS * track.tracked_share * min(1.0, support / TEAM_BONUS_FULL_EVIDENCE)
+
+
+def _channel_weights(hint: EventHint, votes: _CarrierVotes) -> tuple[float, float]:
+    """Spatial and carrier weights, renormalised over the evidence channels that exist.
+
+    Without a Pass 1 box there is no spatial channel, and without any tracklet holding the ball
+    there is no carrier channel. A channel with no evidence is dropped and the remaining weights
+    are rescaled to sum to 1, so the surviving channel carries the whole score instead of being
+    diluted by a weight that has nothing behind it. Without either channel every score is 0 and
+    the single-frame result stands.
+    """
+    spatial_weight, carrier_weight = _weights(hint)
+    if hint.target_bbox_normalized is None:
+        spatial_weight = 0.0
+    if not votes.has_carrier:
+        carrier_weight = 0.0
+    total = spatial_weight + carrier_weight
+    if total <= 0.0:
+        return 0.0, 0.0
+    return spatial_weight / total, carrier_weight / total
 
 
 def _in_aggregation_window(time_sec: float, refined_time: float) -> bool:
