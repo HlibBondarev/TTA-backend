@@ -353,8 +353,9 @@ def test_record_ocr_block_decides_whether_ocr_ran() -> None:
         None,
         RefinedMatch(time=_PASS1_TIME),
         _refined_pick(OTHER_TRACK, MIN_REFINED_SCORE - 0.01),
+        _refined_pick(OTHER_TRACK, 0.0),
     ],
-    ids=["no-refined-result", "no-candidate", "below-min-score"],
+    ids=["no-refined-result", "no-candidate", "below-min-score", "no-evidence"],
 )
 def test_weak_or_missing_refined_pick_keeps_the_baseline(refined: RefinedMatch | None) -> None:
     row = _row_with(

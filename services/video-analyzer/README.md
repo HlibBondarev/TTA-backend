@@ -147,7 +147,7 @@ All values are environment variables (see `.env.example`). Defaults target a sin
 | `PASS2_PHASE_A_MAX_CONCURRENCY` / `PASS2_PHASE_B_MAX_CONCURRENCY` | `4` / `4` | `1` / `1` |
 | `PASS2_BATCH_SIZE` (events per Phase A -> Phase B batch) | `48` | `48` |
 | `PASS2_MIN_ACTOR_MARGIN` (optional `LOW_ACTOR_MARGIN` auto-confirm gate; empty = off) | off | `0.035` |
-| `PASS2_REFINED_ACTOR_MATCHING` (#183 multi-frame actor matching with event-time refinement and ball-carrier evidence; provisional thresholds) | `false` | `true` |
+| `PASS2_REFINED_ACTOR_MATCHING` (#183 multi-frame actor matching with event-time refinement and ball-carrier evidence; off until an OCR run confirms the auto-confirm precision) | `false` | `true` |
 | `PASS2_SCENE_FILTER` (#204 water mask, world-static ball suppression and temporal ball selection; thresholds live in the sport profile) | `true` | same |
 | `PASS2_TIME_ANCHORING` (#205 ball-release time anchoring before actor matching; independent of `PASS2_REFINED_ACTOR_MATCHING`) | `true` | same |
 | `DETECTOR_MAX_CONCURRENCY` (global semaphore across all Phase A tasks) | `4` | `1` |
@@ -372,15 +372,16 @@ tta-video-analyzer replay-actor-gates --draft .\output\full_match_v3_draft.json 
 
 To enable the `LOW_ACTOR_MARGIN` gate, append `--min-actor-margin 0.035`; the option is off by default. An auto-confirm whose `event_NNN_pass2.json` record is missing is reported as not evaluated, and the replay warns that it is incomplete.
 
-### Refined actor matching (#183, phase 1)
+### Refined actor matching (#183)
 
-The default actor matcher scores every tracklet on the single frame nearest the Pass 1 time. `pass2/refined_matching.py` adds a re-ranking that is **off by default** (`PASS2_REFINED_ACTOR_MATCHING=false`). Its thresholds are provisional until they are tuned on the per-frame evidence of the v4 control run.
+The default actor matcher scores every tracklet on the single frame nearest the Pass 1 time. `pass2/refined_matching.py` adds a re-ranking that is **off by default** (`PASS2_REFINED_ACTOR_MATCHING=false`; see [Phase 2 result and defaults](#refined-matching-phase-2-result-and-defaults)).
 
-- **Event-time refinement:** for shot-class events and the profile's possession events (`ball_action_event_ids`), the action time moves to the ball's motion onset or release. Since #205 the search spans the event's Pass 2 role window (see [Pass 2 role windows and time anchoring](#pass-2-role-windows-and-time-anchoring-205)), whatever the Pass 1 confidence.
+- **Event-time refinement:** for shot-class events and the profile's possession events (`ball_action_event_ids`), the action time moves to the ball's motion onset or release. Since #205 the search spans the event's Pass 2 role window (see [Pass 2 role windows and time anchoring](#pass-2-role-windows-and-time-anchoring-205)), whatever the Pass 1 confidence. Two consecutive ball samples that imply more than `MAX_BALL_SPEED` (1 frame diagonal per second) are not one flight: the detection jumped to another ball-like object, so the link is cut like a sampling gap and the jump can never be an onset. Because the #205 time anchoring runs the same search, this bound applies to it as well, whether or not the flag is on.
 - **Multi-frame matching:** spatial evidence is averaged over the frames in `[t - 1.0 s, t + 0.5 s]` around the refined time, instead of being read from one frame.
 - **Ball-carrier evidence:** possession before release and the trajectory origin. For shots it is weighted above box proximity. Opponent tracklets are never eligible, and goalkeeper events need goalkeeper evidence. Role-attributed goalkeeper events (#180) never reach the matcher.
+- **Scoring (phase 2):** the spatial and carrier weights are renormalised over the evidence channels that exist (no Pass 1 box: no spatial channel; no tracklet holds the ball: no carrier channel). The team bonus adds to a tracklet's own evidence and scales with it (full at `TEAM_BONUS_FULL_EVIDENCE`), so a tracklet with neither spatial nor carrier evidence scores exactly 0 and can never win, or clear `MIN_REFINED_SCORE`, on its team class alone. Track coverage is no longer a score: an event without a Pass 1 box is ranked by carrier evidence only, and when nothing holds the ball the refinement makes no pick and the single-frame result stands. A low spatial score is only a lower term: it never excludes a ball carrier (the single-frame matcher keeps its `LOW_SPATIAL_SCORE` gate and its scoring rule, which are unchanged).
 
-With the flag off, the draft is unchanged. The auto-confirm gates are unchanged in both modes: `SHOT_ACTOR_AMBIGUOUS` still blocks every shot. `carrierDecisive` is only reported, so the shot auto-confirm criteria can be decided on v4 evidence.
+With the flag off, the single-frame scoring rule and the draft's event times are unchanged, but live results can still differ from earlier runs: the `MAX_BALL_SPEED` bound also applies to the #205 time anchoring (`PASS2_TIME_ANCHORING`, on by default), which re-centres the single-frame matcher's nearest frame, its ball sub-window and the crop selection, so the selected track and the OCR crops of a new run can change. Set `PASS2_TIME_ANCHORING=false` to keep every step on the Pass 1 time. The auto-confirm gates are unchanged in both modes: `SHOT_ACTOR_AMBIGUOUS` still blocks every shot, and `carrierDecisive` is only reported.
 
 Whenever `--debug-dir` is set, each `event_NNN_pass2.json` record gets a `frameEvidence` block. It holds the Pass 1 hint, the per-frame tracklet boxes with team evidence, and the ball boxes, at full precision so a replay reproduces the live decisions. Since #204 the block is `schemaVersion: 2` (see [Pass 2 scene filter](#pass-2-scene-filter-204)); version 1 blocks of older runs are still read. With the flag on, the record also gets a `refinedMatch` block and a `singleFrameTrackId`: `matchedTracklet` and `ocr` then describe the refined pick, and `singleFrameTrackId` keeps the single-frame pick apart. `replay-actor-refinement` re-runs the refinement on those blocks fully offline and compares it with the single-frame picks:
 
@@ -397,12 +398,32 @@ How the replay scores each event:
 
 Records written before #183 have no `frameEvidence`. Those events are reported as `NO_FRAME_EVIDENCE` and the replay warns that it is incomplete. The replay never overwrites the draft, the labels or a consumed record, including through a symlink or hard link.
 
+#### Refined matching: phase 2 result and defaults
+
+Measured offline (`$0`, no model or detector call) on the persisted Pass 2 evidence of Rerun #1 (#206) and its OCR-free actor-track labels: 24 events whose true actor has a track, 13 more are labelled untracked and excluded.
+
+| Metric | Single-frame baseline | Phase 1 (provisional) | Phase 2 |
+| --- | --- | --- | --- |
+| OCR-free top-1 | 29.2% (7/24) | 50.0% (12/24) | **58.3% (14/24)** |
+| Mean event-time error vs the label | 1.00 s (Pass 1) | 1.05 s | **0.99 s** |
+
+The 14 correct picks include `event_024`'s scorer (T3), the wrong-teammate cases `event_046` and `event_065`, and the two phase 1 regressions (`event_007`, `event_008`), which came from a ball-position spike taken for the release. `event_004` stays wrong (the shooter has no ball evidence) and `event_034`'s actor is untracked.
+
+Thresholds were swept one at a time on that run. The result is flat across the carrier and spatial weights, the aggregation window, the carrier window (0.5-2.0 s), `MIN_REFINED_SCORE` (0.05-0.30) and `TEAM_BONUS_FULL_EVIDENCE`, so they are unchanged: the gain comes from the scoring rules above, not from tuned values. Where a value does matter it sits on a plateau: `MAX_BALL_SPEED` 0.9-1.25 (identical results; 0.75 starts clipping real shots, 1.5 lets spikes back in), `CARRIER_RADIUS_BOX_HEIGHTS` 1.0-1.5, `MIN_RELEASE_SPEED` 0.25. A forward bound on the release after the Pass 1 time, and letting opponents contest the possession vote, changed no pick and were not added.
+
+**Defaults (decided):**
+
+- `PASS2_REFINED_ACTOR_MATCHING` stays **off**. The gain is on shot-class events, which `SHOT_ACTOR_AMBIGUOUS` never auto-confirms; on the five labelled non-shot events the refinement is not better (1/5 against 2/5), and the auto-confirm precision cannot be measured on a `--skip-ocr` rerun. It is confirmed in the OCR v5 run (#214).
+- `carrierDecisive` does **not** lift `SHOT_ACTOR_AMBIGUOUS`: the decisive shot picks are right 9 times in 13 (the wrong ones still have a carrier score of 0.72-1.00 and a margin of 0.36-0.68), so a lift would lower the auto-confirm precision.
+
+Known limits, left as follow-ups: a short gentle pass is below `MIN_RELEASE_SPEED`, so the next, faster action is taken for the release (`event_023`, a hintless assist); a Pass 1 time more than the role window away from the action (`event_001`, `event_016`) puts the true actor outside the evidence.
+
 ### Pass 2 role windows and time anchoring (#205)
 
 Pass 1 times shots and goals 1.5-2.0 s late, at the impact, rebound or save rather than the ball release.
 
 - **Role windows.** The sport profile gives event definitions a Pass 2 window `Pass2Window(before_sec, after_sec)`, keyed by definition like the verifier `ClipWindow`s. In water polo, Shot on Goal, Missed Shot, Goal (scored and conceded) and Own Goal use `[t - 4.0 s, t + 1.5 s]`; every other event keeps `+-pass2WindowHalfSec`. Each role window logs the frames it extracted and the delta to the default window.
-- **Time anchoring.** Before actor matching, `pass2/time_anchoring.py` searches the role window for the ball release, using only the kept ball detections and the Pass 1 hint (the same `refine_event_time` the #183 re-ranking and the replay use). The anchored time re-centres the single-frame matcher's nearest frame and time penalty, its ball sub-window (`[t - 1.0 s, t + 0.5 s]`), the crop selection window and the debug overlay. Without a detectable release everything stays on the Pass 1 time. `PASS2_TIME_ANCHORING` (on by default) is independent of `PASS2_REFINED_ACTOR_MATCHING`. The draft's event times are unchanged.
+- **Time anchoring.** Before actor matching, `pass2/time_anchoring.py` searches the role window for the ball release, using only the kept ball detections and the Pass 1 hint (the same `refine_event_time` the #183 re-ranking and the replay use). The anchored time re-centres the single-frame matcher's nearest frame and time penalty, its ball sub-window (`[t - 1.0 s, t + 0.5 s]`), the crop selection window and the debug overlay. Without a detectable release everything stays on the Pass 1 time. Ball samples that imply more than `MAX_BALL_SPEED` (1 frame diagonal per second) are detection jumps: they are never linked into a motion segment, so a spike can no longer be taken for the release. `PASS2_TIME_ANCHORING` (on by default) is independent of `PASS2_REFINED_ACTOR_MATCHING`. The draft's event times are unchanged.
 - **Full-window team classification.** Each tracklet is classified once from all its observations in the window (a cap colour cannot change within it), so the class no longer depends on the event time. The single-frame matcher and `frameEvidence` share that one result. Every frame is decoded at most once per window. The vote shares (`trackedShare`, `opponentShare`) are recorded, and a split vote (tracked share 0.3-0.7 over at least two observations) adds `TEAM_VOTE_MIXED` to the candidate's `team.diagnostics`, the track's `diagnostics` in `frameEvidence` and `matchedTracklet.teamDiagnostics`. It is a debug hint of a tracker ID switch, never a decision.
 - **Debug output.** `frameEvidence` records `pass2Window`, `pass1TimeSec`, `anchoredTimeSec` and `timeSource` (`BALL_RELEASE` or `PASS1`). These are optional keys of the version 2 block.
 
