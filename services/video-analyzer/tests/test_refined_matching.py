@@ -758,6 +758,17 @@ def test_low_spatial_ball_carrier_is_gated_out_of_the_single_frame_pick_only() -
     assert result.matched.tracklet.track_id == SHOOTER_ID
 
 
+def test_low_spatial_ball_carrier_keeps_its_measured_ball_proximity() -> None:
+    result = _live_match(ActorMatcher(refinement_enabled=True))
+
+    shooter = next(b for b in result.breakdowns if b.track_id == SHOOTER_ID)
+    evidence = result.ball_evidence()
+    assert shooter.exclusion_reason == EXCLUDED_LOW_SPATIAL
+    assert shooter.ball_bonus > 0.0
+    assert evidence is not None
+    assert evidence.ball_bonus == shooter.ball_bonus
+
+
 def test_flag_on_keeps_the_single_frame_pick_of_a_hintless_event_without_ball_evidence() -> None:
     context = make_context()
     candidate = replace(

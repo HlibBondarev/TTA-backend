@@ -560,6 +560,11 @@ class SportProfile(ABC):
         return frozenset()
 
     @property
+    def shot_event_ids(self) -> frozenset[EventDefinitionId]:
+        """Shot-class definitions (``isShot`` in the system catalog), independent of any draft."""
+        return frozenset()
+
+    @property
     def pass2_guardrails(self) -> Pass2GuardrailSpec:
         """Thresholds of the Pass 2 domain guardrails (#207)."""
         return DEFAULT_PASS2_GUARDRAIL_SPEC
@@ -906,6 +911,10 @@ class WaterPoloProfile(SportProfile):
     )
     # An assist is a pass to the scorer: its actor is never the scorer of the linked goal (#207).
     _SCORER_DISTINCT_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.ASSIST})
+    # The system catalog's ``isShot`` definitions.
+    _SHOT_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
+        {wp.GOAL, wp.SHOT_ON_GOAL, wp.MISSED_SHOT, wp.GOAL_CONCEDED, wp.OWN_GOAL}
+    )
     # Goalkeepers never contest the period-start swim-off.
     _FIELD_ONLY_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.SPRINT_WON, wp.SPRINT_LOST})
     # Whoever wins the swim-off makes the first ball touch that starts the period clock.
@@ -1216,6 +1225,10 @@ class WaterPoloProfile(SportProfile):
     @property
     def scorer_distinct_event_ids(self) -> frozenset[EventDefinitionId]:
         return self._SCORER_DISTINCT_EVENT_IDS
+
+    @property
+    def shot_event_ids(self) -> frozenset[EventDefinitionId]:
+        return self._SHOT_EVENT_IDS
 
     @property
     def goalkeeper_exclusion_lookback_sec(self) -> float:

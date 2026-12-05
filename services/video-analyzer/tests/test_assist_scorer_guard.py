@@ -38,6 +38,7 @@ from video_analyzer.pass2.refined_matching import (
     RefinedMatch,
     TimeRefinement,
     TrackEvidence,
+    refine_match,
 )
 from video_analyzer.pass2.team_classifier import TeamClass, TeamEvidence
 from video_analyzer.pass2.tracker import Tracklet, TrackletObservation
@@ -395,3 +396,13 @@ def test_scorer_identity_falls_back_to_the_ball_carrier() -> None:
 
     assert identity.track_id == 2
     assert identity.boxes == _boxes(SCORER_BOX)
+
+
+def test_carrier_identity_ignores_a_refined_pick_without_ball_evidence() -> None:
+    target = (100 / 640, 100 / 480, 140 / 640, 180 / 480)
+    hint = EventHint(12.0, 0.9, target, True, False, False, Pass2Window(4.0, 1.5))
+    tracks = (_track_evidence(2, SCORER_BOX), _track_evidence(5, OTHER_BOX))
+    evidence = FrameEvidence(hint, 640, 480, tracks)
+
+    assert refine_match(evidence).accepted is not None
+    assert carrier_identity(evidence, None) is None

@@ -259,7 +259,8 @@ def replay_guardrails(
     )
     source = _EvidenceSource(profile, ball_filter)
     evidence = [source.evidence(records.get(index + 1), item) for index, item in enumerate(items)]
-    shot_ids = {e.definition.event_definition_id for e in events if e.definition.is_shot}
+    draft_shot_ids = {e.definition.event_definition_id for e in events if e.definition.is_shot}
+    shot_ids = set(profile.shot_event_ids) | draft_shot_ids
     for position, event in enumerate(events):
         row = _shot_row(position + 1, event, evidence[position], profile)
         if row is not None:
@@ -341,7 +342,9 @@ def _record_pick(
     boxes = _boxes_by_track(evidence)
     track_id, ranked = _pick_and_ranking(record, evidence, refined)
     track_boxes = boxes.get(track_id, ()) if track_id is not None else ()
-    cap = _confident_cap(record, min_cap_confidence)
+    # The recorded OCR read the recorded tracklet's crops: a refined pick elsewhere has no cap.
+    on_recorded = track_id == _recorded_track_id(record)
+    cap = _confident_cap(record, min_cap_confidence) if on_recorded else None
     return _RecordPick(ActorIdentity(track_id, track_boxes, cap), ranked, boxes)
 
 
@@ -368,9 +371,13 @@ def _pick_and_ranking(
                 for c in match.candidates
             )
             return match.accepted.track_id, ranked
+    return _recorded_track_id(record), _single_frame_ranking(record)
+
+
+def _recorded_track_id(record: Mapping[str, Any]) -> int | None:
     matched = record.get(_MATCHED_KEY)
     track_id = matched.get(_TRACK_ID_KEY) if isinstance(matched, Mapping) else None
-    return (int(track_id) if track_id is not None else None), _single_frame_ranking(record)
+    return int(track_id) if track_id is not None else None
 
 
 def _single_frame_ranking(record: Mapping[str, Any]) -> tuple[RankedActor, ...]:

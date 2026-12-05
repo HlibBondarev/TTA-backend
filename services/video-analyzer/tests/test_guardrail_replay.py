@@ -77,8 +77,9 @@ def _evidence(
     ball: tuple[BoxSample, ...] = (),
     anchor: TimeRefinement | None = None,
     is_shot: bool = False,
+    target: tuple[float, float, float, float] | None = None,
 ) -> dict[str, Any]:
-    hint = EventHint(time_sec, 0.9, None, is_shot, not is_shot, False, WINDOW)
+    hint = EventHint(time_sec, 0.9, target, is_shot, not is_shot, False, WINDOW)
     return FrameEvidence(hint, FRAME_W, FRAME_H, tracks, ball, anchor=anchor).to_dict()
 
 
@@ -124,7 +125,7 @@ def _records(goal_pick: int | None = SCORER_TRACK) -> dict[int, dict[str, Any]]:
     }
 
 
-def _truth() -> FullMatchGroundTruth:
+def _truth(label_id: str = SHOT_ID) -> FullMatchGroundTruth:
     return FullMatchGroundTruth.model_validate(
         {
             "schemaVersion": "1.0-ground-truth",
@@ -138,7 +139,7 @@ def _truth() -> FullMatchGroundTruth:
                 }
             ],
             "groundTruthEvents": [
-                {"source": "label_0", "videoTimeSec": SHOT_TIME, "eventDefinitionId": SHOT_ID}
+                {"source": "label_0", "videoTimeSec": SHOT_TIME, "eventDefinitionId": label_id}
             ],
         }
     )
@@ -292,3 +293,50 @@ def test_cli_reports_a_malformed_draft(tmp_path: Path, capsys: pytest.CaptureFix
 
     assert status == 2
     assert "cannot replay the guardrails" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------ review regressions
+
+
+def _normalized(box: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+    return (box[0] / FRAME_W, box[1] / FRAME_H, box[2] / FRAME_W, box[3] / FRAME_H)
+
+
+def test_replay_counts_a_labelled_shot_whose_definition_is_not_in_the_draft() -> None:
+    draft = _draft()
+    draft["events"] = [item for item in draft["events"] if item["eventDefinitionId"] != MISSED_ID]
+
+    replay = replay_guardrails(
+        draft,
+        _records(),
+        PROFILE,
+        orientation=hinted_orientation(PROFILE, "left"),
+        truth=_truth(label_id=MISSED_ID),
+    )
+
+    assert [row.event_index for row in replay.flagged_real_shots] == [3]
+
+
+def test_refined_replay_drops_the_ocr_cap_of_a_tracklet_it_did_not_pick() -> None:
+    records = _records()
+    confident_cap = {"resolvedCapNumber": 14, "confidence": 0.95}
+    records[1]["ocr"] = confident_cap
+    # Inside the shared frames, so refinement has samples to move the pick to the passer box.
+    records[1]["frameEvidence"] = _evidence(
+        SHARED_TIMES[2],
+        _track(ASSIST_TRACK, SCORER_BOX),
+        _track(RUNNER_UP_TRACK, PASSER_BOX),
+        target=_normalized(PASSER_BOX),
+    )
+    records[2]["ocr"] = confident_cap
+    records[2]["frameEvidence"] = _evidence(
+        GOAL_TIME, _track(SCORER_TRACK, SCORER_BOX), is_shot=True, target=_normalized(SCORER_BOX)
+    )
+
+    replay = replay_guardrails(_draft(), records, PROFILE, refined=True)
+
+    decision = replay.assist_rows[0].decision
+    assert decision is not None
+    assert decision.original_track_id == RUNNER_UP_TRACK
+    assert decision.check.basis == "BOX"
+    assert not decision.flagged

@@ -466,3 +466,31 @@ def test_pipeline_sends_a_turnover_without_ball_evidence_to_review(
     payload = json.loads((debug_dir / "event_002_pass2.json").read_text(encoding="utf-8"))
     assert payload["gates"][REVIEW_BALL_EVIDENCE_MISSING] is True
     assert payload["matchedTracklet"]["ballEvidence"]["present"] is False
+
+
+def _cap(color: str) -> _CapOutcome:
+    reading = CapResolutionResult(resolved_cap_number=14, confidence=0.95, observed_cap_color=color)
+    return _CapOutcome(cap_result=reading)
+
+
+@pytest.mark.parametrize(
+    ("goal_color", "basis", "flagged"),
+    [("white", SamePlayerBasis.CAP, True), ("blue", SamePlayerBasis.BOX, False)],
+)
+def test_assist_scorer_decisions_ignore_a_cap_the_color_guard_rejects(
+    sample_job_request: AnalyzeJobRequest, goal_color: str, basis: SamePlayerBasis, flagged: bool
+) -> None:
+    assist = _prepared(
+        1, _candidate("Assist"), match_result=_boxed_result(11, (300.0, 100.0, 340.0, 180.0))
+    )
+    goal = _prepared(
+        2, _candidate("Goal"), match_result=_boxed_result(2, (100.0, 100.0, 140.0, 180.0))
+    )
+    ctx = _ctx(sample_job_request, pairs=((0, 1),))
+
+    decisions = VideoAnalysisOrchestrator._assist_scorer_decisions(
+        [assist, goal], [_cap("white"), _cap(goal_color)], ctx
+    )
+
+    assert decisions[0].check.basis == basis
+    assert decisions[0].flagged is flagged

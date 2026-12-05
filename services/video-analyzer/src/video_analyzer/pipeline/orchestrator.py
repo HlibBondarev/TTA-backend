@@ -988,8 +988,9 @@ class VideoAnalysisOrchestrator:
                 )
         return [finished[position] for position in range(len(prepared))]
 
-    @staticmethod
+    @classmethod
     def _assist_scorer_decisions(
+        cls,
         prepared: list[_PreparedEvent],
         outcomes: list[_CapOutcome],
         ctx: _Pass2Context,
@@ -1005,11 +1006,11 @@ class VideoAnalysisOrchestrator:
         for cause, goal in ctx.scorer_pairs:
             assist = prepared[cause]
             tracklets = assist.tracking.tracklets if assist.tracking is not None else []
+            assist_cap = cls._color_checked_cap(assist.candidate, outcomes[cause], ctx)
+            goal_cap = cls._color_checked_cap(prepared[goal].candidate, outcomes[goal], ctx)
             decisions[cause] = decide_assist(
-                live_identity(assist.match_result, outcomes[cause].cap_result, min_confidence),
-                scorer_identity(
-                    prepared[goal].match_result, outcomes[goal].cap_result, min_confidence
-                ),
+                live_identity(assist.match_result, assist_cap, min_confidence),
+                scorer_identity(prepared[goal].match_result, goal_cap, min_confidence),
                 ranked_actors(assist.match_result),
                 {tracklet.track_id: tracklet_boxes(tracklet) for tracklet in tracklets},
                 prepared[goal].event_index,
@@ -1739,6 +1740,30 @@ class VideoAnalysisOrchestrator:
             review_reasons=reasons,
             gate_outcomes=gates,
         )
+
+    @classmethod
+    def _color_checked_cap(
+        cls, candidate: Pass1EventCandidate, outcome: _CapOutcome, ctx: _Pass2Context
+    ) -> CapResolutionResult | None:
+        """The cap reading, or ``None`` when the cap color guard rejects it (#207).
+
+        A rejected reading is not the actor's cap, so the assist-scorer comparison falls back to
+        the boxes instead of matching on it.
+        """
+        cap = outcome.cap_result
+        if cap is None:
+            return None
+        analysis = ctx.analysis
+        expected = analysis.profile.expected_actor_cap_color(
+            candidate.definition.event_definition_id, analysis.tracked_cap_color_hint
+        )
+        observed = cap.observed_cap_color
+        rejected = cls._has_observed_color_mismatch(
+            observed, expected
+        ) or cls._tiles_show_opponent_color(
+            observed, cap.tile_cap_colors, analysis.hints.opponent_cap_color_hint
+        )
+        return None if rejected else cap
 
     @staticmethod
     def _has_observed_color_mismatch(observed: str | None, expected: str | None) -> bool:

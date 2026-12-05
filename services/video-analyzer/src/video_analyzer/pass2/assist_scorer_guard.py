@@ -250,9 +250,13 @@ def scorer_identity(
 
 
 def carrier_identity(evidence: FrameEvidence, cap_number: int | None) -> ActorIdentity | None:
-    """The #183 refined pick of ``evidence`` as an identity; ``None`` when it makes no pick."""
+    """The #183 refined pick of ``evidence`` as an identity, when it held or released the ball.
+
+    ``None`` when refinement makes no pick or picks a player on spatial evidence alone: such a
+    pick may be the passer, and the scorer then stays unknown.
+    """
     accepted = refine_match(evidence).accepted
-    if accepted is None:
+    if accepted is None or max(accepted.possession, accepted.origin) <= 0.0:
         return None
     track = next(track for track in evidence.tracks if track.track_id == accepted.track_id)
     return ActorIdentity(accepted.track_id, track_evidence_boxes(track), cap_number)

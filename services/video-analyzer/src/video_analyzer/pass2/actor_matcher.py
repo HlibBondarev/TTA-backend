@@ -468,12 +468,14 @@ class ActorMatcher:
     ) -> CandidateBreakdown:
         """Team exclusion and score of a spatially eligible tracklet."""
         if not check.passed or check.observation is None:
-            return check.breakdown
+            return _with_ball_proximity(check.breakdown, check.tracklet, inputs, geometry)
         evidence = teams[check.tracklet.track_id]
         base = check.breakdown.with_team(evidence)
         exclusion = _team_exclusion(evidence, inputs.is_goalkeeper_event)
         if exclusion is not None:
-            return base.with_exclusion(exclusion)
+            return _with_ball_proximity(
+                base.with_exclusion(exclusion), check.tracklet, inputs, geometry
+            )
         has_overlap = base.iou > 0.0
         return self._score(check.tracklet, check.observation, base, inputs, geometry, has_overlap)
 
@@ -640,6 +642,26 @@ def _failure_reason(breakdowns: list[CandidateBreakdown]) -> Pass2FailureReason:
     if spatially_valid and all(b.exclusion_reason == EXCLUDED_OPPONENT for b in spatially_valid):
         return Pass2FailureReason.NO_TRACKED_TEAM_ACTOR
     return Pass2FailureReason.NO_PLAYER_TRACKLET_MATCHED
+
+
+def _with_ball_proximity(
+    breakdown: CandidateBreakdown,
+    tracklet: Tracklet,
+    inputs: _MatchInputs,
+    geometry: CapZoneGeometry,
+) -> CandidateBreakdown:
+    """An excluded breakdown that still carries its measured ball proximity.
+
+    A #183 refined pick may be a tracklet the single-frame check excluded; the ball-evidence
+    gate (#207) reads its ``ball_bonus``, so it is measured even though it is never scored.
+    """
+    bonus = _ball_bonus(tracklet, inputs.ball_window, geometry)
+    return breakdown.with_scores(
+        breakdown.team_bonus,
+        bonus,
+        breakdown.time_penalty,
+        exclusion_reason=breakdown.exclusion_reason,
+    )
 
 
 def _ball_bonus(
