@@ -176,7 +176,7 @@ def _write_atomically(path: Path, text: str) -> None:
     temporary = path.with_name(f"{path.name}.tmp")
     try:
         temporary.write_text(text, encoding="utf-8")  # NOSONAR
-        os.replace(temporary, path)
+        os.replace(temporary, path)  # NOSONAR
     except OSError:
         temporary.unlink(missing_ok=True)
         raise

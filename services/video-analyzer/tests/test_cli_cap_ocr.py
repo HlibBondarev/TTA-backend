@@ -496,8 +496,10 @@ def test_a_conflicting_json_out_stops_a_paid_run_before_any_call(tmp_path: Path)
 
 
 def test_max_cost_help_describes_an_estimated_limit(capsys: pytest.CaptureFixture) -> None:
+    parser = build_parser()
+
     with pytest.raises(SystemExit):
-        build_parser().parse_args([COMMAND, "--help"])
+        parser.parse_args([COMMAND, "--help"])
 
     help_text = " ".join(capsys.readouterr().out.split())
     assert "Estimated USD limit" in help_text
