@@ -163,7 +163,7 @@ def init_labels(debug_dir: Path, path: Path) -> InitLabelsResult:
     added = [name for name in list_sheet_names(debug_dir) if name not in existing]
     merged = {**existing, **{name: CropLabel() for name in added}}
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(_serialize(merged), encoding="utf-8")  # NOSONAR: operator's --crop-labels
+    path.write_text(_serialize(merged), encoding="utf-8")  # NOSONAR
     return InitLabelsResult(path=path, added=tuple(added), kept=len(existing))
 
 

@@ -408,7 +408,8 @@ class _VariantSession:
                 goalkeeper_cap_color=profile.goalkeeper_cap_color,
             )
         except GeminiCallBlockedError as exc:
-            return self._handle_blocked(task, exc, estimate)
+            self._handle_blocked(task, exc, estimate)
+            return False
         except CapResolutionError as exc:
             self._record_failure(task, exc, self._charge(exc.token_usage, estimate))
             return True
@@ -431,14 +432,13 @@ class _VariantSession:
 
     def _handle_blocked(
         self, task: _SheetTask, exc: GeminiCallBlockedError, estimate: float
-    ) -> bool:
+    ) -> None:
         if exc.reason is BreakerReason.BUDGET_EXCEEDED:
             self._stop_for_budget(estimate)
-            return False
+            return
         self.aborted = str(exc)
         logger.error("Cap OCR benchmark variant %s aborted: %s", self.variant.name, exc)
         self.rows.append(task.error_row(str(exc)))
-        return False
 
     @staticmethod
     def _result_row(task: _SheetTask, result: CapResolutionResult, cost: float) -> SheetRow:
