@@ -30,6 +30,7 @@ FrameSource = Callable[[float, int, int], "np.ndarray | None"]
 
 _PASS1_LABEL = "pass1"
 _ANCHORED_LABEL = "anchored"
+_SAME_TIME_TOLERANCE_SEC = 1e-6
 _MIN_ANCHOR_SHIFT_SEC = 0.05
 _BACKGROUND_GRAY = 40
 _FONT = cv2.FONT_HERSHEY_SIMPLEX
@@ -168,8 +169,7 @@ def draw_overlay(
     content = frame_content(evidence, time_sec)
     frame_time = content.video_time_sec if content.video_time_sec is not None else time_sec
     image = _base_image(evidence, frame_time, frame_source)
-    if abs(frame_time - time_sec) > _MIN_ANCHOR_SHIFT_SEC:
-        header = f"{header} [boxes of {frame_time:.2f}s]"
+    header = _with_frame_time(header, time_sec, frame_time)
     for track, sample in content.tracks:
         color = _TEAM_COLORS.get(track.team_class, _TEAM_COLORS[TeamClass.UNKNOWN])
         _draw_box(image, sample.bbox, color, f"T{track.track_id} {track.team_class.value}")
@@ -180,6 +180,13 @@ def draw_overlay(
         _draw_box(image, candidate.sample.bbox, _EXCLUDED_COLOR, f"player {reason}")
     cv2.putText(image, header, _HEADER_ORIGIN, _FONT, _FONT_SCALE, _TEXT_COLOR, _THICKNESS)
     return image
+
+
+def _with_frame_time(header: str, requested_sec: float, frame_sec: float) -> str:
+    """Name the time of the drawn boxes whenever it is not the requested time."""
+    if abs(frame_sec - requested_sec) <= _SAME_TIME_TOLERANCE_SEC:
+        return header
+    return f"{header} [requested {requested_sec:.2f}s, boxes of {frame_sec:.2f}s]"
 
 
 def _base_image(

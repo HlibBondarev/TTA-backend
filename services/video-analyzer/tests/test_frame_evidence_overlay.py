@@ -21,6 +21,7 @@ from tests.test_refined_matching import (
 from video_analyzer.cli import main as cli_main
 from video_analyzer.eval.frame_evidence_overlay import (
     OverlayError,
+    _with_frame_time,
     check_output_dir,
     draw_overlay,
     frame_content,
@@ -163,6 +164,15 @@ def test_render_uses_the_selected_evidence_frame_time_for_the_background(
     draw_overlay(_evidence(), requested_time, source, "header")
 
     assert seen == [selected]
+
+
+@pytest.mark.parametrize(("frame_sec", "shown"), [(20.0, False), (20.04, True), (19.75, True)])
+def test_header_names_the_box_time_whenever_it_differs_from_the_requested_time(
+    frame_sec: float, shown: bool
+) -> None:
+    header = _with_frame_time("e01", 20.0, frame_sec)
+
+    assert (f"boxes of {frame_sec:.2f}s" in header) is shown
 
 
 def test_render_reports_an_unreadable_record_as_an_overlay_error(

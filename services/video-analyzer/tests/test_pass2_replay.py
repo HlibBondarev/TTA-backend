@@ -419,7 +419,8 @@ def test_skip_ocr_leaves_goalkeeper_events_unresolved(
     for skip, expected in ((True, (None, None)), (False, (lineup_id, 13))):
         ctx = SimpleNamespace(skip_ocr=skip, debug_dir=None, lead_to_goal_indices=frozenset())
         orchestrator._finish_goalkeeper_event(item, None, ctx, None, counters)  # noqa: SLF001
-        assert (built[-1].match_lineup_id, built[-1].resolved_cap_number) == expected
+        actual = (built[-1].match_lineup_id, built[-1].resolved_cap_number)
+        assert actual == expected
 
 
 def test_replay_pass2_runs_only_the_pass2_stage(
@@ -540,6 +541,16 @@ def test_check_replay_paths_refuses_a_draft_out_that_hard_links_an_input(tmp_pat
     paths["draft_out"] = link
 
     assert "hard link" in (check_replay_paths(**paths) or "")
+
+
+def test_check_replay_paths_refuses_a_draft_out_that_is_an_existing_directory(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    paths["draft_out"] = tmp_path / "elsewhere"
+    paths["draft_out"].mkdir()
+
+    assert "not a directory" in (check_replay_paths(**paths) or "")
 
 
 @pytest.mark.parametrize("relative", ["", ".."])

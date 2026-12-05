@@ -382,8 +382,8 @@ def check_replay_paths(
     out = draft_out.resolve()
     if out in consumed or source in out.parents or target in out.parents:
         return "--draft-out must not overwrite an input or sit inside a debug directory."
-    if out == target or out in target.parents:
-        return "--draft-out must not be, or contain, the new --debug-dir."
+    if out == target or out in target.parents or out.is_dir():
+        return "--draft-out must be a file path, not a directory or the new --debug-dir."
     if out.exists() and any(path.exists() and out.samefile(path) for path in consumed):
         return "--draft-out must not be a hard link to an input."
     return None
