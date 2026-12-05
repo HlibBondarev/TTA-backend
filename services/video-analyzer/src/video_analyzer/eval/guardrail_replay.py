@@ -41,6 +41,7 @@ from video_analyzer.pass2.assist_scorer_guard import (
     decide_assist,
     scorer_distinct_pairs,
 )
+from video_analyzer.pass2.color_constants import cap_color_rejected
 from video_analyzer.pass2.refined_matching import FrameEvidence, refine_event_time, refine_match
 from video_analyzer.pass2.shot_direction import ShotDirectionCheck, candidate_shot_direction
 from video_analyzer.pass2.team_classifier import TeamClass
@@ -54,6 +55,12 @@ DEFAULT_MIN_CAP_CONFIDENCE: float = AnalysisOptions().min_cap_confidence
 _FRAME_EVIDENCE_KEY = "frameEvidence"
 _MATCHED_KEY = "matchedTracklet"
 _TRACK_ID_KEY = "trackId"
+_SINGLE_FRAME_KEY = "singleFrameTrackId"
+_OCR_KEY = "ocr"
+_OBSERVED_COLOR_KEY = "observedCapColor"
+_TILE_COLORS_KEY = "tileCapColors"
+_EXPECTED_COLOR_KEY = "expectedCapColor"
+_OPPONENT_COLOR_KEY = "opponentCapColor"
 _NOT_EVALUATED = "not evaluated: no per-frame evidence"
 
 
@@ -371,7 +378,20 @@ def _pick_and_ranking(
                 for c in match.candidates
             )
             return match.accepted.track_id, ranked
+        # Live keeps the single-frame pick when refinement accepts nothing.
+        return _single_frame_track_id(record), _single_frame_ranking(record)
     return _recorded_track_id(record), _single_frame_ranking(record)
+
+
+def _single_frame_track_id(record: Mapping[str, Any]) -> int | None:
+    """The single-frame pick of a record written with refinement on (``None`` when it made none).
+
+    Older records hold no ``singleFrameTrackId``: their recorded pick is the single-frame one.
+    """
+    if _SINGLE_FRAME_KEY not in record:
+        return _recorded_track_id(record)
+    track_id = record[_SINGLE_FRAME_KEY]
+    return int(track_id) if track_id is not None else None
 
 
 def _recorded_track_id(record: Mapping[str, Any]) -> int | None:
@@ -393,11 +413,23 @@ def _single_frame_ranking(record: Mapping[str, Any]) -> tuple[RankedActor, ...]:
 
 
 def _confident_cap(record: Mapping[str, Any], min_confidence: float) -> int | None:
-    ocr = record.get("ocr")
+    """The recorded cap reading when it is confident and the live cap color guard accepts it."""
+    ocr = record.get(_OCR_KEY)
     if not isinstance(ocr, Mapping) or float(ocr.get("confidence") or 0.0) < min_confidence:
+        return None
+    if _ocr_color_rejected(ocr):
         return None
     cap = ocr.get("resolvedCapNumber")
     return int(cap) if cap is not None else None
+
+
+def _ocr_color_rejected(ocr: Mapping[str, Any]) -> bool:
+    return cap_color_rejected(
+        ocr.get(_OBSERVED_COLOR_KEY),
+        tuple(ocr.get(_TILE_COLORS_KEY) or ()),
+        ocr.get(_EXPECTED_COLOR_KEY),
+        ocr.get(_OPPONENT_COLOR_KEY),
+    )
 
 
 def _boxes_by_track(evidence: FrameEvidence | None) -> dict[int, tuple[TimedBox, ...]]:

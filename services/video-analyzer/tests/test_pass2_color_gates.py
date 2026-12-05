@@ -16,6 +16,7 @@ from video_analyzer.pass2.cap_resolver import (
     _build_cap_grid_response_schema,
     build_cap_grid_prompt,
 )
+from video_analyzer.pass2.color_constants import cap_color_rejected
 from video_analyzer.pass2.failure_reasons import (
     REVIEW_ACTOR_TEAM_UNVERIFIED,
     REVIEW_CONFLICTING_EVENT_NEARBY,
@@ -622,3 +623,20 @@ def test_local_ocr_resolver_reports_no_tile_colors() -> None:
 
     assert result.tile_cap_colors == ()
     assert result.observed_cap_color is None
+
+
+@pytest.mark.parametrize(
+    ("observed", "tiles", "rejected"),
+    [
+        ("white", (), False),
+        ("blue", (), True),
+        (None, ("white", "blue"), True),
+        ("white", ("blue", "blue", "white"), True),
+        ("white", ("white", "white", "white", "blue"), False),
+        (None, (), False),
+    ],
+)
+def test_cap_color_rejected_applies_the_observed_and_tile_checks(
+    observed: str | None, tiles: tuple[str, ...], rejected: bool
+) -> None:
+    assert cap_color_rejected(observed, tiles, "white", "blue") is rejected

@@ -340,3 +340,66 @@ def test_refined_replay_drops_the_ocr_cap_of_a_tracklet_it_did_not_pick() -> Non
     assert decision.original_track_id == RUNNER_UP_TRACK
     assert decision.check.basis == "BOX"
     assert not decision.flagged
+
+
+def _ocr(**overrides: Any) -> dict[str, Any]:
+    """A confident cap-14 reading of a white-capped (tracked) actor."""
+    return {
+        "resolvedCapNumber": 14,
+        "confidence": 0.95,
+        "observedCapColor": "white",
+        "tileCapColors": [],
+        "expectedCapColor": "white",
+        "opponentCapColor": "blue",
+        **overrides,
+    }
+
+
+@pytest.mark.parametrize(
+    ("goal_ocr", "basis", "flagged"),
+    [
+        ({}, "CAP", True),
+        ({"observedCapColor": "blue"}, "BOX", False),
+        ({"observedCapColor": None, "tileCapColors": ["blue", "white"]}, "BOX", False),
+    ],
+)
+def test_replay_ignores_a_cap_reading_the_color_guard_rejects(
+    goal_ocr: dict[str, Any], basis: str, flagged: bool
+) -> None:
+    records = _records()
+    records[1]["ocr"] = _ocr()
+    records[2]["ocr"] = _ocr(**goal_ocr)
+    # The goal's player is not the assist's: distinct boxes on the shared frames.
+    records[2]["frameEvidence"] = _evidence(
+        GOAL_TIME, _track(SCORER_TRACK, PASSER_BOX), is_shot=True
+    )
+
+    replay = replay_guardrails(_draft(), records, PROFILE)
+
+    decision = replay.assist_rows[0].decision
+    assert decision is not None
+    assert decision.check.basis == basis
+    assert decision.flagged is flagged
+
+
+@pytest.mark.parametrize(
+    ("single_frame", "pick", "basis"),
+    [(RUNNER_UP_TRACK, RUNNER_UP_TRACK, "BOX"), (None, None, "NO_EVIDENCE")],
+)
+def test_refined_replay_restores_the_single_frame_pick_when_refinement_accepts_none(
+    single_frame: int | None, pick: int | None, basis: str
+) -> None:
+    records = _records()
+    # Recorded live with refinement on: refined final pick T11 (read as cap 14), single-frame
+    # pick ``single_frame``. The assist evidence has no samples, so refinement accepts nothing.
+    records[1]["singleFrameTrackId"] = single_frame
+    records[1]["ocr"] = _ocr()
+    records[2]["ocr"] = _ocr()
+
+    replay = replay_guardrails(_draft(), records, PROFILE, refined=True)
+
+    decision = replay.assist_rows[0].decision
+    assert decision is not None
+    assert decision.original_track_id == pick
+    assert decision.check.basis == basis
+    assert not decision.flagged

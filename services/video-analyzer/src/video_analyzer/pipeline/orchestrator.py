@@ -63,7 +63,7 @@ from video_analyzer.pass2.assist_scorer_guard import (
 )
 from video_analyzer.pass2.auto_confirm_gates import verified_conflict_indices
 from video_analyzer.pass2.cap_resolver import BaseCapResolver, CapResolutionResult
-from video_analyzer.pass2.color_constants import colors_match, normalize_color_name
+from video_analyzer.pass2.color_constants import cap_color_rejected
 from video_analyzer.pass2.crop_filters import CropSelectionContext
 from video_analyzer.pass2.crop_selector import CropSelector, SelectedCrops
 from video_analyzer.pass2.debug_artifacts import (
@@ -1719,9 +1719,9 @@ class VideoAnalysisOrchestrator:
         hint_mismatch = cls._has_cap_color_hint_mismatch(
             candidate.cap_color_hint, tracked_team_hint
         )
-        observed_mismatch = cls._has_observed_color_mismatch(
-            observed_cap_color, tracked_team_hint
-        ) or cls._tiles_show_opponent_color(observed_cap_color, tile_cap_colors, opponent_cap_color)
+        observed_mismatch = cap_color_rejected(
+            observed_cap_color, tile_cap_colors, tracked_team_hint, opponent_cap_color
+        )
         if not (hint_mismatch or observed_mismatch):
             return outcome
         reasons = list(outcome.review_reasons)
@@ -1757,40 +1757,13 @@ class VideoAnalysisOrchestrator:
         expected = analysis.profile.expected_actor_cap_color(
             candidate.definition.event_definition_id, analysis.tracked_cap_color_hint
         )
-        observed = cap.observed_cap_color
-        rejected = cls._has_observed_color_mismatch(
-            observed, expected
-        ) or cls._tiles_show_opponent_color(
-            observed, cap.tile_cap_colors, analysis.hints.opponent_cap_color_hint
+        rejected = cap_color_rejected(
+            cap.observed_cap_color,
+            cap.tile_cap_colors,
+            expected,
+            analysis.hints.opponent_cap_color_hint,
         )
         return None if rejected else cap
-
-    @staticmethod
-    def _has_observed_color_mismatch(observed: str | None, expected: str | None) -> bool:
-        """Return True when OCR saw a cap color that differs from the expected one."""
-        if not normalize_color_name(observed) or not normalize_color_name(expected):
-            return False
-        return not colors_match(observed, expected)
-
-    @staticmethod
-    def _tiles_show_opponent_color(
-        observed: str | None,
-        tile_cap_colors: tuple[str | None, ...],
-        opponent: str | None,
-    ) -> bool:
-        """Return True when per-tile OCR colors point at the opponent's cap.
-
-        Fires when at least half of the reported tile colors match the opponent color, or when
-        the model reported no overall color and any tile shows the opponent color. A clean sheet
-        (overall color reported) with only a small minority of noisy tiles does not fire.
-        """
-        reported = [color for color in tile_cap_colors if normalize_color_name(color)]
-        if not reported or not normalize_color_name(opponent):
-            return False
-        opponent_tiles = sum(colors_match(color, opponent) for color in reported)
-        if not normalize_color_name(observed) and opponent_tiles > 0:
-            return True
-        return opponent_tiles * 2 >= len(reported)
 
     @staticmethod
     def _normalize_cap_color_hint(value: str | None) -> str:
