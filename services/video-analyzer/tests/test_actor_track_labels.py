@@ -109,9 +109,10 @@ def test_guard_rejects_a_draft_of_another_run() -> None:
 
 def test_guard_rejects_a_debug_dir_of_another_run() -> None:
     labels = ActorTrackLabels(JOB_ID, {1: 3})
+    foreign = _manifest(uuid4())
 
     with pytest.raises(ActorTrackLabelError, match="debug directory holds job"):
-        require_matching_run(labels, draft_job_id=str(JOB_ID), manifest=_manifest(uuid4()))
+        require_matching_run(labels, draft_job_id=str(JOB_ID), manifest=foreign)
 
 
 @pytest.mark.parametrize("draft_job_id", [None, "", "not-a-uuid"])

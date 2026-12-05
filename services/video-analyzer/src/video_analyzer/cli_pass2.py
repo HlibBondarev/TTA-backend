@@ -11,12 +11,11 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import numpy as np
-from pydantic import ValidationError
 
 # Importing the orchestrator first breaks the existing debug <-> pipeline import cycle.
 from video_analyzer.pipeline.orchestrator import VideoAnalysisOrchestrator  # isort: skip
 from video_analyzer.config import Settings
-from video_analyzer.debug.replay_bundle import ReplayBundleError, load_replay_bundle
+from video_analyzer.debug.replay_bundle import load_replay_bundle
 from video_analyzer.detectors.counting import CountingDetector
 from video_analyzer.eval.frame_evidence_overlay import (
     FrameSource,
@@ -24,7 +23,6 @@ from video_analyzer.eval.frame_evidence_overlay import (
     render_frame_evidence,
 )
 from video_analyzer.eval.pass2_replay import (
-    Pass2ReplayError,
     Pass2ReplayPlan,
     Pass2ReplayResult,
     check_replay_paths,
@@ -41,6 +39,7 @@ UsageFormatter = Callable[[GeminiUsageDiagnostics], str | None]
 
 _ENV_FILE_HELP = "Path to .env configuration file (default: .env in current directory if present)."
 _USAGE_ERROR = 2
+_HINT_HELP = "Runtime hint (as in the run)."
 
 
 def add_pass2_parsers(
@@ -87,11 +86,9 @@ def _add_replay_pass2_parser(
         default=None,
         help="Runtime hint: cap number of the starting goalkeeper (as in the original run).",
     )
-    cmd.add_argument("--tracked-cap-color", default=None, help="Runtime hint (as in the run).")
-    cmd.add_argument("--opponent-cap-color", default=None, help="Runtime hint (as in the run).")
-    cmd.add_argument(
-        "--pool-roi", type=pool_roi_type, default=None, help="Runtime hint (as in the run)."
-    )
+    cmd.add_argument("--tracked-cap-color", default=None, help=_HINT_HELP)
+    cmd.add_argument("--opponent-cap-color", default=None, help=_HINT_HELP)
+    cmd.add_argument("--pool-roi", type=pool_roi_type, default=None, help=_HINT_HELP)
     cmd.add_argument("--env-file", default=None, help=_ENV_FILE_HELP)
 
 
@@ -176,7 +173,7 @@ def run_replay_pass2(
     job_id = uuid4()
     try:
         result = execute_pass2_replay(plan, orchestrator, detector, job_id)
-    except (Pass2ReplayError, KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError) as exc:  # Pass2ReplayError is a ValueError
         print(f"Error: cannot replay Pass 2: {exc}", file=sys.stderr)
         return _USAGE_ERROR
     _write_draft(Path(args.draft_out), result.draft)
@@ -209,7 +206,7 @@ def _build_plan(args: argparse.Namespace) -> Pass2ReplayPlan | str:
             debug_dir=debug_dir.resolve(),
             skip_ocr=args.skip_ocr,
         )
-    except (OSError, ValueError, ReplayBundleError, SnapshotSourceError, ValidationError) as exc:
+    except (OSError, ValueError, SnapshotSourceError) as exc:  # incl. bundle/validation errors
         return f"cannot load the replay inputs: {exc}"
 
 
