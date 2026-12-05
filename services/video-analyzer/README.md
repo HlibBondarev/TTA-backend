@@ -482,6 +482,17 @@ Besides the auto-confirm gates, two guardrails flag any Pass 2 event, auto-confi
 tta-video-analyzer replay-guardrails --draft .\output\full_match_rerun1_draft.json --debug-dir .\debug\full_match_rerun1 --labels .\eval_labels\full_match_ground_truth.json --oracle-orientation
 ```
 
+### Cap color masking and the cap color retry (#208)
+
+The HSV half of the team vote samples a small zone at the top of each player box, and in real footage that zone also holds water: shaded water reads as a navy cap and bright ripples as a white one. Under the water polo profile (`CapColorVoteSpec`) two kinds of zone pixel are ignored before the color shares are computed:
+
+- **Specular glare**: bright (V >= 230), unsaturated (S <= 30) pixels, only while they are at most 25% of the zone; a zone mostly that bright is an overexposed white cap and is kept.
+- **Local water**: the median HSV of the #204 water-colored pixels on a ring around the player box (half a box size per side, at least 30% water) is the local water color; zone pixels within hue 8, saturation 40 and value 30 of it are ignored. A zone with less than 15% of its pixels left casts no HSV vote.
+
+When at least 2 observations cast a team HSV vote and one team holds at least 75% of them, the detector label votes for the other team are down-weighted to 25% of their weight. Each event's `event_NNN_pass2.json` records `maskedPixelShares` (`specular`, `water`; mean share of the zone pixels removed) and `downWeightedLabel` in every candidate's `team` evidence.
+
+When the cap color guard rejects the pick's OCR reading (`OCR_CAP_COLOR_MISMATCH`), the runner-up eligible tracked tracklet of the same ranking (ties go to the lower track id) gets its own crops, selected in Phase A, and **one** more OCR call (`PASS2_CAP_COLOR_RETRY`, on by default). The runner-up bundle is released after that call, so an event never makes more than one retry, and `--skip-ocr` never prepares or runs one. An accepted retry only ranks the lineup candidates and goes to review under `OCR_CAP_COLOR_RETRY`; a rejected or failed retry keeps the `OCR_CAP_COLOR_MISMATCH` outcome. The retry is logged and recorded under `capColorRetry` in the event's debug JSON, and `pass2_summary.json` counts `capColorRetries` per status (`ACCEPTED`, `REJECTED`, `FAILED`).
+
 ### Goalkeeper attribution
 
 A conceded goal and a save are always credited to the tracked team's goalkeeper (the rare goal-line save by a field player is ignored). `pass2/goalkeeper_attribution.py` attributes them from the lineup role (`positionId` of the goalkeeper position), after every other event of the job, so they skip frame extraction, tracking, crops, cap OCR and the auto-confirm gates. Goalkeeper Error keeps the spatial matcher.

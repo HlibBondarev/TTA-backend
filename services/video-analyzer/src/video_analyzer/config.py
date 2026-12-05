@@ -134,6 +134,9 @@ class Settings(BaseSettings):
     # Water-ROI and world-static suppression of Pass 2 ball and player detections (#204).
     # Thresholds live in the sport profile; this switch only turns the whole filter off.
     pass2_scene_filter: bool = Field(default=True)
+    # One bounded cap OCR retry on the runner-up tracked tracklet after OCR_CAP_COLOR_MISMATCH
+    # (#208): at most one extra OCR call per event, never with --skip-ocr, review-only.
+    pass2_cap_color_retry: bool = Field(default=True)
 
     # Pluggable Object Detector
     detector_provider: Literal["roboflow", "local_yolo", "onnx"] = Field(default="roboflow")

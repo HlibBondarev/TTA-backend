@@ -53,7 +53,10 @@ from video_analyzer.pass2.actor_matcher import (
     MatchedTracklet,
 )
 from video_analyzer.pass2.assist_scorer_guard import (
+    ActorIdentity,
     AssistScorerDecision,
+    RankedActor,
+    confident_cap,
     decide_assist,
     live_identity,
     ranked_actors,
@@ -62,6 +65,12 @@ from video_analyzer.pass2.assist_scorer_guard import (
     tracklet_boxes,
 )
 from video_analyzer.pass2.auto_confirm_gates import verified_conflict_indices
+from video_analyzer.pass2.cap_color_retry import (
+    REVIEW_OCR_CAP_COLOR_RETRY,
+    CapColorRetry,
+    CapColorRetryStatus,
+    runner_up_actor,
+)
 from video_analyzer.pass2.cap_resolver import BaseCapResolver, CapResolutionResult
 from video_analyzer.pass2.color_constants import cap_color_rejected
 from video_analyzer.pass2.crop_filters import CropSelectionContext
@@ -101,7 +110,7 @@ from video_analyzer.pass2.scene_filter import SceneFilter
 from video_analyzer.pass2.shot_direction import ShotDirectionCheck, candidate_shot_direction
 from video_analyzer.pass2.team_classifier import TeamClass
 from video_analyzer.pass2.time_anchoring import anchor_event_time, event_hint
-from video_analyzer.pass2.tracker import BoTSortTracker, TrackingResult
+from video_analyzer.pass2.tracker import BoTSortTracker, TrackingResult, Tracklet
 from video_analyzer.pipeline.anchor_refinement import refine_segmented_anchors
 from video_analyzer.pipeline.budget_scaling import ScaledJobLimits, scale_job_limits
 from video_analyzer.pipeline.orientation_stage import OrientationResolution, OrientationStage
@@ -192,6 +201,9 @@ class _PreparedEvent:
     # Guardrail evidence (#207): ball evidence of the pick and the shot-direction check.
     actor_ball_evidence: BallEvidence | None = None
     shot_direction: ShotDirectionCheck | None = None
+    # Runner-up crops for the single cap color retry (#208); released after Phase B.
+    retry_actor: RankedActor | None = None
+    retry_crops: SelectedCrops | None = None
 
     @property
     def matching_time_sec(self) -> float:
@@ -212,6 +224,8 @@ class _CapOutcome:
     used_fallback: bool = False
     blocked_by_breaker: bool = False
     warnings: list[str] = field(default_factory=list)
+    retry: CapColorRetry | None = None
+    """The single cap OCR retry after a cap color mismatch (#208); ``None`` when none ran."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -951,6 +965,8 @@ class VideoAnalysisOrchestrator:
             warnings.extend(outcome.warnings)
             if outcome.token_usage is not None:
                 result.usages.append(outcome.token_usage)
+            if outcome.retry is not None and outcome.retry.token_usage is not None:
+                result.usages.append(outcome.retry.token_usage)
         result.events = self._finish_events(prepared, outcomes, ctx, video_start_utc, counters)
         warnings.extend(self._attribution_summary(counters, debug_dir))
         warnings.extend(self._fallback_summary(outcomes, result.events))
@@ -998,7 +1014,8 @@ class VideoAnalysisOrchestrator:
         """``ASSIST_SAME_AS_SCORER`` verdict of every linked assist, keyed by 0-based position.
 
         Runs once every event has its pick and cap reading, because an assist and its goal may
-        be resolved in different Pass 2 batches.
+        be resolved in different Pass 2 batches. An event with an accepted cap color retry
+        (#208) is identified by the runner-up it was resolved to, not by its rejected pick.
         """
         profile = ctx.analysis.profile
         min_confidence = ctx.request.analysis_options.min_cap_confidence
@@ -1006,11 +1023,19 @@ class VideoAnalysisOrchestrator:
         for cause, goal in ctx.scorer_pairs:
             assist = prepared[cause]
             tracklets = assist.tracking.tracklets if assist.tracking is not None else []
-            assist_cap = cls._color_checked_cap(assist.candidate, outcomes[cause], ctx)
-            goal_cap = cls._color_checked_cap(prepared[goal].candidate, outcomes[goal], ctx)
+            assist_identity = _retry_identity(assist, outcomes[cause], min_confidence)
+            if assist_identity is None:
+                assist_cap = cls._color_checked_cap(assist.candidate, outcomes[cause], ctx)
+                assist_identity = live_identity(assist.match_result, assist_cap, min_confidence)
+            goal_identity = _retry_identity(prepared[goal], outcomes[goal], min_confidence)
+            if goal_identity is None:
+                goal_cap = cls._color_checked_cap(prepared[goal].candidate, outcomes[goal], ctx)
+                goal_identity = scorer_identity(
+                    prepared[goal].match_result, goal_cap, min_confidence
+                )
             decisions[cause] = decide_assist(
-                live_identity(assist.match_result, assist_cap, min_confidence),
-                scorer_identity(prepared[goal].match_result, goal_cap, min_confidence),
+                assist_identity,
+                goal_identity,
                 ranked_actors(assist.match_result),
                 {tracklet.track_id: tracklet_boxes(tracklet) for tracklet in tracklets},
                 prepared[goal].event_index,
@@ -1179,6 +1204,7 @@ class VideoAnalysisOrchestrator:
             ) or Pass2FailureReason.NO_PLAYER_TRACKLET_MATCHED
         else:
             self._select_crops(prepared, matched, frames, ctx)
+            self._select_retry_crops(prepared, frames, ctx)
         self._write_detection_overlay(prepared, frames, matched, ctx)
         return prepared
 
@@ -1344,7 +1370,7 @@ class VideoAnalysisOrchestrator:
             tracklet=matched.tracklet,
             frames=frames,
             max_crops=ctx.request.analysis_options.pass2_max_crops_per_track,
-            selection_context=self._crop_selection_context(prepared, matched, ctx),
+            selection_context=self._crop_selection_context(prepared, matched.tracklet, ctx),
             observation_report=prepared.crop_report,
         )
         prepared.timings.crop_selection_sec = time.monotonic() - started
@@ -1362,13 +1388,43 @@ class VideoAnalysisOrchestrator:
                 obs=matched.nearest_observation,
             )
 
+    def _select_retry_crops(
+        self,
+        prepared: _PreparedEvent,
+        frames: list[ExtractedFrame],
+        ctx: _Pass2Context,
+    ) -> None:
+        """Select the runner-up's crops for the single cap color retry (#208).
+
+        Runs while the window frames are still decoded, so Phase B can retry without decoding
+        again. Skipped with ``--skip-ocr``, when the retry is disabled, without crops of the
+        pick, and without an eligible runner-up.
+        """
+        if ctx.skip_ocr or not self._settings.pass2_cap_color_retry:
+            return
+        if prepared.selected_crops is None or prepared.tracking is None:
+            return
+        actor = runner_up_actor(prepared.match_result)
+        tracklet = _tracklet_by_id(prepared.tracking.tracklets, actor)
+        if actor is None or tracklet is None:
+            return
+        started = time.monotonic()
+        prepared.retry_crops = self._crop_selector.select_and_build_sheet(
+            tracklet=tracklet,
+            frames=frames,
+            max_crops=ctx.request.analysis_options.pass2_max_crops_per_track,
+            selection_context=self._crop_selection_context(prepared, tracklet, ctx),
+        )
+        prepared.timings.crop_selection_sec += time.monotonic() - started
+        prepared.retry_actor = actor if prepared.retry_crops is not None else None
+
     @staticmethod
     def _crop_selection_context(
         prepared: _PreparedEvent,
-        matched: MatchedTracklet,
+        tracklet: Tracklet,
         ctx: _Pass2Context,
     ) -> CropSelectionContext:
-        """Collect the event evidence used to filter and rank crops of the matched tracklet."""
+        """Collect the event evidence used to filter and rank crops of ``tracklet``."""
         analysis = ctx.analysis
         profile = analysis.profile
         tracklets = prepared.tracking.tracklets if prepared.tracking else []
@@ -1381,7 +1437,7 @@ class VideoAnalysisOrchestrator:
             opponent_color=analysis.hints.opponent_cap_color_hint,
             tracked_color=analysis.tracked_cap_color_hint,
             goalkeeper_color=profile.goalkeeper_cap_color,
-            other_tracklets=tuple(t for t in tracklets if t.track_id != matched.tracklet.track_id),
+            other_tracklets=tuple(t for t in tracklets if t.track_id != tracklet.track_id),
         )
 
     # -------------------------------------------------------- Pass 2 / Phase B
@@ -1404,10 +1460,13 @@ class VideoAnalysisOrchestrator:
         def resolve(item: _PreparedEvent) -> _CapOutcome:
             try:
                 outcome = self._resolve_cap(item, ctx, state)
+                outcome = self._retry_cap_color(item, outcome, ctx, state)
             finally:
-                # Release the crop bundle as soon as its outcome is recorded; later stages only
-                # need the outcome, so memory does not accumulate across a long match.
+                # Release the crop bundles as soon as the outcome is recorded; later stages only
+                # need the outcome, so memory does not accumulate across a long match. Releasing
+                # the runner-up bundle also makes a second retry of the event impossible.
                 item.selected_crops = None
+                item.retry_crops = None
             progress.advance("pass2_cap_resolution", _PHASE_B_PROGRESS_UNITS)
             return outcome
 
@@ -1429,7 +1488,7 @@ class VideoAnalysisOrchestrator:
 
         started = time.monotonic()
         try:
-            result, used_fallback = self._invoke_cap_resolver(item, ctx, state)
+            result, used_fallback = self._invoke_cap_resolver(item, item.selected_crops, ctx, state)
             outcome = _CapOutcome(
                 cap_result=result,
                 token_usage=result.token_usage,
@@ -1452,39 +1511,107 @@ class VideoAnalysisOrchestrator:
         outcome.elapsed_sec = time.monotonic() - started
         return outcome
 
+    def _retry_cap_color(
+        self,
+        item: _PreparedEvent,
+        outcome: _CapOutcome,
+        ctx: _Pass2Context,
+        state: _CapBreakerState,
+    ) -> _CapOutcome:
+        """Read the runner-up's cap once when the pick's reading failed the color guard (#208).
+
+        At most one extra resolver call per event: this method is the only caller for the
+        runner-up bundle, Phase B calls it once per event, and the bundle is released right
+        after. ``--skip-ocr`` never reaches a resolver.
+        """
+        crops, actor = item.retry_crops, item.retry_actor
+        if ctx.skip_ocr or crops is None or actor is None:
+            return outcome
+        if outcome.cap_result is None or not self._reading_rejected(
+            item.candidate, outcome.cap_result, ctx
+        ):
+            return outcome
+        started = time.monotonic()
+        outcome.retry = self._run_cap_color_retry(item, crops, actor, ctx, state)
+        outcome.elapsed_sec += time.monotonic() - started
+        logger.info(
+            "Pass 2 event #%d: cap color mismatch on the pick; retry on runner-up track %d: %s.",
+            item.event_index,
+            actor.track_id,
+            outcome.retry.status,
+        )
+        return outcome
+
+    def _run_cap_color_retry(
+        self,
+        item: _PreparedEvent,
+        crops: SelectedCrops,
+        actor: RankedActor,
+        ctx: _Pass2Context,
+        state: _CapBreakerState,
+    ) -> CapColorRetry:
+        """One resolver call on the runner-up's crops; a failure keeps the first outcome."""
+        try:
+            result, _ = self._invoke_cap_resolver(
+                item, crops, ctx, state, fallback_after_attempt=False
+            )
+        except GeminiCallBlockedError as exc:
+            state.block(exc.reason, exc.detail)
+            return CapColorRetry(actor, CapColorRetryStatus.FAILED, error=str(exc.reason))
+        except Exception as exc:
+            logger.warning("Cap color retry failed for event #%d: %s", item.event_index, exc)
+            usage = getattr(exc, "token_usage", None)
+            return CapColorRetry(
+                actor,
+                CapColorRetryStatus.FAILED,
+                error=str(exc),
+                token_usage=usage if isinstance(usage, GeminiTokenUsage) else None,
+            )
+        rejected = self._reading_rejected(item.candidate, result, ctx)
+        status = CapColorRetryStatus.REJECTED if rejected else CapColorRetryStatus.ACCEPTED
+        return CapColorRetry(actor, status, result, token_usage=result.token_usage)
+
     def _invoke_cap_resolver(
         self,
         item: _PreparedEvent,
+        crops: SelectedCrops | None,
         ctx: _Pass2Context,
         state: _CapBreakerState,
+        *,
+        fallback_after_attempt: bool = True,
     ) -> tuple[CapResolutionResult, bool]:
-        """Call the primary resolver, or the local fallback once the Gemini breaker is open."""
+        """Call the primary resolver, or the local fallback once the Gemini breaker is open.
+
+        With ``fallback_after_attempt=False`` a failed primary call is re-raised instead of
+        falling back, so the call makes at most one resolver call (the #208 retry bound).
+        """
+        assert crops is not None
         if state.reason is None:
             try:
-                return self._call_resolver(self._cap_resolver, item, ctx), False
+                return self._call_resolver(self._cap_resolver, item, crops, ctx), False
             except GeminiCallBlockedError as exc:
                 state.block(exc.reason, exc.detail)
-                if self._fallback_cap_resolver is None:
+                if self._fallback_cap_resolver is None or not fallback_after_attempt:
                     raise
         if self._fallback_cap_resolver is None:
             assert state.reason is not None
             raise GeminiCallBlockedError("pass2", state.reason, state.detail)
         with state.fallback_lock:
-            return self._call_resolver(self._fallback_cap_resolver, item, ctx), True
+            return self._call_resolver(self._fallback_cap_resolver, item, crops, ctx), True
 
     @staticmethod
     def _call_resolver(
         resolver: BaseCapResolver,
         item: _PreparedEvent,
+        crops: SelectedCrops,
         ctx: _Pass2Context,
     ) -> CapResolutionResult:
-        assert item.selected_crops is not None
         profile = ctx.analysis.profile
         expected_color = profile.expected_actor_cap_color(
             item.candidate.definition.event_definition_id, ctx.cap_color_hint
         )
         return resolver.resolve(
-            selected_crops=item.selected_crops,
+            selected_crops=crops,
             allowed_cap_numbers=ctx.allowed_caps,
             cap_color_hint=expected_color or item.candidate.cap_color_hint,
             crop_subject=profile.pass2_crop_subject,
@@ -1539,11 +1666,14 @@ class VideoAnalysisOrchestrator:
         )
         lineup = self._resolve_lineup(item, outcome, ctx, expected_color)
         lineup = self._apply_guardrails(lineup, item, ctx, assist_decision)
+        # A retry only runs after the first reading failed the cap color guard.
+        color_rejected = lineup.gate_outcomes.get(REVIEW_OCR_CAP_COLOR_MISMATCH, False)
         counters.record_event(
             item.match_result,
-            lineup.gate_outcomes.get(REVIEW_OCR_CAP_COLOR_MISMATCH, False),
+            color_rejected or outcome.retry is not None,
             MIN_BALL_DETECTIONS,
         )
+        counters.record_retry(outcome.retry)
         if ctx.debug_dir is not None:
             guardrails = self._guardrail_debug(item, assist_decision)
             self._write_event_json(
@@ -1594,7 +1724,9 @@ class VideoAnalysisOrchestrator:
         ctx: _Pass2Context,
         expected_color: str | None,
     ) -> LineupMatchOutcome:
-        cand = item.candidate
+        retry = outcome.retry
+        if retry is not None and retry.accepted:
+            return self._retry_lineup(item, retry, ctx, expected_color)
         failure = item.failure_reason or outcome.failure_reason
         ball = item.actor_ball_evidence
         has_ball_evidence = ball.present if ball is not None else None
@@ -1608,19 +1740,54 @@ class VideoAnalysisOrchestrator:
             if item.actor_match_score is not None
             else None
         )
+        return self._lineup_from_reading(
+            item,
+            outcome.cap_result,
+            evidence,
+            ctx,
+            expected_color,
+            failure=str(failure) if failure is not None else None,
+        )
+
+    def _retry_lineup(
+        self,
+        item: _PreparedEvent,
+        retry: CapColorRetry,
+        ctx: _Pass2Context,
+        expected_color: str | None,
+    ) -> LineupMatchOutcome:
+        """Lineup candidates from the accepted retry reading, always sent to review (#208).
+
+        The event already showed one wrong pick, so the runner-up's reading only ranks the
+        candidates; the lineup entry stays unresolved under ``OCR_CAP_COLOR_RETRY``.
+        """
+        evidence = ActorEvidence(retry.actor.score, retry.actor.team_class)
+        lineup = self._lineup_from_reading(item, retry.cap_result, evidence, ctx, expected_color)
+        return flag_for_review(lineup, REVIEW_OCR_CAP_COLOR_RETRY)
+
+    def _lineup_from_reading(
+        self,
+        item: _PreparedEvent,
+        cap_result: CapResolutionResult | None,
+        evidence: ActorEvidence | None,
+        ctx: _Pass2Context,
+        expected_color: str | None,
+        failure: str | None = None,
+    ) -> LineupMatchOutcome:
+        """Resolve the lineup from one cap reading, then apply the cap color guard."""
+        cand = item.candidate
         lineup = self._lineup_matcher.resolve(
             candidate=cand,
-            cap_result=outcome.cap_result,
+            cap_result=cap_result,
             context=ctx.analysis,
             min_cap_confidence=ctx.request.analysis_options.min_cap_confidence,
             has_spatial_hint=item.has_spatial_hint,
             actor_match_tied=item.actor_match_tied,
             cap_ambiguous=item.cap_ambiguous,
-            pass2_failure_reason=str(failure) if failure is not None else None,
+            pass2_failure_reason=failure,
             actor_evidence=evidence,
             conflicting_event_nearby=item.event_index in ctx.conflict_indices,
         )
-        cap_result = outcome.cap_result
         return self._apply_cap_color_guard(
             lineup,
             cand,
@@ -1656,6 +1823,7 @@ class VideoAnalysisOrchestrator:
             review_reasons=lineup.review_reasons,
             goalkeeper_attribution=goalkeeper_attribution,
             guardrails=guardrails,
+            cap_color_retry=outcome.retry.to_debug_dict() if outcome.retry else None,
         )
         if ctx.debug_dir is not None:
             write_event_json(ctx.debug_dir, item.event_index, build_event_payload(record))
@@ -1751,19 +1919,25 @@ class VideoAnalysisOrchestrator:
         the boxes instead of matching on it.
         """
         cap = outcome.cap_result
-        if cap is None:
+        if cap is None or cls._reading_rejected(candidate, cap, ctx):
             return None
+        return cap
+
+    @staticmethod
+    def _reading_rejected(
+        candidate: Pass1EventCandidate, cap: CapResolutionResult, ctx: _Pass2Context
+    ) -> bool:
+        """The cap reading's colors contradict the expected actor (``OCR_CAP_COLOR_MISMATCH``)."""
         analysis = ctx.analysis
         expected = analysis.profile.expected_actor_cap_color(
             candidate.definition.event_definition_id, analysis.tracked_cap_color_hint
         )
-        rejected = cap_color_rejected(
+        return cap_color_rejected(
             cap.observed_cap_color,
             cap.tile_cap_colors,
             expected,
             analysis.hints.opponent_cap_color_hint,
         )
-        return None if rejected else cap
 
     @staticmethod
     def _normalize_cap_color_hint(value: str | None) -> str:
@@ -1816,6 +1990,27 @@ def _log_role_window(
         delta,
         default.before_sec,
     )
+
+
+def _tracklet_by_id(tracklets: Sequence[Tracklet], actor: RankedActor | None) -> Tracklet | None:
+    """The tracklet of ``actor``; ``None`` without an actor or when it is not in the window."""
+    if actor is None:
+        return None
+    return next((t for t in tracklets if t.track_id == actor.track_id), None)
+
+
+def _retry_identity(
+    item: _PreparedEvent, outcome: _CapOutcome, min_confidence: float
+) -> ActorIdentity | None:
+    """The accepted cap color retry's tracklet and reading (#208); ``None`` without one."""
+    retry = outcome.retry
+    if retry is None or not retry.accepted or item.tracking is None:
+        return None
+    tracklet = _tracklet_by_id(item.tracking.tracklets, retry.actor)
+    if tracklet is None:
+        return None
+    cap = confident_cap(retry.cap_result, min_confidence)
+    return ActorIdentity(tracklet.track_id, tracklet_boxes(tracklet), cap)
 
 
 def _append_reason(reasons: list[str], reason: str) -> None:
