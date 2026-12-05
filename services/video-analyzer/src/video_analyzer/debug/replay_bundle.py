@@ -19,6 +19,7 @@ from video_analyzer.debug.models import (
     CHUNK_RAW_GLOB,
     PASS1_DIRNAME,
     AnchorReconciliationArtifact,
+    GoalCausesArtifact,
     GoalLinksArtifact,
     MergedCandidatesArtifact,
     Pass1ChunkRawArtifact,
@@ -26,6 +27,7 @@ from video_analyzer.debug.models import (
     StagesArtifact,
     VerdictsArtifact,
     anchor_reconciliation_path,
+    goal_causes_path,
     goal_links_path,
     merged_candidates_path,
     period_segmentation_path,
@@ -52,6 +54,7 @@ class ReplayBundle:
     period_segmentation: PeriodSegmentationArtifact | None = None
     goal_links: GoalLinksArtifact | None = None
     stages: StagesArtifact | None = None
+    goal_causes: GoalCausesArtifact | None = None
 
 
 def load_replay_bundle(debug_dir: Path) -> ReplayBundle:
@@ -85,6 +88,7 @@ def load_replay_bundle(debug_dir: Path) -> ReplayBundle:
         ),
         goal_links=_load_optional(goal_links_path(root), GoalLinksArtifact),
         stages=_load_optional(stages_path(root), StagesArtifact),
+        goal_causes=_load_optional(goal_causes_path(root), GoalCausesArtifact),
     )
     _ensure_single_job(bundle)
     return bundle
@@ -106,6 +110,7 @@ def replay_bundle_paths(debug_dir: Path) -> list[Path]:
         period_segmentation_path(root),
         goal_links_path(root),
         stages_path(root),
+        goal_causes_path(root),
     )
     return [*_chunk_paths(root), *(path for path in optional if path.is_file())]
 
@@ -124,6 +129,7 @@ def _ensure_single_job(bundle: ReplayBundle) -> None:
         bundle.period_segmentation,
         bundle.goal_links,
         bundle.stages,
+        bundle.goal_causes,
     ]
     job_ids = {str(artifact.job_id) for artifact in artifacts if artifact is not None}
     if len(job_ids) > 1:

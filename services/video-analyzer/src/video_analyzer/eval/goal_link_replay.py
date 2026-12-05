@@ -146,7 +146,7 @@ def replay_draft_goal_links(
         flagged_on_goals_before=_flags_on_goals(items, events, goal_ids),
     )
     anchors = draft_anchor_candidates(replayed)
-    verified = _verified_stoppage_starts(verdicts)
+    verified = verified_stoppage_starts(verdicts)
     for anchor in anchors:
         if anchor.type == TimeAnchorType.STOPPAGE_START:
             anchor.verified = round(anchor.video_time_sec, _TIME_DECIMALS) in verified
@@ -257,7 +257,7 @@ def _flags_on_goals(
     )
 
 
-def _verified_stoppage_starts(verdicts: VerdictsArtifact | None) -> frozenset[float]:
+def verified_stoppage_starts(verdicts: VerdictsArtifact | None) -> frozenset[float]:
     """Times of the ``StoppageStart`` anchors the verifier kept with an explicit ``keep``."""
     if verdicts is None:
         return frozenset()
