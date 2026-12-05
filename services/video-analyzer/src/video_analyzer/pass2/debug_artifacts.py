@@ -16,6 +16,7 @@ import numpy as np
 
 from video_analyzer.media.ffmpeg_client import ExtractedFrame
 from video_analyzer.pass2.actor_matcher import ActorMatchResult
+from video_analyzer.pass2.cap_color_retry import CapColorRetry, retry_counts
 from video_analyzer.pass2.cap_resolver import CapResolutionResult
 from video_analyzer.pass2.tracker import BBox, FrameDetection, TrackingResult, Tracklet
 
@@ -157,6 +158,8 @@ class Pass2DebugRecord:
     """Role-based goalkeeper decision (#180); only strict goalkeeper events carry one."""
     guardrails: dict[str, object] | None = None
     """Shot-direction and assist-scorer decisions (#207); only events they apply to carry one."""
+    cap_color_retry: dict[str, object] | None = None
+    """The single cap OCR retry after a cap color mismatch (#208); only events that ran one."""
 
 
 def build_event_payload(record: Pass2DebugRecord) -> dict[str, Any]:
@@ -199,6 +202,8 @@ def build_event_payload(record: Pass2DebugRecord) -> dict[str, Any]:
         payload["goalkeeperAttribution"] = record.goalkeeper_attribution
     if record.guardrails is not None:
         payload["guardrails"] = record.guardrails
+    if record.cap_color_retry is not None:
+        payload["capColorRetry"] = record.cap_color_retry
     return payload
 
 
@@ -220,6 +225,7 @@ class Pass2Counters:
     ball_detections_in_windows: int = 0
     events_with_ball_evidence: int = 0
     per_event_ball_counts: list[int] = field(default_factory=list)
+    cap_color_retries: list[CapColorRetry] = field(default_factory=list)
 
     def record_event(
         self,
@@ -238,6 +244,11 @@ class Pass2Counters:
         self.per_event_ball_counts.append(ball_count)
         self.events_with_ball_evidence += int(ball_count >= min_ball_detections)
 
+    def record_retry(self, retry: CapColorRetry | None) -> None:
+        """Count one event's cap color retry (#208); ``None`` when the event ran none."""
+        if retry is not None:
+            self.cap_color_retries.append(retry)
+
     @property
     def mean_ball_detections(self) -> float:
         """Mean ball detections per event window (0.0 when no event was tracked)."""
@@ -251,9 +262,12 @@ class Pass2Counters:
 
     def summary_line(self) -> str:
         """Return a concise one-line summary of the counters."""
+        retries = retry_counts(self.cap_color_retries)
         return (
             f"Pass 2 actor attribution: {self.opponent_exclusions} opponent tracklet "
             f"exclusion(s), {self.ocr_color_rejections} OCR cap-color rejection(s), "
+            f"{len(self.cap_color_retries)} cap-color retry(ies) "
+            f"({', '.join(f'{count} {status.lower()}' for status, count in retries.items())}), "
             f"{self.mean_ball_detections:.1f} ball detections per event window "
             f"({self.events_with_ball_evidence}/{self.events} events with ball evidence)."
         )
@@ -264,6 +278,7 @@ class Pass2Counters:
             "events": self.events,
             "opponentTrackletExclusions": self.opponent_exclusions,
             "ocrCapColorRejections": self.ocr_color_rejections,
+            "capColorRetries": retry_counts(self.cap_color_retries),
             "meanBallDetectionsPerWindow": round(self.mean_ball_detections, 3),
             "eventsWithBallEvidence": self.events_with_ball_evidence,
             "summary": self.summary_line(),

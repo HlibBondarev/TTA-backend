@@ -183,6 +183,85 @@ water share of 0.0 while 6342/6346 in-water player boxes scored at least 0.25.
 
 
 @dataclass(frozen=True, slots=True)
+class CapColorVoteSpec:
+    """How head-zone pixels are cleaned before the HSV team vote, and how far it overrules labels.
+
+    Introduced by #208. Two kinds of pixel are ignored before the color shares are computed:
+
+    * **Specular glare**: bright and unsaturated, so it would read as a white cap. Glare is a
+      highlight, so it is masked only while it covers a minority of the zone: a zone that is
+      mostly that bright is an overexposed white cap, not glare.
+    * **Water**: pixels close to the color of the water right around the player. The water
+      pixels of a ring around the player box are found with the #204 water color test (the
+      hue band and weak saturation floor of :class:`WaterMaskSpec`); their median color is the
+      local water reference. A local reference follows shade and glare across the pool, which
+      no fixed range can: shaded water here has the color of the navy caps of other footage.
+
+    The shares are then measured over the remaining pixels. A detector label that contradicts
+    strong HSV evidence is down-weighted, because the detector calls most blue caps white.
+
+    OpenCV HSV convention: hue 0-179, saturation and value 0-255.
+
+    Attributes:
+        specular_value_min: Brightest-pixel threshold of glare.
+        specular_saturation_max: Glare is at most this saturated.
+        specular_max_zone_share: Glare is masked only while it covers at most this share of
+            the zone.
+        water_ring_scale: Width of the reference ring around the player box, in box sizes per
+            side.
+        water_ring_min_share: Share of the ring pixels that must pass the water color test for
+            a usable reference; below it no pixel is masked as water.
+        water_hue_tolerance: Largest hue distance of a water pixel from the reference.
+        water_saturation_tolerance: Largest saturation distance of a water pixel.
+        water_value_tolerance: Largest value distance of a water pixel.
+        min_kept_pixel_share: Smallest share of zone pixels left after masking for a vote.
+        strong_hsv_min_votes: Fewest tracked-or-opponent HSV votes of strong HSV evidence.
+        strong_hsv_min_share: Share of those votes one team needs for strong HSV evidence.
+        contradicting_label_weight: Factor on the label votes for the other team.
+    """
+
+    specular_value_min: int
+    specular_saturation_max: int
+    specular_max_zone_share: float
+    water_ring_scale: float
+    water_ring_min_share: float
+    water_hue_tolerance: int
+    water_saturation_tolerance: int
+    water_value_tolerance: int
+    min_kept_pixel_share: float
+    strong_hsv_min_votes: int
+    strong_hsv_min_share: float
+    contradicting_label_weight: float
+
+
+WATER_POLO_CAP_COLOR_VOTE_SPEC = CapColorVoteSpec(
+    specular_value_min=230,
+    specular_saturation_max=30,
+    specular_max_zone_share=0.25,
+    water_ring_scale=0.5,
+    water_ring_min_share=0.3,
+    water_hue_tolerance=8,
+    water_saturation_tolerance=40,
+    water_value_tolerance=30,
+    min_kept_pixel_share=0.15,
+    strong_hsv_min_votes=2,
+    strong_hsv_min_share=0.75,
+    contradicting_label_weight=0.25,
+)
+"""Checked offline on the Rerun #1 windows (#208), against 97 hand-labelled tracklets.
+
+Of 40 blue-capped tracklets, 17 were classified as the tracked team before and 7 after; 16 and
+33 were excluded as opponents. All 57 white-capped tracklets kept their class (55 tracked, 2
+opponent). Shaded water (hue ~106, saturation ~45, value ~75) had voted for navy, and bright
+ripples (saturation ~30-50, value ~105-130) for white. The result is flat for hue tolerances
+of 6-12, saturation tolerances of 40-60, value tolerances of 25-45, ring scales of 0.3-0.8 and
+label weights of 0.25-0.35. Clip 1 navy caps (saturation ~56) stay outside the saturation
+tolerance of their water (saturation ~105). No head-zone pixel of Rerun #1 is brighter than
+value ~180, so the glare thresholds only act on brighter footage.
+"""
+
+
+@dataclass(frozen=True, slots=True)
 class BallFilterSpec:
     """World-static suppression and temporal selection of Pass 2 ball candidates (#204).
 
@@ -626,6 +705,14 @@ class SportProfile(ABC):
     @property
     def water_mask_spec(self) -> WaterMaskSpec | None:
         """Water region of a Pass 2 window (#204); ``None`` for sports not played in water."""
+        return None
+
+    @property
+    def cap_color_vote_spec(self) -> CapColorVoteSpec | None:
+        """Pixel masking and label down-weighting of the HSV team vote (#208).
+
+        ``None`` keeps the plain vote: no pixel is masked and labels keep their weight.
+        """
         return None
 
     @property
@@ -1269,6 +1356,10 @@ class WaterPoloProfile(SportProfile):
     @property
     def water_mask_spec(self) -> WaterMaskSpec | None:
         return WATER_POLO_WATER_MASK_SPEC
+
+    @property
+    def cap_color_vote_spec(self) -> CapColorVoteSpec | None:
+        return WATER_POLO_CAP_COLOR_VOTE_SPEC
 
     @property
     def period_start_lead_sec(self) -> float:

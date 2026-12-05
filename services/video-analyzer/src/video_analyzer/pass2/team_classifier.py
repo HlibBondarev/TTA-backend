@@ -11,6 +11,10 @@ Every observation of a tracklet votes (#205): a tracklet only spans one Pass 2 w
 by default), within which a cap color cannot change. The class therefore no longer depends on the
 event time, so an anchored time cannot flip it. A vote split between both teams is reported as
 ``TEAM_VOTE_MIXED``, a hint that the tracker switched identities between two players.
+
+With a :class:`~video_analyzer.sport.profile.CapColorVoteSpec` (#208), glare and local water
+pixels are masked before the HSV shares are computed, and label votes that contradict strong HSV
+evidence are down-weighted: the detector calls most blue caps white.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ from typing import TYPE_CHECKING
 import cv2
 import numpy as np
 
+from video_analyzer.pass2.cap_pixel_mask import ZoneColorSample, masked_zone_color_shares
 from video_analyzer.pass2.color_constants import (
     COLOR_ZONE_BOTTOM_FRACTION,
     COLOR_ZONE_HORIZONTAL_INSET,
@@ -45,7 +50,12 @@ from video_analyzer.pass2.color_constants import (
     normalize_color_name,
 )
 from video_analyzer.pass2.tracker import BBox, Tracklet, TrackletObservation, upper_body_cap_zone
-from video_analyzer.sport.profile import DEFAULT_CAP_ZONE_GEOMETRY, CapZoneGeometry
+from video_analyzer.sport.profile import (
+    DEFAULT_CAP_ZONE_GEOMETRY,
+    CapColorVoteSpec,
+    CapZoneGeometry,
+    WaterMaskSpec,
+)
 
 if TYPE_CHECKING:
     from video_analyzer.media.ffmpeg_client import ExtractedFrame
@@ -79,6 +89,12 @@ class TeamEvidence:
     opponent_share: float = 0.0
     """Weighted share of votes pointing at the opponent; with ``tracked_share`` it sums to 1
     whenever any team vote was cast."""
+    specular_pixel_share: float = 0.0
+    """Mean share of the sampled head-zone pixels masked as glare (#208)."""
+    water_pixel_share: float = 0.0
+    """Mean share of the sampled head-zone pixels masked as water (#208)."""
+    down_weighted_label: TeamClass | None = None
+    """Team whose label votes were down-weighted against strong HSV evidence (#208)."""
 
     @property
     def vote_mixed(self) -> bool:
@@ -109,6 +125,13 @@ class TeamEvidence:
             "observationCount": self.observation_count,
             "trackedShare": round(self.tracked_share, 4),
             "opponentShare": round(self.opponent_share, 4),
+            "maskedPixelShares": {
+                "specular": round(self.specular_pixel_share, 4),
+                "water": round(self.water_pixel_share, 4),
+            },
+            "downWeightedLabel": (
+                None if self.down_weighted_label is None else str(self.down_weighted_label)
+            ),
             "diagnostics": list(self.diagnostics),
         }
 
@@ -122,6 +145,10 @@ class TeamClassificationSpec:
     goalkeeper_token: str | None = None
     goalkeeper_color: str | None = None
     geometry: CapZoneGeometry = DEFAULT_CAP_ZONE_GEOMETRY
+    vote: CapColorVoteSpec | None = None
+    """Glare/water masking and label down-weighting (#208); ``None`` keeps the plain vote."""
+    water: WaterMaskSpec | None = None
+    """#204 water color test that finds the local water reference of the masking."""
 
     @classmethod
     def from_context(cls, context: AnalysisContext) -> TeamClassificationSpec:
@@ -133,6 +160,8 @@ class TeamClassificationSpec:
             goalkeeper_token=profile.goalkeeper_label_token,
             goalkeeper_color=profile.goalkeeper_cap_color,
             geometry=profile.cap_zone_geometry,
+            vote=profile.cap_color_vote_spec,
+            water=profile.water_mask_spec,
         )
 
     def goalkeeper_panel_color(self) -> str | None:
@@ -254,6 +283,42 @@ class _VoteTally:
     goalkeeper_hsv_flags: int = 0
     observations: int = 0
     hsv_observations: int = 0
+    masked_samples: int = 0
+    specular_share_sum: float = 0.0
+    water_share_sum: float = 0.0
+    down_weighted_label: TeamClass | None = None
+    """Team whose label votes count with ``down_weight_factor`` (#208)."""
+    down_weight_factor: float = 1.0
+
+    def add_masked_shares(self, sample: ZoneColorSample) -> None:
+        """Accumulate what the glare and water masks removed from one observation (#208)."""
+        self.masked_samples += 1
+        self.specular_share_sum += sample.specular_share
+        self.water_share_sum += sample.water_share
+
+    def mean_masked_share(self, total: float) -> float:
+        return total / self.masked_samples if self.masked_samples else 0.0
+
+    def contradicted_label(self, vote: CapColorVoteSpec | None) -> TeamClass | None:
+        """The team whose label votes contradict strong HSV evidence (#208), if any.
+
+        HSV evidence is strong when enough observations cast a team vote and one team holds the
+        configured share of them; the labels of the other team are then contradicted.
+        """
+        if vote is None:
+            return None
+        tracked = self.hsv_votes[TeamClass.TRACKED]
+        opponent = self.hsv_votes[TeamClass.OPPONENT]
+        total = tracked + opponent
+        if total < vote.strong_hsv_min_votes:
+            return None
+        contradicted = None
+        if opponent >= vote.strong_hsv_min_share * total:
+            contradicted = TeamClass.TRACKED
+        elif tracked >= vote.strong_hsv_min_share * total:
+            contradicted = TeamClass.OPPONENT
+        # Only labels that were actually cast can be down-weighted.
+        return contradicted if contradicted and self.label_votes[contradicted] else None
 
     @property
     def tracked_promotion_blocked(self) -> bool:
@@ -265,8 +330,9 @@ class _VoteTally:
         )
 
     def class_weight(self, team_class: TeamClass) -> float:
+        label_factor = self.down_weight_factor if team_class is self.down_weighted_label else 1.0
         return (
-            LABEL_VOTE_WEIGHT * self.label_votes[team_class]
+            LABEL_VOTE_WEIGHT * label_factor * self.label_votes[team_class]
             + HSV_VOTE_WEIGHT * self.hsv_votes[team_class]
         )
 
@@ -297,6 +363,22 @@ class _HsvVote:
 
     team_class: TeamClass | None = None
     goalkeeper_flag: bool = False
+    sample: ZoneColorSample | None = None
+    """Masked color sample (#208); ``None`` for the plain vote or an unsamplable zone."""
+
+
+def _zone_sample(
+    native: np.ndarray,
+    obs: TrackletObservation,
+    names: list[str],
+    spec: TeamClassificationSpec,
+) -> ZoneColorSample | None:
+    """Color shares of the observation's color zone; masked when the spec has a vote spec."""
+    zone = observation_color_zone(obs, spec.geometry)
+    if spec.vote is None:
+        shares = head_zone_color_shares(native, zone, names)
+        return ZoneColorSample(shares) if shares else None
+    return masked_zone_color_shares(native, zone, obs.bbox_xyxy, names, spec.vote, spec.water)
 
 
 def _label_mentions(label: str, color: str | None) -> bool:
@@ -389,7 +471,7 @@ class TeamClassifier:
                 self._add_frame_hsv_votes(
                     frames_by_index.get(frame_index), by_frame[frame_index], palette, spec
                 )
-        return {track_id: self._resolve(tally) for track_id, tally in tallies.items()}
+        return {track_id: self._resolve(tally, spec.vote) for track_id, tally in tallies.items()}
 
     def _add_frame_hsv_votes(
         self,
@@ -409,6 +491,8 @@ class TeamClassifier:
             if hsv.team_class is not None:
                 tally.hsv_votes[hsv.team_class] += 1
             tally.goalkeeper_hsv_flags += int(hsv.goalkeeper_flag)
+            if hsv.sample is not None:
+                tally.add_masked_shares(hsv.sample)
 
     @staticmethod
     def _add_label_vote(
@@ -433,13 +517,14 @@ class TeamClassifier:
         the base wins the team vote while the panels still raise the goalkeeper flag. Panels
         without any dominant base color vote for the goalkeeper class itself.
         """
-        zone = observation_color_zone(obs, spec.geometry)
         names = list(palette) + (
             [panel_color] if panel_color and panel_color not in palette else []
         )
-        shares = head_zone_color_shares(native, zone, names)
+        sample = _zone_sample(native, obs, names, spec)
+        shares = sample.shares if sample is not None else {}
+        masked = sample if spec.vote is not None else None
         if not shares:
-            return _HsvVote()
+            return _HsvVote(sample=masked)
         winner = max(palette, key=lambda name: shares[name])
         team_class = palette[winner] if shares[winner] >= self._min_pixel_share else None
         panel_flag = (
@@ -447,9 +532,12 @@ class TeamClassifier:
         )
         if team_class is None and panel_flag:
             team_class = TeamClass.GOALKEEPER
-        return _HsvVote(team_class, panel_flag or team_class is TeamClass.GOALKEEPER)
+        return _HsvVote(team_class, panel_flag or team_class is TeamClass.GOALKEEPER, masked)
 
-    def _resolve(self, tally: _VoteTally) -> TeamEvidence:
+    def _resolve(self, tally: _VoteTally, vote: CapColorVoteSpec | None = None) -> TeamEvidence:
+        tally.down_weighted_label = tally.contradicted_label(vote)
+        if vote is not None and tally.down_weighted_label is not None:
+            tally.down_weight_factor = vote.contradicting_label_weight
         team_total = tally.team_weight_total
         opponent_share = tally.class_weight(TeamClass.OPPONENT) / team_total if team_total else 0.0
         tracked_share = tally.class_weight(TeamClass.TRACKED) / team_total if team_total else 0.0
@@ -466,6 +554,9 @@ class TeamClassifier:
             observation_count=tally.observations,
             tracked_share=tracked_share,
             opponent_share=opponent_share,
+            specular_pixel_share=tally.mean_masked_share(tally.specular_share_sum),
+            water_pixel_share=tally.mean_masked_share(tally.water_share_sum),
+            down_weighted_label=tally.down_weighted_label,
         )
 
     def _pick_class(
