@@ -52,6 +52,13 @@ def _manifest(job_id: UUID) -> Pass2RunManifest:
 # ----------------------------------------------------------------------------- loader
 
 
+def test_load_rejects_event_indices_that_normalize_to_the_same_event(tmp_path: Path) -> None:
+    path = _write_labels(tmp_path / "labels.json", {"1": 12, "01": 7})
+
+    with pytest.raises(ActorTrackLabelError, match="Event 1 is labelled more than once"):
+        load_actor_track_labels(path)
+
+
 def test_load_reads_track_ids_and_nulls(tmp_path: Path) -> None:
     path = _write_labels(tmp_path / "labels.json", {"1": 12, "2": None, "10": 0})
 
@@ -97,7 +104,13 @@ def test_guard_accepts_the_matching_run() -> None:
     labels = ActorTrackLabels(JOB_ID, {1: 3})
 
     require_matching_run(labels, draft_job_id=str(JOB_ID), manifest=_manifest(JOB_ID))
-    require_matching_run(labels, draft_job_id=str(JOB_ID), manifest=None)
+
+
+def test_guard_rejects_a_debug_dir_without_a_run_manifest() -> None:
+    labels = ActorTrackLabels(JOB_ID, {1: 3})
+
+    with pytest.raises(ActorTrackLabelError, match="no Pass 2 run manifest"):
+        require_matching_run(labels, draft_job_id=str(JOB_ID), manifest=None)
 
 
 def test_guard_rejects_a_draft_of_another_run() -> None:
@@ -252,8 +265,22 @@ def test_cli_refuses_a_debug_dir_manifest_of_another_run(
     assert "debug directory holds job" in capsys.readouterr().err
 
 
+def test_cli_never_overwrites_the_run_manifest_with_the_report(tmp_path: Path) -> None:
+    draft, debug_dir = _cli_inputs(tmp_path)
+    write_manifest(debug_dir, _manifest(JOB_ID))
+    manifest_path = debug_dir / "pass2_run.json"
+    before = manifest_path.read_bytes()
+    labels = _write_labels(tmp_path / "labels.json", {"1": SHOOTER_ID})
+
+    status = cli_main(_cli_args(draft, debug_dir, labels, "--json-out", str(manifest_path)))
+
+    assert status == 2
+    assert manifest_path.read_bytes() == before
+
+
 def test_cli_never_overwrites_the_labels_file(tmp_path: Path) -> None:
     draft, debug_dir = _cli_inputs(tmp_path)
+    write_manifest(debug_dir, _manifest(JOB_ID))
     labels = _write_labels(tmp_path / "labels.json", {"1": SHOOTER_ID})
     before = labels.read_bytes()
 

@@ -9,7 +9,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -637,6 +637,7 @@ class VideoAnalysisOrchestrator:
         warnings: list[str] = []
         with job_scope(scope):
             probe = self._ffmpeg.probe(replay.video_path)
+            self._apply_duration_scaled_limits(scope, probe)
             result = self._run_pass2(
                 video_path=replay.video_path,
                 probe=probe,
@@ -987,6 +988,8 @@ class VideoAnalysisOrchestrator:
         """Attribute a strict goalkeeper event from the lineup role (no tracking, crops or OCR)."""
         attribution = attribute_goalkeeper(item.candidate, goalkeeper_ctx)
         lineup = self._goalkeeper_lineup_outcome(attribution)
+        if ctx.skip_ocr:
+            lineup = replace(lineup, match_lineup_id=None, resolved_cap_number=None)
         counters.record_event(None, False, MIN_BALL_DETECTIONS)
         if ctx.debug_dir is not None:
             self._write_event_json(

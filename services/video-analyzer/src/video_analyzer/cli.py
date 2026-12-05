@@ -81,7 +81,7 @@ from video_analyzer.eval.orientation_replay import (
     oracle_period1_defended_side,
     replay_orientation,
 )
-from video_analyzer.eval.pass2_run import read_manifest
+from video_analyzer.eval.pass2_run import PASS2_RUN_MANIFEST_NAME, read_manifest
 from video_analyzer.eval.period_replay import (
     PeriodReplay,
     oracle_boundary_anchors,
@@ -1171,7 +1171,10 @@ def _run_replay_actor_refinement(args: argparse.Namespace) -> int:
             "(missing record, pre-#183 record or invalid block); the replay is incomplete.",
             file=sys.stderr,
         )
-    guarded = (*inputs, Path(args.actor_labels).resolve()) if args.actor_labels else inputs
+    guarded = inputs
+    if args.actor_labels:
+        manifest_path = Path(args.debug_dir) / PASS2_RUN_MANIFEST_NAME
+        guarded = (*inputs, Path(args.actor_labels).resolve(), manifest_path.resolve())
     return _write_json_report(args.json_out, payload, guarded)
 
 

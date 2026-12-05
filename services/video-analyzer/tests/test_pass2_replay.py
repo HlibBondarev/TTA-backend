@@ -6,6 +6,7 @@ import copy
 import json
 from dataclasses import fields
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -39,6 +40,7 @@ from video_analyzer.eval.pass2_replay import (
 from video_analyzer.eval.pass2_run import read_manifest
 from video_analyzer.pass1.models import Pass1EventCandidate
 from video_analyzer.pass2.cap_resolver import BaseCapResolver, CapResolutionResult
+from video_analyzer.pipeline import orchestrator as orchestrator_module
 from video_analyzer.pipeline.factory import ForbiddenCapResolver, assemble_replay_orchestrator
 from video_analyzer.pipeline.orchestrator import Pass2ReplayJob, VideoAnalysisOrchestrator
 from video_analyzer.schemas.request import AnalyzeJobRequest, RuntimeHints
@@ -237,6 +239,27 @@ def test_goal_cause_created_by_backtracking_is_rebuilt_from_its_goal() -> None:
     assert cause.event_id == cause_event
 
 
+def test_goal_cause_without_a_goal_record_is_refused_instead_of_defaulted() -> None:
+    context = make_context()
+    steal = next(d for d in context.event_catalog if d.name == "Steal")
+    job_id, cause_event = uuid4(), uuid4()
+    draft = {
+        "jobId": str(job_id),
+        "events": [_draft_item(cause_event, steal, 40.0, [GOAL_CAUSE_BACKTRACKED_REASON])],
+        "timeAnchors": [],
+        "diagnostics": {},
+    }
+    bundle = ReplayBundle(
+        debug_dir=Path("."),
+        merged_candidates=MergedCandidatesArtifact(job_id=job_id, raw_event_count=0, candidates=[]),
+        stages=StagesArtifact(job_id=job_id, draft_event_ids={"goal_cause001": cause_event}),
+        goal_causes=None,
+    )
+
+    with pytest.raises(Pass2ReplayError, match="goal_cause001"):
+        rebuild_pass2_inputs(draft, bundle, context)
+
+
 def _draft_item(event_id: UUID, definition: Any, time_sec: float, reasons: list[str]) -> dict:
     return {
         "id": str(event_id),
@@ -342,6 +365,63 @@ def test_replay_binds_the_run_to_a_new_job_id_and_leaves_inputs_untouched(
     assert list(plan.debug_dir.glob("event_*_pass2.json"))
 
 
+def test_replay_scales_the_gemini_budget_to_the_probed_video_duration(
+    live_request: AnalyzeJobRequest,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    orchestrator, _ = _replay_orchestrator(tmp_path, None)
+    scaled: list[float] = []
+    original = orchestrator._apply_duration_scaled_limits  # noqa: SLF001
+
+    def spy(scope: Any, probe: Any) -> Any:
+        scaled.append(probe.duration_sec)
+        return original(scope, probe)
+
+    monkeypatch.setattr(orchestrator, "_apply_duration_scaled_limits", spy)
+    job = Pass2ReplayJob(
+        video_path=tmp_path / "match.mp4",
+        request=live_request,
+        candidates=[],
+        video_start_utc=live_request.video_start_utc,  # type: ignore[arg-type]
+        debug_dir=tmp_path / "debug",
+        skip_ocr=False,
+    )
+
+    orchestrator.replay_pass2(job)
+
+    assert len(scaled) == 1
+
+
+def test_skip_ocr_leaves_goalkeeper_events_unresolved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orchestrator, _ = _replay_orchestrator(tmp_path, None)
+    lineup_id = uuid4()
+    attribution = SimpleNamespace(
+        match_lineup_id=lineup_id,
+        resolved_cap_number=13,
+        candidate_lineup_ids=[],
+        needs_review=False,
+        review_reasons=[],
+        to_debug_dict=dict,
+    )
+    monkeypatch.setattr(orchestrator_module, "attribute_goalkeeper", lambda *_: attribution)
+    built: list[Any] = []
+    monkeypatch.setattr(
+        orchestrator,
+        "_build_draft_event",
+        lambda _candidate, lineup, *_: built.append(lineup),
+    )
+    item = SimpleNamespace(candidate=None, event_index=1)
+    counters = SimpleNamespace(record_event=lambda *_: None)
+
+    for skip, expected in ((True, (None, None)), (False, (lineup_id, 13))):
+        ctx = SimpleNamespace(skip_ocr=skip, debug_dir=None, lead_to_goal_indices=frozenset())
+        orchestrator._finish_goalkeeper_event(item, None, ctx, None, counters)  # noqa: SLF001
+        assert (built[-1].match_lineup_id, built[-1].resolved_cap_number) == expected
+
+
 def test_replay_pass2_runs_only_the_pass2_stage(
     live_request: AnalyzeJobRequest,
     tmp_path: Path,
@@ -384,6 +464,7 @@ def test_assemble_replay_draft_swaps_events_and_keeps_anchors_verbatim() -> None
         notes=["note"],
         timings={"pass2Tracking": 1.0},
         gemini_usage={"total": {}},
+        windows_processed=2,
     )
 
     assert draft == original
@@ -394,6 +475,18 @@ def test_assemble_replay_draft_swaps_events_and_keeps_anchors_verbatim() -> None
     assert (diagnostics["resolvedActorCount"], diagnostics["unresolvedActorCount"]) == (1, 1)
     assert diagnostics["warnings"] == ["w", "note"]
     assert diagnostics["timingsSec"] == {"total": 5.0, "pass2Tracking": 1.0}
+    assert diagnostics["pass2WindowsProcessed"] == 2
+
+
+def test_assemble_replay_draft_drops_the_source_runs_stale_player_presences() -> None:
+    draft = {"events": [], "playerPresences": [{"matchLineupId": "x"}], "diagnostics": {}}
+
+    replayed = assemble_replay_draft(
+        draft, [], job_id=uuid4(), notes=[], timings={}, gemini_usage={}, windows_processed=0
+    )
+
+    assert replayed["playerPresences"] == []
+    assert draft["playerPresences"] == [{"matchLineupId": "x"}]
 
 
 def _paths(tmp_path: Path) -> dict[str, Path]:
@@ -433,6 +526,30 @@ def test_check_replay_paths_refuses_unsafe_outputs(
     paths.update(override(paths))
 
     assert message in (check_replay_paths(**paths) or "")
+
+
+def test_check_replay_paths_refuses_a_draft_out_that_hard_links_an_input(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    paths["inputs"][0].write_text("{}", encoding="utf-8")
+    link = tmp_path / "out" / "link.json"
+    link.parent.mkdir()
+    try:
+        link.hardlink_to(paths["inputs"][0])
+    except OSError:
+        pytest.skip("hard links are not supported here")
+    paths["draft_out"] = link
+
+    assert "hard link" in (check_replay_paths(**paths) or "")
+
+
+@pytest.mark.parametrize("relative", ["", ".."])
+def test_check_replay_paths_refuses_a_draft_out_that_is_or_contains_the_debug_dir(
+    tmp_path: Path, relative: str
+) -> None:
+    paths = _paths(tmp_path)
+    paths["draft_out"] = (paths["debug_dir"] / relative).resolve()
+
+    assert "--debug-dir" in (check_replay_paths(**paths) or "")
 
 
 def test_check_replay_paths_refuses_a_non_empty_debug_dir(tmp_path: Path) -> None:

@@ -77,7 +77,13 @@ def _parse_job_id(value: object, path: Path) -> UUID:
 def _parse_labels(raw: object, path: Path) -> dict[int, int | None]:
     if not isinstance(raw, dict):
         raise ActorTrackLabelError(f"'{_KEY_LABELS}' in {path} must be an object.")
-    return dict(_parse_label(key, value, path) for key, value in raw.items())
+    labels: dict[int, int | None] = {}
+    for key, value in raw.items():
+        index, track_id = _parse_label(key, value, path)
+        if index in labels:
+            raise ActorTrackLabelError(f"Event {index} is labelled more than once in {path}.")
+        labels[index] = track_id
+    return labels
 
 
 def _parse_label(key: object, value: object, path: Path) -> tuple[int, int | None]:
@@ -104,8 +110,8 @@ def require_matching_run(
 ) -> None:
     """Refuse labels made on another Pass 2 run.
 
-    The draft's ``jobId`` must equal the labels' ``jobId``; when the debug directory carries a
-    run manifest (every ``replay-pass2`` output does) its ``jobId`` must match as well.
+    The draft's ``jobId`` must equal the labels' ``jobId``, and the debug directory must carry
+    a run manifest (every ``replay-pass2`` output does) with the same ``jobId``.
 
     Raises:
         ActorTrackLabelError: On any mismatch, or when the draft carries no valid ``jobId``.
@@ -119,7 +125,12 @@ def require_matching_run(
             f"Labels belong to job {labels.job_id}, but the draft is job {draft_id}; track ids "
             "differ between runs."
         )
-    if manifest is not None and manifest.job_id != labels.job_id:
+    if manifest is None:
+        raise ActorTrackLabelError(
+            "The debug directory has no Pass 2 run manifest, so its records cannot be bound "
+            f"to job {labels.job_id}; score the output of a replay-pass2 run."
+        )
+    if manifest.job_id != labels.job_id:
         raise ActorTrackLabelError(
             f"Labels belong to job {labels.job_id}, but the debug directory holds job "
             f"{manifest.job_id}."

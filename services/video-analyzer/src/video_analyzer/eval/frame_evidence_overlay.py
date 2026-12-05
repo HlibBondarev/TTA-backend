@@ -68,6 +68,8 @@ class _FrameContent:
     tracks: tuple[tuple[TrackEvidence, BoxSample], ...]
     balls: tuple[CandidateSample, ...]
     excluded: tuple[CandidateSample, ...]
+    video_time_sec: float | None = None
+    """Video time of the selected frame (``None`` when the evidence has no samples)."""
 
 
 def check_output_dir(debug_dir: Path, out_dir: Path) -> str | None:
@@ -100,7 +102,7 @@ def render_frame_evidence(
         raise OverlayError(problem)
     try:
         records = load_pass2_records(debug_dir)
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         raise OverlayError(str(exc)) from exc
     report = OverlayReport()
     for index in sorted(records):
@@ -163,8 +165,11 @@ def draw_overlay(
     header: str,
 ) -> np.ndarray:
     """Draw every box recorded on the frame nearest to ``time_sec`` on its video frame."""
-    image = _base_image(evidence, time_sec, frame_source)
     content = frame_content(evidence, time_sec)
+    frame_time = content.video_time_sec if content.video_time_sec is not None else time_sec
+    image = _base_image(evidence, frame_time, frame_source)
+    if abs(frame_time - time_sec) > _MIN_ANCHOR_SHIFT_SEC:
+        header = f"{header} [boxes of {frame_time:.2f}s]"
     for track, sample in content.tracks:
         color = _TEAM_COLORS.get(track.team_class, _TEAM_COLORS[TeamClass.UNKNOWN])
         _draw_box(image, sample.bbox, color, f"T{track.track_id} {track.team_class.value}")
@@ -196,9 +201,10 @@ def frame_content(evidence: FrameEvidence, time_sec: float) -> _FrameContent:
         else tuple(CandidateSample(sample) for sample in evidence.ball)
     )
     excluded = scene.excluded_players if scene is not None else ()
-    frame_index = _nearest_frame_index(evidence, balls, excluded, time_sec)
-    if frame_index is None:
+    nearest = _nearest_sample(evidence, balls, excluded, time_sec)
+    if nearest is None:
         return _FrameContent((), (), ())
+    frame_index = nearest.frame_index
     return _FrameContent(
         tracks=tuple(
             (track, sample)
@@ -208,15 +214,16 @@ def frame_content(evidence: FrameEvidence, time_sec: float) -> _FrameContent:
         ),
         balls=tuple(c for c in balls if c.sample.frame_index == frame_index),
         excluded=tuple(c for c in excluded if c.sample.frame_index == frame_index),
+        video_time_sec=nearest.video_time_sec,
     )
 
 
-def _nearest_frame_index(
+def _nearest_sample(
     evidence: FrameEvidence,
     balls: Iterable[CandidateSample],
     excluded: Iterable[CandidateSample],
     time_sec: float,
-) -> int | None:
+) -> BoxSample | None:
     samples = [
         *(sample for track in evidence.tracks for sample in track.samples),
         *(candidate.sample for candidate in balls),
@@ -224,7 +231,7 @@ def _nearest_frame_index(
     ]
     if not samples:
         return None
-    return min(samples, key=lambda sample: abs(sample.video_time_sec - time_sec)).frame_index
+    return min(samples, key=lambda sample: abs(sample.video_time_sec - time_sec))
 
 
 def _draw_ball(image: np.ndarray, candidate: CandidateSample) -> None:

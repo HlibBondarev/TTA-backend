@@ -22,6 +22,7 @@ from video_analyzer.cli import main as cli_main
 from video_analyzer.eval.frame_evidence_overlay import (
     OverlayError,
     check_output_dir,
+    draw_overlay,
     frame_content,
     overlay_times,
     render_frame_evidence,
@@ -144,6 +145,38 @@ def test_render_draws_the_boxes_on_the_frame_source_image(tmp_path: Path) -> Non
     assert requested == [(EVENT_TIME, FRAME_W, FRAME_H)]
     image = cv2.imread(str(report.written[0]))
     assert image.any()  # boxes and the header were drawn on the black frame
+
+
+def test_render_uses_the_selected_evidence_frame_time_for_the_background(
+    tmp_path: Path,
+) -> None:
+    requested_time = EVENT_TIME + 10.0
+    selected = frame_content(_evidence(), requested_time).video_time_sec
+    assert selected is not None
+    assert selected != requested_time
+    seen: list[float] = []
+
+    def source(time_sec: float, width: int, height: int) -> np.ndarray:
+        seen.append(time_sec)
+        return np.zeros((height, width, 3), dtype=np.uint8)
+
+    draw_overlay(_evidence(), requested_time, source, "header")
+
+    assert seen == [selected]
+
+
+def test_render_reports_an_unreadable_record_as_an_overlay_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    debug_dir = _debug_dir(tmp_path)
+
+    def denied(*_args: object, **_kwargs: object) -> str:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(Path, "read_text", denied)
+
+    with pytest.raises(OverlayError, match="denied"):
+        render_frame_evidence(debug_dir, tmp_path / "out")
 
 
 def test_render_writes_a_second_image_at_the_anchored_time(tmp_path: Path) -> None:

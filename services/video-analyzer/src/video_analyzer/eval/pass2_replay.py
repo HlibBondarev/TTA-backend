@@ -204,8 +204,11 @@ def _created_cause(
     )
     cause = context.goal_causes.get(candidate_key)
     goal = context.merged.get(cause.goal_id) if cause is not None else None
-    if goal is not None:
-        candidate.tracked_attack_direction = goal.tracked_attack_direction
+    if goal is None:
+        raise Pass2ReplayError(
+            f"Goal cause {candidate_key} has no goal in goal_causes.json / merged_candidates.json."
+        )
+    candidate.tracked_attack_direction = goal.tracked_attack_direction
     return candidate
 
 
@@ -333,17 +336,22 @@ def assemble_replay_draft(
     notes: Sequence[str],
     timings: Mapping[str, float],
     gemini_usage: dict[str, Any],
+    windows_processed: int,
 ) -> dict[str, Any]:
     """A copy of ``draft`` with the replayed events and the new run's ``jobId``.
 
     Anchors, video metadata and model metadata are copied verbatim; only the events, the Pass 2
-    counters, the timings and the Gemini usage describe the replay.
+    counters, the timings and the Gemini usage describe the replay. ``playerPresences`` are
+    derived from the events, so the source run's presences are dropped rather than left stale.
     """
     replayed = copy.deepcopy(dict(draft))
     replayed[_KEY_JOB_ID] = str(job_id)
     replayed[_KEY_EVENTS] = list(events)
+    if "playerPresences" in replayed:
+        replayed["playerPresences"] = []
     diagnostics = replayed.setdefault("diagnostics", {})
     resolved = sum(1 for event in events if event.get("matchLineupId") is not None)
+    diagnostics["pass2WindowsProcessed"] = windows_processed
     diagnostics["resolvedActorCount"] = resolved
     diagnostics["unresolvedActorCount"] = len(events) - resolved
     diagnostics["warnings"] = [*diagnostics.get("warnings", []), *notes]
@@ -374,6 +382,10 @@ def check_replay_paths(
     out = draft_out.resolve()
     if out in consumed or source in out.parents or target in out.parents:
         return "--draft-out must not overwrite an input or sit inside a debug directory."
+    if out == target or out in target.parents:
+        return "--draft-out must not be, or contain, the new --debug-dir."
+    if out.exists() and any(path.exists() and out.samefile(path) for path in consumed):
+        return "--draft-out must not be a hard link to an input."
     return None
 
 
@@ -444,5 +456,6 @@ def execute_pass2_replay(
         notes=[note, *outcome.warnings],
         timings=outcome.timings,
         gemini_usage=outcome.gemini_usage.model_dump(mode="json", by_alias=True),
+        windows_processed=outcome.windows_processed,
     )
     return Pass2ReplayResult(replayed, manifest, outcome.gemini_usage)
