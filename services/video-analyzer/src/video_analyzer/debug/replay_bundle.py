@@ -9,6 +9,7 @@ raise :class:`ReplayBundleError`.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -74,21 +75,23 @@ def load_replay_bundle(debug_dir: Path) -> ReplayBundle:
     root = Path(debug_dir)
     if not root.is_dir():
         raise ReplayBundleError(f"Debug directory not found: {root}")
-    chunks = [_load(path, Pass1ChunkRawArtifact) for path in _chunk_paths(root)]
+    chunks = [_load(path, Pass1ChunkRawArtifact, root) for path in _chunk_paths(root)]
     bundle = ReplayBundle(
         debug_dir=root,
         chunks=sorted(chunks, key=lambda chunk: chunk.chunk_index),
-        merged_candidates=_load_optional(merged_candidates_path(root), MergedCandidatesArtifact),
+        merged_candidates=_load_optional(
+            merged_candidates_path(root), MergedCandidatesArtifact, root
+        ),
         anchor_reconciliation=_load_optional(
-            anchor_reconciliation_path(root), AnchorReconciliationArtifact
+            anchor_reconciliation_path(root), AnchorReconciliationArtifact, root
         ),
-        verdicts=_load_optional(verdicts_path(root), VerdictsArtifact),
+        verdicts=_load_optional(verdicts_path(root), VerdictsArtifact, root),
         period_segmentation=_load_optional(
-            period_segmentation_path(root), PeriodSegmentationArtifact
+            period_segmentation_path(root), PeriodSegmentationArtifact, root
         ),
-        goal_links=_load_optional(goal_links_path(root), GoalLinksArtifact),
-        stages=_load_optional(stages_path(root), StagesArtifact),
-        goal_causes=_load_optional(goal_causes_path(root), GoalCausesArtifact),
+        goal_links=_load_optional(goal_links_path(root), GoalLinksArtifact, root),
+        stages=_load_optional(stages_path(root), StagesArtifact, root),
+        goal_causes=_load_optional(goal_causes_path(root), GoalCausesArtifact, root),
     )
     _ensure_single_job(bundle)
     return bundle
@@ -138,11 +141,28 @@ def _ensure_single_job(bundle: ReplayBundle) -> None:
         )
 
 
-def _load_optional[T: BaseModel](path: Path, model: type[T]) -> T | None:
-    return _load(path, model) if path.is_file() else None
+def _within(root: Path, path: Path) -> Path:
+    """``path`` made absolute, only if it stays lexically inside the debug directory ``root``.
+
+    Symlinked artifact directories stay supported (links are not resolved); ``..`` traversal
+    out of ``root`` is refused.
+
+    Raises:
+        ReplayBundleError: When the artifact path leaves ``root``.
+    """
+    base = os.path.abspath(root)
+    target = os.path.abspath(path)
+    if os.path.commonpath([base, target]) != base:
+        raise ReplayBundleError(f"Debug artifact {path} is outside {root}.")
+    return Path(target)
 
 
-def _load[T: BaseModel](path: Path, model: type[T]) -> T:
+def _load_optional[T: BaseModel](path: Path, model: type[T], root: Path) -> T | None:
+    return _load(path, model, root) if path.is_file() else None
+
+
+def _load[T: BaseModel](path: Path, model: type[T], root: Path) -> T:
+    path = _within(root, path)
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:

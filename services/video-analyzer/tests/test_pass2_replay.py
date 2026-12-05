@@ -455,3 +455,16 @@ def test_replay_runs_from_json_roundtrip_of_the_draft(
     rebuilt = rebuild_pass2_inputs(on_disk, load_replay_bundle(debug_dir), analysis)
 
     assert [c.event_id for c in rebuilt.candidates] == [c.event_id for c in live["candidates"]]
+
+
+def test_bundle_loader_refuses_a_path_that_leaves_the_debug_dir(tmp_path: Path) -> None:
+    from video_analyzer.debug.models import StagesArtifact
+    from video_analyzer.debug.replay_bundle import ReplayBundleError, _load
+
+    root = tmp_path / "debug"
+    root.mkdir()
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}", encoding="utf-8")
+
+    with pytest.raises(ReplayBundleError, match="is outside"):
+        _load(root / ".." / "outside.json", StagesArtifact, root)
