@@ -261,6 +261,15 @@ def test_decode_sheet_rejects_empty_bytes_with_a_value_error() -> None:
         lambda r: r["frameEvidence"]["tracks"][1]["observations"][0].update(bbox=[1, 2, 3]),
         lambda r: r["frameEvidence"]["tracks"][1]["observations"][0].update(bbox=["a", 2, 3, 4]),
         lambda r: r["frameEvidence"]["tracks"][1]["observations"][0].update(frameIndex="10"),
+        lambda r: r["frameEvidence"]["tracks"][1]["observations"][0].update(
+            bbox=[0, 0, 10**400, 5]
+        ),
+        lambda r: r["frameEvidence"]["tracks"][1]["observations"][0].update(
+            bbox=[0, 0, float("inf"), 5]
+        ),
+        lambda r: r["frameEvidence"]["tracks"][1]["observations"][0].update(
+            bbox=[0, float("nan"), 10, 5]
+        ),
     ],
 )
 def test_native_cap_heights_treat_malformed_metadata_as_unknown(mutate: Any) -> None:

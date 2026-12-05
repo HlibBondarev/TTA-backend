@@ -60,8 +60,9 @@ def add_cap_ocr_parser(subparsers: argparse._SubParsersAction) -> None:
         help=(
             "Benchmark cap OCR variants (model, prompt strictness, crop filter, thinking) on the "
             "saved event_NNN_crops.jpg sheets of a Pass 2 debug directory, scored against "
-            "hand-labelled visible caps. Gemini variants are paid and capped by --max-cost; the "
-            "recorded variant, --list-variants, --list-unlabelled and --init-labels are free."
+            "hand-labelled visible caps. Gemini variants are paid and limited by an estimated "
+            "--max-cost; the recorded variant, --list-variants, --list-unlabelled and "
+            "--init-labels are free."
         ),
     )
     cmd.add_argument(

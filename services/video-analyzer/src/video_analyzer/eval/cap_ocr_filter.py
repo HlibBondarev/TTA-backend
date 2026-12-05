@@ -16,6 +16,7 @@ Tile quality comes from two sources:
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -284,7 +285,12 @@ def _as_box(values: Any) -> tuple[float, float, float, float] | None:
         return None
     if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values):
         return None
-    x1, y1, x2, y2 = (float(value) for value in values)
+    try:
+        x1, y1, x2, y2 = (float(value) for value in values)
+    except OverflowError:  # an integer too large for a float
+        return None
+    if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
+        return None
     return x1, y1, x2, y2
 
 
