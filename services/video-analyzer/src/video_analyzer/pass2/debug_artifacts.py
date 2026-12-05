@@ -155,6 +155,8 @@ class Pass2DebugRecord:
     review_reasons: list[str]
     goalkeeper_attribution: dict[str, object] | None = None
     """Role-based goalkeeper decision (#180); only strict goalkeeper events carry one."""
+    guardrails: dict[str, object] | None = None
+    """Shot-direction and assist-scorer decisions (#207); only events they apply to carry one."""
 
 
 def build_event_payload(record: Pass2DebugRecord) -> dict[str, Any]:
@@ -195,6 +197,8 @@ def build_event_payload(record: Pass2DebugRecord) -> dict[str, Any]:
         payload["singleFrameTrackId"] = match.single_frame_track_id
     if record.goalkeeper_attribution is not None:
         payload["goalkeeperAttribution"] = record.goalkeeper_attribution
+    if record.guardrails is not None:
+        payload["guardrails"] = record.guardrails
     return payload
 
 

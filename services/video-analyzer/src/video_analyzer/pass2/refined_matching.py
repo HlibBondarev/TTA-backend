@@ -703,7 +703,7 @@ def refine_event_time(evidence: FrameEvidence) -> TimeRefinement:
         return keep
     start = hint.event_time_sec - keep.window.before_sec
     end = hint.event_time_sec + keep.window.after_sec
-    samples = _best_ball_per_frame(
+    samples = best_ball_per_frame(
         sample for sample in evidence.ball if start <= sample.video_time_sec <= end
     )
     if len(samples) < MIN_REFINE_BALL_SAMPLES:
@@ -714,7 +714,7 @@ def refine_event_time(evidence: FrameEvidence) -> TimeRefinement:
     return TimeRefinement(hint.event_time_sec, onset, TIME_SOURCE_BALL_RELEASE, keep.window)
 
 
-def _best_ball_per_frame(samples: Iterable[BoxSample]) -> list[BoxSample]:
+def best_ball_per_frame(samples: Iterable[BoxSample]) -> list[BoxSample]:
     """Keep the most confident ball box per frame, ordered by time."""
     best: dict[int, BoxSample] = {}
     for sample in samples:
@@ -736,7 +736,7 @@ def _motion_onset(samples: Sequence[BoxSample], diagonal: float) -> float | None
     best_jump = 0.0
     previous_speed: float | None = None
     for first, second in zip(samples, samples[1:], strict=False):
-        speed = _segment_speed(first, second, diagonal)
+        speed = segment_speed(first, second, diagonal)
         if speed is not None and previous_speed is not None and speed >= MIN_RELEASE_SPEED:
             jump = speed - previous_speed
             if jump > best_jump:
@@ -745,7 +745,7 @@ def _motion_onset(samples: Sequence[BoxSample], diagonal: float) -> float | None
     return best_time
 
 
-def _segment_speed(first: BoxSample, second: BoxSample, diagonal: float) -> float | None:
+def segment_speed(first: BoxSample, second: BoxSample, diagonal: float) -> float | None:
     """Ball speed between two samples, or ``None`` when they are not one continuous flight.
 
     There is no link across a sampling gap longer than :data:`MAX_BALL_SAMPLE_GAP_SEC`, nor
@@ -769,7 +769,7 @@ def _carrier_votes(
 ) -> _CarrierVotes:
     """Count which eligible tracklet holds the ball before release and where the ball starts."""
     votes = _CarrierVotes()
-    window = _best_ball_per_frame(
+    window = best_ball_per_frame(
         sample
         for sample in evidence.ball
         if refined_time - CARRIER_BEFORE_SEC <= sample.video_time_sec <= refined_time

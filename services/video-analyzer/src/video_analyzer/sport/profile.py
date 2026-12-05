@@ -237,6 +237,55 @@ rank factor is provisional: v4 evidence holds no competing candidates, so it is 
 first rerun with schema v2 evidence (#206).
 """
 
+
+@dataclass(frozen=True, slots=True)
+class Pass2GuardrailSpec:
+    """Thresholds of the Pass 2 domain guardrails of #207.
+
+    Attributes:
+        same_box_min_iou: Two tracklet boxes on one shared frame show the same player when their
+            IoU reaches this value. Every Pass 2 window runs the same detector on the same video
+            frames, so one player seen by two windows gives near-identical boxes.
+        same_box_min_shared_frames: Fewest frames both tracklets must be observed on before
+            their boxes can identify one player: one second at the 4 fps Pass 2 sampling.
+        same_box_min_match_share: Share of the shared frames whose boxes must match.
+        shared_frame_tolerance_sec: Two observations at most this far apart in time are on the
+            same video frame (half the 4 fps sampling step leaves room for rounding only).
+        shot_flight_min_segments: Consecutive linked ball segments in one horizontal direction
+            that make a sustained flight. A single fast segment is often a detection jumping
+            between objects, so it never decides the direction of a shot alone.
+        shot_flight_min_speed: Ball speed, in frame diagonals per second, of every segment of a
+            flight (the release speed of the time anchoring).
+        shot_away_min_speed: Horizontal speed away from the target goal, in frame diagonals per
+            second, at which a shot's flight contradicts the match orientation.
+    """
+
+    same_box_min_iou: float
+    same_box_min_shared_frames: int
+    same_box_min_match_share: float
+    shared_frame_tolerance_sec: float
+    shot_flight_min_segments: int
+    shot_flight_min_speed: float
+    shot_away_min_speed: float
+
+
+DEFAULT_PASS2_GUARDRAIL_SPEC = Pass2GuardrailSpec(
+    same_box_min_iou=0.5,
+    same_box_min_shared_frames=4,
+    same_box_min_match_share=0.5,
+    shared_frame_tolerance_sec=0.05,
+    shot_flight_min_segments=2,
+    shot_flight_min_speed=0.25,
+    shot_away_min_speed=0.15,
+)
+"""Checked offline on the v4 and Rerun #1 evidence (#207).
+
+On Rerun #1 the assists of events 023, 039 and 074 match the labelled scorer track of their
+goals on all 17, 19 and 9 shared frames at IoU 1.0; a co-observation shorter than a second (3
+frames) is not trusted. The ``SHOT_DIRECTION_INCONSISTENT`` flight of event 012 moves away from
+the attacked goal at 0.28 diagonals per second, while no flight of a labelled real shot does.
+"""
+
 _SIDE_LEFT: Literal["left"] = "left"
 _SIDE_RIGHT: Literal["right"] = "right"
 
@@ -500,6 +549,25 @@ class SportProfile(ABC):
         refined from ball motion when refined actor matching is enabled.
         """
         return frozenset()
+
+    @property
+    def scorer_distinct_event_ids(self) -> frozenset[EventDefinitionId]:
+        """Ids of goal causes whose actor is never the scorer of the goal they lead to (#207).
+
+        When such a cause and its linked goal resolve to the same player, Pass 2 falls back to
+        the cause's runner-up tracklet and keeps the cause in review.
+        """
+        return frozenset()
+
+    @property
+    def shot_event_ids(self) -> frozenset[EventDefinitionId]:
+        """Shot-class definitions (``isShot`` in the system catalog), independent of any draft."""
+        return frozenset()
+
+    @property
+    def pass2_guardrails(self) -> Pass2GuardrailSpec:
+        """Thresholds of the Pass 2 domain guardrails (#207)."""
+        return DEFAULT_PASS2_GUARDRAIL_SPEC
 
     @property
     def goalkeeper_exclusion_lookback_sec(self) -> float:
@@ -841,6 +909,12 @@ class WaterPoloProfile(SportProfile):
     _BALL_ACTION_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
         {wp.GOAL, wp.KEY_PASS, wp.ASSIST, wp.DRIBBLE_ADVANCE, wp.TURNOVER, wp.BAD_PASS}
     )
+    # An assist is a pass to the scorer: its actor is never the scorer of the linked goal (#207).
+    _SCORER_DISTINCT_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.ASSIST})
+    # The system catalog's ``isShot`` definitions.
+    _SHOT_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
+        {wp.GOAL, wp.SHOT_ON_GOAL, wp.MISSED_SHOT, wp.GOAL_CONCEDED, wp.OWN_GOAL}
+    )
     # Goalkeepers never contest the period-start swim-off.
     _FIELD_ONLY_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.SPRINT_WON, wp.SPRINT_LOST})
     # Whoever wins the swim-off makes the first ball touch that starts the period clock.
@@ -1147,6 +1221,14 @@ class WaterPoloProfile(SportProfile):
     @property
     def ball_action_event_ids(self) -> frozenset[EventDefinitionId]:
         return self._BALL_ACTION_EVENT_IDS
+
+    @property
+    def scorer_distinct_event_ids(self) -> frozenset[EventDefinitionId]:
+        return self._SCORER_DISTINCT_EVENT_IDS
+
+    @property
+    def shot_event_ids(self) -> frozenset[EventDefinitionId]:
+        return self._SHOT_EVENT_IDS
 
     @property
     def goalkeeper_exclusion_lookback_sec(self) -> float:

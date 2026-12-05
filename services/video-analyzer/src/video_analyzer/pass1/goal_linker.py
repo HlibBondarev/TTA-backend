@@ -133,6 +133,28 @@ def link_goals(
     return GoalLinkResult(decisions=decisions)
 
 
+def goal_of_cause(
+    events: Sequence[Pass1EventCandidate],
+    cause_index: int,
+    goal_event_ids: frozenset[EventDefinitionId],
+) -> int | None:
+    """Index of the goal a linked cause leads to, from the event list alone (#207).
+
+    A goal links to the nearest cause after the previous goal of its period, so the goal of a
+    linked cause is the first goal of the same period after it. Pass 2 only receives the cause
+    indices; this recovers each pair without the link decisions. ``None`` when no goal follows.
+    """
+    cause = events[cause_index]
+    goals = [
+        index
+        for index, event in enumerate(events)
+        if event.definition.event_definition_id in goal_event_ids
+        and event.period_number == cause.period_number
+        and event.video_time_sec > cause.video_time_sec
+    ]
+    return min(goals, key=lambda index: (events[index].video_time_sec, index), default=None)
+
+
 def _link_period(
     events: Sequence[Pass1EventCandidate],
     ordered: list[int],

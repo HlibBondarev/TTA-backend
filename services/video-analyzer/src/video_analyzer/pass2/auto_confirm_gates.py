@@ -87,6 +87,27 @@ def goal_side_inconsistent(candidate: Pass1EventCandidate, profile: SportProfile
     return observed != expected
 
 
+def ball_evidence_missing(
+    candidate: Pass1EventCandidate, profile: SportProfile, has_ball_evidence: bool | None
+) -> bool | None:
+    """Whether a ball-action event lacks ball evidence on its chosen tracklet (#207).
+
+    A possession event is performed by the player holding or releasing the ball. Its actor is
+    trusted for auto-confirmation only when the chosen tracklet was near the ball (single-frame
+    ball bonus) or held it (#183 carrier vote).
+
+    Returns:
+        ``None`` when the gate does not apply: the event is not a ball action, or the ball
+        evidence of the tracklet is unknown (an older debug record). Otherwise ``True`` when the
+        evidence is missing.
+    """
+    if has_ball_evidence is None:
+        return None
+    if not profile.is_ball_action_event(candidate.definition.event_definition_id):
+        return None
+    return not has_ball_evidence
+
+
 def low_actor_margin(margin: float | None, min_margin: float | None) -> bool:
     """True when the optional margin gate is enabled and the runner-up is too close."""
     if min_margin is None or margin is None:

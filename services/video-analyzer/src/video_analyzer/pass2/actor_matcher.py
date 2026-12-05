@@ -162,6 +162,31 @@ class CandidateBreakdown:
 
 
 @dataclass(frozen=True, slots=True)
+class BallEvidence:
+    """Ball evidence of the chosen tracklet, for the ``BALL_EVIDENCE_MISSING`` gate (#207)."""
+
+    ball_bonus: float = 0.0
+    """Single-frame ball-proximity bonus; 0 also when fewer than 3 balls were in the window."""
+    carrier_possession: float = 0.0
+    """Share of the pre-release ball frames the tracklet held the ball (#183; refined only)."""
+    carrier_origin: float = 0.0
+    """1 when the ball started its flight at the tracklet (#183; refined only)."""
+
+    @property
+    def present(self) -> bool:
+        """The tracklet was near the ball or held it."""
+        return max(self.ball_bonus, self.carrier_possession, self.carrier_origin) > 0.0
+
+    def to_debug_dict(self) -> dict[str, object]:
+        return {
+            "ballBonus": round(self.ball_bonus, 4),
+            "carrierPossession": round(self.carrier_possession, 4),
+            "carrierOrigin": round(self.carrier_origin, 4),
+            "present": self.present,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class ActorMatchResult:
     """Outcome of :meth:`ActorMatcher.match_detailed`."""
 
@@ -177,6 +202,24 @@ class ActorMatchResult:
     single_frame_track_id: int | None = None
     """Track id of the single-frame pick (#183); set with ``refined`` because ``matched`` may then
     hold the refined pick instead."""
+
+    def ball_evidence(self) -> BallEvidence | None:
+        """Ball evidence of the final pick; ``None`` without a pick.
+
+        The carrier vote counts only when refined matching ran, so the gate does not depend on
+        whether a debug directory collected the per-frame evidence.
+        """
+        if self.matched is None:
+            return None
+        track_id = self.matched.tracklet.track_id
+        bonus = next((b.ball_bonus for b in self.breakdowns if b.track_id == track_id), 0.0)
+        refined = self.refined
+        carrier = None
+        if refined is not None:
+            carrier = next((c for c in refined.candidates if c.track_id == track_id), None)
+        if carrier is None:
+            return BallEvidence(ball_bonus=bonus)
+        return BallEvidence(bonus, carrier.possession, carrier.origin)
 
     def with_evidence(
         self,
@@ -425,12 +468,14 @@ class ActorMatcher:
     ) -> CandidateBreakdown:
         """Team exclusion and score of a spatially eligible tracklet."""
         if not check.passed or check.observation is None:
-            return check.breakdown
+            return _with_ball_proximity(check.breakdown, check.tracklet, inputs, geometry)
         evidence = teams[check.tracklet.track_id]
         base = check.breakdown.with_team(evidence)
         exclusion = _team_exclusion(evidence, inputs.is_goalkeeper_event)
         if exclusion is not None:
-            return base.with_exclusion(exclusion)
+            return _with_ball_proximity(
+                base.with_exclusion(exclusion), check.tracklet, inputs, geometry
+            )
         has_overlap = base.iou > 0.0
         return self._score(check.tracklet, check.observation, base, inputs, geometry, has_overlap)
 
@@ -597,6 +642,26 @@ def _failure_reason(breakdowns: list[CandidateBreakdown]) -> Pass2FailureReason:
     if spatially_valid and all(b.exclusion_reason == EXCLUDED_OPPONENT for b in spatially_valid):
         return Pass2FailureReason.NO_TRACKED_TEAM_ACTOR
     return Pass2FailureReason.NO_PLAYER_TRACKLET_MATCHED
+
+
+def _with_ball_proximity(
+    breakdown: CandidateBreakdown,
+    tracklet: Tracklet,
+    inputs: _MatchInputs,
+    geometry: CapZoneGeometry,
+) -> CandidateBreakdown:
+    """An excluded breakdown that still carries its measured ball proximity.
+
+    A #183 refined pick may be a tracklet the single-frame check excluded; the ball-evidence
+    gate (#207) reads its ``ball_bonus``, so it is measured even though it is never scored.
+    """
+    bonus = _ball_bonus(tracklet, inputs.ball_window, geometry)
+    return breakdown.with_scores(
+        breakdown.team_bonus,
+        bonus,
+        breakdown.time_penalty,
+        exclusion_reason=breakdown.exclusion_reason,
+    )
 
 
 def _ball_bonus(
