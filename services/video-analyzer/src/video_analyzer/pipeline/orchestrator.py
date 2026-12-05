@@ -1595,12 +1595,14 @@ class VideoAnalysisOrchestrator:
     ) -> LineupMatchOutcome:
         cand = item.candidate
         failure = item.failure_reason or outcome.failure_reason
+        ball = item.actor_ball_evidence
+        has_ball_evidence = ball.present if ball is not None else None
         evidence = (
             ActorEvidence(
                 item.actor_match_score,
                 item.actor_team_class or TeamClass.UNKNOWN,
                 item.actor_runner_up_margin,
-                item.actor_ball_evidence.present if item.actor_ball_evidence else None,
+                has_ball_evidence,
             )
             if item.actor_match_score is not None
             else None

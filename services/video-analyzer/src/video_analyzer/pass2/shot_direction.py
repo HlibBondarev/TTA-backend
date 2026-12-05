@@ -206,9 +206,9 @@ def _flight_sign(
     if speed is None or speed < spec.shot_flight_min_speed:
         return 0
     dx = _center_x(second) - _center_x(first)
-    if dx == 0.0:
-        return 0
-    return 1 if dx > 0.0 else -1
+    if dx > 0.0:
+        return 1
+    return -1 if dx < 0.0 else 0
 
 
 def _leg(run: Sequence[BoxSample], diagonal: float) -> FlightLeg:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from uuid import UUID
 
 from video_analyzer.pass1.models import Pass1EventCandidate
@@ -108,10 +108,10 @@ def flag_for_review(
     """
     review_reasons = list(outcome.review_reasons)
     _add_reason(review_reasons, reason)
-    return replace(
-        outcome,
+    return LineupMatchOutcome(
         match_lineup_id=None,
         resolved_cap_number=None,
+        cap_confidence=outcome.cap_confidence,
         candidate_lineup_ids=outcome.candidate_lineup_ids if candidates is None else candidates,
         needs_review=True,
         review_reasons=review_reasons,

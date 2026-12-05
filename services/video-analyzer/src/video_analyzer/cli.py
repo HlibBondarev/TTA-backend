@@ -150,6 +150,8 @@ def _parse_pool_roi(text: str) -> list[tuple[float, float]]:
 _DRAFT_HELP = "Path to a generated draft JSON file."
 _REPLAY_SUMMARY_HELP = "Optional path to write the replay summary JSON."
 _DISTINCT_OUTPUTS_ERROR = "--draft-out and --json-out must be different files."
+_TOLERANCE_ERROR = "--tolerance-sec must be a non-negative number."
+_DEBUG_DIR_HELP = "The draft run's --debug-dir holding the event_NNN_pass2.json records."
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -475,7 +477,7 @@ def _add_replay_actor_gates_parser(subparsers: argparse._SubParsersAction) -> No
     replay_cmd.add_argument(
         "--debug-dir",
         required=True,
-        help="The draft run's --debug-dir holding the event_NNN_pass2.json records.",
+        help=_DEBUG_DIR_HELP,
     )
     replay_cmd.add_argument(
         "--labels", default=None, help="Full-match ground truth used to judge each auto-confirm."
@@ -519,7 +521,7 @@ def _add_replay_guardrails_parser(subparsers: argparse._SubParsersAction) -> Non
     replay_cmd.add_argument(
         "--debug-dir",
         required=True,
-        help="The draft run's --debug-dir holding the event_NNN_pass2.json records.",
+        help=_DEBUG_DIR_HELP,
     )
     replay_cmd.add_argument(
         "--labels", default=None, help="Full-match ground truth marking the real shots."
@@ -574,7 +576,7 @@ def _add_replay_actor_refinement_parser(subparsers: argparse._SubParsersAction) 
     replay_cmd.add_argument(
         "--debug-dir",
         required=True,
-        help="The draft run's --debug-dir holding the event_NNN_pass2.json records.",
+        help=_DEBUG_DIR_HELP,
     )
     replay_cmd.add_argument(
         "--labels", default=None, help="Full-match ground truth used to score picks and times."
@@ -1182,7 +1184,7 @@ def _replay_actor_gates_inputs(args: argparse.Namespace) -> tuple[Path, ...] | s
     if args.oracle_orientation and not args.labels:
         return "--oracle-orientation needs --labels."
     if not math.isfinite(args.tolerance_sec) or args.tolerance_sec < 0:
-        return "--tolerance-sec must be a non-negative number."
+        return _TOLERANCE_ERROR
     margin = args.min_actor_margin
     if margin is not None and (not math.isfinite(margin) or not 0.0 <= margin <= 1.0):
         return "--min-actor-margin must be between 0 and 1."
@@ -1306,7 +1308,7 @@ def _replay_guardrails_inputs(args: argparse.Namespace) -> tuple[Path, ...] | st
     if args.oracle_orientation and not args.labels:
         return "--oracle-orientation needs --labels."
     if not math.isfinite(args.tolerance_sec) or args.tolerance_sec < 0:
-        return "--tolerance-sec must be a non-negative number."
+        return _TOLERANCE_ERROR
     confidence = args.min_cap_confidence
     if not math.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
         return "--min-cap-confidence must be between 0 and 1."
@@ -1356,7 +1358,7 @@ def _replay_guardrails(args: argparse.Namespace) -> GuardrailReplay:
 def _replay_goalkeepers_inputs(args: argparse.Namespace) -> tuple[Path, ...] | str:
     """Validated input paths, or an error message."""
     if not math.isfinite(args.tolerance_sec) or args.tolerance_sec < 0:
-        return "--tolerance-sec must be a non-negative number."
+        return _TOLERANCE_ERROR
     paths = (args.draft, args.snapshot, args.labels)
     inputs = tuple(Path(path).resolve() for path in paths if path)
     missing = next((path for path in inputs if not path.is_file()), None)
