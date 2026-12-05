@@ -785,7 +785,8 @@ def test_flag_on_keeps_the_single_frame_pick_of_a_hintless_event_without_ball_ev
 
 def test_live_refined_pick_is_what_the_replay_of_its_persisted_evidence_decides() -> None:
     live = _live_match(ActorMatcher(refinement_enabled=True))
-    assert live.frame_evidence is not None and live.matched is not None
+    assert live.frame_evidence is not None
+    assert live.matched is not None
 
     persisted = FrameEvidence.from_dict(json.loads(json.dumps(live.frame_evidence.to_dict())))
     replayed = refine_match(persisted)
@@ -802,7 +803,8 @@ def test_live_and_replay_both_keep_the_single_frame_pick_below_the_minimum_score
         "video_analyzer.pass2.refined_matching.MIN_REFINED_SCORE", MIN_REFINED_SCORE + 10.0
     )
     live = _live_match(ActorMatcher(refinement_enabled=True))
-    assert live.frame_evidence is not None and live.matched is not None
+    assert live.frame_evidence is not None
+    assert live.matched is not None
 
     replayed = refine_match(FrameEvidence.from_dict(live.frame_evidence.to_dict()))
 
