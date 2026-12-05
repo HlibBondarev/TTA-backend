@@ -130,7 +130,8 @@ def load_crop_labels(path: Path) -> dict[str, CropLabel]:
         CropLabelError: When the file cannot be read or is malformed.
     """
     try:
-        text = path.read_text(encoding="utf-8")
+        # The path is the operator's own --crop-labels argument of a local CLI.
+        text = path.read_text(encoding="utf-8")  # NOSONAR
     except (OSError, UnicodeDecodeError) as exc:
         raise CropLabelError(f"cannot read crop labels {path}: {exc}") from exc
     return parse_crop_labels(text)
@@ -162,7 +163,7 @@ def init_labels(debug_dir: Path, path: Path) -> InitLabelsResult:
     added = [name for name in list_sheet_names(debug_dir) if name not in existing]
     merged = {**existing, **{name: CropLabel() for name in added}}
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(_serialize(merged), encoding="utf-8")
+    path.write_text(_serialize(merged), encoding="utf-8")  # NOSONAR: operator's --crop-labels
     return InitLabelsResult(path=path, added=tuple(added), kept=len(existing))
 
 

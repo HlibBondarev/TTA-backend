@@ -76,14 +76,18 @@ def test_parse_crop_labels_rejects_invalid_cap_color(cap_color: Any) -> None:
     ],
 )
 def test_parse_crop_labels_rejects_malformed_sheet_names(name: str) -> None:
+    text = _labels_json({name: {"visibleCap": 1}})
+
     with pytest.raises(CropLabelError, match="event_NNN_crops.jpg"):
-        parse_crop_labels(_labels_json({name: {"visibleCap": 1}}))
+        parse_crop_labels(text)
 
 
 @pytest.mark.parametrize("version", [None, 0, 2, True, "1"])
 def test_parse_crop_labels_rejects_unsupported_schema_version(version: Any) -> None:
+    text = _labels_json({}, version)
+
     with pytest.raises(CropLabelError, match="schemaVersion"):
-        parse_crop_labels(_labels_json({}, version))
+        parse_crop_labels(text)
 
 
 @pytest.mark.parametrize(
@@ -101,10 +105,13 @@ def test_parse_crop_labels_rejects_malformed_documents(text: str) -> None:
 
 
 def test_parse_crop_labels_rejects_unknown_entry_key_and_non_object_entry() -> None:
+    unknown_key = _labels_json({SHEET: {"visible_cap": 3}})
+    not_an_object = _labels_json({SHEET: 3})
+
     with pytest.raises(CropLabelError, match="unknown label key"):
-        parse_crop_labels(_labels_json({SHEET: {"visible_cap": 3}}))
+        parse_crop_labels(unknown_key)
     with pytest.raises(CropLabelError, match="JSON object"):
-        parse_crop_labels(_labels_json({SHEET: 3}))
+        parse_crop_labels(not_an_object)
 
 
 def test_load_crop_labels_reports_missing_file(tmp_path: Path) -> None:

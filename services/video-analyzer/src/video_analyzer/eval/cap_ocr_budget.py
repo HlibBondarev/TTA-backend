@@ -141,6 +141,6 @@ class BudgetGuard:
         cost = estimate_call_cost_usd(model, usage, self.pricing)
         # A zero cost next to reported tokens means the counters were inconsistent (for example
         # unaccounted thinking tokens); never let such a call look free.
-        if cost == 0.0 and (usage.total_tokens or 0) > 0:
+        if cost <= 0.0 and (usage.total_tokens or 0) > 0:
             return fallback_estimate_usd
         return cost

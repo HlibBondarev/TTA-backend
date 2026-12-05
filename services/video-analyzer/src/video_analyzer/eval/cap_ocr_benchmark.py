@@ -241,7 +241,9 @@ def _table_line(report: VariantReport) -> str:
 def write_report(report: BenchmarkReport, path: Path) -> None:
     """Write the structured JSON report, creating parent directories."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(report.to_dict(), indent=2, allow_nan=False), encoding="utf-8")
+    text = json.dumps(report.to_dict(), indent=2, allow_nan=False)
+    # The destination is the operator's own --json-out, as for every other CLI report.
+    path.write_text(text, encoding="utf-8")  # NOSONAR
 
 
 def _load_record(debug_dir: Path, event_index: int) -> dict[str, Any] | None:
@@ -408,9 +410,11 @@ class _VariantSession:
         except GeminiCallBlockedError as exc:
             return self._handle_blocked(task, exc, estimate)
         except CapResolutionError as exc:
-            return self._record_failure(task, exc, self._charge(exc.token_usage, estimate))
+            self._record_failure(task, exc, self._charge(exc.token_usage, estimate))
+            return True
         except (RuntimeError, ValueError, OSError) as exc:
-            return self._record_failure(task, exc, 0.0)
+            self._record_failure(task, exc, 0.0)
+            return True
         cost = self._charge(result.token_usage, estimate)
         self.rows.append(self._result_row(task, result, cost))
         return True
@@ -421,10 +425,9 @@ class _VariantSession:
         self.usages.append(usage if usage is not None else GeminiTokenUsage(call_count=1))
         return cost
 
-    def _record_failure(self, task: _SheetTask, exc: Exception, cost: float) -> bool:
+    def _record_failure(self, task: _SheetTask, exc: Exception, cost: float) -> None:
         logger.warning("Cap OCR benchmark %s failed on %s: %s", self.variant.name, task.name, exc)
         self.rows.append(task.error_row(str(exc), cost))
-        return True
 
     def _handle_blocked(
         self, task: _SheetTask, exc: GeminiCallBlockedError, estimate: float

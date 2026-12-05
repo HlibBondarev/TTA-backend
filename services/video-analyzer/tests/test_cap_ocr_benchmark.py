@@ -392,8 +392,10 @@ def test_gemini_variants_require_the_roster_before_any_call(tmp_path: Path) -> N
     client = FakeGeminiClient(_never_called)
     bench = _make(tmp_path, _labels(6), client=client, roster=None)
 
+    variants = [get_variant("flash_lite_default")]
+
     with pytest.raises(BenchmarkConfigError, match="--snapshot"):
-        bench.run([get_variant("flash_lite_default")])
+        bench.run(variants)
 
     assert client.calls == []
 
@@ -402,8 +404,10 @@ def test_gemini_variants_require_an_api_key_or_client(tmp_path: Path) -> None:
     bench = _make(tmp_path, _labels(6))
     bench = CapOcrBenchmark(bench._inputs, PRICING, 1.0, GeminiAccess(api_key="  "))
 
+    variants = [get_variant("flash_lite_default")]
+
     with pytest.raises(BenchmarkConfigError, match="GEMINI_API_KEY"):
-        bench.run([get_variant("flash_lite_default")])
+        bench.run(variants)
 
 
 def test_unpriced_models_are_refused_before_any_call(tmp_path: Path) -> None:
@@ -411,8 +415,10 @@ def test_unpriced_models_are_refused_before_any_call(tmp_path: Path) -> None:
     client = FakeGeminiClient(_never_called)
     bench = _make(tmp_path, _labels(6), client=client, pricing=pricing)
 
+    variants = [get_variant("flash_lite_default"), get_variant("flash36_minimal_default")]
+
     with pytest.raises(BenchmarkConfigError, match="gemini-3.6-flash"):
-        bench.run([get_variant("flash_lite_default"), get_variant("flash36_minimal_default")])
+        bench.run(variants)
 
     assert client.calls == []
 
