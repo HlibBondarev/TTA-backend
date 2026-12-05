@@ -188,6 +188,12 @@ class FieldPlayerPass1Analyzer(MockPass1Analyzer):
     second_event_code = CODE_TURNOVER
 
 
+class NonBallActionPass1Analyzer(MockPass1Analyzer):
+    """Both events go through Pass 2; neither needs ball evidence to auto-confirm (#207)."""
+
+    second_event_code = CODE_STEAL
+
+
 def _build_mock_orchestrator(work_dir: Path | None = None) -> VideoAnalysisOrchestrator:
     resolved_work_dir = str(work_dir) if work_dir is not None else tempfile.gettempdir()
     settings = Settings(
@@ -759,7 +765,7 @@ def test_orchestrator_records_pass2_usage_once_on_recovered_parse_failure(
                         total_tokens=52_000,
                     ),
                 )
-            # The second event is a field-player Turnover; goalkeeper #1 may still commit one.
+            # The second event is a field-player Steal; goalkeeper #1 may still make one.
             return CapResolutionResult(
                 resolved_cap_number=1,
                 confidence=0.95,
@@ -786,7 +792,7 @@ def test_orchestrator_records_pass2_usage_once_on_recovered_parse_failure(
     orchestrator = VideoAnalysisOrchestrator(
         settings=settings,
         ffmpeg_client=MockFFmpegClient(),  # type: ignore[arg-type]
-        pass1_analyzer=FieldPlayerPass1Analyzer(),
+        pass1_analyzer=NonBallActionPass1Analyzer(),
         detector=MockDetector(),
         cap_resolver=FailingParseCapResolver(),
     )

@@ -49,7 +49,17 @@ from video_analyzer.pass2.actor_matcher import (
     MIN_BALL_DETECTIONS,
     ActorMatcher,
     ActorMatchResult,
+    BallEvidence,
     MatchedTracklet,
+)
+from video_analyzer.pass2.assist_scorer_guard import (
+    AssistScorerDecision,
+    decide_assist,
+    live_identity,
+    ranked_actors,
+    scorer_distinct_pairs,
+    scorer_identity,
+    tracklet_boxes,
 )
 from video_analyzer.pass2.auto_confirm_gates import verified_conflict_indices
 from video_analyzer.pass2.cap_resolver import BaseCapResolver, CapResolutionResult
@@ -67,7 +77,9 @@ from video_analyzer.pass2.debug_artifacts import (
     write_summary_json,
 )
 from video_analyzer.pass2.failure_reasons import (
+    REVIEW_ASSIST_SAME_AS_SCORER,
     REVIEW_OCR_CAP_COLOR_MISMATCH,
+    REVIEW_SHOT_DIRECTION_INCONSISTENT,
     Pass2FailureReason,
     failure_reason_for_breaker,
 )
@@ -78,9 +90,15 @@ from video_analyzer.pass2.goalkeeper_attribution import (
     attribute_goalkeeper,
     collect_attributed_exclusions,
 )
-from video_analyzer.pass2.lineup_matcher import ActorEvidence, LineupMatcher, LineupMatchOutcome
-from video_analyzer.pass2.refined_matching import TimeRefinement, scene_evidence
+from video_analyzer.pass2.lineup_matcher import (
+    ActorEvidence,
+    LineupMatcher,
+    LineupMatchOutcome,
+    flag_for_review,
+)
+from video_analyzer.pass2.refined_matching import TimeRefinement, kept_ball_samples, scene_evidence
 from video_analyzer.pass2.scene_filter import SceneFilter
+from video_analyzer.pass2.shot_direction import ShotDirectionCheck, candidate_shot_direction
 from video_analyzer.pass2.team_classifier import TeamClass
 from video_analyzer.pass2.time_anchoring import anchor_event_time, event_hint
 from video_analyzer.pass2.tracker import BoTSortTracker, TrackingResult
@@ -171,6 +189,9 @@ class _PreparedEvent:
     # Role window the frames were extracted for and the anchored event time (#205).
     pass2_window: Pass2Window | None = None
     time_anchor: TimeRefinement | None = None
+    # Guardrail evidence (#207): ball evidence of the pick and the shot-direction check.
+    actor_ball_evidence: BallEvidence | None = None
+    shot_direction: ShotDirectionCheck | None = None
 
     @property
     def matching_time_sec(self) -> float:
@@ -209,10 +230,16 @@ class _Pass2Context:
     lead_to_goal_indices: frozenset[int] = frozenset()
     # 1-based indices of verified Pass 2 events with another verified event within 1.0 s.
     conflict_indices: frozenset[int] = frozenset()
+    # 0-based (cause, goal) positions of the linked assists the scorer guard checks (#207).
+    scorer_pairs: tuple[tuple[int, int], ...] = ()
     # Verified stoppage intervals per period: goalkeeper exclusions are timed in active play.
     stoppage_intervals: Mapping[int, Sequence[Interval]] = field(default_factory=dict)
     # Replay only (#206): never call a cap resolver; actors and frame evidence are still produced.
     skip_ocr: bool = False
+
+    def needs_scorer_evidence(self, event_index: int) -> bool:
+        """The event is a goal linked to an assist: keep its per-frame evidence (#207)."""
+        return any(goal + 1 == event_index for _, goal in self.scorer_pairs)
 
     def is_goalkeeper_role(self, candidate: Pass1EventCandidate) -> bool:
         """True for strict goalkeeper events, attributed from the lineup role (#180)."""
@@ -904,6 +931,9 @@ class VideoAnalysisOrchestrator:
             ),
             stoppage_intervals=dict(stoppage_intervals or {}),
             skip_ocr=skip_ocr,
+            scorer_pairs=tuple(
+                scorer_distinct_pairs(candidates, lead_to_goal_causes, analysis.profile)
+            ),
         )
         result = _Pass2Result()
         if request.analysis_options.skip_pass2:
@@ -942,11 +972,14 @@ class VideoAnalysisOrchestrator:
         """
         finished: dict[int, DraftEvent] = {}
         goalkeeper_positions: list[int] = []
+        assist_decisions = self._assist_scorer_decisions(prepared, outcomes, ctx)
         for position, (item, outcome) in enumerate(zip(prepared, outcomes, strict=True)):
             if ctx.is_goalkeeper_role(item.candidate):
                 goalkeeper_positions.append(position)
                 continue
-            finished[position] = self._finish_event(item, outcome, ctx, video_start_utc, counters)
+            finished[position] = self._finish_event(
+                item, outcome, ctx, video_start_utc, counters, assist_decisions.get(position)
+            )
         if goalkeeper_positions:
             goalkeeper_ctx = self._goalkeeper_context(prepared, finished, ctx)
             for position in goalkeeper_positions:
@@ -954,6 +987,35 @@ class VideoAnalysisOrchestrator:
                     prepared[position], goalkeeper_ctx, ctx, video_start_utc, counters
                 )
         return [finished[position] for position in range(len(prepared))]
+
+    @staticmethod
+    def _assist_scorer_decisions(
+        prepared: list[_PreparedEvent],
+        outcomes: list[_CapOutcome],
+        ctx: _Pass2Context,
+    ) -> dict[int, AssistScorerDecision]:
+        """``ASSIST_SAME_AS_SCORER`` verdict of every linked assist, keyed by 0-based position.
+
+        Runs once every event has its pick and cap reading, because an assist and its goal may
+        be resolved in different Pass 2 batches.
+        """
+        profile = ctx.analysis.profile
+        min_confidence = ctx.request.analysis_options.min_cap_confidence
+        decisions: dict[int, AssistScorerDecision] = {}
+        for cause, goal in ctx.scorer_pairs:
+            assist = prepared[cause]
+            tracklets = assist.tracking.tracklets if assist.tracking is not None else []
+            decisions[cause] = decide_assist(
+                live_identity(assist.match_result, outcomes[cause].cap_result, min_confidence),
+                scorer_identity(
+                    prepared[goal].match_result, outcomes[goal].cap_result, min_confidence
+                ),
+                ranked_actors(assist.match_result),
+                {tracklet.track_id: tracklet_boxes(tracklet) for tracklet in tracklets},
+                prepared[goal].event_index,
+                profile.pass2_guardrails,
+            )
+        return decisions
 
     @staticmethod
     def _goalkeeper_context(
@@ -1187,6 +1249,13 @@ class VideoAnalysisOrchestrator:
         prepared.timings.detection_sec = timed_detector.elapsed_sec
         prepared.timings.tracking_sec = max(0.0, elapsed - timed_detector.elapsed_sec)
         prepared.time_anchor = self._anchor_time(prepared, tracking, frames[0], ctx)
+        prepared.shot_direction = candidate_shot_direction(
+            prepared.candidate,
+            ctx.analysis.profile,
+            kept_ball_samples(tracking.ball_detections),
+            prepared.time_anchor,
+            (frames[0].native_width, frames[0].native_height),
+        )
 
         match_result = self._actor_matcher.match_detailed(
             candidate=prepared.candidate,
@@ -1196,11 +1265,14 @@ class VideoAnalysisOrchestrator:
             frame_height=frames[0].native_height,
             frames=frames,
             ball_detections=tracking.ball_detections,
-            collect_frame_evidence=ctx.debug_dir is not None,
+            collect_frame_evidence=(
+                ctx.debug_dir is not None or ctx.needs_scorer_evidence(prepared.event_index)
+            ),
             scene=scene_evidence(tracking),
             time_anchor=prepared.time_anchor,
         )
         prepared.match_result = match_result
+        prepared.actor_ball_evidence = match_result.ball_evidence()
         matched = match_result.matched
         if matched is not None:
             prepared.has_spatial_hint = matched.has_spatial_hint
@@ -1216,6 +1288,11 @@ class VideoAnalysisOrchestrator:
                 "runnerUpMargin": matched.runner_up_margin,
                 "teamDiagnostics": list(
                     matched.team_evidence.diagnostics if matched.team_evidence else ()
+                ),
+                "ballEvidence": (
+                    prepared.actor_ball_evidence.to_debug_dict()
+                    if prepared.actor_ball_evidence is not None
+                    else None
                 ),
             }
         return matched
@@ -1451,6 +1528,7 @@ class VideoAnalysisOrchestrator:
         ctx: _Pass2Context,
         video_start_utc: datetime,
         counters: Pass2Counters,
+        assist_decision: AssistScorerDecision | None = None,
     ) -> DraftEvent:
         """Resolve the lineup, build the draft event, and record debug data and counters."""
         analysis = ctx.analysis
@@ -1459,15 +1537,54 @@ class VideoAnalysisOrchestrator:
             cand.definition.event_definition_id, analysis.tracked_cap_color_hint
         )
         lineup = self._resolve_lineup(item, outcome, ctx, expected_color)
+        lineup = self._apply_guardrails(lineup, item, ctx, assist_decision)
         counters.record_event(
             item.match_result,
             lineup.gate_outcomes.get(REVIEW_OCR_CAP_COLOR_MISMATCH, False),
             MIN_BALL_DETECTIONS,
         )
         if ctx.debug_dir is not None:
-            self._write_event_json(item, outcome, lineup, expected_color, ctx)
+            guardrails = self._guardrail_debug(item, assist_decision)
+            self._write_event_json(
+                item, outcome, lineup, expected_color, ctx, guardrails=guardrails
+            )
         is_lead_to_goal = item.event_index in ctx.lead_to_goal_indices
         return self._build_draft_event(cand, lineup, video_start_utc, is_lead_to_goal)
+
+    def _apply_guardrails(
+        self,
+        lineup: LineupMatchOutcome,
+        item: _PreparedEvent,
+        ctx: _Pass2Context,
+        assist_decision: AssistScorerDecision | None,
+    ) -> LineupMatchOutcome:
+        """Apply the review-only guardrails of #207 that need more than the event's own pick.
+
+        A shot flying away from its target goal and an assist that resolved to its scorer both
+        go to review. The flagged assist's candidates are the team lineup without the scorer:
+        its cap reading came from the scorer's crops.
+        """
+        shot = item.shot_direction
+        if shot is not None and shot.inconsistent:
+            lineup = flag_for_review(lineup, REVIEW_SHOT_DIRECTION_INCONSISTENT)
+        if assist_decision is None or not assist_decision.flagged:
+            return lineup
+        candidates = self._lineup_matcher.lineup_candidates(
+            item.candidate, ctx.analysis, assist_decision.scorer_caps
+        )
+        return flag_for_review(lineup, REVIEW_ASSIST_SAME_AS_SCORER, candidates)
+
+    @staticmethod
+    def _guardrail_debug(
+        item: _PreparedEvent, assist_decision: AssistScorerDecision | None
+    ) -> dict[str, object] | None:
+        """The #207 guardrail decisions for the debug record; ``None`` when none applied."""
+        guardrails: dict[str, object] = {}
+        if item.shot_direction is not None:
+            guardrails["shotDirection"] = item.shot_direction.to_debug_dict()
+        if assist_decision is not None:
+            guardrails["assistScorer"] = assist_decision.to_debug_dict()
+        return guardrails or None
 
     def _resolve_lineup(
         self,
@@ -1483,6 +1600,7 @@ class VideoAnalysisOrchestrator:
                 item.actor_match_score,
                 item.actor_team_class or TeamClass.UNKNOWN,
                 item.actor_runner_up_margin,
+                item.actor_ball_evidence.present if item.actor_ball_evidence else None,
             )
             if item.actor_match_score is not None
             else None
@@ -1517,6 +1635,7 @@ class VideoAnalysisOrchestrator:
         expected_color: str | None,
         ctx: _Pass2Context,
         goalkeeper_attribution: dict[str, object] | None = None,
+        guardrails: dict[str, object] | None = None,
     ) -> None:
         failure = item.failure_reason or outcome.failure_reason
         record = Pass2DebugRecord(
@@ -1533,6 +1652,7 @@ class VideoAnalysisOrchestrator:
             gate_outcomes=lineup.gate_outcomes,
             review_reasons=lineup.review_reasons,
             goalkeeper_attribution=goalkeeper_attribution,
+            guardrails=guardrails,
         )
         if ctx.debug_dir is not None:
             write_event_json(ctx.debug_dir, item.event_index, build_event_payload(record))

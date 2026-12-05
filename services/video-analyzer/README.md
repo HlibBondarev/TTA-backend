@@ -363,6 +363,7 @@ Spatial actor matching reads the cap of the chosen tracklet correctly but often 
 | `CONFLICTING_EVENT_NEARBY` | Another verified event lies within 1.0 s (both events go to review) |
 | `GOAL_SIDE_INCONSISTENT` | The event's absolute goal (`poolZoneHint`) contradicts the resolved match orientation; the per-chunk Pass 1 direction never decides |
 | `LOW_ACTOR_MARGIN` | Optional (`PASS2_MIN_ACTOR_MARGIN`, default off): the top-2 actor scores are closer than the threshold |
+| `BALL_EVIDENCE_MISSING` | Ball-action events (Turnover, Assist and the profile's other ball actions): the chosen tracklet was never near the ball (`ballBonus` 0) and, with refined matching, never held or released it (#207) |
 
 Goalkeeper-role events (Save, Goal conceded, Goalkeeper error) bypass these gates; they keep the goalkeeper side and role checks. `replay-actor-gates` re-evaluates the gates on a draft's auto-confirms from its Pass 2 debug records and scores them against a full-match ground truth, fully offline:
 
@@ -465,6 +466,21 @@ tta-video-analyzer render-frame-evidence --debug-dir .\debug\full_match_rerun1 -
 ```
 
 Label the true actor's track id per event in the local, gitignored `eval_labels/full_match_actor_tracks.json`: `{"schemaVersion": 1, "jobId": "<rerun jobId>", "labels": {"1": 12, "2": null}}` (`null`: the true actor has no track). `replay-actor-refinement --actor-labels` then reports the OCR-free baseline and refined top-1, and refuses labels whose `jobId` is not the draft's (or the debug dir's `pass2_run.json`).
+
+### Pass 2 guardrails (#207)
+
+Besides the auto-confirm gates, two guardrails flag any Pass 2 event, auto-confirmed or not, and send it to review. Their thresholds live in the sport profile (`Pass2GuardrailSpec`), and every decision is recorded in the event's `event_NNN_pass2.json` under `guardrails`; the ball evidence of the pick is under `matchedTracklet.ballEvidence`.
+
+| Reason | Flags when |
+|---|---|
+| `SHOT_DIRECTION_INCONSISTENT` | A shot anchored on a ball release whose last sustained flight (>= 2 linked ball segments in one x direction, >= 0.25 frame diagonals/s) starting between the release and the Pass 1 time moves away from the goal it attacks at >= 0.15 diagonals/s. Shots without a release, an orientation or such a flight are not judged |
+| `ASSIST_SAME_AS_SCORER` | An `isLeadToGoal` Assist resolved to the scorer of its linked goal: the same confident cap, else the same box (IoU >= 0.5) on >= 50 % of >= 4 shared frames. The scorer is the goal's pick, else the refined ball carrier of its per-frame evidence. The assist falls back to its runner-up tracked tracklet (ties go to the lower track id) and loses the scorer's cap from its candidates |
+
+`replay-guardrails` re-evaluates both guardrails from a draft and its Pass 2 debug records, fully offline, and lists the flagged labelled real shots. `--refined` uses the #183 refined picks and `--ball-filter static` the #204 world-static filter (for pre-#204 debug dirs):
+
+```powershell
+tta-video-analyzer replay-guardrails --draft .\output\full_match_rerun1_draft.json --debug-dir .\debug\full_match_rerun1 --labels .\eval_labels\full_match_ground_truth.json --oracle-orientation
+```
 
 ### Goalkeeper attribution
 
