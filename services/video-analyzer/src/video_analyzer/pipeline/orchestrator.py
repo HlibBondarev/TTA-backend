@@ -9,7 +9,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -98,6 +98,7 @@ from video_analyzer.schemas.draft import (
     DraftEvent,
     DraftTimeAnchor,
     GeminiTokenUsage,
+    GeminiUsageDiagnostics,
     ModelMetadata,
     PipelineDiagnostics,
     VideoAnalysisDraft,
@@ -210,6 +211,8 @@ class _Pass2Context:
     conflict_indices: frozenset[int] = frozenset()
     # Verified stoppage intervals per period: goalkeeper exclusions are timed in active play.
     stoppage_intervals: Mapping[int, Sequence[Interval]] = field(default_factory=dict)
+    # Replay only (#206): never call a cap resolver; actors and frame evidence are still produced.
+    skip_ocr: bool = False
 
     def is_goalkeeper_role(self, candidate: Pass1EventCandidate) -> bool:
         """True for strict goalkeeper events, attributed from the lineup role (#180)."""
@@ -289,6 +292,32 @@ class _ProgressTracker:
             self._done += units
             pct = self._base + int((self._done / self._total) * self._span)
             self._callback(stage or self._stage, pct)
+
+
+@dataclass(frozen=True, slots=True)
+class Pass2ReplayJob:
+    """Inputs of :meth:`VideoAnalysisOrchestrator.replay_pass2` rebuilt from saved artifacts."""
+
+    video_path: Path
+    request: AnalyzeJobRequest
+    candidates: Sequence[Pass1EventCandidate]
+    video_start_utc: datetime
+    debug_dir: Path
+    lead_to_goal_causes: frozenset[int] = frozenset()
+    stoppage_intervals: Mapping[int, Sequence[Interval]] = field(default_factory=dict)
+    skip_ocr: bool = False
+    progress_callback: Callable[[str, int], None] | None = None
+
+
+@dataclass(slots=True)
+class Pass2ReplayOutcome:
+    """What a Pass 2 replay contributes: events plus usage diagnostics."""
+
+    events: list[DraftEvent]
+    windows_processed: int
+    warnings: list[str]
+    timings: dict[str, float]
+    gemini_usage: GeminiUsageDiagnostics
 
 
 class VideoAnalysisOrchestrator:
@@ -592,6 +621,58 @@ class VideoAnalysisOrchestrator:
                 ),
             )
 
+    def replay_pass2(self, replay: Pass2ReplayJob) -> Pass2ReplayOutcome:
+        """Run only the Pass 2 stage on rebuilt candidates (no Pass 1, verifier or video upload).
+
+        Used by ``replay-pass2`` (#206): the candidates, goal causes and stoppages come from the
+        saved artifacts of an earlier run. Gemini cap OCR is skipped when ``replay.skip_ocr``.
+
+        Raises:
+            JobCancelledError: When ffmpeg is cancelled.
+        """
+        scope = GeminiJobScope(
+            max_calls=self._settings.gemini_max_calls_per_job,
+            max_cost_usd=self._settings.gemini_max_estimated_cost_usd,
+        )
+        warnings: list[str] = []
+        with job_scope(scope):
+            probe = self._ffmpeg.probe(replay.video_path)
+            self._apply_duration_scaled_limits(scope, probe)
+            result = self._run_pass2(
+                video_path=replay.video_path,
+                probe=probe,
+                request=replay.request,
+                analysis=build_analysis_context(
+                    replay.request.match_snapshot, replay.request.runtime_hints
+                ),
+                candidates=list(replay.candidates),
+                video_start_utc=replay.video_start_utc,
+                cancel_event=None,
+                progress_callback=replay.progress_callback,
+                debug_dir=replay.debug_dir,
+                warnings=warnings,
+                lead_to_goal_causes=replay.lead_to_goal_causes,
+                stoppage_intervals=replay.stoppage_intervals,
+                skip_ocr=replay.skip_ocr,
+            )
+            warnings.extend(self._breaker_warnings(scope))
+        usage = build_gemini_usage_diagnostics(
+            pass1_model=self._settings.gemini_pass1_model,
+            pass1_usages=[],
+            pass2_model=self._settings.gemini_pass2_model,
+            pass2_usages=result.usages,
+            pricing_table=self._settings.resolved_gemini_model_pricing,
+            verifier_model=self._settings.gemini_verifier_model,
+            verifier_usages=[],
+        )
+        return Pass2ReplayOutcome(
+            events=result.events,
+            windows_processed=result.windows_processed,
+            warnings=warnings,
+            timings=result.timings,
+            gemini_usage=usage,
+        )
+
     def _replay_recorder(
         self,
         request: AnalyzeJobRequest,
@@ -798,8 +879,12 @@ class VideoAnalysisOrchestrator:
         warnings: list[str],
         lead_to_goal_causes: frozenset[int] = frozenset(),
         stoppage_intervals: Mapping[int, Sequence[Interval]] | None = None,
+        skip_ocr: bool = False,
     ) -> _Pass2Result:
         """Resolve actors and build draft events; ``lead_to_goal_causes`` are 0-based indices.
+
+        ``skip_ocr`` skips every cap resolver call (tracking, time anchoring and crop selection
+        still run), so caps stay unresolved.
 
         ``stoppage_intervals`` are the verified stoppages per period, as the goal linker uses
         them; the goalkeeper attribution measures exclusions in active play time with them.
@@ -818,6 +903,7 @@ class VideoAnalysisOrchestrator:
                 index + 1 for index in verified_conflict_indices(candidates)
             ),
             stoppage_intervals=dict(stoppage_intervals or {}),
+            skip_ocr=skip_ocr,
         )
         result = _Pass2Result()
         if request.analysis_options.skip_pass2:
@@ -902,6 +988,8 @@ class VideoAnalysisOrchestrator:
         """Attribute a strict goalkeeper event from the lineup role (no tracking, crops or OCR)."""
         attribution = attribute_goalkeeper(item.candidate, goalkeeper_ctx)
         lineup = self._goalkeeper_lineup_outcome(attribution)
+        if ctx.skip_ocr:
+            lineup = replace(lineup, match_lineup_id=None, resolved_cap_number=None)
         counters.record_event(None, False, MIN_BALL_DETECTIONS)
         if ctx.debug_dir is not None:
             self._write_event_json(
@@ -1258,7 +1346,7 @@ class VideoAnalysisOrchestrator:
         ctx: _Pass2Context,
         state: _CapBreakerState,
     ) -> _CapOutcome:
-        if item.selected_crops is None:
+        if item.selected_crops is None or ctx.skip_ocr:
             return _CapOutcome(failure_reason=item.failure_reason)
 
         started = time.monotonic()

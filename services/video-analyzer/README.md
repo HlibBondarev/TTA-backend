@@ -425,6 +425,26 @@ Rejected detections stay in the debug overlay in gray with their reason (`WORLD_
 tta-video-analyzer replay-actor-refinement --draft .\output\full_match_v4_draft.json --debug-dir .\debug\full_match_v4 --labels .\eval_labels\full_match_ground_truth.json --ball-filter static
 ```
 
+### Pass 2-only rerun, track overlays and actor-track labels (#206)
+
+`replay-pass2` re-runs only Pass 2 from a finished run's saved artifacts (no Pass 1 or verifier video calls). It rebuilds the candidates Pass 2 received from the draft, `pass1/merged_candidates.json`, `verifier/verdicts.json`, `verifier/goal_causes.json` and `pipeline/stages.json`, copies the time anchors and verified stoppages verbatim, and runs the live Pass 2 stage: Roboflow detection, scene filter (#204), tracking, time anchoring (#205), actor matching and crop selection. The free-text `evidence` of a candidate is not restored (the artifacts hold it redacted and Pass 2 never reads it).
+
+`--skip-ocr` makes no cap OCR call at all (the cap resolver is replaced by a stub that raises), so actors, team evidence and `frameEvidence` are regenerated and caps stay unresolved. The command refuses to start unless `--debug-dir` is new or empty and separate from `--replay-debug-dir`, and `--draft-out` does not overwrite the draft or any consumed artifact. It prints the number of detector (Roboflow) calls and, without `--skip-ocr`, the Gemini OCR usage and cost.
+
+```powershell
+tta-video-analyzer replay-pass2 --draft .\output\full_match_v4_draft.json --replay-debug-dir .\debug\full_match_v4 --video <match.mp4> --snapshot <snapshot.json> --debug-dir .\debug\full_match_rerun1 --draft-out .\output\full_match_rerun1_draft.json --skip-ocr
+```
+
+Every rerun gets a new `jobId`, written to the draft and to `pass2_run.json` in its `--debug-dir`. Track ids are only meaningful inside one run, so the labels are bound to that `jobId`.
+
+`render-frame-evidence` draws every track id with its team class, every ball candidate (kept, or rejected with its reason) and the Pass 1 and anchored times of a debug dir's `frameEvidence` (fully offline; `--video` draws on the real frames through local ffmpeg, otherwise on a blank canvas). Its `--out-dir` must be outside the debug dir.
+
+```powershell
+tta-video-analyzer render-frame-evidence --debug-dir .\debug\full_match_rerun1 --out-dir .\output\rerun1_overlays --video <match.mp4>
+```
+
+Label the true actor's track id per event in the local, gitignored `eval_labels/full_match_actor_tracks.json`: `{"schemaVersion": 1, "jobId": "<rerun jobId>", "labels": {"1": 12, "2": null}}` (`null`: the true actor has no track). `replay-actor-refinement --actor-labels` then reports the OCR-free baseline and refined top-1, and refuses labels whose `jobId` is not the draft's (or the debug dir's `pass2_run.json`).
+
 ### Goalkeeper attribution
 
 A conceded goal and a save are always credited to the tracked team's goalkeeper (the rare goal-line save by a field player is ignored). `pass2/goalkeeper_attribution.py` attributes them from the lineup role (`positionId` of the goalkeeper position), after every other event of the job, so they skip frame extraction, tracking, crops, cap OCR and the auto-confirm gates. Goalkeeper Error keeps the spatial matcher.

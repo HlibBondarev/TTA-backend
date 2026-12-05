@@ -16,6 +16,11 @@ from uuid import UUID, uuid4
 import uvicorn
 from pydantic import ValidationError
 
+from video_analyzer.cli_pass2 import (
+    add_pass2_parsers,
+    run_render_frame_evidence,
+    run_replay_pass2,
+)
 from video_analyzer.config import Settings
 from video_analyzer.eval.actor_gate_replay import (
     PASS2_RECORD_GLOB,
@@ -32,6 +37,12 @@ from video_analyzer.eval.actor_refinement_replay import (
     compare_ball_filter,
     replay_actor_refinement,
     static_ball_filter,
+)
+from video_analyzer.eval.actor_track_labels import (
+    ActorTrackScore,
+    load_actor_track_labels,
+    require_matching_run,
+    score_actor_tracks,
 )
 from video_analyzer.eval.anchor_replay import (
     AnchorReplay,
@@ -70,6 +81,7 @@ from video_analyzer.eval.orientation_replay import (
     oracle_period1_defended_side,
     replay_orientation,
 )
+from video_analyzer.eval.pass2_run import PASS2_RUN_MANIFEST_NAME, read_manifest
 from video_analyzer.eval.period_replay import (
     PeriodReplay,
     oracle_boundary_anchors,
@@ -300,6 +312,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_replay_goalkeepers_parser(subparsers)
     _add_replay_goal_stoppages_parser(subparsers)
     _add_replay_duplicates_parser(subparsers)
+    add_pass2_parsers(subparsers, _parse_pool_roi)
 
     return parser
 
@@ -520,6 +533,15 @@ def _add_replay_actor_refinement_parser(subparsers: argparse._SubParsersAction) 
             "world-static clutter (cones, trees) and reports the metrics before and after."
         ),
     )
+    replay_cmd.add_argument(
+        "--actor-labels",
+        default=None,
+        help=(
+            "Local actor-track labels (eval_labels/full_match_actor_tracks.json) of a "
+            "replay-pass2 run: reports the OCR-free baseline and refined top-1. Refused unless "
+            "its jobId is the draft's (and the --debug-dir run manifest's)."
+        ),
+    )
     replay_cmd.add_argument("--json-out", default=None, help=_REPLAY_SUMMARY_HELP)
 
 
@@ -671,6 +693,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "analyze":
         return _run_analyze(args, settings)
+
+    if args.command == "replay-pass2":
+        return run_replay_pass2(args, settings, _format_gemini_usage_summary)
 
     parser.print_help()
     return 1
@@ -1130,18 +1155,42 @@ def _run_replay_actor_refinement(args: argparse.Namespace) -> int:
     try:
         draft = json.loads(inputs[0].read_text(encoding="utf-8"))
         report = _actor_refinement_report(args, draft)
+        replay = report.after if isinstance(report, BallFilterComparison) else report
+        track_score = _actor_track_score(args, draft, replay)
     except (KeyError, TypeError, ValueError) as exc:
         print(f"Error: cannot replay the refined actor matching: {exc}", file=sys.stderr)
         return 2
     print("\n".join(report.render_lines()))
-    replay = report.after if isinstance(report, BallFilterComparison) else report
+    payload = report.to_dict()
+    if track_score is not None:
+        print("\n".join(track_score.render_lines()))
+        payload["actorTrackScore"] = track_score.to_dict()
     if not replay.complete:
         print(
             f"Warning: {len(replay.incomplete_rows)} event(s) have no usable per-frame evidence "
             "(missing record, pre-#183 record or invalid block); the replay is incomplete.",
             file=sys.stderr,
         )
-    return _write_json_report(args.json_out, report.to_dict(), inputs)
+    guarded = inputs
+    if args.actor_labels:
+        manifest_path = Path(args.debug_dir) / PASS2_RUN_MANIFEST_NAME
+        guarded = (*inputs, Path(args.actor_labels).resolve(), manifest_path.resolve())
+    return _write_json_report(args.json_out, payload, guarded)
+
+
+def _actor_track_score(
+    args: argparse.Namespace, draft: dict[str, Any], replay: ActorRefinementReplay
+) -> ActorTrackScore | None:
+    """Score the picks against ``--actor-labels``; ``ActorTrackLabelError`` is a ``ValueError``."""
+    if not args.actor_labels:
+        return None
+    labels = load_actor_track_labels(Path(args.actor_labels))
+    require_matching_run(
+        labels,
+        draft_job_id=draft.get("jobId"),
+        manifest=read_manifest(Path(args.debug_dir)),
+    )
+    return score_actor_tracks(replay, labels)
 
 
 def _actor_refinement_report(
@@ -1595,6 +1644,7 @@ _OFFLINE_COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "replay-goalkeepers": _run_replay_goalkeepers,
     "replay-goal-stoppages": _run_replay_goal_stoppages,
     "replay-duplicates": _run_replay_duplicates,
+    "render-frame-evidence": run_render_frame_evidence,
 }
 """Commands that run fully offline, without settings, API keys or an ``.env`` file."""
 
