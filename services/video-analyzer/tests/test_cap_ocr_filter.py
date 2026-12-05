@@ -277,3 +277,14 @@ def test_native_cap_heights_treat_malformed_metadata_as_unknown(mutate: Any) -> 
     mutate(record)
 
     assert native_cap_heights(record, 1) == [None]
+
+
+@pytest.mark.parametrize("frame_height", [10**400, float("inf"), float("nan"), -5, 0, True, "2160"])
+def test_native_cap_heights_ignore_an_unusable_frame_height(frame_height: Any) -> None:
+    box = [0.0, 0.0, 100.0, 300.0]
+    record = _record([10], {10: box})
+    record["frameEvidence"]["frameHeight"] = frame_height
+    unclipped = _record([10], {10: box}, frame_height=10**6)
+
+    # The height is computed without clipping, exactly as when the frame is very tall.
+    assert native_cap_heights(record, 1) == native_cap_heights(unclipped, 1)

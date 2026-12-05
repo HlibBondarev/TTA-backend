@@ -261,9 +261,18 @@ def _matched_track_boxes(
         return None
     observations = track.get("observations")
     boxes = _boxes_by_frame(observations if isinstance(observations, list) else [])
-    frame_height = evidence.get("frameHeight")
-    height = float(frame_height) if isinstance(frame_height, (int, float)) else None
-    return boxes, height
+    return boxes, _frame_height(evidence.get("frameHeight"))
+
+
+def _frame_height(value: Any) -> float | None:
+    """The recorded frame height as a positive finite float, else ``None`` (no clipping)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        height = float(value)
+    except OverflowError:  # an integer too large for a float
+        return None
+    return height if math.isfinite(height) and height > 0.0 else None
 
 
 def _boxes_by_frame(
