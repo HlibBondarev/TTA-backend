@@ -665,8 +665,10 @@ def _live_match(matcher: ActorMatcher, name: str = "Shot on Goal", **kwargs: obj
     )
 
 
-def test_refinement_flag_is_off_by_default() -> None:
-    assert Settings(_env_file=None).pass2_refined_actor_matching is False
+def test_refinement_flag_is_on_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PASS2_REFINED_ACTOR_MATCHING", raising=False)
+
+    assert Settings(_env_file=None).pass2_refined_actor_matching is True
 
 
 def test_flag_off_keeps_the_single_frame_pick_and_attaches_nothing() -> None:
