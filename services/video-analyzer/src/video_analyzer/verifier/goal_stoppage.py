@@ -4,7 +4,8 @@ Every real goal stops play: the goal whistle starts a stoppage that ends with th
 When the verifier rejects the stoppage start or end that belongs to a goal (typically because
 "play is live" at that moment), the goal itself is contradicted. The goal is then dropped, or only
 sent to review when the rejection is weak (below the profile's drop confidence). Reason:
-``GOAL_WITHOUT_STOPPAGE``.
+``GOAL_WITHOUT_STOPPAGE``. A ``StoppageStart`` the verifier kept but heard as a whistle that never
+stops the clock (#211) is rejected too, because the verifier step removed it.
 
 The check is pure: it works on the verifier's anchor judgements (live pipeline) or on judgements
 rebuilt from a draft (offline replay), so both apply exactly the same rule.
@@ -17,7 +18,12 @@ from dataclasses import dataclass, field
 
 from video_analyzer.pass1.models import Pass1EventCandidate
 from video_analyzer.schemas.draft import TimeAnchorType
-from video_analyzer.sport.profile import GoalStoppageRules, SportProfile
+from video_analyzer.sport.profile import (
+    GoalStoppageRules,
+    SportProfile,
+    StoppageClockRule,
+    StoppageReason,
+)
 from video_analyzer.verifier.models import (
     GOAL_WITHOUT_STOPPAGE_REASON,
     VerdictKind,
@@ -76,10 +82,31 @@ class GoalStoppageCheck:
         return [decision.goal for decision in self.decisions if not decision.dropped]
 
 
-def judgements_from_records(records: Sequence[VerdictRecord]) -> list[StoppageJudgement]:
+def is_stoppage_reason_rejected(
+    anchor_type: TimeAnchorType,
+    stoppage_reason: StoppageReason | str | None,
+    stoppage_clock_rule: StoppageClockRule | None,
+) -> bool:
+    """True when the verifier heard a ``StoppageStart`` whistle that never stops the clock.
+
+    Such a start is dropped whatever its verdict (#211), so it rejects its goal like a ``drop``.
+    Fails open without a rule or a reason.
+    """
+    if anchor_type != TimeAnchorType.STOPPAGE_START or stoppage_clock_rule is None:
+        return False
+    if stoppage_reason is None:
+        return False
+    return not stoppage_clock_rule.stops_clock(StoppageReason(stoppage_reason))
+
+
+def judgements_from_records(
+    records: Sequence[VerdictRecord], stoppage_clock_rule: StoppageClockRule | None = None
+) -> list[StoppageJudgement]:
     """Stoppage judgements of every submitted stoppage anchor.
 
-    Anchors without a verdict (missing or skipped) are kept as unjudged pairing barriers.
+    Anchors without a verdict (missing or skipped) are kept as unjudged pairing barriers. A
+    judged anchor is rejected by a ``drop`` verdict or, with ``stoppage_clock_rule``, by a
+    non-clock-stopping ``stoppage_reason`` (see :func:`is_stoppage_reason_rejected`).
     """
     judgements: list[StoppageJudgement] = []
     for record in records:
@@ -95,7 +122,13 @@ def judgements_from_records(records: Sequence[VerdictRecord]) -> list[StoppageJu
             stoppage_judgement(
                 anchor_type,
                 record.video_time_sec,
-                rejected=judged and record.verdict == VerdictKind.DROP,
+                rejected=judged
+                and (
+                    record.verdict == VerdictKind.DROP
+                    or is_stoppage_reason_rejected(
+                        anchor_type, record.stoppage_reason, stoppage_clock_rule
+                    )
+                ),
                 confidence=record.confidence if judged else None,
             )
         )

@@ -666,9 +666,13 @@ class StoppageClockRule:
                     "`keep` a `StoppageStart` only when its whistle stops the clock. A whistle "
                     "that never stops the clock is not a stoppage: answer `drop` and still "
                     "report its `stoppage_reason`.",
-                    "`StoppageStart` clips run on for several seconds after the whistle: when "
-                    "play goes on right after it (the ball is back in play within a few seconds "
-                    "and the players do not reset), the whistle did not stop the clock.",
+                    "`StoppageStart` clips run on for several seconds after the whistle. Play "
+                    "that goes on immediately, without the players resetting, marks a whistle "
+                    "that never stops the clock (one of "
+                    f"{_reason_codes(self.excluded_reasons)}). A whistle for a clock-stopping "
+                    f"reason ({_reason_codes(self.clock_stopping_reasons)}) is still kept even "
+                    "when play resumes after only a brief delay, for example a short "
+                    f"`{StoppageReason.TECHNICAL.value}` delay such as a lost cap.",
                 ),
             ),
             self._restart_block(

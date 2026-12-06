@@ -12,6 +12,7 @@ import pytest
 from google.genai import types as genai_types
 from pydantic import ValidationError
 
+from tests.support import make_candidate, make_context
 from tests.test_verifier import _verdict, _verifier
 from video_analyzer.debug import load_replay_bundle
 from video_analyzer.debug.models import (
@@ -23,6 +24,11 @@ from video_analyzer.debug.models import (
     VerdictsArtifact,
 )
 from video_analyzer.debug.recorder import ReplayRecorder
+from video_analyzer.eval.goal_stoppage_replay import (
+    SOURCE_DRAFT_WARNINGS,
+    artifact_judgements,
+    replay_goal_stoppages,
+)
 from video_analyzer.media.ffmpeg_client import VideoChunk
 from video_analyzer.pass1.anchor_decisions import AnchorDecisionKind
 from video_analyzer.pass1.anchor_reconciler import AnchorReconciler
@@ -31,10 +37,16 @@ from video_analyzer.pass1.gemini_client import (
     Pass1RequestInfo,
     _build_pass1_response_schema,
 )
-from video_analyzer.pass1.models import Pass1AnchorCandidate, Pass1ChunkResult, Pass1RawAnchor
+from video_analyzer.pass1.models import (
+    Pass1AnchorCandidate,
+    Pass1ChunkResult,
+    Pass1EventCandidate,
+    Pass1RawAnchor,
+)
 from video_analyzer.pass1.prompt_builder import Pass1PromptBuilder
 from video_analyzer.schemas.draft import TimeAnchorType
 from video_analyzer.sport import AnalysisContext
+from video_analyzer.sport import water_polo_ids as wp
 from video_analyzer.sport.profile import (
     DEFAULT_ANCHOR_CLIP_WINDOW,
     STOPPAGE_REASON_NOT_CLOCK_STOPPING,
@@ -46,7 +58,19 @@ from video_analyzer.sport.profile import (
 )
 from video_analyzer.verifier.apply import RetimeBounds, apply_anchor_verdict
 from video_analyzer.verifier.clip_budget import estimate_clip_budget
-from video_analyzer.verifier.models import VerdictKind, VerifierBatchResponse, VerifierVerdict
+from video_analyzer.verifier.goal_stoppage import (
+    cross_check_goal_stoppages,
+    is_stoppage_reason_rejected,
+    judgements_from_records,
+)
+from video_analyzer.verifier.models import (
+    GOAL_WITHOUT_STOPPAGE_REASON,
+    VerdictKind,
+    VerdictRecord,
+    VerdictStatus,
+    VerifierBatchResponse,
+    VerifierVerdict,
+)
 from video_analyzer.verifier.prompt import (
     ClipDescriptor,
     build_clip_header,
@@ -245,8 +269,6 @@ def test_pass1_anchor_cues_and_dead_time_agree_with_the_rule(
 
 
 def test_neutral_profile_prompts_have_no_stoppage_clock_rule(tmp_path: Path) -> None:
-    from tests.support import make_context
-
     context = make_context(profile=DefaultProfile())
 
     assert "Stoppage Clock Rule" not in _pass1_prompt(context, tmp_path)
@@ -268,9 +290,12 @@ def test_verifier_prompt_renders_the_stoppage_clock_check(
         "- `keep` a `StoppageStart` only when its whistle stops the clock. A whistle that never "
         "stops the clock is not a stoppage: answer `drop` and still report its "
         "`stoppage_reason`.",
-        "- `StoppageStart` clips run on for several seconds after the whistle: when play goes "
-        "on right after it (the ball is back in play within a few seconds and the players do "
-        "not reset), the whistle did not stop the clock.",
+        "- `StoppageStart` clips run on for several seconds after the whistle. Play that goes "
+        "on immediately, without the players resetting, marks a whistle that never stops the "
+        "clock (one of `exclusion`, `free_throw`, `corner_throw`, `goal_throw`, "
+        "`other_whistle`). A whistle for a clock-stopping reason (`goal`, `timeout`, "
+        "`penalty`, `technical`, `period_end`) is still kept even when play resumes after only "
+        "a brief delay, for example a short `technical` delay such as a lost cap.",
         "### Restart Whistle (`StoppageEnd`)",
         "- When the claimed `StoppageEnd` sits on such an earlier intermediate whistle and the "
         "real restart whistle comes later in the clip, answer `retime` with the offset of the "
@@ -972,3 +997,167 @@ def test_redacted_chunk_artifact_keeps_the_raw_reason(tmp_path: Path) -> None:
 
     chunks = load_replay_bundle(tmp_path).chunks
     assert chunks[0].response.time_anchors[0].stoppage_reason == StoppageReason.GOAL
+
+
+# ------------------------------------------------------------------ goal-stoppage cross-check
+
+_GOAL_SEC = 60.0
+_START_SEC = 60.5
+_END_SEC = 85.0
+
+
+def _stoppage_record(
+    label: str, time_sec: float, reason: StoppageReason | None = None
+) -> VerdictRecord:
+    return VerdictRecord(
+        item_id=1,
+        is_anchor=True,
+        video_time_sec=time_sec,
+        period_number=1,
+        label=label,
+        clip_start_sec=time_sec - 2.0,
+        clip_end_sec=time_sec + 8.0,
+        fps=4,
+        status=VerdictStatus.VERDICT,
+        verdict=VerdictKind.KEEP,
+        confidence=0.95,
+        stoppage_reason=reason,
+    )
+
+
+def _kept_stoppage_records(reason: StoppageReason | None) -> list[VerdictRecord]:
+    return [
+        _stoppage_record("StoppageStart", _START_SEC, reason),
+        _stoppage_record("StoppageEnd", _END_SEC),
+    ]
+
+
+def _stoppage_artifact(reason: StoppageReason | None) -> VerdictsArtifact:
+    records = [
+        VerdictArtifactRecord(
+            item_id=record.item_id,
+            item_kind="anchor",
+            video_time_sec=record.video_time_sec,
+            period_number=record.period_number,
+            label=record.label,
+            clip_start_sec=record.clip_start_sec,
+            clip_end_sec=record.clip_end_sec,
+            fps=record.fps,
+            status=record.status,
+            verdict=record.verdict,
+            confidence=record.confidence,
+            stoppage_reason=record.stoppage_reason,
+            survived=True,
+        )
+        for record in _kept_stoppage_records(reason)
+    ]
+    return VerdictsArtifact.model_validate(
+        {"jobId": str(UUID(int=1)), "verifierEnabled": True, "verdicts": records}
+    )
+
+
+def _goal() -> Pass1EventCandidate:
+    return make_candidate(make_context(), "Goal", is_positive=False, time_sec=_GOAL_SEC)
+
+
+def test_kept_non_clock_stopping_start_rejects_its_goal_in_the_pipeline() -> None:
+    goal = _goal()
+    judgements = judgements_from_records(_kept_stoppage_records(StoppageReason.EXCLUSION), RULE)
+
+    check = cross_check_goal_stoppages([goal], judgements, PROFILE)
+
+    assert judgements[0].rejected is True
+    assert judgements[1].rejected is False
+    assert check.dropped == [goal]
+    assert any(GOAL_WITHOUT_STOPPAGE_REASON in warning for warning in check.warnings)
+
+
+def test_kept_non_clock_stopping_start_rejects_its_goal_in_the_replay() -> None:
+    goal = _goal()
+    judgements = artifact_judgements(_stoppage_artifact(StoppageReason.EXCLUSION), RULE)
+
+    check = cross_check_goal_stoppages([goal], judgements, PROFILE)
+
+    assert judgements[0].rejected is True
+    assert check.dropped == [goal]
+    assert any(GOAL_WITHOUT_STOPPAGE_REASON in warning for warning in check.warnings)
+
+
+@pytest.mark.parametrize("reason", [StoppageReason.GOAL, None])
+def test_kept_clock_stopping_or_unknown_reason_never_rejects_the_goal(
+    reason: StoppageReason | None,
+) -> None:
+    goal = _goal()
+    live = judgements_from_records(_kept_stoppage_records(reason), RULE)
+    replayed = artifact_judgements(_stoppage_artifact(reason), RULE)
+
+    check = cross_check_goal_stoppages([goal], live, PROFILE)
+
+    assert [j.rejected for j in live] == [False, False]
+    assert [j.rejected for j in replayed] == [False, False]
+    assert check.events == [goal]
+    assert check.decisions == []
+
+
+def test_without_a_rule_a_non_clock_stopping_reason_never_rejects() -> None:
+    records = _kept_stoppage_records(StoppageReason.EXCLUSION)
+
+    assert [j.rejected for j in judgements_from_records(records)] == [False, False]
+    assert [
+        j.rejected for j in artifact_judgements(_stoppage_artifact(StoppageReason.EXCLUSION))
+    ] == [False, False]
+
+
+@pytest.mark.parametrize(
+    ("anchor_type", "reason", "rule", "expected"),
+    [
+        (TimeAnchorType.STOPPAGE_START, StoppageReason.EXCLUSION, RULE, True),
+        (TimeAnchorType.STOPPAGE_START, "free_throw", RULE, True),
+        (TimeAnchorType.STOPPAGE_START, StoppageReason.TECHNICAL, RULE, False),
+        (TimeAnchorType.STOPPAGE_START, None, RULE, False),
+        (TimeAnchorType.STOPPAGE_START, StoppageReason.EXCLUSION, None, False),
+        (TimeAnchorType.STOPPAGE_END, StoppageReason.EXCLUSION, RULE, False),
+    ],
+)
+def test_is_stoppage_reason_rejected(
+    anchor_type: TimeAnchorType,
+    reason: StoppageReason | str | None,
+    rule: StoppageClockRule | None,
+    expected: bool,
+) -> None:
+    assert is_stoppage_reason_rejected(anchor_type, reason, rule) is expected
+
+
+def test_draft_warning_replay_rejects_a_non_clock_stopping_start() -> None:
+    draft = {
+        "videoMetadata": {"durationSec": 600.0},
+        "events": [
+            {
+                "id": str(UUID(int=7)),
+                "eventDefinitionId": str(wp.GOAL_CONCEDED),
+                "promptCode": "EVT",
+                "eventName": "Goal",
+                "isPositive": False,
+                "videoTimeSec": _GOAL_SEC,
+                "periodNumber": 1,
+                "eventConfidence": 0.95,
+                "needsReview": False,
+                "reviewReasons": [],
+            }
+        ],
+        "timeAnchors": [],
+        "diagnostics": {
+            "warnings": [
+                f"{STOPPAGE_REASON_NOT_CLOCK_STOPPING}: dropped StoppageStart at {_START_SEC}s; "
+                "the verifier heard a 'exclusion' whistle, which never stops the clock."
+            ]
+        },
+    }
+
+    replay = replay_goal_stoppages(draft, PROFILE)
+
+    assert replay.source == SOURCE_DRAFT_WARNINGS
+    assert replay.draft["events"] == []
+    assert [(goal.video_time_sec, goal.action) for goal in replay.goals] == [
+        (pytest.approx(_GOAL_SEC), "dropped")
+    ]
