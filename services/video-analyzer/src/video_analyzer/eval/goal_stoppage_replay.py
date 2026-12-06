@@ -217,18 +217,16 @@ def artifact_judgements(
         if anchor_type is None:
             continue
         judged = record.status == _VERDICT_STATUS and record.confidence is not None
+        never_stops_clock = is_stoppage_reason_rejected(
+            anchor_type, record.stoppage_reason, stoppage_clock_rule
+        )
         judgements.append(
             stoppage_judgement(
                 anchor_type,
                 record.video_time_sec,
-                rejected=judged
-                and (
-                    record.verdict == _DROP_VERDICT
-                    or is_stoppage_reason_rejected(
-                        anchor_type, record.stoppage_reason, stoppage_clock_rule
-                    )
-                ),
+                rejected=record.verdict == _DROP_VERDICT or never_stops_clock,
                 confidence=record.confidence if judged else None,
+                never_stops_clock=never_stops_clock,
             )
         )
     return judgements
@@ -258,7 +256,11 @@ def _warning_judgement(warning: str, assumed_drop_confidence: float) -> Stoppage
         return StoppageJudgement(anchor_type, float(match.group(2)), True, assumed_drop_confidence)
     if match := _NON_CLOCK_STOPPING_START.match(warning):
         return StoppageJudgement(
-            TimeAnchorType.STOPPAGE_START, float(match.group(1)), True, assumed_drop_confidence
+            TimeAnchorType.STOPPAGE_START,
+            float(match.group(1)),
+            True,
+            assumed_drop_confidence,
+            never_stops_clock=True,
         )
     if match := _SUPERSEDED_START.match(warning):
         return StoppageJudgement(

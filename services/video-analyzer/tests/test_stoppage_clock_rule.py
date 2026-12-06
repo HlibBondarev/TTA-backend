@@ -27,6 +27,7 @@ from video_analyzer.debug.recorder import ReplayRecorder
 from video_analyzer.eval.goal_stoppage_replay import (
     SOURCE_DRAFT_WARNINGS,
     artifact_judgements,
+    draft_judgements,
     replay_clip_budget,
     replay_goal_stoppages,
 )
@@ -1037,7 +1038,11 @@ def _kept_stoppage_records(reason: StoppageReason | None) -> list[VerdictRecord]
 
 
 def _stoppage_artifact(reason: StoppageReason | None) -> VerdictsArtifact:
-    records = [
+    return _artifact_of(_kept_stoppage_records(reason))
+
+
+def _artifact_of(records: list[VerdictRecord]) -> VerdictsArtifact:
+    artifact_records = [
         VerdictArtifactRecord(
             item_id=record.item_id,
             item_kind="anchor",
@@ -1053,10 +1058,10 @@ def _stoppage_artifact(reason: StoppageReason | None) -> VerdictsArtifact:
             stoppage_reason=record.stoppage_reason,
             survived=True,
         )
-        for record in _kept_stoppage_records(reason)
+        for record in records
     ]
     return VerdictsArtifact.model_validate(
-        {"jobId": str(UUID(int=1)), "verifierEnabled": True, "verdicts": records}
+        {"jobId": str(UUID(int=1)), "verifierEnabled": True, "verdicts": artifact_records}
     )
 
 
@@ -1249,3 +1254,84 @@ def test_replay_clip_budget_ignores_pass1_reason_filtering() -> None:
     estimate, _ = replay_clip_budget(_budget_draft([warning]), PROFILE)
 
     assert estimate.anchor_count == 0
+
+
+_INNER_EXCLUSION_SEC = 65.0
+
+
+def _goal_stoppage_with_inner_start(
+    end_verdict: VerdictKind,
+    inner_reason: StoppageReason | None = StoppageReason.EXCLUSION,
+    inner_verdict: VerdictKind = VerdictKind.KEEP,
+) -> list[VerdictRecord]:
+    """Confirmed goal start, a start inside the goal's stoppage, then the stoppage end."""
+    return [
+        _stoppage_record("StoppageStart", _START_SEC, StoppageReason.GOAL),
+        _stoppage_record(
+            "StoppageStart", _INNER_EXCLUSION_SEC, inner_reason, verdict=inner_verdict
+        ),
+        _stoppage_record("StoppageEnd", _END_SEC, verdict=end_verdict),
+    ]
+
+
+def test_non_clock_stopping_start_inside_the_goal_stoppage_does_not_hide_a_rejected_end() -> None:
+    goal = _goal()
+    judgements = judgements_from_records(_goal_stoppage_with_inner_start(VerdictKind.DROP), RULE)
+
+    check = cross_check_goal_stoppages([goal], judgements, PROFILE)
+
+    assert judgements[1].never_stops_clock is True
+    assert check.dropped == [goal]
+    assert check.decisions[0].rejected.anchor_type == TimeAnchorType.STOPPAGE_END
+    assert check.decisions[0].rejected.video_time_sec == pytest.approx(_END_SEC)
+
+
+def test_replay_pairs_the_goal_start_with_the_end_past_a_non_clock_stopping_start() -> None:
+    goal = _goal()
+    artifact = _artifact_of(_goal_stoppage_with_inner_start(VerdictKind.DROP))
+
+    check = cross_check_goal_stoppages([goal], artifact_judgements(artifact, RULE), PROFILE)
+
+    assert check.dropped == [goal]
+    assert check.decisions[0].rejected.video_time_sec == pytest.approx(_END_SEC)
+
+
+def test_non_clock_stopping_start_inside_a_confirmed_goal_stoppage_keeps_the_goal() -> None:
+    goal = _goal()
+    judgements = judgements_from_records(_goal_stoppage_with_inner_start(VerdictKind.KEEP), RULE)
+
+    check = cross_check_goal_stoppages([goal], judgements, PROFILE)
+
+    assert check.events == [goal]
+    assert check.decisions == []
+
+
+def test_a_dropped_clock_stopping_start_stays_a_pairing_barrier() -> None:
+    # A plain drop may be a real stoppage Pass 1 mistimed, so a later end never crosses it.
+    goal = _goal()
+    records = _goal_stoppage_with_inner_start(
+        VerdictKind.DROP, StoppageReason.TIMEOUT, inner_verdict=VerdictKind.DROP
+    )
+    judgements = judgements_from_records(records, RULE)
+
+    check = cross_check_goal_stoppages([goal], judgements, PROFILE)
+
+    assert judgements[1].never_stops_clock is False
+    assert check.events == [goal]
+    assert check.decisions == []
+
+
+def test_draft_warning_marks_the_reason_dropped_start_as_never_stopping_the_clock() -> None:
+    draft = _budget_draft(
+        [
+            f"{STOPPAGE_REASON_NOT_CLOCK_STOPPING}: dropped StoppageStart at "
+            f"{_INNER_EXCLUSION_SEC}s; the verifier heard a 'exclusion' whistle, which never "
+            "stops the clock."
+        ]
+    )
+
+    judgements = draft_judgements(draft, 1.0)
+
+    assert len(judgements) == 1
+    assert judgements[0].never_stops_clock is True
+    assert judgements[0].rejected is True

@@ -47,6 +47,10 @@ class StoppageJudgement:
         confidence: Verifier confidence of the judgement.
         judged: False for a submitted anchor without a verdict (missing or skipped). It never
             rejects a goal but still delimits stoppages, so pairing never crosses it.
+        never_stops_clock: True for a ``StoppageStart`` the verifier heard as a whistle that
+            never stops the clock (#211). Such a whistle starts no stoppage, so it is no
+            pairing barrier: the end of the stoppage it sits in still pairs with that
+            stoppage's start.
     """
 
     anchor_type: TimeAnchorType
@@ -54,6 +58,7 @@ class StoppageJudgement:
     rejected: bool
     confidence: float
     judged: bool = True
+    never_stops_clock: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,18 +123,16 @@ def judgements_from_records(
             and record.verdict is not None
             and record.confidence is not None
         )
+        never_stops_clock = is_stoppage_reason_rejected(
+            anchor_type, record.stoppage_reason, stoppage_clock_rule
+        )
         judgements.append(
             stoppage_judgement(
                 anchor_type,
                 record.video_time_sec,
-                rejected=judged
-                and (
-                    record.verdict == VerdictKind.DROP
-                    or is_stoppage_reason_rejected(
-                        anchor_type, record.stoppage_reason, stoppage_clock_rule
-                    )
-                ),
+                rejected=record.verdict == VerdictKind.DROP or never_stops_clock,
                 confidence=record.confidence if judged else None,
+                never_stops_clock=never_stops_clock,
             )
         )
     return judgements
@@ -141,11 +144,14 @@ def stoppage_judgement(
     *,
     rejected: bool,
     confidence: float | None,
+    never_stops_clock: bool = False,
 ) -> StoppageJudgement:
     """A judgement, or an unjudged barrier when ``confidence`` is ``None`` (never rejecting)."""
     if confidence is None:
         return StoppageJudgement(anchor_type, video_time_sec, False, 0.0, judged=False)
-    return StoppageJudgement(anchor_type, video_time_sec, rejected, confidence)
+    return StoppageJudgement(
+        anchor_type, video_time_sec, rejected, confidence, never_stops_clock=never_stops_clock
+    )
 
 
 def _stoppage_type(label: str) -> TimeAnchorType | None:
@@ -206,8 +212,14 @@ def _own_stoppage(
 
 
 def _paired_end(following: Sequence[StoppageJudgement]) -> list[StoppageJudgement]:
+    """The next ``StoppageEnd`` before any other start that can open a stoppage.
+
+    A start whose whistle never stops the clock is skipped: it opens no stoppage of its own.
+    """
     for judgement in following:
         if judgement.anchor_type == TimeAnchorType.STOPPAGE_START:
+            if judgement.never_stops_clock:
+                continue
             return []
         if judgement.anchor_type == TimeAnchorType.STOPPAGE_END:
             return [judgement]
