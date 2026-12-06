@@ -39,7 +39,6 @@ EXPECTED_PRESETS = [
     ("flash36_minimal_strict", FLASH36, "strict", False, "MINIMAL"),
     ("flash36_low_strict", FLASH36, "strict", False, "LOW"),
     ("flash36_low_strict_filtered", FLASH36, "strict", True, "LOW"),
-    ("flash38_minimal_strict", FLASH38, "strict", False, "MINIMAL"),
     ("flash38_low_strict", FLASH38, "strict", False, "LOW"),
     ("flash38_low_strict_filtered", FLASH38, "strict", True, "LOW"),
     ("hydrogen_low_strict", HYDROGEN, "strict", False, "LOW"),
@@ -69,10 +68,18 @@ def test_recorded_preset_is_the_zero_cost_baseline() -> None:
     assert variant.model is None
 
 
-def test_preset_table_has_the_recorded_baseline_and_twelve_gemini_variants() -> None:
+def test_preset_table_has_the_recorded_baseline_and_eleven_gemini_variants() -> None:
     assert variant_names()[0] == "recorded"
-    assert len(PRESET_VARIANTS) == 13
-    assert len(set(variant_names())) == 13
+    assert len(PRESET_VARIANTS) == 12
+    assert len(set(variant_names())) == 12
+
+
+def test_flash38_has_no_minimal_preset_because_the_api_rejects_that_level() -> None:
+    flash38 = [v for v in PRESET_VARIANTS if v.model == FLASH38]
+
+    assert flash38
+    assert {v.thinking_level for v in flash38} == {"LOW"}
+    assert "flash38_minimal_strict" not in variant_names()
 
 
 def test_flash_lite_never_sends_a_thinking_level() -> None:

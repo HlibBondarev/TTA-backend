@@ -66,10 +66,10 @@ def test_default_gemini_models_and_independent_overrides(monkeypatch: pytest.Mon
     defaults = Settings(_env_file=None)
     assert defaults.gemini_pass1_model == "gemini-4-hydrogen"
     assert defaults.gemini_verifier_model == "gemini-4-hydrogen"
-    assert defaults.gemini_pass2_model == "gemini-3.5-flash-lite"
+    assert defaults.gemini_pass2_model == "gemini-3.8-flash"
     assert DEFAULT_GEMINI_MODEL == "gemini-4-hydrogen"
     assert GeminiPass1Analyzer(api_key="test-key")._model_name == "gemini-4-hydrogen"
-    assert GeminiCropGridCapResolver(api_key="test-key")._model_name == "gemini-3.5-flash-lite"
+    assert GeminiCropGridCapResolver(api_key="test-key")._model_name == "gemini-3.8-flash"
 
     monkeypatch.setenv("GEMINI_PASS1_MODEL", "gemini-3.8-flash")
     monkeypatch.setenv("GEMINI_VERIFIER_MODEL", "gemini-4-neon")
@@ -92,7 +92,8 @@ def test_thinking_level_defaults_and_unset_values(monkeypatch: pytest.MonkeyPatc
     assert defaults.gemini_pass1_thinking_level == "LOW"
     # An unset level would let the verifier think with the model's large default budget.
     assert defaults.gemini_verifier_thinking_level == "LOW"
-    assert defaults.gemini_pass2_thinking_level is None
+    # gemini-3.8-flash rejects MINIMAL, so Pass 2 defaults to LOW (#210).
+    assert defaults.gemini_pass2_thinking_level == "LOW"
 
     monkeypatch.setenv("GEMINI_PASS1_THINKING_LEVEL", "none")
     monkeypatch.setenv("GEMINI_VERIFIER_THINKING_LEVEL", "medium")

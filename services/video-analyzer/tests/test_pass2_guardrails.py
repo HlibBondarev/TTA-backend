@@ -336,7 +336,6 @@ def _ctx(request: AnalyzeJobRequest, pairs: tuple[tuple[int, int], ...] = ()) ->
         probe=None,  # type: ignore[arg-type]
         request=request,
         analysis=make_context(),
-        allowed_caps=[],
         cap_color_hint=None,
         cancel_event=None,
         debug_dir=None,

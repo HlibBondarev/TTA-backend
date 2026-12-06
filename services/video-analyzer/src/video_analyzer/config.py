@@ -18,7 +18,13 @@ INSECURE_PLACEHOLDER_API_KEYS: frozenset[str] = frozenset({"change-me-local-dev-
 INTERNAL_API_KEY_HEADER = "X-Internal-Api-Key"
 
 DEFAULT_GEMINI_MODEL: str = "gemini-4-hydrogen"
-DEFAULT_GEMINI_PASS2_MODEL: str = "gemini-3.5-flash-lite"
+# Pass 2 cap-OCR default from the #209 offline benchmark (52 labelled v4 sheets): with the strict
+# prompt and LOW thinking, gemini-3.8-flash cut confident-wrong readings from 20 to 0 and read the
+# cap color on 46/46 sheets, at $0.114 per full match (gemini-4-hydrogen: $0.399, fewer reads).
+DEFAULT_GEMINI_PASS2_MODEL: str = "gemini-3.8-flash"
+# gemini-3.8-flash rejects "MINIMAL" with HTTP 400, so "LOW" is its lowest valid thinking level.
+DEFAULT_GEMINI_PASS2_THINKING_LEVEL: str = "LOW"
+_FLASH_LITE_MODEL: str = "gemini-3.5-flash-lite"
 
 ThinkingLevelName = Literal["MINIMAL", "LOW", "MEDIUM", "HIGH"]
 _UNSET_TEXT_VALUES: frozenset[str] = frozenset({"", "none", "null", "unset", "off"})
@@ -84,7 +90,12 @@ class Settings(BaseSettings):
     # clips per job, so it is capped at LOW by default (unset it explicitly to opt out).
     gemini_pass1_thinking_level: ThinkingLevelName | None = Field(default="LOW")
     gemini_verifier_thinking_level: ThinkingLevelName | None = Field(default="LOW")
-    gemini_pass2_thinking_level: ThinkingLevelName | None = Field(default=None)
+    # Pass 2 defaults to LOW because gemini-3.8-flash rejects MINIMAL. When the level is left
+    # unset and the model is gemini-3.5-flash-lite (which rejects the field with HTTP 400), it
+    # resolves to None; an explicitly configured value, including none/empty, is kept as is.
+    gemini_pass2_thinking_level: ThinkingLevelName | None = Field(
+        default=DEFAULT_GEMINI_PASS2_THINKING_LEVEL
+    )
     gemini_request_timeout_sec: float = Field(default=180.0, gt=0)
     gemini_model_pricing_usd_per_1m: dict[str, dict[str, float]] | str = Field(
         default_factory=lambda: _default_gemini_pricing_table()
@@ -137,6 +148,9 @@ class Settings(BaseSettings):
     # One bounded cap OCR retry on the runner-up tracked tracklet after OCR_CAP_COLOR_MISMATCH
     # (#208): at most one extra OCR call per event, never with --skip-ocr, review-only.
     pass2_cap_color_retry: bool = Field(default=True)
+    # Cap-OCR prompt (#209/#210): "strict" tells the model to answer null for any cap it cannot
+    # read with certainty instead of guessing; "default" keeps the pre-#210 guessing prompt.
+    pass2_cap_ocr_prompt_mode: Literal["strict", "default"] = Field(default="strict")
 
     # Pluggable Object Detector
     detector_provider: Literal["roboflow", "local_yolo", "onnx"] = Field(default="roboflow")
@@ -296,6 +310,14 @@ class Settings(BaseSettings):
         if isinstance(self.callback_allowed_origins, list):
             return tuple(self.callback_allowed_origins)
         return tuple(self._parse_callback_allowed_origins(self.callback_allowed_origins))
+
+    @model_validator(mode="after")
+    def _omit_pass2_thinking_for_flash_lite(self) -> Settings:
+        """Keep ``.env`` files pinned to ``gemini-3.5-flash-lite`` working without a level."""
+        unset = "gemini_pass2_thinking_level" not in self.model_fields_set
+        if unset and normalize_gemini_model_name(self.gemini_pass2_model) == _FLASH_LITE_MODEL:
+            self.gemini_pass2_thinking_level = None
+        return self
 
     @model_validator(mode="after")
     def _validate_roboflow_url(self) -> Settings:

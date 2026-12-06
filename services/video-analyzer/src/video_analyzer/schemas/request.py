@@ -204,6 +204,8 @@ class AnalysisOptions(CamelCaseModel):
     pass2_sample_fps: float = Field(default=4.0, gt=0.0, le=30.0)
     pass2_max_crops_per_track: int = Field(default=6, ge=1, le=12)
     min_event_confidence: float = Field(default=0.65, ge=0.0, le=1.0)
+    # Calibrated in #209 on gemini-3.8-flash + strict prompt: 6/6 = 100% precision at >= 0.80 and
+    # 9/9 at >= 0.70; the only two wrong readings of the whole match were at 0.52.
     min_cap_confidence: float = Field(default=0.80, ge=0.0, le=1.0)
     generate_player_presences: bool = False
     skip_pass2: bool = False

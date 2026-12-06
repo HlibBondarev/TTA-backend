@@ -364,7 +364,6 @@ def _overlay_fixture(tmp_path: Path, sample_job_request: AnalyzeJobRequest):
         probe=None,  # type: ignore[arg-type]
         request=sample_job_request,
         analysis=build_analysis_context(sample_job_request.match_snapshot),
-        allowed_caps=[],
         cap_color_hint=None,
         cancel_event=None,
         debug_dir=tmp_path / "overlay",

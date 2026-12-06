@@ -372,7 +372,8 @@ def test_goalkeeper_event_cannot_auto_confirm_a_field_player(
     assert outcome.match_lineup_id is None
     assert outcome.needs_review is True
     assert "GOALKEEPER_EVENT_NON_GOALKEEPER_ACTOR" in outcome.review_reasons
-    assert outcome.candidate_lineup_ids[0].cap_number == 7
+    # The roster of a goalkeeper event holds goalkeepers only (#210): no field player is offered.
+    assert [c.cap_number for c in outcome.candidate_lineup_ids] == [1, 13]
 
 
 def test_goalkeeper_event_confirms_the_goalkeeper_lineup_entry(
@@ -439,8 +440,8 @@ def test_sprint_event_cannot_auto_confirm_a_goalkeeper(sample_context: AnalysisC
         assert outcome.needs_review is True
         assert "GOALKEEPER_ACTOR_ON_FIELD_ONLY_EVENT" in outcome.review_reasons
         assert "GOALKEEPER_EVENT_NON_GOALKEEPER_ACTOR" not in outcome.review_reasons
-        # Review-only: the goalkeeper reading stays the top candidate for the reviewer.
-        assert outcome.candidate_lineup_ids[0].cap_number == 13
+        # The role-valid roster of a field event holds no goalkeeper (#210).
+        assert {c.cap_number for c in outcome.candidate_lineup_ids}.isdisjoint({1, 13})
 
 
 def test_sprint_event_confirms_a_field_player(sample_context: AnalysisContext) -> None:
@@ -455,11 +456,12 @@ def test_sprint_event_confirms_a_field_player(sample_context: AnalysisContext) -
     assert outcome.review_reasons == []
 
 
-def test_goalkeeper_field_actions_are_not_flagged_by_the_role_gate(
+def test_goalkeeper_reading_on_a_field_action_stays_in_review(
     sample_context: AnalysisContext,
 ) -> None:
+    # #210 narrows the earlier rule: a goalkeeper cap never resolves a non-goalkeeper event, so a
+    # rare goalkeeper pass or turnover goes to review instead of being auto-confirmed.
     cap = CapResolutionResult(resolved_cap_number=1, confidence=0.95, candidate_scores={1: 0.95})
-    goalkeeper = next(e for e in sample_context.lineup if e.number == 1)
 
     for name, positive in (
         ("Key Pass", True),
@@ -471,8 +473,10 @@ def test_goalkeeper_field_actions_are_not_flagged_by_the_role_gate(
 
         outcome = LineupMatcher().resolve(candidate, cap, sample_context, min_cap_confidence=0.8)
 
-        assert outcome.match_lineup_id == goalkeeper.id, name
-        assert outcome.needs_review is False, name
+        assert outcome.match_lineup_id is None, name
+        assert outcome.needs_review is True, name
+        assert "CAP_OUTSIDE_EVENT_ROLE" in outcome.review_reasons, name
+        assert 1 not in {c.cap_number for c in outcome.candidate_lineup_ids}, name
 
 
 def test_neutral_profile_never_applies_the_field_only_gate() -> None:
