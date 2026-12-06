@@ -16,6 +16,7 @@ from video_analyzer.pass2.cap_resolver import CapResolutionResult
 from video_analyzer.pass2.failure_reasons import (
     REVIEW_ACTOR_TEAM_UNVERIFIED,
     REVIEW_BALL_EVIDENCE_MISSING,
+    REVIEW_CAP_OUTSIDE_EVENT_ROLE,
     REVIEW_CONFLICTING_EVENT_NEARBY,
     REVIEW_GOAL_SIDE_INCONSISTENT,
     REVIEW_GOALKEEPER_ACTOR_ON_FIELD_ONLY_EVENT,
@@ -29,6 +30,7 @@ from video_analyzer.pass2.goalkeeper_attribution import (
     goalkeeper_entries,
     ranked_goalkeeper_candidates,
 )
+from video_analyzer.pass2.roster_filter import role_filtered_lineup
 from video_analyzer.pass2.team_classifier import TeamClass
 from video_analyzer.schemas.draft import CandidateLineup
 from video_analyzer.schemas.request import LineupEntry
@@ -235,10 +237,10 @@ class LineupMatcher:
             conflicting_event_nearby: Another verified event lies within 1.0 s of this one;
                 spatial matching cannot tell the two actors apart, so both go to review.
         """
-        team_lineup = list(context.lineup)
-        by_number: dict[int, list[LineupEntry]] = defaultdict(list)
-        for entry in team_lineup:
-            by_number[entry.number].append(entry)
+        team_lineup = role_filtered_lineup(
+            context.lineup, candidate.definition.event_definition_id, context.profile
+        )
+        by_number = self._entries_by_number(team_lineup)
 
         missing_spatial_hint = (not has_spatial_hint) or (candidate.actor_bbox_normalized is None)
         review_reasons = self._initial_review_reasons(candidate, actor_match_tied, cap_ambiguous)
@@ -270,6 +272,9 @@ class LineupMatcher:
 
         resolved_num = cap_result.resolved_cap_number
         matching_entries = by_number.get(resolved_num, []) if resolved_num is not None else []
+        self._flag_out_of_role_reading(
+            review_reasons, candidate, context, team_lineup, resolved_num
+        )
 
         # Collision guard: never pick arbitrarily if two lineup entries share the same cap number
         if len(matching_entries) > 1:
@@ -322,8 +327,40 @@ class LineupMatcher:
             exclude_caps: Caps ruled out as the actor, e.g. the scorer of the goal an assist
                 leads to (#207). They are left out before the list is cut to ``max_candidates``.
         """
-        lineup = [entry for entry in context.lineup if entry.number not in exclude_caps]
+        role_lineup = role_filtered_lineup(
+            context.lineup, candidate.definition.event_definition_id, context.profile
+        )
+        lineup = [entry for entry in role_lineup if entry.number not in exclude_caps]
         return self._fallback_candidates(candidate, lineup, max_candidates, context.profile)
+
+    @staticmethod
+    def _entries_by_number(lineup: list[LineupEntry]) -> dict[int, list[LineupEntry]]:
+        """Group ``lineup`` entries by cap number."""
+        by_number: dict[int, list[LineupEntry]] = defaultdict(list)
+        for entry in lineup:
+            by_number[entry.number].append(entry)
+        return by_number
+
+    @classmethod
+    def _flag_out_of_role_reading(
+        cls,
+        review_reasons: list[str],
+        candidate: Pass1EventCandidate,
+        context: AnalysisContext,
+        role_lineup: list[LineupEntry],
+        resolved_num: int | None,
+    ) -> None:
+        """Record why a reading of a lineup cap outside the event's role never resolves (#210).
+
+        The role-filtered roster holds no entry for such a reading, so the event stays in review
+        with role-valid candidates; the specific role reason keeps the reviewer informed.
+        """
+        in_role = {entry.id for entry in role_lineup}
+        for entry in context.lineup:
+            if entry.number == resolved_num and entry.id not in in_role:
+                reason = cls._role_mismatch_reason(candidate, entry, context.profile)
+                _add_reason(review_reasons, reason or REVIEW_CAP_OUTSIDE_EVENT_ROLE)
+                return
 
     @classmethod
     def _apply_gates(
@@ -407,7 +444,12 @@ class LineupMatcher:
             resolved_cap_number=None,
             cap_confidence=None,
             candidate_lineup_ids=self._fallback_candidates(
-                candidate, list(context.lineup), max_candidates, context.profile
+                candidate,
+                role_filtered_lineup(
+                    context.lineup, candidate.definition.event_definition_id, context.profile
+                ),
+                max_candidates,
+                context.profile,
             ),
             needs_review=True,
             review_reasons=review_reasons,

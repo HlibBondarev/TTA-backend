@@ -82,6 +82,7 @@ from video_analyzer.eval.guardrail_replay import (
     GuardrailReplay,
     replay_guardrails,
 )
+from video_analyzer.eval.ocr_roster_replay import RosterReplay, replay_ocr_roster
 from video_analyzer.eval.orientation_replay import (
     OrientationReplay,
     hinted_orientation,
@@ -322,10 +323,33 @@ def build_parser() -> argparse.ArgumentParser:
     _add_replay_goalkeepers_parser(subparsers)
     _add_replay_goal_stoppages_parser(subparsers)
     _add_replay_duplicates_parser(subparsers)
+    _add_replay_ocr_roster_parser(subparsers)
     add_pass2_parsers(subparsers, _parse_pool_roi)
     add_cap_ocr_parser(subparsers)
 
     return parser
+
+
+def _add_replay_ocr_roster_parser(subparsers: argparse._SubParsersAction) -> None:
+    replay_cmd = subparsers.add_parser(
+        "replay-ocr-roster",
+        help=(
+            "Re-parse the persisted OCR rawResponse of each Pass 2 record with the event-role "
+            "cap roster (goalkeeper caps off field events) and compare before and after "
+            "(fully offline, no API calls)."
+        ),
+    )
+    replay_cmd.add_argument("--debug-dir", required=True, help=_DEBUG_DIR_HELP)
+    replay_cmd.add_argument(
+        "--snapshot", required=True, help="MatchSnapshot JSON whose lineup supplies the roles."
+    )
+    replay_cmd.add_argument(
+        "--min-cap-confidence",
+        type=float,
+        default=DEFAULT_MIN_CAP_CONFIDENCE,
+        help=f"Confidence of a confident resolution (default {DEFAULT_MIN_CAP_CONFIDENCE}).",
+    )
+    replay_cmd.add_argument("--json-out", default=None, help=_REPLAY_SUMMARY_HELP)
 
 
 def _add_replay_duplicates_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -1362,6 +1386,46 @@ def _replay_guardrails(args: argparse.Namespace) -> GuardrailReplay:
     )
 
 
+def _replay_ocr_roster_inputs(args: argparse.Namespace) -> tuple[Path, ...] | str:
+    """Validated input paths (the snapshot and every Pass 2 record), or an error message."""
+    if not math.isfinite(args.min_cap_confidence) or not 0.0 <= args.min_cap_confidence <= 1.0:
+        return "--min-cap-confidence must be between 0 and 1."
+    debug_dir = Path(args.debug_dir).resolve()
+    snapshot = Path(args.snapshot).resolve()
+    if not debug_dir.is_dir():
+        return f"debug directory not found: {debug_dir}"
+    if not snapshot.is_file():
+        return f"input file not found: {snapshot}"
+    records = sorted(debug_dir.glob(PASS2_RECORD_GLOB))
+    return (snapshot, *(path.resolve() for path in records))
+
+
+def _run_replay_ocr_roster(args: argparse.Namespace) -> int:
+    inputs = _replay_ocr_roster_inputs(args)
+    if isinstance(inputs, str):
+        print(f"Error: {inputs}", file=sys.stderr)
+        return 2
+    try:
+        replay = _replay_ocr_roster(args)
+    except (KeyError, TypeError, ValueError, SnapshotSourceError) as exc:
+        print(f"Error: cannot replay the cap roster: {exc}", file=sys.stderr)
+        return 2
+    print("\n".join(replay.render_lines()))
+    return _write_json_report(args.json_out, replay.to_dict(), inputs)
+
+
+def _replay_ocr_roster(args: argparse.Namespace) -> RosterReplay:
+    """Replay the OCR readings of ``--debug-dir`` with the lineup and sport of ``--snapshot``."""
+    snapshot = load_snapshot_file(Path(args.snapshot))
+    return replay_ocr_roster(
+        load_pass2_records(Path(args.debug_dir)),
+        snapshot.lineup,
+        snapshot.event_definitions,
+        resolve_sport_profile(snapshot.sport.id),
+        min_cap_confidence=args.min_cap_confidence,
+    )
+
+
 def _replay_goalkeepers_inputs(args: argparse.Namespace) -> tuple[Path, ...] | str:
     """Validated input paths, or an error message."""
     if not math.isfinite(args.tolerance_sec) or args.tolerance_sec < 0:
@@ -1767,6 +1831,7 @@ _OFFLINE_COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "replay-goalkeepers": _run_replay_goalkeepers,
     "replay-goal-stoppages": _run_replay_goal_stoppages,
     "replay-duplicates": _run_replay_duplicates,
+    "replay-ocr-roster": _run_replay_ocr_roster,
     "render-frame-evidence": run_render_frame_evidence,
 }
 """Commands that run fully offline, without settings, API keys or an ``.env`` file."""

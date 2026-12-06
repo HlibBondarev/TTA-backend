@@ -114,10 +114,9 @@ def test_goalkeeper_fallback_ranking_depends_on_the_profile() -> None:
     goalkeeper_error = _unresolved_fallback("Goalkeeper Error", WaterPoloProfile())
     neutral = _unresolved_fallback("Save", DefaultProfile())
 
-    # Goalkeeper Error keeps the role heuristic: goalkeepers first, then the field players.
-    assert [c.cap_number for c in goalkeeper_error[:2]] == [1, 13]
-    assert goalkeeper_error[0].reason == "Goalkeeper role heuristic"
-    assert goalkeeper_error[2].reason == "Roster fallback"
+    # Goalkeeper Error keeps the role heuristic and lists the goalkeepers only (#210).
+    assert [c.cap_number for c in goalkeeper_error] == [1, 13]
+    assert {c.reason for c in goalkeeper_error} == {"Goalkeeper role heuristic"}
     assert {c.reason for c in neutral} == {"Team lineup candidate"}
 
 

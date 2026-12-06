@@ -2,13 +2,16 @@
 
 A variant fixes every axis the benchmark compares: where the reading comes from (the recorded
 ``ocr`` block or a Gemini call), the model, the prompt strictness, an optional crop-quality
-filter and the thinking level. The built-in presets cover the axes of the issue; the production
-defaults are *not* changed by any of them (adopting a winner is #210).
+filter and the thinking level. The built-in presets cover the axes of the issue. #210 adopted
+``flash38_low_strict`` as the production default; the presets stay reproducible and none of them
+reads the production settings.
 
 Thinking levels are model specific. ``gemini-3.5-flash-lite`` rejects ``thinking_config`` with
 HTTP 400, so it must use ``None`` (field omitted). On ``gemini-3.6-flash``, ``gemini-3.8-flash``
 and ``gemini-4-hydrogen`` ``None`` would let the model spend its large default thinking budget,
 so ``"MINIMAL"`` means thinking (almost) off and ``"LOW"`` means light thinking.
+``gemini-3.8-flash`` rejects ``"MINIMAL"`` with HTTP 400 (``Thinking level MINIMAL is not
+supported for this model``), so it has no ``minimal`` preset: ``"LOW"`` is its lowest level.
 """
 
 from __future__ import annotations
@@ -138,7 +141,6 @@ PRESET_VARIANTS: Final[tuple[BenchmarkVariant, ...]] = (
     _gemini(
         "flash36_low_strict_filtered", MODEL_FLASH_36, PROMPT_STRICT, THINKING_LOW, filtered=True
     ),
-    _gemini("flash38_minimal_strict", MODEL_FLASH_38, PROMPT_STRICT, THINKING_MINIMAL),
     _gemini("flash38_low_strict", MODEL_FLASH_38, PROMPT_STRICT, THINKING_LOW),
     _gemini(
         "flash38_low_strict_filtered", MODEL_FLASH_38, PROMPT_STRICT, THINKING_LOW, filtered=True

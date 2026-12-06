@@ -177,7 +177,7 @@ def test_pass_rpm_defaults_per_slot_come_from_settings() -> None:
     assert (settings.gemini_pass1_rpm, settings.gemini_pass2_rpm) == (10, 120)
     assert pass1._pacer._interval_sec == pytest.approx(6.0)
     assert pass2._pacer._interval_sec == pytest.approx(0.5)
-    assert pass2.model == "gemini-3.5-flash-lite"
+    assert pass2.model == "gemini-3.8-flash"
     with pytest.raises(ValueError, match="Unknown Gemini slot"):
         GeminiResilience.from_settings(settings, "nope")
 

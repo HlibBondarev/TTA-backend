@@ -106,6 +106,7 @@ from video_analyzer.pass2.lineup_matcher import (
     flag_for_review,
 )
 from video_analyzer.pass2.refined_matching import TimeRefinement, kept_ball_samples, scene_evidence
+from video_analyzer.pass2.roster_filter import role_allowed_caps
 from video_analyzer.pass2.scene_filter import SceneFilter
 from video_analyzer.pass2.shot_direction import ShotDirectionCheck, candidate_shot_direction
 from video_analyzer.pass2.team_classifier import TeamClass
@@ -236,7 +237,6 @@ class _Pass2Context:
     probe: VideoProbeResult
     request: AnalyzeJobRequest
     analysis: AnalysisContext
-    allowed_caps: list[int]
     cap_color_hint: str | None
     cancel_event: threading.Event | None
     debug_dir: Path | None
@@ -254,6 +254,12 @@ class _Pass2Context:
     def needs_scorer_evidence(self, event_index: int) -> bool:
         """The event is a goal linked to an assist: keep its per-frame evidence (#207)."""
         return any(goal + 1 == event_index for _, goal in self.scorer_pairs)
+
+    def allowed_caps_for(self, candidate: Pass1EventCandidate) -> list[int]:
+        """Cap numbers a reading for ``candidate`` may resolve to: the role-valid roster (#210)."""
+        return role_allowed_caps(
+            self.analysis.lineup, candidate.definition.event_definition_id, self.analysis.profile
+        )
 
     def is_goalkeeper_role(self, candidate: Pass1EventCandidate) -> bool:
         """True for strict goalkeeper events, attributed from the lineup role (#180)."""
@@ -935,7 +941,6 @@ class VideoAnalysisOrchestrator:
             probe=probe,
             request=request,
             analysis=analysis,
-            allowed_caps=sorted({entry.number for entry in analysis.lineup}),
             cap_color_hint=analysis.tracked_cap_color_hint,
             cancel_event=cancel_event,
             debug_dir=debug_dir,
@@ -1612,7 +1617,7 @@ class VideoAnalysisOrchestrator:
         )
         return resolver.resolve(
             selected_crops=crops,
-            allowed_cap_numbers=ctx.allowed_caps,
+            allowed_cap_numbers=ctx.allowed_caps_for(item.candidate),
             cap_color_hint=expected_color or item.candidate.cap_color_hint,
             crop_subject=profile.pass2_crop_subject,
             occlusion_hint=profile.pass2_occlusion_hint,

@@ -41,6 +41,9 @@ REVIEW_NO_GOALKEEPER_IN_LINEUP = "NO_GOALKEEPER_IN_LINEUP"
 REVIEW_STARTING_GOALKEEPER_ASSUMED = "STARTING_GOALKEEPER_ASSUMED"
 """Review reasons of the deterministic goalkeeper attribution (#180, #201)."""
 
+REVIEW_CAP_OUTSIDE_EVENT_ROLE = "CAP_OUTSIDE_EVENT_ROLE"
+"""The cap reading names a lineup player whose role cannot perform the event (#210)."""
+
 
 _BREAKER_TO_FAILURE: dict[BreakerReason, Pass2FailureReason] = {
     BreakerReason.QUOTA_EXHAUSTED: Pass2FailureReason.CAP_RESOLUTION_QUOTA_EXHAUSTED,

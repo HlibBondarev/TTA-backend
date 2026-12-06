@@ -765,12 +765,12 @@ def test_orchestrator_records_pass2_usage_once_on_recovered_parse_failure(
                         total_tokens=52_000,
                     ),
                 )
-            # The second event is a field-player Steal; goalkeeper #1 may still make one.
+            # The second event is a field-player Steal: a role-valid field cap resolves it (#210).
             return CapResolutionResult(
-                resolved_cap_number=1,
+                resolved_cap_number=7,
                 confidence=0.95,
-                candidate_scores={1: 0.95},
-                reasoning="Clear cap #1",
+                candidate_scores={7: 0.95},
+                reasoning="Clear cap #7",
                 token_usage=GeminiTokenUsage(
                     call_count=1,
                     prompt_tokens=60_000,
@@ -1475,12 +1475,12 @@ def test_model_metadata_reports_all_three_slots_and_verifier_unused_without_a_ve
     draft = _orchestrator_with(tmp_path).run(sample_job_request)
     metadata = draft.model_metadata
     assert metadata.pass1_vlm_model == "gemini-4-hydrogen"
-    assert metadata.pass2_cap_model == "gemini-3.5-flash-lite"
+    assert metadata.pass2_cap_model == "gemini-3.8-flash"
     assert metadata.verifier_model == "gemini-4-hydrogen"
     usage = draft.diagnostics.gemini_usage
     assert usage.verifier.model == "gemini-4-hydrogen"
     assert usage.verifier.usage.call_count == 0
-    assert usage.pass2.model == "gemini-3.5-flash-lite"
+    assert usage.pass2.model == "gemini-3.8-flash"
 
 
 def test_gemini_job_scope_budget_is_applied_per_job_through_worker_threads(
