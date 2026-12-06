@@ -144,16 +144,18 @@ class VariantReport:
     stopped_by_budget: bool = False
     not_evaluated: int = 0
     aborted: str | None = None
+    dispatched_calls: int = 0
+    """Requests actually sent (retries included); blocked or refused calls are not counted."""
     metrics: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.metrics = compute_metrics(self.rows)
 
     def usage_dict(self) -> dict[str, Any]:
-        """Token usage, estimated cost and the budget flag of the variant."""
+        """Dispatched calls, token usage of the responses, cost and the budget flag."""
         usage = aggregate_token_usage(self.usages)
         return {
-            "calls": usage.call_count,
+            "calls": self.dispatched_calls,
             "promptTokens": usage.prompt_tokens,
             "candidatesTokens": usage.candidates_tokens,
             "thoughtsTokens": usage.thoughts_tokens,
@@ -484,7 +486,7 @@ class CapOcrBenchmark:
         guard = BudgetGuard(self._max_cost_usd, self._pricing)
         scope = GeminiJobScope(max_cost_usd=self._max_cost_usd)
         with job_scope(scope):
-            reports = [self._run_variant(variant, guard) for variant in variants]
+            reports = [self._run_variant(variant, guard, scope) for variant in variants]
         return BenchmarkReport(
             variants=reports,
             max_cost_usd=self._max_cost_usd,
@@ -529,11 +531,15 @@ class CapOcrBenchmark:
                 f"label these sheets 'unreadable' instead: {', '.join(outside)}."
             )
 
-    def _run_variant(self, variant: BenchmarkVariant, guard: BudgetGuard) -> VariantReport:
+    def _run_variant(
+        self, variant: BenchmarkVariant, guard: BudgetGuard, scope: GeminiJobScope
+    ) -> VariantReport:
         if not variant.uses_gemini:
             rows = [_recorded_row(task) for task in self._tasks]
             return VariantReport(variant=variant, rows=rows, usages=[], cost_usd=0.0)
         session = _VariantSession(variant, self._inputs, guard, self._access)
+        # The job budget counts every dispatched attempt, retries included.
+        calls_before = scope.budget.calls
         for task in self._tasks:
             if not session.evaluate(task):
                 break
@@ -545,6 +551,7 @@ class CapOcrBenchmark:
             stopped_by_budget=session.stopped_by_budget,
             not_evaluated=len(self._tasks) - len(session.rows),
             aborted=session.aborted,
+            dispatched_calls=scope.budget.calls - calls_before,
         )
         self._log_variant(report, guard)
         return report

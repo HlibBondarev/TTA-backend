@@ -282,6 +282,8 @@ def _report_destination_conflict(
     inputs += [debug_dir / name for name in list_sheet_names(debug_dir)]
     if args.snapshot is not None:
         inputs.append(Path(args.snapshot))
+    # Settings are read from --env-file, or from ./.env when it is not given.
+    inputs.append(Path(args.env_file) if args.env_file else Path(".env"))
     if any(path.exists() and destination.samefile(path) for path in inputs):
         return f"--json-out must not overwrite a benchmark input: {destination}"
     return None

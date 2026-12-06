@@ -504,3 +504,37 @@ def test_max_cost_help_describes_an_estimated_limit(capsys: pytest.CaptureFixtur
     help_text = " ".join(capsys.readouterr().out.split())
     assert "Estimated USD limit" in help_text
     assert "can still exceed" in help_text
+
+
+def test_json_out_must_not_overwrite_the_env_file(tmp_path: Path) -> None:
+    debug_dir, labels = _setup(tmp_path)
+    env_file = tmp_path / "settings.env"
+    env_file.write_text("GEMINI_API_KEY=fake-key\n", encoding="utf-8")
+    client = FakeGeminiClient(constant_reply(6))
+    args = _json_out_args(
+        debug_dir,
+        labels,
+        env_file,
+        "--snapshot",
+        str(SAMPLE_SNAPSHOT_PATH),
+        "--env-file",
+        str(env_file),
+        "--variant",
+        "flash_lite_default",
+    )
+
+    assert run_benchmark_cap_ocr(args, _settings, client) == 2
+
+    assert client.calls == []
+    assert env_file.read_text(encoding="utf-8") == "GEMINI_API_KEY=fake-key\n"
+
+
+def test_a_distinct_json_out_is_still_allowed_next_to_an_env_file(tmp_path: Path) -> None:
+    debug_dir, labels = _setup(tmp_path)
+    env_file = tmp_path / "settings.env"
+    env_file.write_text("x=1\n", encoding="utf-8")
+    out = tmp_path / "report.json"
+    args = _json_out_args(debug_dir, labels, out, "--env-file", str(env_file))
+
+    assert run_benchmark_cap_ocr(args, _no_settings) == 0
+    assert out.is_file()

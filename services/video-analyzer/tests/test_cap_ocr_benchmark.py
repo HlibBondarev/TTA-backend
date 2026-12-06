@@ -378,6 +378,8 @@ def test_a_permanent_api_error_aborts_only_that_variant(tmp_path: Path) -> None:
     broken, healthy = report.variants
     assert broken.aborted is not None
     assert "api_error" in broken.aborted
+    assert broken.usage_dict()["calls"] == 1  # the rejected request was dispatched
+    assert broken.usage_dict()["totalTokens"] is None  # but it returned no usage
     assert len(broken.rows) == 1
     assert broken.not_evaluated == 2
     assert healthy.aborted is None
@@ -623,3 +625,31 @@ def test_report_table_lists_every_variant_and_flags_a_budget_stop(tmp_path: Path
     assert "flash_lite_default" in table
     assert "STOPPED BY BUDGET" in table
     assert "total spent $0.0000 of $0.00 budget" in table
+
+
+def test_calls_count_dispatched_requests_including_retries(tmp_path: Path) -> None:
+    def respond(index: int, _call: FakeCall) -> dict[str, Any]:
+        if index == 0:
+            raise FakeApiError(503)  # transient: retried by the resilience layer
+        return gemini_reply(6)
+
+    client = FakeGeminiClient(respond)
+    bench = _make(tmp_path, _labels(6), client=client)
+
+    report = bench.run([get_variant("flash_lite_default")])
+
+    usage = report.variants[0].usage_dict()
+    assert len(client.calls) == 2
+    assert usage["calls"] == 2
+    assert usage["totalTokens"] == 2000  # only the successful response carried usage
+    assert report.variants[0].metrics["readableCorrect"] == 1
+
+
+def test_calls_blocked_before_dispatch_are_not_counted(tmp_path: Path) -> None:
+    client = FakeGeminiClient(_never_called)
+    bench = _make(tmp_path, _labels(6, 6), client=client, max_cost=0.0)
+
+    report = bench.run([get_variant("recorded"), get_variant("flash_lite_default")])
+
+    assert [v.usage_dict()["calls"] for v in report.variants] == [0, 0]
+    assert client.calls == []
