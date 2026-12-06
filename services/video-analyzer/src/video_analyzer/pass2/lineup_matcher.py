@@ -276,8 +276,9 @@ class LineupMatcher:
             review_reasons, candidate, context, team_lineup, resolved_num
         )
 
-        # Collision guard: never pick arbitrarily if two lineup entries share the same cap number
-        if len(matching_entries) > 1:
+        # Collision guard: never pick arbitrarily if two lineup entries share the same cap number,
+        # checked on the whole lineup so the role filter cannot hide a cross-role duplicate.
+        if self._is_duplicate_cap(context.lineup, resolved_num):
             _add_reason(review_reasons, "DUPLICATE_CAP_NUMBER_IN_LINEUP")
             return _needs_review_outcome(
                 cap_result.confidence, ranked_candidates, review_reasons, gate_outcomes
@@ -332,6 +333,11 @@ class LineupMatcher:
         )
         lineup = [entry for entry in role_lineup if entry.number not in exclude_caps]
         return self._fallback_candidates(candidate, lineup, max_candidates, context.profile)
+
+    @staticmethod
+    def _is_duplicate_cap(lineup: list[LineupEntry], cap_number: int | None) -> bool:
+        """Return True when more than one entry of the whole lineup wears ``cap_number``."""
+        return cap_number is not None and sum(e.number == cap_number for e in lineup) > 1
 
     @staticmethod
     def _entries_by_number(lineup: list[LineupEntry]) -> dict[int, list[LineupEntry]]:

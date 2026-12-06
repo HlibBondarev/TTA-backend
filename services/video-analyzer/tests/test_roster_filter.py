@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
@@ -215,6 +216,24 @@ def test_matcher_resolves_a_goalkeeper_on_a_field_event_when_the_lineup_has_no_f
     assert outcome.resolved_cap_number == 1
     assert outcome.match_lineup_id is not None
     assert "CAP_OUTSIDE_EVENT_ROLE" not in outcome.review_reasons
+
+
+def test_matcher_flags_a_cap_shared_across_roles_instead_of_resolving_the_field_player() -> None:
+    base = make_context()
+    goalkeeper = next(e for e in base.lineup if e.number == 13)
+    clone = goalkeeper.model_copy(update={"id": uuid4(), "number": 7})
+    snapshot = base.snapshot.model_copy(update={"lineup": [*base.lineup, clone]})
+    context = make_context(snapshot)
+    candidate = make_candidate(context, "Steal")
+
+    outcome = LineupMatcher().resolve(candidate, _reading(7), context, 0.8)
+
+    assert outcome.match_lineup_id is None
+    assert outcome.resolved_cap_number is None
+    assert outcome.needs_review is True
+    assert "DUPLICATE_CAP_NUMBER_IN_LINEUP" in outcome.review_reasons
+    # The ranked candidates stay role-filtered: the goalkeeper clone is not offered.
+    assert clone.id not in {c.match_lineup_id for c in outcome.candidate_lineup_ids}
 
 
 # ------------------------------------------------------------------------- orchestrator
