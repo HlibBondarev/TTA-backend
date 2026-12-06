@@ -82,10 +82,12 @@ _WATER_POLO_DUPLICATE_WINDOW_SEC: float = 1.5
 _WATER_POLO_SAVE_STEAL_DUPLICATE_WINDOW_SEC: float = 0.5
 # Water polo shot outcome rule shared by the Pass 1 and verifier prompts (#212).
 _SHOT_OUTCOME_RULE: str = (
-    "`Shot on Goal` vs `Missed Shot` vs `Goal`: a shot that hits the goalpost or crossbar (even "
-    "when it rebounds back into play) or is saved by the goalkeeper is a `Shot on Goal`, NEVER "
-    "a `Missed Shot` and NEVER a `Goal`. A shot that clearly misses wide or over the goal frame "
-    "or is blocked by a field player is a `Missed Shot`."
+    "`Shot on Goal` vs `Missed Shot` vs `Goal`: a confirmed goal-line crossing always wins. A "
+    "shot that hits the goalpost or crossbar and does NOT cross the goal line (it rebounds back "
+    "into play or goes out) or is saved by the goalkeeper is a `Shot on Goal`, NEVER a "
+    "`Missed Shot` and NEVER a `Goal`. A shot that deflects off the goalpost or crossbar and "
+    "crosses the goal line into the net is a `Goal`. A shot that clearly misses wide or over "
+    "the goal frame or is blocked by a field player is a `Missed Shot`."
 )
 _SHOT_TIMING_TITLE: str = "Shot And Goal Timestamps"
 _SHOT_OUTCOME_TITLE: str = "Shot Outcome And Timing"

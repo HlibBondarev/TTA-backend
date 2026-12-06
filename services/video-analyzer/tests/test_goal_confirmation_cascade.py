@@ -556,10 +556,48 @@ def test_goal_cues_on_a_non_goal_clip_are_ignored(sample_context: AnalysisContex
     shot = _candidate(sample_context, wp.SHOT_ON_GOAL)
     verdict = _verdict_model(goal_cues=[GoalCue.PLAY_CONTINUES])
 
-    _apply(sample_context, shot, verdict)
+    kept = _apply(sample_context, shot, verdict)
 
+    assert kept is shot
     assert shot.definition.event_definition_id == wp.SHOT_ON_GOAL
     assert shot.review_reasons == []
+
+
+# A cue-driven Save of a conceded goal belongs to the tracked team.
+def test_keep_of_a_conceded_goal_with_play_continues_becomes_a_tracked_save(
+    sample_context: AnalysisContext,
+) -> None:
+    conceded = _candidate(sample_context, wp.GOAL_CONCEDED)
+    verdict = _verdict_model(
+        acting_team="opponent",
+        relabel_prompt_code=_code(sample_context, wp.SAVE),
+        goal_cues=[GoalCue.PLAY_CONTINUES],
+    )
+
+    kept = _apply(sample_context, conceded, verdict)
+
+    assert kept is conceded
+    assert conceded.definition.event_definition_id == wp.SAVE
+    assert conceded.acting_team == "tracked"
+
+
+def test_ordinary_opponent_event_is_still_dropped(sample_context: AnalysisContext) -> None:
+    shot = _candidate(sample_context, wp.SHOT_ON_GOAL)
+
+    assert _apply(sample_context, shot, _verdict_model(acting_team="opponent")) is None
+
+
+def test_explicit_relabel_of_a_conceded_goal_to_an_opponent_save_is_still_dropped(
+    sample_context: AnalysisContext,
+) -> None:
+    conceded = _candidate(sample_context, wp.GOAL_CONCEDED)
+    verdict = _verdict_model(
+        verdict=VerdictKind.RELABEL,
+        acting_team="opponent",
+        relabel_prompt_code=_code(sample_context, wp.SAVE),
+    )
+
+    assert _apply(sample_context, conceded, verdict) is None
 
 
 # ------------------------------------------------------------------ cascade (pure)
@@ -685,6 +723,44 @@ def test_cascade_keeps_other_stoppages_and_preexisting_orphan_ends() -> None:
 
     assert result.anchors == [orphan_end, *other_pair]
     assert result.removed == rejected_pair
+
+
+def test_rejected_goal_end_never_closes_an_earlier_unpaired_start() -> None:
+    open_timeout = _anchor(80.0, START, StoppageReason.TIMEOUT)
+    goal_start = _anchor(_GOAL_SEC + 1.0, START, StoppageReason.GOAL)
+    goal_end = _anchor(_GOAL_SEC + 4.0, END)
+
+    result = _cascade(
+        [_event_record(wp.GOAL, survived=False)], [open_timeout, goal_start, goal_end]
+    )
+
+    assert result.anchors == [open_timeout]
+    assert result.removed == [goal_start, goal_end]
+
+
+def test_cascade_skips_a_stoppage_that_ended_before_the_rejected_goal() -> None:
+    technical = [_anchor(_GOAL_SEC - 0.8, START, StoppageReason.TECHNICAL), _anchor(99.8, END)]
+    goal_pair = _goal_pair(start_sec=_GOAL_SEC + 1.5)
+
+    result = _cascade([_event_record(wp.GOAL, survived=False)], [*technical, *goal_pair])
+
+    assert result.anchors == technical
+    assert result.removed == goal_pair
+
+
+def test_cross_check_skips_a_stoppage_that_ended_before_the_goal() -> None:
+    goal = make_candidate(make_context(), "Goal", time_sec=_GOAL_SEC)
+    judgements = [
+        stoppage_judgement(START, _GOAL_SEC - 0.8, rejected=False, confidence=0.95),
+        stoppage_judgement(END, 99.8, rejected=False, confidence=0.95),
+        stoppage_judgement(START, _GOAL_SEC + 1.5, rejected=True, confidence=0.95),
+        stoppage_judgement(END, 126.5, rejected=False, confidence=0.95),
+    ]
+
+    check = cross_check_goal_stoppages([goal], judgements, PROFILE)
+
+    assert check.dropped == [goal]
+    assert check.decisions[0].rejected.video_time_sec == pytest.approx(_GOAL_SEC + 1.5)
 
 
 @pytest.mark.parametrize(
@@ -894,10 +970,14 @@ def test_pass1_prompt_states_the_shot_outcome_and_release_time_rules(
     prompt = Pass1PromptBuilder().build_chunk_prompt(sample_context, chunk)
 
     for line in (
-        "- `Shot on Goal` vs `Missed Shot` vs `Goal`: a shot that hits the goalpost or crossbar "
-        "(even when it rebounds back into play) or is saved by the goalkeeper is a "
-        "`Shot on Goal`, NEVER a `Missed Shot` and NEVER a `Goal`. A shot that clearly misses "
-        "wide or over the goal frame or is blocked by a field player is a `Missed Shot`.",
+        "- `Shot on Goal` vs `Missed Shot` vs `Goal`: a confirmed goal-line crossing always wins.",
+        "A shot that hits the goalpost or crossbar and does NOT cross the goal line (it "
+        "rebounds back into play or goes out) or is saved by the goalkeeper is a "
+        "`Shot on Goal`, NEVER a `Missed Shot` and NEVER a `Goal`.",
+        "A shot that deflects off the goalpost or crossbar and crosses the goal line into the "
+        "net is a `Goal`.",
+        "A shot that clearly misses wide or over the goal frame or is blocked by a field player "
+        "is a `Missed Shot`.",
         "### Shot And Goal Timestamps",
         "- Timestamp every shot (`Shot on Goal`, `Missed Shot`) and every goal (`Goal` POSITIVE "
         "/ NEGATIVE, `Own Goal`) at BALL RELEASE: the moment the shooter's hand releases the "
@@ -943,7 +1023,10 @@ def test_verifier_prompt_states_the_shot_outcome_and_release_time_rules(
     prompt = build_verifier_prompt(sample_context, [])
 
     assert "### Shot Outcome And Timing" in prompt
-    assert "hits the goalpost or crossbar (even when it rebounds back into play)" in prompt
+    assert "does NOT cross the goal line (it rebounds back into play or goes out)" in prompt
+    assert "deflects off the goalpost or crossbar and crosses the goal line into the net is a " in (
+        prompt
+    )
     assert "normally comes 0.5-2.0 s AFTER the claimed moment" in prompt
     assert "Never reject a shot or a goal only because the whistle" in prompt
 

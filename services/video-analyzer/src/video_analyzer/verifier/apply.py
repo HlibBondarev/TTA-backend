@@ -7,7 +7,9 @@ from dataclasses import dataclass
 
 from video_analyzer.pass1.models import (
     ACTING_TEAM_OPPONENT,
+    ACTING_TEAM_TRACKED,
     ACTING_TEAM_UNKNOWN,
+    ActingTeam,
     LabelConflictGroup,
     Pass1AnchorCandidate,
     Pass1EventCandidate,
@@ -133,6 +135,27 @@ def _apply_goal_cue_rule(
     return definition
 
 
+def _effective_acting_team(
+    candidate: Pass1EventCandidate,
+    verdict: VerifierVerdict,
+    definition: EventDefinition,
+    profile: SportProfile,
+) -> ActingTeam:
+    """The acting team of the final label.
+
+    A ``keep`` of a conceded event legitimately names the opponent (the scorer). When the goal
+    cue rule turned it into a non-conceded relabel target (a tracked goalkeeper's ``Save``), the
+    final label belongs to the tracked team. Every other verdict keeps its own acting team.
+    """
+    cue_relabel_of_conceded = (
+        verdict.verdict == VerdictKind.KEEP
+        and verdict.acting_team == ACTING_TEAM_OPPONENT
+        and profile.is_conceded_event(candidate.definition.event_definition_id)
+        and not profile.is_conceded_event(definition.event_definition_id)
+    )
+    return ACTING_TEAM_TRACKED if cue_relabel_of_conceded else verdict.acting_team
+
+
 def _derive_cap_color_hint(
     candidate: Pass1EventCandidate,
     verdict: VerifierVerdict,
@@ -189,7 +212,8 @@ def apply_event_verdict(
 
     definition = _resolve_relabel(candidate, verdict, catalog, profile)
     definition = _apply_goal_cue_rule(candidate, verdict, definition, catalog, profile)
-    if verdict.acting_team == ACTING_TEAM_OPPONENT and not profile.is_conceded_event(
+    acting_team = _effective_acting_team(candidate, verdict, definition, profile)
+    if acting_team == ACTING_TEAM_OPPONENT and not profile.is_conceded_event(
         definition.event_definition_id
     ):
         return None, f"Verifier dropped opponent-team event {label}."
@@ -200,8 +224,8 @@ def apply_event_verdict(
         candidate.definition.event_definition_id, definition.event_definition_id
     )
     candidate.definition = definition
-    if verdict.acting_team != ACTING_TEAM_UNKNOWN:
-        candidate.acting_team = verdict.acting_team
+    if acting_team != ACTING_TEAM_UNKNOWN:
+        candidate.acting_team = acting_team
     if actor_changed:
         candidate.actor_bbox_normalized = None
     candidate.cap_color_hint = _derive_cap_color_hint(
