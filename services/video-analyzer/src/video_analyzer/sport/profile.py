@@ -1103,6 +1103,17 @@ class SportProfile(ABC):
         """Clip around each verified goal asking which action caused it (``None``: disabled)."""
         return None
 
+    def goal_cause_guidance(self, event_definition_id: EventDefinitionId) -> str | None:
+        """Visual criteria the goal back-tracking prompt gives for one cause (#213).
+
+        Args:
+            event_definition_id: An eligible goal cause.
+
+        Returns:
+            The criteria, or ``None`` when the profile has none for that definition.
+        """
+        return None
+
     @property
     def duplicate_suppression_rules(self) -> DuplicateSuppressionRules | None:
         """Post-verification near-duplicate suppression rules (``None``: disabled, #203)."""
@@ -1361,6 +1372,34 @@ class WaterPoloProfile(SportProfile):
     _GOAL_BACKTRACK_WINDOW = ClipWindow(
         _WATER_POLO_GOAL_BACKTRACK_PRE_SEC, _WATER_POLO_GOAL_BACKTRACK_POST_SEC
     )
+    # Visual criteria of the goal back-tracking prompt (#213). The eligible causes of a goal
+    # share its polarity, so scored-goal criteria only reach scored goals and conceded-goal
+    # criteria only conceded goals.
+    _GOAL_CAUSE_GUIDANCE: Mapping[EventDefinitionId, str] = {
+        wp.ASSIST: (
+            "a clear teammate pass that directly sets up the scoring shot, either "
+            "catch-and-shoot or a pass to a breakaway finish. One or two strokes or ball pumps "
+            "by the receiver before shooting still count; the passer is the acting player."
+        ),
+        wp.EXCLUSION_EARNED: (
+            "an OPPONENT player is excluded for a non-technical foul drawn by a tracked player, "
+            "leading to the power-play goal. Technical opponent exclusions (for example throwing "
+            "the ball away or delay) never credit this cause."
+        ),
+        wp.EXCLUSION: (
+            "a TRACKED player is excluded and swims to the re-entry area, leading to the "
+            "power-play goal. An ordinary free throw is never this cause."
+        ),
+        wp.PLAYER_BEATEN: (
+            "a specific tracked defender is visibly beaten 1v1 by the scorer or the final passer."
+        ),
+        wp.TURNOVER: (
+            "a visible tracked-team loss of possession that directly starts the scoring attack."
+        ),
+        wp.BAD_PASS: (
+            "a visible tracked-team loss of possession that directly starts the scoring attack."
+        ),
+    }
     _GOAL_STOPPAGE_RULES = GoalStoppageRules(
         pre_sec=_WATER_POLO_GOAL_STOPPAGE_PRE_SEC,
         post_sec=_WATER_POLO_GOAL_STOPPAGE_POST_SEC,
@@ -1832,6 +1871,9 @@ class WaterPoloProfile(SportProfile):
     @property
     def goal_backtrack_window(self) -> ClipWindow | None:
         return self._GOAL_BACKTRACK_WINDOW
+
+    def goal_cause_guidance(self, event_definition_id: EventDefinitionId) -> str | None:
+        return self._GOAL_CAUSE_GUIDANCE.get(event_definition_id)
 
     @property
     def duplicate_suppression_rules(self) -> DuplicateSuppressionRules | None:

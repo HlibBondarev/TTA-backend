@@ -132,6 +132,7 @@ _KEY_PASS2_WINDOW = "pass2Window"
 _KEY_PASS1_TIME = "pass1TimeSec"
 _KEY_ANCHORED_TIME = "anchoredTimeSec"
 _KEY_TIME_SOURCE = "timeSource"
+_KEY_ACTOR_TIME = "actorTimeSec"
 _KEY_WARP = "warp"
 _AFFINE_VALUES = 6
 COVERAGE_DIGITS = 4
@@ -317,6 +318,8 @@ class EventHint:
     is_goalkeeper_event: bool
     window: Pass2Window | None = None
     """Role window of the event (#205); ``None`` in blocks written before #205."""
+    actor_time_sec: float | None = None
+    """Time ``target_bbox_normalized`` was localized at (#213); ``None``: the refined time."""
 
     @property
     def refines_time(self) -> bool:
@@ -372,11 +375,18 @@ class FrameEvidence:
             "isShot": hint.is_shot,
             "isBallAction": hint.is_ball_action,
             "isGoalkeeperEvent": hint.is_goalkeeper_event,
+            **self._actor_time_dict(),
             "frameWidth": self.frame_width,
             "frameHeight": self.frame_height,
             "tracks": [track.to_dict() for track in self.tracks],
             **scene.to_dict(),
         }
+
+    def _actor_time_dict(self) -> dict[str, Any]:
+        """The actor box time key (#213); empty when the box applies at the refined time."""
+        if self.hint.actor_time_sec is None:
+            return {}
+        return {_KEY_ACTOR_TIME: self.hint.actor_time_sec}
 
     def _anchor_dict(self) -> dict[str, Any]:
         """The time anchoring keys (#205); empty when the matcher was given no anchor."""
@@ -433,7 +443,12 @@ def _hint_from_dict(payload: Mapping[str, Any]) -> EventHint:
         is_ball_action=bool(payload.get("isBallAction")),
         is_goalkeeper_event=bool(payload.get("isGoalkeeperEvent")),
         window=Pass2Window.from_dict(window) if isinstance(window, Mapping) else None,
+        actor_time_sec=_float_or_none(payload.get(_KEY_ACTOR_TIME)),
     )
+
+
+def _float_or_none(value: Any) -> float | None:
+    return None if value is None else float(value)
 
 
 def _anchor_from_dict(payload: Mapping[str, Any], hint: EventHint) -> TimeRefinement | None:
@@ -813,7 +828,7 @@ def _score_candidate(
     without any evidence scores exactly 0 and can never be picked on its team class alone.
     """
     window = _aggregation_window(track, refined_time)
-    spatial = _mean_spatial(window, evidence)
+    spatial = _mean_spatial(_spatial_window(track, window, evidence.hint), evidence)
     coverage = _coverage(window, evidence, refined_time)
     held = votes.possession.get(track.track_id, 0)
     possession = held / votes.ball_frames if votes.ball_frames else 0.0
@@ -870,6 +885,15 @@ def _in_aggregation_window(time_sec: float, refined_time: float) -> bool:
 def _aggregation_window(track: TrackEvidence, refined_time: float) -> list[BoxSample]:
     """The tracklet's samples inside ``[t_ref - 1.0 s, t_ref + 0.5 s]``."""
     return [s for s in track.samples if _in_aggregation_window(s.video_time_sec, refined_time)]
+
+
+def _spatial_window(
+    track: TrackEvidence, window: list[BoxSample], hint: EventHint
+) -> list[BoxSample]:
+    """Samples compared with the actor box: around the time it was localized at (#213)."""
+    if hint.actor_time_sec is None:
+        return window
+    return _aggregation_window(track, hint.actor_time_sec)
 
 
 def _frames(samples: Sequence[BoxSample]) -> set[int]:

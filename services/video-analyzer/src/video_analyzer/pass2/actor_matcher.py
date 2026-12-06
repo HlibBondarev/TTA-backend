@@ -256,6 +256,9 @@ class _MatchInputs:
     all_ball_detections: tuple[FrameDetection, ...] = ()
     scene: SceneEvidence | None = None
     time_anchor: TimeRefinement | None = None
+    spatial_time_sec: float | None = None
+    """Time the actor box was localized at (#213); ``None``: the box applies at the anchored
+    time (``event_time_sec``)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -355,6 +358,7 @@ class ActorMatcher:
             ball_detections,
             scene,
             time_anchor,
+            tracklets=tracklets,
         )
         collect = self._refinement_enabled or collect_frame_evidence
         checks = [self._spatial_check(t, inputs) for t in tracklets if t.observations]
@@ -390,7 +394,12 @@ class ActorMatcher:
     ) -> ActorMatchResult:
         """Attach the per-frame evidence and, when enabled, apply the refined re-ranking."""
         anchor = inputs.time_anchor
-        hint = event_hint(candidate, context.profile, anchor.window if anchor else None)
+        hint = event_hint(
+            candidate,
+            context.profile,
+            anchor.window if anchor else None,
+            actor_time_sec=inputs.spatial_time_sec,
+        )
         evidence = build_frame_evidence(
             hint,
             frame_size[0],
@@ -417,6 +426,8 @@ class ActorMatcher:
         ball_detections: Sequence[FrameDetection] | None,
         scene: SceneEvidence | None = None,
         time_anchor: TimeRefinement | None = None,
+        *,
+        tracklets: Sequence[Tracklet] = (),
     ) -> _MatchInputs:
         target_bbox_px: BBox | None = None
         if candidate.actor_bbox_normalized is not None:
@@ -441,17 +452,26 @@ class ActorMatcher:
             all_ball_detections=tuple(ball_detections or ()),
             scene=scene,
             time_anchor=time_anchor,
+            spatial_time_sec=spatial_hint_time(candidate, frames, tracklets),
         )
 
     def _spatial_check(self, tracklet: Tracklet, inputs: _MatchInputs) -> _SpatialCheck:
-        """Spatial components on the observation nearest the anchored time, and the gate."""
+        """Spatial components and the gate, on the observation nearest the box's time.
+
+        The box is compared with the observation nearest the time it was localized at (#213),
+        which is the anchored time unless the candidate carries an in-window ``actor_time_sec``.
+        Scoring keeps the observation nearest the anchored time.
+        """
         obs = tracklet.observation_nearest_to(inputs.event_time_sec)
         if obs is None:
             excluded = CandidateBreakdown(
                 track_id=tracklet.track_id, exclusion_reason=EXCLUDED_LOW_SPATIAL
             )
             return _SpatialCheck(tracklet, excluded)
-        iou, proximity, spatial = self._spatial_components(obs, inputs)
+        spatial_obs = obs
+        if inputs.spatial_time_sec is not None:
+            spatial_obs = tracklet.observation_nearest_to(inputs.spatial_time_sec) or obs
+        iou, proximity, spatial = self._spatial_components(spatial_obs, inputs)
         breakdown = CandidateBreakdown(
             track_id=tracklet.track_id, iou=iou, proximity=proximity, spatial_score=spatial
         )
@@ -567,6 +587,36 @@ class ActorMatcher:
             opponent_exclusions=opponent_exclusions,
             ball_detections_in_window=ball_in_window,
         )
+
+
+def spatial_hint_time(
+    candidate: Pass1EventCandidate,
+    frames: Sequence[ExtractedFrame] | None,
+    tracklets: Sequence[Tracklet] = (),
+) -> float | None:
+    """The candidate's ``actor_time_sec`` when its box applies there and it lies in the window.
+
+    The window is the span of the extracted frames, else of the tracklet observations.
+
+    Args:
+        candidate: Pass 1 candidate, possibly with a box localized at ``actor_time_sec`` (#213).
+        frames: The Pass 2 window frames, when known.
+        tracklets: The window's tracklets, used when no frames are given.
+
+    Returns:
+        ``candidate.actor_time_sec``, or ``None`` (the box applies at the anchored time) when
+        there is no box, no time, or the time lies outside the window.
+    """
+    actor_time = candidate.actor_time_sec
+    if actor_time is None or candidate.actor_bbox_normalized is None:
+        return None
+    if frames:
+        times = [frame.video_time_sec for frame in frames]
+    else:
+        times = [obs.video_time_sec for tracklet in tracklets for obs in tracklet.observations]
+    if not times or not min(times) <= actor_time <= max(times):
+        return None
+    return actor_time
 
 
 def _matching_time(candidate: Pass1EventCandidate, time_anchor: TimeRefinement | None) -> float:

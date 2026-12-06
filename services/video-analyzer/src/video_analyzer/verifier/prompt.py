@@ -79,6 +79,12 @@ def build_verifier_response_schema(types_module: Any) -> Any:
                 ),
                 nullable=True,
             ),
+            "actor_bbox_normalized": types_module.Schema(
+                type=types_module.Type.ARRAY,
+                items=types_module.Schema(type=types_module.Type.NUMBER),
+                nullable=True,
+            ),
+            "actor_time_sec": types_module.Schema(type=types_module.Type.NUMBER, nullable=True),
         },
         required=[
             "item_id",
@@ -88,6 +94,8 @@ def build_verifier_response_schema(types_module: Any) -> Any:
             "confidence",
             "stoppage_reason",
             "goal_cues",
+            "actor_bbox_normalized",
+            "actor_time_sec",
         ],
     )
     return types_module.Schema(
@@ -234,6 +242,14 @@ def build_verifier_prompt(context: AnalysisContext, clips: Sequence[ClipDescript
         "8. `confidence`: your certainty in the verdict between 0.0 and 1.0.\n"
         "9. Use BOTH the video and the audio (whistles, horns) of each clip.\n"
         "10. `goal_cues`: an array of the post-goal cues observed in a goal clip whose header "
-        "asks for them; null for every other clip.\n\n"
+        "asks for them; null for every other clip.\n"
+        "11. `actor_bbox_normalized` and `actor_time_sec`: on every `relabel` (especially one "
+        "that changes the acting player, such as a save that really was a steal or a conceded "
+        "goal that really was a goal of the tracked team), and whenever you locate the acting "
+        "player of the final label, give `actor_bbox_normalized` as `[x1, y1, x2, y2]` "
+        "fractions of the frame in [0.0, 1.0] with x1 < x2 and y1 < y2, drawn around the acting "
+        "player of the FINAL label, and `actor_time_sec` as the seconds from the START of the "
+        "clip at which that player is inside the box. Return null for both when you are not "
+        "relabeling and do not locate the actor, or when the actor is not visible.\n\n"
         f"{_format_sport_rules(context)}"
     )

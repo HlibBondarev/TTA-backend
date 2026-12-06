@@ -11,6 +11,10 @@ definitions of the goal's polarity) with a time inside the clip and before the g
 * otherwise a new tracked-team candidate is created at that time, flagged
   ``GOAL_CAUSE_BACKTRACKED`` for review.
 
+An answer may also locate the acting tracked player (#213): its sanitized ``actor_bbox_normalized``
+and in-clip ``actor_time_sec`` become the created candidate's Pass 2 spatial hint, and fill the box
+of a confirmed candidate that has none. A malformed box is discarded.
+
 The linker then decides as usual; back-tracking never sets ``isLeadToGoal`` itself. Answers with a
 code outside the eligible list, a time outside the clip or not before the goal are rejected;
 low-confidence and missing answers change nothing.
@@ -26,6 +30,7 @@ from video_analyzer.pass1.models import ACTING_TEAM_TRACKED, Pass1EventCandidate
 from video_analyzer.schemas.draft import GeminiTokenUsage
 from video_analyzer.sport.events import EventDefinition
 from video_analyzer.sport.profile import ClipWindow, SportProfile
+from video_analyzer.verifier.apply import verifier_actor_hint
 from video_analyzer.verifier.models import (
     GOAL_CAUSE_BACKTRACKED_REASON,
     LOW_VERIFIER_CONFIDENCE_THRESHOLD,
@@ -51,6 +56,8 @@ class GoalBacktrackRequest:
     # Time of the previous goal of the same period: the #178 linker never links a cause at or
     # before it, so no such candidate is confirmed (``None``: no earlier goal).
     previous_goal_sec: float | None = None
+    # Profile visual criteria of the eligible causes that have some (#213), in eligible order.
+    cause_guidance: tuple[tuple[EventDefinition, str], ...] = ()
 
     @property
     def goal_time_sec(self) -> float:
@@ -123,9 +130,27 @@ def build_backtrack_requests(
         previous_by_period[goal.period_number] = goal.video_time_sec
         if eligible:
             requests.append(
-                GoalBacktrackRequest(len(requests) + 1, goal, window, eligible, previous)
+                GoalBacktrackRequest(
+                    len(requests) + 1,
+                    goal,
+                    window,
+                    eligible,
+                    previous,
+                    _cause_guidance(profile, eligible),
+                )
             )
     return requests
+
+
+def _cause_guidance(
+    profile: SportProfile, eligible: Sequence[EventDefinition]
+) -> tuple[tuple[EventDefinition, str], ...]:
+    """The profile's visual criteria of the eligible causes that have some (#213)."""
+    pairs = (
+        (definition, profile.goal_cause_guidance(definition.event_definition_id))
+        for definition in eligible
+    )
+    return tuple((definition, text) for definition, text in pairs if text)
 
 
 def count_backtrack_goals(profile: SportProfile, events: Sequence[Pass1EventCandidate]) -> int:
@@ -190,6 +215,9 @@ def _settle(
     definition, time_sec = cause
     outcome.cause_event_definition_id = definition.event_definition_id
     outcome.cause_video_time_sec = time_sec
+    hint = _actor_hint(request, verdict)
+    outcome.actor_bbox_normalized = hint.bbox
+    outcome.actor_time_sec = hint.outcome_time(time_sec)
     if verdict.confidence < LOW_VERIFIER_CONFIDENCE_THRESHOLD:
         outcome.status = GoalCauseStatus.LOW_CONFIDENCE
         return outcome
@@ -197,9 +225,42 @@ def _settle(
     if match is not None:
         outcome.status = GoalCauseStatus.CONFIRMED
         outcome.cause_object_id = id(match)
+        _backfill_actor_hint(match, hint)
         return outcome
     outcome.status = GoalCauseStatus.CREATED
     return outcome
+
+
+@dataclass(frozen=True, slots=True)
+class _ActorHint:
+    """A back-tracking answer's sanitized actor box (#213).
+
+    ``clip_time_sec`` is the absolute video time of the answer's ``actor_time_sec`` when it lies
+    inside the clip, else ``None``.
+    """
+
+    bbox: list[float] | None = None
+    clip_time_sec: float | None = None
+
+    def outcome_time(self, cause_time_sec: float) -> float | None:
+        """Time the box was localized at: the answered time, else the cause time (box only)."""
+        if self.bbox is None:
+            return None
+        return cause_time_sec if self.clip_time_sec is None else self.clip_time_sec
+
+
+def _actor_hint(request: GoalBacktrackRequest, verdict: GoalCauseVerdict) -> _ActorHint:
+    """The answer's valid actor box and in-clip time; a malformed box is discarded."""
+    bbox, clip_time = verifier_actor_hint(verdict, request.clip_start_sec, request.clip_end_sec)
+    return _ActorHint(bbox, clip_time)
+
+
+def _backfill_actor_hint(candidate: Pass1EventCandidate, hint: _ActorHint) -> None:
+    """Give a confirmed cause without a Pass 1 box the answer's box (never replace one)."""
+    if candidate.actor_bbox_normalized is not None or hint.bbox is None:
+        return
+    candidate.actor_bbox_normalized = list(hint.bbox)
+    candidate.actor_time_sec = hint.clip_time_sec
 
 
 def _validated_cause(
@@ -264,7 +325,10 @@ def _insert_created(
         video_time_sec=outcome.cause_video_time_sec,
         definition=definition,
         period_number=goal.period_number,
-        actor_bbox_normalized=None,
+        actor_bbox_normalized=(
+            None if outcome.actor_bbox_normalized is None else list(outcome.actor_bbox_normalized)
+        ),
+        actor_time_sec=outcome.actor_time_sec,
         pool_zone_hint=None,
         cap_color_hint=profile.expected_actor_cap_color(
             definition.event_definition_id, tracked_cap_color_hint

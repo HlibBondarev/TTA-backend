@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+from video_analyzer.pass1.bbox import clip_time_to_video_time, normalize_bbox
 from video_analyzer.pass1.models import (
     ACTING_TEAM_OPPONENT,
     ACTING_TEAM_TRACKED,
@@ -29,6 +30,7 @@ from video_analyzer.verifier.models import (
     RELABEL_REJECTED_REASON,
     RETIME_REJECTED_REASON,
     UNVERIFIED_REASON,
+    GoalCauseVerdict,
     VerdictKind,
     VerifierVerdict,
 )
@@ -181,21 +183,71 @@ def _derive_cap_color_hint(
     return candidate.cap_color_hint
 
 
+def verifier_actor_hint(
+    verdict: VerifierVerdict | GoalCauseVerdict,
+    clip_start_sec: float | None,
+    clip_end_sec: float | None,
+) -> tuple[list[float] | None, float | None]:
+    """The verdict's sanitized actor box and the absolute video time it was localized at (#213).
+
+    A malformed box is discarded (``None``). The time is ``None`` without a valid box, without
+    clip bounds, or when ``actor_time_sec`` lies outside ``[0, clip duration]``.
+    """
+    box = normalize_bbox(verdict.actor_bbox_normalized)
+    if box is None or clip_start_sec is None or clip_end_sec is None:
+        return box, None
+    return box, clip_time_to_video_time(verdict.actor_time_sec, clip_start_sec, clip_end_sec)
+
+
+def _apply_actor_hint(
+    candidate: Pass1EventCandidate,
+    verdict: VerifierVerdict,
+    clip_bounds: tuple[float | None, float | None],
+    *,
+    actor_changed: bool,
+) -> None:
+    """Set the candidate's Pass 2 spatial hint from the verifier's actor box (#213).
+
+    After an actor-changing relabel the old box points at a different player, so it is always
+    replaced: by the verifier's box, or by ``None`` when that box is missing or invalid. A
+    same-actor verdict only fills a missing box and never overrides a Pass 1 box.
+    """
+    box, time_sec = verifier_actor_hint(verdict, *clip_bounds)
+    if actor_changed or (candidate.actor_bbox_normalized is None and box is not None):
+        candidate.actor_bbox_normalized = box
+        candidate.actor_time_sec = time_sec
+
+
 def apply_event_verdict(
     candidate: Pass1EventCandidate,
     verdict: VerifierVerdict,
     catalog: Mapping[str, EventDefinition],
     profile: SportProfile,
     tracked_cap_color_hint: str | None = None,
+    *,
+    clip_start_sec: float | None = None,
+    clip_end_sec: float | None = None,
 ) -> tuple[Pass1EventCandidate | None, str | None]:
     """Apply one verdict to an event candidate.
 
     A relabel that changes the expected actor (goalkeeper status or conceded/goal polarity, see
-    :meth:`SportProfile.relabel_changes_actor`) clears ``actor_bbox_normalized`` because the old
-    box points at a different player. Same-actor relabels keep the box so Pass 2 can still track
-    the player. ``cap_color_hint`` is always re-derived for the final definition. A goal is
-    finally checked against the verifier's post-goal ``goal_cues`` (see
-    :func:`_apply_goal_cue_rule`, #212).
+    :meth:`SportProfile.relabel_changes_actor`) replaces ``actor_bbox_normalized`` because the
+    old box points at a different player: it takes the verifier's ``actor_bbox_normalized``
+    (#213), or ``None`` when the verifier gave no valid box. Same-actor relabels keep the box so
+    Pass 2 can still track the player; a candidate without a box takes the verifier's.
+    ``cap_color_hint`` is always re-derived for the final definition. A goal is finally checked
+    against the verifier's post-goal ``goal_cues`` (see :func:`_apply_goal_cue_rule`, #212).
+
+    Args:
+        candidate: The verified Pass 1 candidate (mutated in place).
+        verdict: The verifier's verdict for the candidate's clip.
+        catalog: Event definitions by prompt code.
+        profile: The sport profile (relabel and actor rules).
+        tracked_cap_color_hint: The tracked team's cap color hint.
+        clip_start_sec: Absolute video time of the clip start; with ``clip_end_sec`` it turns
+            the verdict's clip-relative ``actor_time_sec`` into video time. ``None`` keeps the
+            box at the candidate's own time.
+        clip_end_sec: Absolute video time of the clip end.
 
     Returns:
         The updated candidate (mutated in place) or ``None`` when it must be dropped, plus a
@@ -226,8 +278,9 @@ def apply_event_verdict(
     candidate.definition = definition
     if acting_team != ACTING_TEAM_UNKNOWN:
         candidate.acting_team = acting_team
-    if actor_changed:
-        candidate.actor_bbox_normalized = None
+    _apply_actor_hint(
+        candidate, verdict, (clip_start_sec, clip_end_sec), actor_changed=actor_changed
+    )
     candidate.cap_color_hint = _derive_cap_color_hint(
         candidate, verdict, profile, tracked_cap_color_hint, actor_changed=actor_changed
     )

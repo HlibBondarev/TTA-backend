@@ -639,7 +639,7 @@ class GeminiClipVerifier(BaseEventVerifier):
                     anchors.append(kept_anchor)
             elif item.event is not None:
                 kept_event = GeminiClipVerifier._settle_event(
-                    item.event, verdict, catalog, context, warnings
+                    item, verdict, catalog, context, warnings
                 )
                 if kept_event is not None:
                     events.append(kept_event)
@@ -729,6 +729,10 @@ class GeminiClipVerifier(BaseEventVerifier):
         record.rationale = verdict.reason
         record.stoppage_reason = verdict.stoppage_reason
         record.goal_cues = None if verdict.goal_cues is None else list(verdict.goal_cues)
+        record.actor_bbox_normalized = (
+            None if verdict.actor_bbox_normalized is None else list(verdict.actor_bbox_normalized)
+        )
+        record.actor_time_sec = verdict.actor_time_sec
         logger.info(
             "Verifier verdict for item %d (%s at %.3fs): %s, confidence %.2f.",
             item.item_id,
@@ -772,17 +776,25 @@ class GeminiClipVerifier(BaseEventVerifier):
 
     @staticmethod
     def _settle_event(
-        event: Pass1EventCandidate,
+        item: ClipItem,
         verdict: VerifierVerdict | None,
         catalog: dict[str, Any],
         context: AnalysisContext,
         warnings: list[str],
     ) -> Pass1EventCandidate | None:
+        event = item.event
+        assert event is not None
         if verdict is None:
             mark_event_unverified(event)
             return event
         kept, warning = apply_event_verdict(
-            event, verdict, catalog, context.profile, context.tracked_cap_color_hint
+            event,
+            verdict,
+            catalog,
+            context.profile,
+            context.tracked_cap_color_hint,
+            clip_start_sec=item.clip_start_sec,
+            clip_end_sec=item.clip_end_sec,
         )
         if warning:
             warnings.append(warning)

@@ -138,6 +138,9 @@ class Pass1EventCandidate:
     orientation_period_number: int | None = None
     # Absolute goal nearest the action as reported by Pass 1 (#182); ``None`` when not reported.
     goal_side: GoalSide | None = None
+    # Absolute video time at which ``actor_bbox_normalized`` was localized (#213), e.g. by a
+    # verifier relabel or goal back-tracking; ``None``: the box applies to ``video_time_sec``.
+    actor_time_sec: float | None = None
     # Id of the draft event built from this candidate, known before the draft so diagnostics
     # (e.g. ``DUPLICATE_SUPPRESSED``, #203) can name the event that was kept.
     event_id: UUID = field(default_factory=lambda: new_event_id())

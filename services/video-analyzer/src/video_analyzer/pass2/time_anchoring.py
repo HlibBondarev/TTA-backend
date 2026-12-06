@@ -31,7 +31,11 @@ from video_analyzer.sport.profile import Pass2Window, SportProfile
 
 
 def event_hint(
-    candidate: Pass1EventCandidate, profile: SportProfile, window: Pass2Window | None
+    candidate: Pass1EventCandidate,
+    profile: SportProfile,
+    window: Pass2Window | None,
+    *,
+    actor_time_sec: float | None = None,
 ) -> EventHint:
     """What Pass 1 said about ``candidate``, with the event's Pass 2 role window.
 
@@ -39,6 +43,8 @@ def event_hint(
         candidate: Pass 1 event candidate.
         profile: Sport profile that knows the goalkeeper and possession events.
         window: Role window of the event; ``None`` when the caller did not resolve one.
+        actor_time_sec: Time the actor box was localized at, already checked to lie in the
+            Pass 2 window (#213); ``None``: the box applies at the anchored time.
     """
     definition_id = candidate.definition.event_definition_id
     return EventHint(
@@ -49,6 +55,7 @@ def event_hint(
         is_ball_action=profile.is_ball_action_event(definition_id),
         is_goalkeeper_event=profile.is_goalkeeper_event(definition_id),
         window=window,
+        actor_time_sec=actor_time_sec,
     )
 
 

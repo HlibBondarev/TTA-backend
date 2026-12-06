@@ -488,6 +488,8 @@ class ReplayRecorder:
             rationale=record.rationale,
             stoppage_reason=record.stoppage_reason,
             goal_cues=None if record.goal_cues is None else list(record.goal_cues),
+            actor_bbox_normalized=_list_or_none(record.actor_bbox_normalized),
+            actor_time_sec=record.actor_time_sec,
             final_label=record.final_label,
             final_event_definition_id=record.final_event_definition_id,
             final_video_time_sec=record.final_video_time_sec,
@@ -509,6 +511,8 @@ class ReplayRecorder:
             cause_video_time_sec=outcome.cause_video_time_sec,
             confidence=outcome.confidence,
             rationale=outcome.detail,
+            actor_bbox_normalized=_list_or_none(outcome.actor_bbox_normalized),
+            actor_time_sec=outcome.actor_time_sec,
         )
 
     def _remove_stale_artifacts(self) -> None:
@@ -559,6 +563,11 @@ class ReplayRecorder:
             path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         except (OSError, TypeError, ValueError) as exc:
             logger.warning("Could not write debug artifact %s: %s", path, exc)
+
+
+def _list_or_none(values: Sequence[float] | None) -> list[float] | None:
+    """A copy of ``values`` for an artifact, or ``None``."""
+    return None if values is None else list(values)
 
 
 def _raw_anchor_id_of(item: AnchorInput) -> str:
