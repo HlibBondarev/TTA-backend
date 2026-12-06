@@ -217,7 +217,7 @@ def test_clip_windows_follow_the_profile_role_of_each_candidate(
     assert (by_center[50.0]["pre"], by_center[50.0]["post"]) == (3.0, 4.0)
     assert (by_center[120.0]["pre"], by_center[120.0]["post"]) == (3.0, 12.0)
     assert (by_center[80.0]["pre"], by_center[80.0]["post"]) == (2.0, 12.0)
-    assert (by_center[300.0]["pre"], by_center[300.0]["post"]) == (2.0, 3.0)
+    assert (by_center[300.0]["pre"], by_center[300.0]["post"]) == (2.0, 8.0)
     assert (by_center[330.0]["pre"], by_center[330.0]["post"]) == (3.0, 15.0)
     assert all(call["mezzanine"] == tmp_path / "mezz.mp4" for call in ffmpeg.calls)
 

@@ -110,6 +110,12 @@ def _format_rule_blocks(blocks: Sequence[PromptRuleBlock]) -> str:
     return "\n\n".join(sections) + "\n\n" if sections else ""
 
 
+def _sport_rule_blocks(profile: SportProfile) -> tuple[PromptRuleBlock, ...]:
+    """The profile's Pass 1 rule blocks, then its stoppage clock rule blocks (#211)."""
+    rule = profile.stoppage_clock_rule
+    return (*profile.pass1_rules, *(rule.pass1_blocks() if rule is not None else ()))
+
+
 class Pass1PromptBuilder:
     """Constructs deterministic Pass 1 prompts anchored to exact internal promptCodes.
 
@@ -182,7 +188,7 @@ class Pass1PromptBuilder:
             "7. Set `goal_side` for every event to the absolute goal nearest the action "
             "(`left` or `right` as seen in the frame), or null when it is not near a goal.\n\n"
             f"{_clip_context_block(context, chunk, chunk_context)}"
-            f"{_format_rule_blocks(context.profile.pass1_rules)}"
+            f"{_format_rule_blocks(_sport_rule_blocks(context.profile))}"
             "### Event Definition Catalog (`promptCode`)\n"
             f"{definitions_block}\n"
         )

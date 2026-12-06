@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal
 
 from video_analyzer.schemas.draft import TimeAnchorType
@@ -49,6 +50,8 @@ _WATER_POLO_GOAL_CLIP_POST_SEC: float = 12.0
 _WATER_POLO_POSSESSION_CLIP_POST_SEC: float = 4.0
 # PeriodStart: from the sprint whistle to the first ball touch.
 _WATER_POLO_PERIOD_START_CLIP_POST_SEC: float = 12.0
+# StoppageStart: long enough to see whether play continues after the whistle (#211).
+_WATER_POLO_STOPPAGE_START_CLIP_POST_SEC: float = 8.0
 # StoppageEnd: long enough to see a restart that Pass 1 timed too early.
 _WATER_POLO_STOPPAGE_END_CLIP_PRE_SEC: float = 3.0
 _WATER_POLO_STOPPAGE_END_CLIP_POST_SEC: float = 15.0
@@ -553,6 +556,167 @@ class Pass1PromptText:
     stoppage_end_cue: str
 
 
+class StoppageReason(StrEnum):
+    """Why a referee whistle sounded, as reported for a ``StoppageStart`` anchor (#211).
+
+    Clock-stopping and non-clock-stopping whistle types share one enum, so a model can classify
+    any whistle explicitly instead of guessing; the sport's :class:`StoppageClockRule` decides
+    which reasons stop the clock.
+    """
+
+    GOAL = "goal"
+    TIMEOUT = "timeout"
+    PENALTY = "penalty"
+    TECHNICAL = "technical"
+    PERIOD_END = "period_end"
+    EXCLUSION = "exclusion"
+    FREE_THROW = "free_throw"
+    CORNER_THROW = "corner_throw"
+    GOAL_THROW = "goal_throw"
+    OTHER_WHISTLE = "other_whistle"
+
+
+STOPPAGE_REASON_NOT_CLOCK_STOPPING: str = "STOPPAGE_REASON_NOT_CLOCK_STOPPING"
+"""Diagnostic of a ``StoppageStart`` removed because its reason never stops the clock (#211)."""
+
+_STOPPAGE_RULE_TITLE = "Stoppage Clock Rule"
+_RESTART_RULE_TITLE = "Restart Whistle (`StoppageEnd`)"
+_PENALTY_TIMEOUT_RULE_TITLE = "Penalty And Timeout Cues"
+
+
+def _reason_codes(reasons: frozenset[StoppageReason]) -> str:
+    """The reasons as backticked codes, in enum declaration order."""
+    return ", ".join(f"`{reason.value}`" for reason in StoppageReason if reason in reasons)
+
+
+@dataclass(frozen=True, slots=True)
+class StoppageClockRule:
+    """Which referee whistles stop the game clock, and the cues that tell them apart (#211).
+
+    Keyed by sport profile, never by event names. Every text field is generic domain wording:
+    no match timestamp or match-specific example may appear in it, because it is rendered
+    verbatim into the Pass 1 and verifier prompts.
+
+    Attributes:
+        clock_stopping_reasons: Reasons whose whistle stops the clock (a ``StoppageStart``).
+        excluded_reasons: Whistle types that never stop the clock.
+        reason_cues: Short description of every reason, as ``(reason, description)`` pairs.
+        restart_cues: How to tell the real restart whistle from intermediate whistles.
+        penalty_cues: What a penalty award looks and sounds like.
+        timeout_cues: What a team timeout looks and sounds like.
+    """
+
+    clock_stopping_reasons: frozenset[StoppageReason]
+    excluded_reasons: frozenset[StoppageReason]
+    reason_cues: tuple[tuple[StoppageReason, str], ...] = ()
+    restart_cues: tuple[str, ...] = ()
+    penalty_cues: tuple[str, ...] = ()
+    timeout_cues: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        overlap = self.clock_stopping_reasons & self.excluded_reasons
+        if overlap:
+            raise ValueError(
+                f"Reasons both stop and never stop the clock: {_reason_codes(overlap)}"
+            )
+
+    def stops_clock(self, reason: StoppageReason) -> bool:
+        """Return True when a whistle for ``reason`` stops the game clock."""
+        return reason in self.clock_stopping_reasons
+
+    def pass1_blocks(self) -> tuple[PromptRuleBlock, ...]:
+        """Rule blocks rendered into the Pass 1 prompt."""
+        return (
+            PromptRuleBlock(
+                title=_STOPPAGE_RULE_TITLE,
+                rules=(
+                    "The game clock stops ONLY on a referee whistle for one of these reasons: "
+                    f"{self._reason_list(self.clock_stopping_reasons)}. Report a "
+                    "`StoppageStart` ONLY on such a whistle.",
+                    "These whistles NEVER stop the clock, even when a whistle sounds: "
+                    f"{self._reason_list(self.excluded_reasons)}. Never report a "
+                    "`StoppageStart` / `StoppageEnd` pair for them: play continues.",
+                    "Set `stoppage_reason` on EVERY `StoppageStart` to the reason of its "
+                    f"whistle: {_reason_codes(self.clock_stopping_reasons)}. When a whistle you "
+                    "considered does not stop the clock, classify it explicitly as "
+                    f"{_reason_codes(self.excluded_reasons)} instead of guessing a "
+                    "clock-stopping reason. Set `stoppage_reason` to null for `PeriodStart`, "
+                    "`PeriodEnd` and `StoppageEnd`.",
+                ),
+            ),
+            self._restart_block(()),
+            self._penalty_timeout_block(),
+        )
+
+    def verifier_blocks(self) -> tuple[PromptRuleBlock, ...]:
+        """Rule blocks rendered into the verifier prompt."""
+        all_reasons = self.clock_stopping_reasons | self.excluded_reasons
+        return (
+            PromptRuleBlock(
+                title=_STOPPAGE_RULE_TITLE,
+                rules=(
+                    "The game clock stops ONLY on a referee whistle for one of these reasons: "
+                    f"{self._reason_list(self.clock_stopping_reasons)}.",
+                    "These whistles NEVER stop the clock, even when a whistle sounds: "
+                    f"{self._reason_list(self.excluded_reasons)}.",
+                    "For every `StoppageStart` clip set `stoppage_reason` to what the whistle "
+                    f"at the claimed moment really was: one of {_reason_codes(all_reasons)}. "
+                    "Set `stoppage_reason` to null for event clips and for every other anchor "
+                    "type.",
+                    "`keep` a `StoppageStart` only when its whistle stops the clock. A whistle "
+                    "that never stops the clock is not a stoppage: answer `drop` and still "
+                    "report its `stoppage_reason`.",
+                    "`StoppageStart` clips run on for several seconds after the whistle. Play "
+                    "that goes on immediately, without the players resetting, marks a whistle "
+                    "that never stops the clock (one of "
+                    f"{_reason_codes(self.excluded_reasons)}). A whistle for a clock-stopping "
+                    f"reason ({_reason_codes(self.clock_stopping_reasons)}) is still kept even "
+                    "when play resumes after only a brief delay, for example a short "
+                    f"`{StoppageReason.TECHNICAL.value}` delay such as a lost cap.",
+                ),
+            ),
+            self._restart_block(
+                (
+                    "When the claimed `StoppageEnd` sits on such an earlier intermediate "
+                    "whistle and the real restart whistle comes later in the clip, answer "
+                    "`retime` with the offset of the real restart instead of `keep` or `drop`.",
+                )
+            ),
+            self._penalty_timeout_block(),
+        )
+
+    def _description(self, reason: StoppageReason) -> str:
+        return next((text for item, text in self.reason_cues if item == reason), reason.value)
+
+    def _reason_list(self, reasons: frozenset[StoppageReason]) -> str:
+        return "; ".join(
+            f"`{reason.value}` ({self._description(reason)})"
+            for reason in StoppageReason
+            if reason in reasons
+        )
+
+    def _restart_block(self, extra_rules: tuple[str, ...]) -> PromptRuleBlock:
+        return PromptRuleBlock(title=_RESTART_RULE_TITLE, rules=(*self.restart_cues, *extra_rules))
+
+    def _penalty_timeout_block(self) -> PromptRuleBlock:
+        rules = [
+            f"{label} cues: " + "; ".join(cues) + "."
+            for label, cues in (
+                ("Penalty award", self.penalty_cues),
+                ("Timeout", self.timeout_cues),
+            )
+            if cues
+        ]
+        penalty, timeout = StoppageReason.PENALTY, StoppageReason.TIMEOUT
+        if self.stops_clock(penalty) and self.stops_clock(timeout):
+            rules.append(
+                "A penalty award and a timeout of either team both stop the clock: report each "
+                f"as a `StoppageStart` (`stoppage_reason` `{penalty.value}` or "
+                f"`{timeout.value}`), even when no goal is scored around it."
+            )
+        return PromptRuleBlock(title=_PENALTY_TIMEOUT_RULE_TITLE, rules=tuple(rules))
+
+
 class SportProfile(ABC):
     """Sport-specific behavior consumed by an otherwise sport-agnostic pipeline."""
 
@@ -677,6 +841,11 @@ class SportProfile(ABC):
     def verifier_confusable_sets(self) -> tuple[frozenset[EventDefinitionId], ...]:
         """Groups of event definition ids the verifier may relabel between."""
         return ()
+
+    @property
+    def stoppage_clock_rule(self) -> StoppageClockRule | None:
+        """Which whistles stop the game clock (#211); ``None`` disables the rule and its filter."""
+        return None
 
     @property
     def pass2_crop_subject(self) -> str:
@@ -1074,6 +1243,9 @@ class WaterPoloProfile(SportProfile):
         TimeAnchorType.PERIOD_START: ClipWindow(
             _DEFAULT_ANCHOR_PRE_SEC, _WATER_POLO_PERIOD_START_CLIP_POST_SEC
         ),
+        TimeAnchorType.STOPPAGE_START: ClipWindow(
+            _DEFAULT_ANCHOR_PRE_SEC, _WATER_POLO_STOPPAGE_START_CLIP_POST_SEC
+        ),
         TimeAnchorType.STOPPAGE_END: ClipWindow(
             _WATER_POLO_STOPPAGE_END_CLIP_PRE_SEC, _WATER_POLO_STOPPAGE_END_CLIP_POST_SEC
         ),
@@ -1179,7 +1351,7 @@ class WaterPoloProfile(SportProfile):
                 "Decide by the cap color of the player who swims to the re-entry area.",
                 "An exclusion is NEVER a `Save` and NEVER a `Goal` of either polarity, even when "
                 "it happens in front of a goal. Report the exclusion, not a goalkeeper action.",
-                "The long exclusion whistle does NOT stop the play: never report a "
+                "The long exclusion whistle does NOT stop the clock: never report a "
                 "`StoppageStart` / `StoppageEnd` pair for it; play continues with a numerical "
                 "advantage.",
             ),
@@ -1188,9 +1360,11 @@ class WaterPoloProfile(SportProfile):
             title="Dead Time",
             rules=(
                 "Do NOT report gameplay events during dead time: after a goal until the restart, "
-                "during timeouts, injuries, review pauses, and between periods.",
-                "A `StoppageStart` anchor marks the whistle that stops the play; report events "
-                "that happened before that whistle, never after it.",
+                "during timeouts, penalty awards until the penalty throw, technical delays "
+                "(injury, lost cap, goal or equipment fix, referee review), and between periods.",
+                "A `StoppageStart` anchor marks a whistle that stops the clock (see the "
+                "Stoppage Clock Rule); report events that happened before that whistle, never "
+                "after it.",
             ),
         ),
         PromptRuleBlock(
@@ -1254,10 +1428,69 @@ class WaterPoloProfile(SportProfile):
             "first touch"
         ),
         period_end_cue="end-of-period buzzer/horn",
-        stoppage_start_cue="timeout/goal/review pause",
+        stoppage_start_cue=(
+            "a whistle that stops the clock: goal, timeout, penalty award, technical delay or "
+            "end of period, never a free throw, corner throw, goal throw or exclusion"
+        ),
         stoppage_end_cue=(
-            "the restart whistle that RESUMES play after the pause, NOT the first whistle after "
-            "a goal"
+            "the actual restart whistle when the ball is put back into live play, NOT the first "
+            "whistle after a goal nor an earlier call-back, substitution or premature whistle"
+        ),
+    )
+    _STOPPAGE_CLOCK_RULE = StoppageClockRule(
+        clock_stopping_reasons=frozenset(
+            {
+                StoppageReason.GOAL,
+                StoppageReason.TIMEOUT,
+                StoppageReason.PENALTY,
+                StoppageReason.TECHNICAL,
+                StoppageReason.PERIOD_END,
+            }
+        ),
+        excluded_reasons=frozenset(
+            {
+                StoppageReason.EXCLUSION,
+                StoppageReason.FREE_THROW,
+                StoppageReason.CORNER_THROW,
+                StoppageReason.GOAL_THROW,
+                StoppageReason.OTHER_WHISTLE,
+            }
+        ),
+        reason_cues=(
+            (StoppageReason.GOAL, "a goal scored or conceded"),
+            (StoppageReason.TIMEOUT, "a team timeout requested by either team"),
+            (StoppageReason.PENALTY, "a penalty award"),
+            (
+                StoppageReason.TECHNICAL,
+                "a technical delay: injury, lost cap, goal or equipment fix, referee review",
+            ),
+            (StoppageReason.PERIOD_END, "the end of a period"),
+            (
+                StoppageReason.EXCLUSION,
+                "an exclusion: the long whistle, play goes on with a numerical advantage",
+            ),
+            (StoppageReason.FREE_THROW, "an ordinary free throw"),
+            (StoppageReason.CORNER_THROW, "a corner throw"),
+            (StoppageReason.GOAL_THROW, "a goal throw"),
+            (StoppageReason.OTHER_WHISTLE, "any other whistle that does not halt play"),
+        ),
+        restart_cues=(
+            "Mark `StoppageEnd` ONLY on the actual restart whistle, when the ball is put back "
+            "into live play.",
+            "NOT on an earlier intermediate whistle of the same stoppage: a referee call-back "
+            "of the players, a substitution warning or hurry whistle, or a premature whistle "
+            "cut off before the ball is put in play.",
+            "When several whistles sound during one stoppage, the restart is the one right "
+            "after which the ball is in play and the players move with it.",
+        ),
+        penalty_cues=(
+            "a referee whistle followed by an arm signal pointing to the 5 m line",
+            "players clearing the 5 m zone while one shooter sets up in front of the goal",
+        ),
+        timeout_cues=(
+            "a coach or team official requesting the timeout with a hand signal at the bench",
+            "a referee timeout whistle and signal",
+            "players of both teams swimming toward their benches",
         ),
     )
 
@@ -1340,6 +1573,10 @@ class WaterPoloProfile(SportProfile):
     @property
     def verifier_confusable_sets(self) -> tuple[frozenset[EventDefinitionId], ...]:
         return self._CONFUSABLE_SETS
+
+    @property
+    def stoppage_clock_rule(self) -> StoppageClockRule | None:
+        return self._STOPPAGE_CLOCK_RULE
 
     @property
     def pass2_crop_subject(self) -> str:

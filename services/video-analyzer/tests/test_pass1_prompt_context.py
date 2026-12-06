@@ -100,7 +100,7 @@ def test_exclusion_rules_snapshot() -> None:
         "by the cap color of the player who swims to the re-entry area.\n"
         "- An exclusion is NEVER a `Save` and NEVER a `Goal` of either polarity, even when it "
         "happens in front of a goal. Report the exclusion, not a goalkeeper action.\n"
-        "- The long exclusion whistle does NOT stop the play: never report a `StoppageStart` / "
+        "- The long exclusion whistle does NOT stop the clock: never report a `StoppageStart` / "
         "`StoppageEnd` pair for it; play continues with a numerical advantage."
     )
 
@@ -153,8 +153,9 @@ def test_anchor_cues_state_the_first_touch_and_restart_contracts() -> None:
         "it to the first touch)"
     ) in prompt
     assert (
-        "`StoppageEnd` (the restart whistle that RESUMES play after the pause, NOT the first "
-        "whistle after a goal)"
+        "`StoppageEnd` (the actual restart whistle when the ball is put back into live play, "
+        "NOT the first whistle after a goal nor an earlier call-back, substitution or premature "
+        "whistle)"
     ) in prompt
 
 

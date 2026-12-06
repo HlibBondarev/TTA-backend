@@ -361,8 +361,8 @@ def test_cli_notes_a_debug_dir_without_verdicts(
 # ------------------------------------------------------------------ review follow-ups
 
 
-# Kept start (5 s) and end (18 s), two dropped ends (18 s) and two superseded starts (5 s).
-_ANCHOR_CLIP_SEC = 5.0 + 18.0 + 2 * 18.0 + 2 * 5.0
+# Kept start (10 s, #211) and end (18 s), two dropped ends (18 s) and two superseded starts (10 s).
+_ANCHOR_CLIP_SEC = 10.0 + 18.0 + 2 * 18.0 + 2 * 10.0
 
 
 def test_dropped_events_keep_their_count_and_window_when_no_event_survived() -> None:
@@ -586,4 +586,4 @@ def test_goals_removed_by_the_cross_check_count_as_verified_events() -> None:
 
     # The dropped goal was verified (15 s window); the flagged goal is still in the draft.
     assert estimate.event_count == 1
-    assert estimate.clip_sec == 5.0 + 18.0 + 15.0
+    assert estimate.clip_sec == 10.0 + 18.0 + 15.0

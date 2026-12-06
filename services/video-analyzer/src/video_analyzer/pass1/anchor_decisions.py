@@ -15,6 +15,7 @@ from enum import StrEnum
 
 from video_analyzer.pass1.models import Pass1AnchorCandidate
 from video_analyzer.schemas.draft import TimeAnchorType
+from video_analyzer.sport.profile import STOPPAGE_REASON_NOT_CLOCK_STOPPING, StoppageReason
 
 _PERIOD_TYPES: frozenset[TimeAnchorType] = frozenset(
     {TimeAnchorType.PERIOD_START, TimeAnchorType.PERIOD_END}
@@ -32,6 +33,8 @@ class AnchorDecisionKind(StrEnum):
     IGNORED_OUT_OF_BOUNDS = "ignored_out_of_bounds"
     IGNORED_OUT_OF_RANGE = "ignored_out_of_range"
     IGNORED_LOW_CONFIDENCE = "ignored_low_confidence"
+    # A StoppageStart whose reason never stops the clock (#211).
+    IGNORED_NON_CLOCK_STOPPING = "ignored_non_clock_stopping"
     ORPHANED = "orphaned"
 
 
@@ -40,7 +43,8 @@ class AnchorInput:
     """One raw Pass 1 anchor as seen by the reconciler.
 
     ``candidate`` is ``None`` when the anchor was ignored before reconciliation (out-of-range
-    offset or low confidence); ``ignored`` then names the reason.
+    offset, low confidence or a non-clock-stopping ``StoppageStart``); ``ignored`` then names
+    the reason.
     """
 
     input_id: int
@@ -54,6 +58,7 @@ class AnchorInput:
     evidence: str | None
     candidate: Pass1AnchorCandidate | None = None
     ignored: AnchorDecisionKind | None = None
+    stoppage_reason: StoppageReason | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,9 +126,17 @@ def _ignored_decision(item: AnchorInput) -> AnchorDecision:
     kind = item.ignored or AnchorDecisionKind.IGNORED_OUT_OF_RANGE
     if kind == AnchorDecisionKind.IGNORED_LOW_CONFIDENCE:
         reason = f"confidence {item.confidence:.3f} below the reconciler minimum"
+    elif kind == AnchorDecisionKind.IGNORED_NON_CLOCK_STOPPING:
+        reason = non_clock_stopping_reason(item.stoppage_reason)
     else:
         reason = f"chunk offset {item.offset_sec:.3f}s outside the chunk duration"
     return AnchorDecision(input_id=item.input_id, kind=kind, reason=reason)
+
+
+def non_clock_stopping_reason(stoppage_reason: StoppageReason | None) -> str:
+    """Decision reason of a ``StoppageStart`` ignored because its whistle never stops the clock."""
+    value = stoppage_reason.value if stoppage_reason is not None else "unknown"
+    return f"{STOPPAGE_REASON_NOT_CLOCK_STOPPING}: stoppage reason '{value}' never stops the clock"
 
 
 def _retained_decision(

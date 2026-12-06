@@ -205,7 +205,9 @@ class VerificationStage:
         analysis: AnalysisContext, merged: VerificationResult, anchor_phase: VerificationResult
     ) -> None:
         check = cross_check_goal_stoppages(
-            merged.events, judgements_from_records(anchor_phase.verdicts), analysis.profile
+            merged.events,
+            judgements_from_records(anchor_phase.verdicts, analysis.profile.stoppage_clock_rule),
+            analysis.profile,
         )
         merged.events = check.events
         merged.warnings.extend(check.warnings)

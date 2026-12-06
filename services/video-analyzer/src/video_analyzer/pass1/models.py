@@ -11,7 +11,7 @@ from pydantic.json_schema import SkipJsonSchema
 
 from video_analyzer.schemas.draft import GeminiTokenUsage, TimeAnchorType
 from video_analyzer.sport.events import EventDefinition
-from video_analyzer.sport.profile import zone_side
+from video_analyzer.sport.profile import StoppageReason, zone_side
 
 ActingTeam = Literal["tracked", "opponent", "unknown"]
 AttackDirection = Literal["left", "right", "unknown"]
@@ -91,6 +91,13 @@ class Pass1RawAnchor(BaseModel):
             "Audio/visual evidence such as referee sprint whistle, period horn, or timeout signal."
         ),
     )
+    stoppage_reason: StoppageReason | None = Field(
+        default=None,
+        description=(
+            "Why the whistle of a StoppageStart sounded; null for every other anchor type. Any "
+            "value outside the enum is rejected."
+        ),
+    )
 
 
 class Pass1ChunkResult(BaseModel):
@@ -161,6 +168,9 @@ class Pass1AnchorCandidate:
     evidence: str | None = None
     # True only after the clip verifier explicitly confirmed this anchor (keep verdict).
     verified: bool = False
+    # Why a StoppageStart's whistle sounded (#211): from Pass 1, then the verifier's verified
+    # reason; ``None`` for other anchor types and for pre-#211 results.
+    stoppage_reason: StoppageReason | None = None
 
     def add_evidence_note(self, note: str) -> None:
         """Append a diagnostic ``note`` to ``evidence`` (once), keeping the original text first."""
