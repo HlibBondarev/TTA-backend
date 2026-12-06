@@ -194,11 +194,26 @@ def test_events_without_ball_action_are_never_anchored() -> None:
     assert anchor.source == TIME_SOURCE_PASS1
 
 
-def test_time_anchoring_is_on_by_default_and_independent_of_refined_matching() -> None:
-    settings = Settings(_env_file=None)
+def test_time_anchoring_is_on_by_default_and_independent_of_refined_matching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PASS2_TIME_ANCHORING", raising=False)
+    monkeypatch.delenv("PASS2_REFINED_ACTOR_MATCHING", raising=False)
 
-    assert settings.pass2_time_anchoring is True
-    assert settings.pass2_refined_actor_matching is False
+    defaults = Settings(_env_file=None)
+    assert defaults.pass2_time_anchoring is True
+    assert defaults.pass2_refined_actor_matching is True
+
+    monkeypatch.setenv("PASS2_REFINED_ACTOR_MATCHING", "false")
+    refinement_off = Settings(_env_file=None)
+    assert refinement_off.pass2_time_anchoring is True
+    assert refinement_off.pass2_refined_actor_matching is False
+
+    monkeypatch.setenv("PASS2_TIME_ANCHORING", "false")
+    monkeypatch.delenv("PASS2_REFINED_ACTOR_MATCHING")
+    anchoring_off = Settings(_env_file=None)
+    assert anchoring_off.pass2_time_anchoring is False
+    assert anchoring_off.pass2_refined_actor_matching is True
 
 
 # ------------------------------------------------------------- matcher on the anchored time

@@ -421,14 +421,23 @@ def test_chosen_bbox_on_frame_picks_the_observation_of_the_requested_frame() -> 
 # ------------------------------------------------------------- per-frame evidence (#183)
 
 
-def test_debug_records_persist_per_frame_evidence_without_refinement_by_default(
+def test_debug_records_persist_per_frame_evidence_without_refinement_when_disabled(
     sample_job_request: AnalyzeJobRequest, tmp_path: Path
 ) -> None:
     plain_dir = tmp_path / "plain"
     plain_dir.mkdir()
-    draft, debug_dir = _run(sample_job_request, tmp_path, detector=_LabelDetector("White team"))
+    draft, debug_dir = _run(
+        sample_job_request,
+        tmp_path,
+        detector=_LabelDetector("White team"),
+        pass2_refined_actor_matching=False,
+    )
     plain, _ = _run(
-        sample_job_request, plain_dir, debug=False, detector=_LabelDetector("White team")
+        sample_job_request,
+        plain_dir,
+        debug=False,
+        detector=_LabelDetector("White team"),
+        pass2_refined_actor_matching=False,
     )
 
     payload = _event_json(debug_dir, 1)
@@ -497,7 +506,12 @@ def _draft_bytes(request, tmp_path: Path, monkeypatch, *, debug: bool) -> tuple[
     tmp_path.mkdir(exist_ok=True)
     request = request.model_copy(update={"video_start_utc": FIXED_START_UTC})
     draft, _ = _run(
-        request, tmp_path, debug=debug, detector=_TwoPlayerDetector(), cap_resolver=resolver
+        request,
+        tmp_path,
+        debug=debug,
+        detector=_TwoPlayerDetector(),
+        cap_resolver=resolver,
+        pass2_refined_actor_matching=False,
     )
     payload = draft.model_dump(mode="json", by_alias=True)
     payload["diagnostics"].pop("timingsSec")

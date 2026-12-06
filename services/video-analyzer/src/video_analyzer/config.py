@@ -135,9 +135,9 @@ class Settings(BaseSettings):
     # Off by default (None) because on v3 it also blocks a correct auto-confirm (0.035 tested).
     pass2_min_actor_margin: float | None = Field(default=None, ge=0.0, le=1.0)
     # Multi-frame actor matching with event-time refinement and ball-carrier evidence (#183).
-    # Off by default: its OCR-free gain is measured on one labelled rerun, and the auto-confirm
-    # precision needs an OCR run (#214) before it can become the default.
-    pass2_refined_actor_matching: bool = Field(default=False)
+    # On by default: Pass 2 Rerun #2 with live OCR confirmed candidate cap gains and zero false
+    # auto-confirms. Set PASS2_REFINED_ACTOR_MATCHING=false to restore single-frame matching.
+    pass2_refined_actor_matching: bool = Field(default=True)
     # Ball-release time anchoring before actor matching (#205). Re-centres the single-frame
     # matcher, its ball sub-window and crop selection on the release time; independent of
     # PASS2_REFINED_ACTOR_MATCHING. Without a visible release the Pass 1 time is kept.

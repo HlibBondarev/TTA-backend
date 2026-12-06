@@ -150,7 +150,7 @@ All values are environment variables (see `.env.example`). Defaults target a sin
 | `PASS2_PHASE_A_MAX_CONCURRENCY` / `PASS2_PHASE_B_MAX_CONCURRENCY` | `4` / `4` | `1` / `1` |
 | `PASS2_BATCH_SIZE` (events per Phase A -> Phase B batch) | `48` | `48` |
 | `PASS2_MIN_ACTOR_MARGIN` (optional `LOW_ACTOR_MARGIN` auto-confirm gate; empty = off) | off | `0.035` |
-| `PASS2_REFINED_ACTOR_MATCHING` (#183 multi-frame actor matching with event-time refinement and ball-carrier evidence; off until an OCR run confirms the auto-confirm precision) | `false` | `true` |
+| `PASS2_REFINED_ACTOR_MATCHING` (#183 multi-frame actor matching with event-time refinement and ball-carrier evidence; on by default after the OCR Rerun #2 confirmed zero false auto-confirms; `false` restores single-frame matching) | `true` | same |
 | `PASS2_SCENE_FILTER` (#204 water mask, world-static ball suppression and temporal ball selection; thresholds live in the sport profile) | `true` | same |
 | `PASS2_TIME_ANCHORING` (#205 ball-release time anchoring before actor matching; independent of `PASS2_REFINED_ACTOR_MATCHING`) | `true` | same |
 | `DETECTOR_MAX_CONCURRENCY` (global semaphore across all Phase A tasks) | `4` | `1` |
@@ -378,7 +378,7 @@ To enable the `LOW_ACTOR_MARGIN` gate, append `--min-actor-margin 0.035`; the op
 
 ### Refined actor matching (#183)
 
-The default actor matcher scores every tracklet on the single frame nearest the Pass 1 time. `pass2/refined_matching.py` adds a re-ranking that is **off by default** (`PASS2_REFINED_ACTOR_MATCHING=false`; see [Phase 2 result and defaults](#refined-matching-phase-2-result-and-defaults)).
+The default actor matcher scores every tracklet on the single frame nearest the Pass 1 time. `pass2/refined_matching.py` adds a re-ranking that is **on by default** (`PASS2_REFINED_ACTOR_MATCHING=true`; set it to `false` to restore single-frame matching; see [Phase 2 result and defaults](#refined-matching-phase-2-result-and-defaults)).
 
 - **Event-time refinement:** for shot-class events and the profile's possession events (`ball_action_event_ids`), the action time moves to the ball's motion onset or release. Since #205 the search spans the event's Pass 2 role window (see [Pass 2 role windows and time anchoring](#pass-2-role-windows-and-time-anchoring-205)), whatever the Pass 1 confidence. Two consecutive ball samples that imply more than `MAX_BALL_SPEED` (1 frame diagonal per second) are not one flight: the detection jumped to another ball-like object, so the link is cut like a sampling gap and the jump can never be an onset. Because the #205 time anchoring runs the same search, this bound applies to it as well, whether or not the flag is on.
 - **Multi-frame matching:** spatial evidence is averaged over the frames in `[t - 1.0 s, t + 0.5 s]` around the refined time, instead of being read from one frame.
@@ -417,7 +417,17 @@ Thresholds were swept one at a time on that run. The result is flat across the c
 
 **Defaults (decided):**
 
-- `PASS2_REFINED_ACTOR_MATCHING` stays **off**. The gain is on shot-class events, which `SHOT_ACTOR_AMBIGUOUS` never auto-confirms; on the five labelled non-shot events the refinement is not better (1/5 against 2/5), and the auto-confirm precision cannot be measured on a `--skip-ocr` rerun. It is confirmed in the OCR v5 run (#214).
+- `PASS2_REFINED_ACTOR_MATCHING` is **on by default**. The OCR-free phase 2 run could not measure the auto-confirm precision, so the flag stayed off until a live OCR run. Pass 2 Rerun #2 (`replay-pass2` on `FULL_MATCH.mp4` with the #210 `gemini-3.8-flash` / `LOW` / `strict` OCR defaults and the flag on, job `ce62670c-7a63-4efd-9ddc-255aec6c8150`) showed zero auto-confirm regressions against `v4`:
+
+  | Metric | `v4` (single-frame) | Rerun #2 (refined) |
+  | --- | --- | --- |
+  | Cap accuracy (resolved) | 0.0% (0/51) | 17.6% (9/51) |
+  | Candidate cap top-1 | 17.6% (9/51) | 25.5% (13/51) (field events 0/42 -> 4/42) |
+  | Candidate cap top-3 | 17.6% (9/51) | 37.2% (19/51) (field events 0/42 -> 10/42) |
+  | Auto-confirm precision | 0.0% (0/1, wrong `event_034` #7) | n/a (0/0, no false auto-confirms) |
+  | `NO_PLAYER_TRACKLET_MATCHED` | 4 | 1 |
+
+  Set `PASS2_REFINED_ACTOR_MATCHING=false` to restore single-frame actor matching. `ActorMatcher(refinement_enabled=...)` still defaults to `False`, so direct matcher use stays explicit.
 - `carrierDecisive` does **not** lift `SHOT_ACTOR_AMBIGUOUS`: the decisive shot picks are right 9 times in 13 (the wrong ones still have a carrier score of 0.72-1.00 and a margin of 0.36-0.68), so a lift would lower the auto-confirm precision.
 
 Known limits, left as follow-ups: a short gentle pass is below `MIN_RELEASE_SPEED`, so the next, faster action is taken for the release (`event_023`, a hintless assist); a Pass 1 time more than the role window away from the action (`event_001`, `event_016`) puts the true actor outside the evidence.
