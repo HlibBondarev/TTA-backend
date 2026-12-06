@@ -46,7 +46,7 @@ class RosterReading:
         ranked = sorted(result.candidate_scores.items(), key=lambda item: (-item[1], item[0]))
         return cls(
             resolved_cap_number=result.resolved_cap_number,
-            confidence=round(result.confidence, 4),
+            confidence=result.confidence,
             ranking=tuple((number, round(score, 4)) for number, score in ranked)[
                 :_MAX_RANKED_CANDIDATES
             ],
@@ -59,7 +59,7 @@ class RosterReading:
     def to_dict(self) -> dict[str, Any]:
         return {
             "resolvedCapNumber": self.resolved_cap_number,
-            "confidence": self.confidence,
+            "confidence": round(self.confidence, 4),
             "ranking": [{"capNumber": number, "score": score} for number, score in self.ranking],
         }
 

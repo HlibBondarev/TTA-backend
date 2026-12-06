@@ -113,3 +113,34 @@ def test_both_prompts_stay_available_for_the_benchmark_presets() -> None:
 
 def test_min_cap_confidence_keeps_the_calibrated_209_threshold() -> None:
     assert AnalysisOptions().min_cap_confidence == 0.80
+
+
+def test_unset_thinking_level_resolves_to_none_for_gemini_35_flash_lite(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_PASS2_MODEL", "gemini-3.5-flash-lite")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.gemini_pass2_model == "gemini-3.5-flash-lite"
+    assert settings.gemini_pass2_thinking_level is None
+
+
+def test_explicit_thinking_level_is_kept_for_gemini_35_flash_lite(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_PASS2_MODEL", "models/Gemini-3.5-Flash-Lite")
+    monkeypatch.setenv("GEMINI_PASS2_THINKING_LEVEL", "LOW")
+
+    assert Settings(_env_file=None).gemini_pass2_thinking_level == "LOW"
+
+
+def test_explicitly_unset_thinking_level_is_kept_for_gemini_38_flash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_PASS2_THINKING_LEVEL", "none")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.gemini_pass2_model == "gemini-3.8-flash"
+    assert settings.gemini_pass2_thinking_level is None

@@ -137,6 +137,30 @@ def test_threshold_decides_the_confident_resolution_counts() -> None:
     assert _replay([_record(5, "Steal", _raw(7, 0.75))]).resolves_before == 0
 
 
+def test_confidence_that_rounds_up_to_the_threshold_does_not_resolve() -> None:
+    # round(0.79996, 4) == 0.8: the unrounded float is what the live matcher compares.
+    replay = _replay([_record(5, "Steal", _raw(7, 0.79996))])
+
+    row = replay.row_for(5)
+
+    assert row is not None
+    assert row.resolves_before is False
+    assert row.resolves_after is False
+    assert row.before.to_dict()["confidence"] == 0.8
+
+
+def test_confidence_above_a_custom_threshold_resolves_despite_rounding_down() -> None:
+    # round(0.75004, 4) == 0.75, which is below the threshold the unrounded value passes.
+    replay = _replay([_record(5, "Steal", _raw(7, 0.75004))], min_cap_confidence=0.75001)
+
+    row = replay.row_for(5)
+
+    assert row is not None
+    assert row.resolves_before is True
+    assert row.resolves_after is True
+    assert row.before.to_dict()["confidence"] == 0.75
+
+
 def test_unusable_records_are_skipped_or_reported() -> None:
     broken = _record(3, "Steal", {"consensus_cap_number": "not a number"})
     no_raw = {"eventIndex": 4, "eventName": "Steal", "ocr": {"resolvedCapNumber": 7}}

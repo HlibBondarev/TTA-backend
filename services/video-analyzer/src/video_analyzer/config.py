@@ -24,6 +24,7 @@ DEFAULT_GEMINI_MODEL: str = "gemini-4-hydrogen"
 DEFAULT_GEMINI_PASS2_MODEL: str = "gemini-3.8-flash"
 # gemini-3.8-flash rejects "MINIMAL" with HTTP 400, so "LOW" is its lowest valid thinking level.
 DEFAULT_GEMINI_PASS2_THINKING_LEVEL: str = "LOW"
+_FLASH_LITE_MODEL: str = "gemini-3.5-flash-lite"
 
 ThinkingLevelName = Literal["MINIMAL", "LOW", "MEDIUM", "HIGH"]
 _UNSET_TEXT_VALUES: frozenset[str] = frozenset({"", "none", "null", "unset", "off"})
@@ -89,8 +90,9 @@ class Settings(BaseSettings):
     # clips per job, so it is capped at LOW by default (unset it explicitly to opt out).
     gemini_pass1_thinking_level: ThinkingLevelName | None = Field(default="LOW")
     gemini_verifier_thinking_level: ThinkingLevelName | None = Field(default="LOW")
-    # Pass 2 defaults to LOW because gemini-3.8-flash rejects MINIMAL; models that reject the
-    # field (gemini-3.5-flash-lite) need GEMINI_PASS2_THINKING_LEVEL unset/empty/none.
+    # Pass 2 defaults to LOW because gemini-3.8-flash rejects MINIMAL. When the level is left
+    # unset and the model is gemini-3.5-flash-lite (which rejects the field with HTTP 400), it
+    # resolves to None; an explicitly configured value, including none/empty, is kept as is.
     gemini_pass2_thinking_level: ThinkingLevelName | None = Field(
         default=DEFAULT_GEMINI_PASS2_THINKING_LEVEL
     )
@@ -308,6 +310,14 @@ class Settings(BaseSettings):
         if isinstance(self.callback_allowed_origins, list):
             return tuple(self.callback_allowed_origins)
         return tuple(self._parse_callback_allowed_origins(self.callback_allowed_origins))
+
+    @model_validator(mode="after")
+    def _omit_pass2_thinking_for_flash_lite(self) -> Settings:
+        """Keep ``.env`` files pinned to ``gemini-3.5-flash-lite`` working without a level."""
+        unset = "gemini_pass2_thinking_level" not in self.model_fields_set
+        if unset and normalize_gemini_model_name(self.gemini_pass2_model) == _FLASH_LITE_MODEL:
+            self.gemini_pass2_thinking_level = None
+        return self
 
     @model_validator(mode="after")
     def _validate_roboflow_url(self) -> Settings:
