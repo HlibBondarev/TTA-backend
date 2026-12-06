@@ -18,8 +18,10 @@ from video_analyzer.sport.profile import (
     STOPPAGE_REASON_NOT_CLOCK_STOPPING,
     SportProfile,
     StoppageClockRule,
+    goal_cues_confirm_goal,
 )
 from video_analyzer.verifier.models import (
+    GOAL_CONFIRMATION_CUES_MISSING,
     LOW_VERIFIER_CONFIDENCE_REASON,
     LOW_VERIFIER_CONFIDENCE_THRESHOLD,
     RELABEL_REJECTED_REASON,
@@ -63,7 +65,7 @@ def prefer_relabel_over_drop(
     if verdict.verdict != VerdictKind.DROP:
         return verdict
     target = catalog.get(verdict.relabel_prompt_code or "")
-    if target is None or not profile.are_confusable(
+    if target is None or not profile.can_relabel(
         candidate.definition.event_definition_id, target.event_definition_id
     ):
         return verdict
@@ -76,17 +78,59 @@ def _resolve_relabel(
     catalog: Mapping[str, EventDefinition],
     profile: SportProfile,
 ) -> EventDefinition:
-    """Return the relabel target when it is an allowed confusable alternative, else the label."""
+    """Return the relabel target when it is an allowed relabel of the label, else the label."""
     current = candidate.definition
     if verdict.verdict != VerdictKind.RELABEL:
         return current
     target = catalog.get(verdict.relabel_prompt_code or "")
-    if target is None or not profile.are_confusable(
+    if target is None or not profile.can_relabel(
         current.event_definition_id, target.event_definition_id
     ):
         _add_reason(candidate, RELABEL_REJECTED_REASON)
         return current
     return target
+
+
+def _non_goal_relabel_target(
+    candidate: Pass1EventCandidate,
+    verdict: VerifierVerdict,
+    catalog: Mapping[str, EventDefinition],
+    profile: SportProfile,
+) -> EventDefinition | None:
+    """The verdict's relabel target when it is an allowed, non-goal relabel of the candidate."""
+    target = catalog.get(verdict.relabel_prompt_code or "")
+    if target is None or target.event_definition_id in profile.goal_event_ids:
+        return None
+    if not profile.can_relabel(
+        candidate.definition.event_definition_id, target.event_definition_id
+    ):
+        return None
+    return target
+
+
+def _apply_goal_cue_rule(
+    candidate: Pass1EventCandidate,
+    verdict: VerifierVerdict,
+    definition: EventDefinition,
+    catalog: Mapping[str, EventDefinition],
+    profile: SportProfile,
+) -> EventDefinition:
+    """Confirm a goal from the verifier's post-goal cues (#212).
+
+    Applies only when ``definition`` (the label after any relabel) is a goal and the verdict
+    reported ``goal_cues``; a verdict without cues fails open. Cues that do not confirm the goal
+    apply the verdict's non-goal relabel target, even under a ``keep`` verdict; without such a
+    target the goal is kept and flagged ``GOAL_CONFIRMATION_CUES_MISSING``.
+    """
+    if verdict.goal_cues is None or definition.event_definition_id not in profile.goal_event_ids:
+        return definition
+    if goal_cues_confirm_goal(verdict.goal_cues):
+        return definition
+    target = _non_goal_relabel_target(candidate, verdict, catalog, profile)
+    if target is not None:
+        return target
+    _add_reason(candidate, GOAL_CONFIRMATION_CUES_MISSING)
+    return definition
 
 
 def _derive_cap_color_hint(
@@ -126,7 +170,9 @@ def apply_event_verdict(
     A relabel that changes the expected actor (goalkeeper status or conceded/goal polarity, see
     :meth:`SportProfile.relabel_changes_actor`) clears ``actor_bbox_normalized`` because the old
     box points at a different player. Same-actor relabels keep the box so Pass 2 can still track
-    the player. ``cap_color_hint`` is always re-derived for the final definition.
+    the player. ``cap_color_hint`` is always re-derived for the final definition. A goal is
+    finally checked against the verifier's post-goal ``goal_cues`` (see
+    :func:`_apply_goal_cue_rule`, #212).
 
     Returns:
         The updated candidate (mutated in place) or ``None`` when it must be dropped, plus a
@@ -142,6 +188,7 @@ def apply_event_verdict(
         return None, f"Verifier dropped event {label}: {verdict.reason or 'not confirmed'}."
 
     definition = _resolve_relabel(candidate, verdict, catalog, profile)
+    definition = _apply_goal_cue_rule(candidate, verdict, definition, catalog, profile)
     if verdict.acting_team == ACTING_TEAM_OPPONENT and not profile.is_conceded_event(
         definition.event_definition_id
     ):

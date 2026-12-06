@@ -487,6 +487,7 @@ class ReplayRecorder:
             confidence=record.confidence,
             rationale=record.rationale,
             stoppage_reason=record.stoppage_reason,
+            goal_cues=None if record.goal_cues is None else list(record.goal_cues),
             final_label=record.final_label,
             final_event_definition_id=record.final_event_definition_id,
             final_video_time_sec=record.final_video_time_sec,

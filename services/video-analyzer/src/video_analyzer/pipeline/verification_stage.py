@@ -6,6 +6,9 @@
 3. The events are verified with that orientation.
 4. Goals whose own stoppage the anchor phase rejected are dropped or sent to review
    (goal-stoppage cross-check, ``GOAL_WITHOUT_STOPPAGE``).
+4b. Goals that were dropped or relabeled to a non-goal lose their own ``goal``-reason stoppage
+   pair (rejected-goal cascade, #212, ``REJECTED_GOAL_STOPPAGE_DROPPED``); no other stoppage is
+   touched, and rejected goals are never back-tracked.
 5. Verified near-duplicates are suppressed (#203, ``DUPLICATE_SUPPRESSED``), so a re-detected
    goal can never invalidate the back-tracking of the real one.
 6. Every surviving goal gets one back-tracking clip asking which tracked-team action caused it
@@ -45,6 +48,7 @@ from video_analyzer.verifier.clip_budget import (
 from video_analyzer.verifier.duplicate_suppression import suppress_duplicates
 from video_analyzer.verifier.goal_backtrack import apply_goal_causes, build_backtrack_requests
 from video_analyzer.verifier.goal_stoppage import (
+    cascade_rejected_goal_stoppages,
     cross_check_goal_stoppages,
     judgements_from_records,
 )
@@ -105,6 +109,7 @@ class VerificationStage:
         merged = merge_phases(anchor_phase, event_phase)
         merged.warnings[:0] = budget_warnings
         self._cross_check_goals(job.analysis, merged, anchor_phase)
+        self._cascade_rejected_goals(job.analysis, merged)
         self._suppress_duplicates(job, merged)
         self._backtrack_goals(job, merged)
         return merged
@@ -212,6 +217,16 @@ class VerificationStage:
         merged.events = check.events
         merged.warnings.extend(check.warnings)
         _mark_not_survived(merged.verdicts, check.dropped)
+
+    @staticmethod
+    def _cascade_rejected_goals(analysis: AnalysisContext, merged: VerificationResult) -> None:
+        """Drop the own ``goal``-reason stoppage pair of every rejected goal (#212)."""
+        cascade = cascade_rejected_goal_stoppages(
+            merged.verdicts, merged.events, merged.anchors, analysis.profile
+        )
+        merged.anchors = cascade.anchors
+        merged.warnings.extend(cascade.warnings)
+        _mark_not_survived(merged.verdicts, cascade.removed)
 
     @staticmethod
     def _suppress_duplicates(job: VerificationJob, merged: VerificationResult) -> None:

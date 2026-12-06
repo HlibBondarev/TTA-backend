@@ -394,7 +394,8 @@ def test_batch_prompt_states_the_relabel_retime_and_sprint_rules() -> None:
     assert "is correct: answer `keep`." in prompt
     assert "only to a target listed in the clip's allowed relabel targets" in prompt
     assert "trust it: the tracked team defends that goal" in prompt
-    assert "Goal clips run on past the goal so the centre restart is visible" in prompt
+    assert "centre restart is visible; judge the goal" not in prompt
+    assert "never require it" in prompt
     assert "attack direction given for each clip" not in prompt
 
 

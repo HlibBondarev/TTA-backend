@@ -20,7 +20,7 @@ from video_analyzer.pass1.anchor_decisions import AnchorDecisionKind
 from video_analyzer.pass1.goal_linker import GoalLinkOutcome
 from video_analyzer.pass1.models import ActingTeam, AttackDirection, GoalSide, Pass1ChunkResult
 from video_analyzer.schemas.draft import CamelCaseModel, GeminiTokenUsage, TimeAnchorType
-from video_analyzer.sport.profile import StoppageReason
+from video_analyzer.sport.profile import GoalCue, StoppageReason
 from video_analyzer.verifier.models import GoalCauseStatus, VerdictKind, VerdictStatus
 
 ARTIFACT_SCHEMA_VERSION: int = 1
@@ -229,6 +229,8 @@ class VerdictArtifactRecord(CamelCaseModel):
     rationale: str | None = None
     # Stoppage reason the verifier reported (#211); absent in earlier artifacts.
     stoppage_reason: StoppageReason | None = None
+    # Post-goal cues the verifier reported for a goal clip (#212); absent in earlier artifacts.
+    goal_cues: list[GoalCue] | None = None
     final_label: str | None = None
     final_event_definition_id: UUID | None = None
     final_video_time_sec: float | None = None
