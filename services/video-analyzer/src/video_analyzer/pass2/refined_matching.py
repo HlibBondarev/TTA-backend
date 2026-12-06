@@ -697,7 +697,9 @@ def refine_match(evidence: FrameEvidence) -> RefinedMatch:
         if _is_eligible(track, evidence.hint) and _aggregation_window(track, refined_time)
     ]
     votes = _carrier_votes(evidence, eligible, refined_time)
-    weights = _channel_weights(evidence.hint, votes)
+    weights = _channel_weights(
+        evidence.hint, votes, _has_spatial_samples(eligible, evidence.hint, refined_time)
+    )
     candidates = tuple(
         _score_candidate(track, evidence, refined_time, votes, weights) for track in eligible
     )
@@ -858,17 +860,30 @@ def _team_bonus(track: TrackEvidence, support: float) -> float:
     return TRACKED_TEAM_BONUS * track.tracked_share * min(1.0, support / TEAM_BONUS_FULL_EVIDENCE)
 
 
-def _channel_weights(hint: EventHint, votes: _CarrierVotes) -> tuple[float, float]:
+def _has_spatial_samples(
+    eligible: Sequence[TrackEvidence], hint: EventHint, refined_time: float
+) -> bool:
+    """True when some eligible tracklet has samples in the window scored against the box."""
+    return any(
+        _spatial_window(track, _aggregation_window(track, refined_time), hint) for track in eligible
+    )
+
+
+def _channel_weights(
+    hint: EventHint, votes: _CarrierVotes, has_spatial_samples: bool = True
+) -> tuple[float, float]:
     """Spatial and carrier weights, renormalised over the evidence channels that exist.
 
-    Without a Pass 1 box there is no spatial channel, and without any tracklet holding the ball
-    there is no carrier channel. A channel with no evidence is dropped and the remaining weights
-    are rescaled to sum to 1, so the surviving channel carries the whole score instead of being
-    diluted by a weight that has nothing behind it. Without either channel every score is 0 and
-    the single-frame result stands.
+    There is no spatial channel without a Pass 1 box, or when no eligible tracklet has a sample
+    in the window scored against the box (e.g. an ``actor_time_sec`` that falls in a gap of the
+    tracks, #213). Without any tracklet holding the ball there is no carrier channel. A channel
+    with no evidence is dropped and the remaining weights are rescaled to sum to 1, so the
+    surviving channel carries the whole score instead of being diluted by a weight that has
+    nothing behind it. Without either channel every score is 0 and the single-frame result
+    stands.
     """
     spatial_weight, carrier_weight = _weights(hint)
-    if hint.target_bbox_normalized is None:
+    if hint.target_bbox_normalized is None or not has_spatial_samples:
         spatial_weight = 0.0
     if not votes.has_carrier:
         carrier_weight = 0.0

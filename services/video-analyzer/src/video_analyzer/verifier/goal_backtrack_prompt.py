@@ -17,7 +17,7 @@ from video_analyzer.sport.events import EventDefinition
 from video_analyzer.verifier.goal_backtrack import GoalBacktrackRequest
 
 NULL_CAUSE_CASES: tuple[str, ...] = (
-    "a solo 1v1 drive or beat with no setup pass;",
+    "for a scored goal, a solo 1v1 drive or beat with no setup pass;",
     "a direct free-throw shot;",
     "a rebound off the post, the crossbar or the goalkeeper that is put back in;",
     "any goal where no eligible tracked-team action is clearly visible.",

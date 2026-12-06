@@ -234,7 +234,9 @@ def apply_event_verdict(
     :meth:`SportProfile.relabel_changes_actor`) replaces ``actor_bbox_normalized`` because the
     old box points at a different player: it takes the verifier's ``actor_bbox_normalized``
     (#213), or ``None`` when the verifier gave no valid box. Same-actor relabels keep the box so
-    Pass 2 can still track the player; a candidate without a box takes the verifier's.
+    Pass 2 can still track the player; a candidate without a box takes the verifier's. A
+    rejected relabel (``RELABEL_REJECTED``) applies no verifier box, since it was drawn for the
+    rejected target.
     ``cap_color_hint`` is always re-derived for the final definition. A goal is finally checked
     against the verifier's post-goal ``goal_cues`` (see :func:`_apply_goal_cue_rule`, #212).
 
@@ -263,6 +265,8 @@ def apply_event_verdict(
         return None, f"Verifier dropped event {label}: {verdict.reason or 'not confirmed'}."
 
     definition = _resolve_relabel(candidate, verdict, catalog, profile)
+    # A rejected relabel keeps the label; a box drawn for the rejected target is never applied.
+    relabel_rejected = verdict.verdict == VerdictKind.RELABEL and definition is candidate.definition
     definition = _apply_goal_cue_rule(candidate, verdict, definition, catalog, profile)
     acting_team = _effective_acting_team(candidate, verdict, definition, profile)
     if acting_team == ACTING_TEAM_OPPONENT and not profile.is_conceded_event(
@@ -278,9 +282,10 @@ def apply_event_verdict(
     candidate.definition = definition
     if acting_team != ACTING_TEAM_UNKNOWN:
         candidate.acting_team = acting_team
-    _apply_actor_hint(
-        candidate, verdict, (clip_start_sec, clip_end_sec), actor_changed=actor_changed
-    )
+    if not relabel_rejected:
+        _apply_actor_hint(
+            candidate, verdict, (clip_start_sec, clip_end_sec), actor_changed=actor_changed
+        )
     candidate.cap_color_hint = _derive_cap_color_hint(
         candidate, verdict, profile, tracked_cap_color_hint, actor_changed=actor_changed
     )

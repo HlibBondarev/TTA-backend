@@ -225,7 +225,7 @@ def _settle(
     if match is not None:
         outcome.status = GoalCauseStatus.CONFIRMED
         outcome.cause_object_id = id(match)
-        _backfill_actor_hint(match, hint)
+        _backfill_actor_hint(match, hint.bbox, outcome.actor_time_sec)
         return outcome
     outcome.status = GoalCauseStatus.CREATED
     return outcome
@@ -255,12 +255,18 @@ def _actor_hint(request: GoalBacktrackRequest, verdict: GoalCauseVerdict) -> _Ac
     return _ActorHint(bbox, clip_time)
 
 
-def _backfill_actor_hint(candidate: Pass1EventCandidate, hint: _ActorHint) -> None:
-    """Give a confirmed cause without a Pass 1 box the answer's box (never replace one)."""
-    if candidate.actor_bbox_normalized is not None or hint.bbox is None:
+def _backfill_actor_hint(
+    candidate: Pass1EventCandidate, bbox: list[float] | None, time_sec: float | None
+) -> None:
+    """Give a confirmed cause without a Pass 1 box the answer's box (never replace one).
+
+    ``time_sec`` is the resolved localization time (:meth:`_ActorHint.outcome_time`): the
+    answered in-clip time, else the cause time, as for a created cause.
+    """
+    if candidate.actor_bbox_normalized is not None or bbox is None:
         return
-    candidate.actor_bbox_normalized = list(hint.bbox)
-    candidate.actor_time_sec = hint.clip_time_sec
+    candidate.actor_bbox_normalized = list(bbox)
+    candidate.actor_time_sec = time_sec
 
 
 def _validated_cause(

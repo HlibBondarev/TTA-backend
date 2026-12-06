@@ -52,6 +52,7 @@ from video_analyzer.verifier.goal_backtrack_prompt import (
     build_backtrack_response_schema,
 )
 from video_analyzer.verifier.models import (
+    RELABEL_REJECTED_REASON,
     GoalCauseBatchResponse,
     GoalCauseOutcome,
     GoalCauseStatus,
@@ -229,6 +230,54 @@ def test_an_invalid_actor_time_is_discarded_without_rejecting_the_verdict(
 
     assert verdict.actor_time_sec is None
     assert answer.actor_time_sec is None
+
+
+MALFORMED_BOXES = [
+    [0.1, 0.2, 0.3],
+    [0.1, 0.2, 0.3, 0.4, 0.5],
+    [0.1, "x", 0.3, 0.4],
+    [0.1, True, 0.3, 0.4],
+    [0.1, math.nan, 0.3, 0.4],
+    [0.1, 0.2, math.inf, 0.4],
+    "0.1,0.2,0.3,0.4",
+    {"x1": 0.1},
+    0.5,
+]
+
+
+@pytest.mark.parametrize("bad_box", MALFORMED_BOXES)
+def test_a_malformed_actor_box_is_discarded_without_rejecting_the_verdict(bad_box: Any) -> None:
+    verdict = VerifierVerdict.model_validate(_verdict(1, actor_bbox_normalized=bad_box))
+    answer = GoalCauseVerdict.model_validate(
+        {"item_id": 1, "confidence": 0.5, "actor_bbox_normalized": bad_box}
+    )
+
+    assert verdict.actor_bbox_normalized is None
+    assert answer.actor_bbox_normalized is None
+
+
+@pytest.mark.parametrize("bad_box", MALFORMED_BOXES)
+def test_a_malformed_actor_box_never_rejects_a_batch(bad_box: Any) -> None:
+    verifier_batch = VerifierBatchResponse.model_validate(
+        {"verdicts": [_verdict(1, actor_bbox_normalized=bad_box), _verdict(2)]}
+    )
+    backtrack_batch = GoalCauseBatchResponse.model_validate(
+        {"verdicts": [{"item_id": 1, "confidence": 0.5, "actor_bbox_normalized": bad_box}]}
+    )
+
+    assert [verdict.item_id for verdict in verifier_batch.verdicts] == [1, 2]
+    assert backtrack_batch.verdicts[0].actor_bbox_normalized is None
+
+
+@pytest.mark.parametrize("box", [BOX, (0.1, 0.2, 0.3, 0.4), [0, 0, 1, 1]])
+def test_a_four_number_actor_box_passes_through(box: Any) -> None:
+    verdict = VerifierVerdict.model_validate(_verdict(1, actor_bbox_normalized=box))
+    answer = GoalCauseVerdict.model_validate(
+        {"item_id": 1, "confidence": 0.5, "actor_bbox_normalized": box}
+    )
+
+    assert verdict.actor_bbox_normalized == pytest.approx(list(box))
+    assert answer.actor_bbox_normalized == pytest.approx(list(box))
 
 
 def test_verdicts_without_actor_fields_still_parse() -> None:
@@ -490,6 +539,24 @@ def test_same_actor_verdict_never_overrides_a_pass1_box(context: AnalysisContext
     assert kept.actor_time_sec is None
 
 
+def test_rejected_relabel_never_applies_the_box_of_the_rejected_target(
+    context: AnalysisContext,
+) -> None:
+    save = make_candidate(context, "Save", time_sec=94.0)
+    save.actor_bbox_normalized = None
+    verdict = _relabel(
+        _code(context, "Turnover", False), actor_bbox_normalized=BOX, actor_time_sec=3.0
+    )
+
+    kept, _ = _apply(context, save, verdict)
+
+    assert kept is not None
+    assert kept.definition.event_definition_id == wp.SAVE
+    assert RELABEL_REJECTED_REASON in kept.review_reasons
+    assert kept.actor_bbox_normalized is None
+    assert kept.actor_time_sec is None
+
+
 def test_without_clip_bounds_the_box_applies_at_the_event_time(context: AnalysisContext) -> None:
     save = make_candidate(context, "Save", time_sec=94.0)
     verdict = _relabel(_code(context, "Steal", True), actor_bbox_normalized=BOX, actor_time_sec=3)
@@ -631,6 +698,22 @@ def test_confirmed_cause_without_a_box_is_backfilled(context: AnalysisContext) -
     assert assist.actor_time_sec == pytest.approx(CLIP_START_SEC + 6.0)
 
 
+def test_confirmed_cause_backfill_without_an_answer_time_uses_the_cause_time(
+    context: AnalysisContext,
+) -> None:
+    goal = _goal(context, conceded=False)
+    assist = make_candidate(context, "Assist", time_sec=CLIP_START_SEC + 6.5)
+    assist.actor_bbox_normalized = None
+    answer = _answer(_code(context, "Assist", True), actor_bbox_normalized=BOX)
+
+    result = apply_goal_causes([_request(context, goal)], {1: answer}, [assist, goal], PROFILE)
+
+    assert result.outcomes[0].status == GoalCauseStatus.CONFIRMED
+    assert assist.actor_bbox_normalized == BOX
+    assert assist.actor_time_sec == pytest.approx(CLIP_START_SEC + 6.0)
+    assert result.outcomes[0].actor_time_sec == pytest.approx(CLIP_START_SEC + 6.0)
+
+
 def test_confirmed_cause_keeps_its_own_box(context: AnalysisContext) -> None:
     goal = _goal(context, conceded=False)
     pass1_box = [0.1, 0.1, 0.2, 0.2]
@@ -766,6 +849,47 @@ def test_refined_match_scores_the_box_around_its_actor_time() -> None:
     assert refine_match(_evidence(None)).best.track_id == 2
 
 
+def _carrier_evidence(
+    target: tuple[float, float, float, float] | None, actor_time_sec: float | None
+) -> FrameEvidence:
+    """Tracks sampled only over 19..20.5 s; the ball sits on track 1 the whole time."""
+    hint = EventHint(
+        event_time_sec=20.0,
+        pass1_confidence=0.9,
+        target_bbox_normalized=target,
+        is_shot=False,
+        is_ball_action=False,
+        is_goalkeeper_event=False,
+        actor_time_sec=actor_time_sec,
+    )
+    times = [19.0 + 0.25 * index for index in range(7)]
+
+    def samples(box: tuple[float, float, float, float]) -> tuple[BoxSample, ...]:
+        return tuple(BoxSample(round(t / 0.25), t, box, 0.9) for t in times)
+
+    tracks = (
+        TrackEvidence(1, samples(TARGET_PX), TeamClass.TRACKED, tracked_share=1.0),
+        TrackEvidence(2, samples(FAR_PX), TeamClass.TRACKED, tracked_share=1.0),
+    )
+    ball = samples((190.0, 100.0, 198.0, 108.0))
+    return FrameEvidence(hint, FRAME_W, FRAME_H, tracks, ball)
+
+
+def test_carrier_gets_full_weight_when_the_actor_time_falls_in_a_track_gap() -> None:
+    box = (HINT[0], HINT[1], HINT[2], HINT[3])
+    in_gap = refine_match(_carrier_evidence(box, 17.0))
+    without_box = refine_match(_carrier_evidence(None, None))
+    with_samples = refine_match(_carrier_evidence(box, 19.5))
+
+    assert in_gap.best is not None
+    assert without_box.best is not None
+    assert in_gap.best.track_id == 1
+    assert in_gap.best.spatial == pytest.approx(0.0)
+    assert in_gap.best.score == pytest.approx(without_box.best.score)
+    assert with_samples.best is not None
+    assert with_samples.best.score != pytest.approx(without_box.best.score)
+
+
 def test_frame_evidence_persists_the_actor_time_only_when_set() -> None:
     with_time = _evidence(18.0).to_dict()
     without_time = _evidence(None).to_dict()
@@ -780,7 +904,9 @@ def test_event_hint_carries_the_actor_time(context: AnalysisContext) -> None:
     candidate = make_candidate(context, "Steal", time_sec=20.0)
 
     assert event_hint(candidate, PROFILE, None).actor_time_sec is None
-    assert event_hint(candidate, PROFILE, None, actor_time_sec=18.0).actor_time_sec == 18.0
+    assert event_hint(candidate, PROFILE, None, actor_time_sec=18.0).actor_time_sec == (
+        pytest.approx(18.0)
+    )
 
 
 # ------------------------------------------------------------------ back-tracking prompt
@@ -870,7 +996,7 @@ def test_prompt_is_null_first_and_lists_every_null_case(
     assert len(NULL_CAUSE_CASES) == 4
     for case in NULL_CAUSE_CASES:
         assert f"   - {case}\n" in prompt
-    assert "solo 1v1 drive" in prompt
+    assert "for a scored goal, a solo 1v1 drive or beat with no setup pass;" in prompt
     assert "direct free-throw shot" in prompt
     assert "rebound off the post" in prompt
     assert "no eligible tracked-team action is clearly visible" in prompt

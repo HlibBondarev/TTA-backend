@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field, field_validator
 
 # UNVERIFIED_REASON is re-exported: it lives with the candidate models so Pass 1 stages can use
 # it without importing the verifier package.
+from video_analyzer.pass1.bbox import BBOX_VALUES
 from video_analyzer.pass1.models import (
     ACTING_TEAM_UNKNOWN,
     ActingTeam,
@@ -53,6 +54,25 @@ def discard_invalid_clip_time(value: Any) -> Any:
     """
     is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
     if is_number and (not math.isfinite(value) or value < 0.0):
+        return None
+    return value
+
+
+def _is_finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def discard_malformed_bbox(value: Any) -> Any:
+    """Read an optional actor box that is not 4 finite numbers as missing (``None``).
+
+    The box is only a Pass 2 hint (#213): a malformed one is discarded so it can never
+    invalidate the rest of the answer or its batch. Coordinate order and range are checked
+    later by :func:`video_analyzer.pass1.bbox.normalize_bbox`.
+    """
+    if value is None:
+        return None
+    is_box = isinstance(value, (list, tuple)) and len(value) == BBOX_VALUES
+    if not is_box or not all(_is_finite_number(item) for item in value):
         return None
     return value
 
@@ -102,6 +122,9 @@ class VerifierVerdict(BaseModel):
 
     _discard_invalid_actor_time = field_validator("actor_time_sec", mode="before")(
         discard_invalid_clip_time
+    )
+    _discard_malformed_actor_bbox = field_validator("actor_bbox_normalized", mode="before")(
+        discard_malformed_bbox
     )
 
 
@@ -187,6 +210,9 @@ class GoalCauseVerdict(BaseModel):
 
     _discard_invalid_actor_time = field_validator("actor_time_sec", mode="before")(
         discard_invalid_clip_time
+    )
+    _discard_malformed_actor_bbox = field_validator("actor_bbox_normalized", mode="before")(
+        discard_malformed_bbox
     )
 
 
