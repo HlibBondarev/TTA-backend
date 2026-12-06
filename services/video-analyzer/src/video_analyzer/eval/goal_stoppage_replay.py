@@ -448,7 +448,7 @@ def _dropped_anchors(draft: dict[str, Any]) -> list[Pass1AnchorCandidate]:
         if match := _DROPPED_ANCHOR.match(warning):
             anchor_type = TimeAnchorType(match.group(1))
             anchors.append(Pass1AnchorCandidate(float(match.group(2)), 1, anchor_type, 0.0))
-        elif match := _SUPERSEDED_START.match(warning):
+        elif match := _NON_CLOCK_STOPPING_START.match(warning) or _SUPERSEDED_START.match(warning):
             anchors.append(
                 Pass1AnchorCandidate(float(match.group(1)), 1, TimeAnchorType.STOPPAGE_START, 0.0)
             )

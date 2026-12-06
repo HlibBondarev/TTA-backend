@@ -27,6 +27,7 @@ from video_analyzer.debug.recorder import ReplayRecorder
 from video_analyzer.eval.goal_stoppage_replay import (
     SOURCE_DRAFT_WARNINGS,
     artifact_judgements,
+    replay_clip_budget,
     replay_goal_stoppages,
 )
 from video_analyzer.media.ffmpeg_client import VideoChunk
@@ -1007,7 +1008,10 @@ _END_SEC = 85.0
 
 
 def _stoppage_record(
-    label: str, time_sec: float, reason: StoppageReason | None = None
+    label: str,
+    time_sec: float,
+    reason: StoppageReason | None = None,
+    verdict: VerdictKind = VerdictKind.KEEP,
 ) -> VerdictRecord:
     return VerdictRecord(
         item_id=1,
@@ -1019,7 +1023,7 @@ def _stoppage_record(
         clip_end_sec=time_sec + 8.0,
         fps=4,
         status=VerdictStatus.VERDICT,
-        verdict=VerdictKind.KEEP,
+        verdict=verdict,
         confidence=0.95,
         stoppage_reason=reason,
     )
@@ -1161,3 +1165,87 @@ def test_draft_warning_replay_rejects_a_non_clock_stopping_start() -> None:
     assert [(goal.video_time_sec, goal.action) for goal in replay.goals] == [
         (pytest.approx(_GOAL_SEC), "dropped")
     ]
+
+
+_EXCLUSION_START_SEC = 59.5
+
+
+def _exclusion_then_goal_stoppage(end_verdict: VerdictKind) -> list[VerdictRecord]:
+    return [
+        _stoppage_record("StoppageStart", _EXCLUSION_START_SEC, StoppageReason.EXCLUSION),
+        _stoppage_record("StoppageStart", _START_SEC, StoppageReason.GOAL),
+        _stoppage_record("StoppageEnd", _END_SEC, verdict=end_verdict),
+    ]
+
+
+def test_rejected_exclusion_start_before_a_confirmed_goal_stoppage_keeps_the_goal() -> None:
+    goal = _goal()
+    judgements = judgements_from_records(_exclusion_then_goal_stoppage(VerdictKind.KEEP), RULE)
+
+    check = cross_check_goal_stoppages([goal], judgements, PROFILE)
+
+    assert judgements[0].rejected is True
+    assert check.events == [goal]
+    assert check.decisions == []
+
+
+def test_rejected_end_of_the_confirmed_goal_stoppage_still_drops_the_goal() -> None:
+    goal = _goal()
+    judgements = judgements_from_records(_exclusion_then_goal_stoppage(VerdictKind.DROP), RULE)
+
+    check = cross_check_goal_stoppages([goal], judgements, PROFILE)
+
+    assert check.dropped == [goal]
+    assert check.decisions[0].rejected.anchor_type == TimeAnchorType.STOPPAGE_END
+    assert check.decisions[0].rejected.video_time_sec == pytest.approx(_END_SEC)
+
+
+def test_rejected_exclusion_start_alone_drops_the_goal() -> None:
+    goal = _goal()
+    records = [
+        _stoppage_record("StoppageStart", _EXCLUSION_START_SEC, StoppageReason.EXCLUSION),
+        _stoppage_record("StoppageEnd", _END_SEC),
+    ]
+
+    check = cross_check_goal_stoppages([goal], judgements_from_records(records, RULE), PROFILE)
+
+    assert check.dropped == [goal]
+    assert check.decisions[0].rejected.video_time_sec == pytest.approx(_EXCLUSION_START_SEC)
+    assert any(GOAL_WITHOUT_STOPPAGE_REASON in warning for warning in check.warnings)
+
+
+def _budget_draft(warnings: list[str]) -> dict[str, Any]:
+    return {
+        "videoMetadata": {"durationSec": 600.0},
+        "events": [],
+        "timeAnchors": [],
+        "diagnostics": {"warnings": warnings},
+    }
+
+
+def test_replay_clip_budget_counts_reason_dropped_starts() -> None:
+    warning = (
+        f"{STOPPAGE_REASON_NOT_CLOCK_STOPPING}: dropped StoppageStart at {_START_SEC}s; the "
+        "verifier heard a 'exclusion' whistle, which never stops the clock."
+    )
+
+    estimate, _ = replay_clip_budget(_budget_draft([warning]), PROFILE)
+
+    assert estimate.anchor_count == 1
+    assert estimate.clip_sec == pytest.approx(10.0)
+    delta = estimate.anchor_delta(TimeAnchorType.STOPPAGE_START)
+    assert delta is not None
+    assert delta.clip_count == 1
+    assert delta.extra_clip_sec == pytest.approx(5.0)
+
+
+def test_replay_clip_budget_ignores_pass1_reason_filtering() -> None:
+    # Pass 1 drops happen before verification: such starts never reached the verifier.
+    warning = (
+        f"Ignored Pass 1 StoppageStart at {_START_SEC}s in chunk 0: "
+        f"{STOPPAGE_REASON_NOT_CLOCK_STOPPING}: stoppage reason 'exclusion' never stops the clock."
+    )
+
+    estimate, _ = replay_clip_budget(_budget_draft([warning]), PROFILE)
+
+    assert estimate.anchor_count == 0

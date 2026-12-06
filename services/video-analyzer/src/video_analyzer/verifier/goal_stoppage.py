@@ -163,10 +163,11 @@ def cross_check_goal_stoppages(
 ) -> GoalStoppageCheck:
     """Drop or flag goals whose own stoppage start or end the verifier rejected.
 
-    A goal's own stoppage starts with the first judged ``StoppageStart`` within
-    ``[goal - pre_sec, goal + post_sec]`` and ends with the next judged ``StoppageEnd`` before
-    any other ``StoppageStart``. Goals without a judged stoppage are left untouched. Input order
-    is preserved and the check is idempotent.
+    A goal's own stoppage starts with the first ``StoppageStart`` within
+    ``[goal - pre_sec, goal + post_sec]`` that the verifier did not reject (a rejected start
+    owns the goal only when no other start is in that window) and ends with the next judged
+    ``StoppageEnd`` before any other ``StoppageStart``. Goals without a judged stoppage are left
+    untouched. Input order is preserved and the check is idempotent.
     """
     rules = profile.goal_stoppage_rules
     result = GoalStoppageCheck(events=list(events))
@@ -187,16 +188,21 @@ def cross_check_goal_stoppages(
 def _own_stoppage(
     goal_sec: float, ordered: Sequence[StoppageJudgement], rules: GoalStoppageRules
 ) -> list[StoppageJudgement]:
-    """The goal's stoppage start and (when judged) its end, in time order."""
-    for index, judgement in enumerate(ordered):
-        if judgement.anchor_type != TimeAnchorType.STOPPAGE_START:
-            continue
-        if judgement.video_time_sec < goal_sec - rules.pre_sec:
-            continue
-        if judgement.video_time_sec > goal_sec + rules.post_sec:
-            return []
-        return [judgement, *_paired_end(ordered[index + 1 :])]
-    return []
+    """The goal's stoppage start and (when judged) its end, in time order.
+
+    A rejected start right before the goal (for example an exclusion whistle, #211) must not
+    hide the goal's own confirmed or unjudged stoppage start later in the window.
+    """
+    starts = [
+        index
+        for index, judgement in enumerate(ordered)
+        if judgement.anchor_type == TimeAnchorType.STOPPAGE_START
+        and goal_sec - rules.pre_sec <= judgement.video_time_sec <= goal_sec + rules.post_sec
+    ]
+    if not starts:
+        return []
+    own = next((index for index in starts if not ordered[index].rejected), starts[0])
+    return [ordered[own], *_paired_end(ordered[own + 1 :])]
 
 
 def _paired_end(following: Sequence[StoppageJudgement]) -> list[StoppageJudgement]:
