@@ -307,3 +307,28 @@ def test_cli_reports_a_missing_debug_directory(
 
     assert status == 2
     assert "debug directory not found" in capsys.readouterr().err
+
+
+def test_cli_reports_an_unreadable_pass2_record_as_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    debug_dir, snapshot = _write_debug_dir(tmp_path)
+    unreadable = debug_dir / "event_005_pass2.json"
+    original = Path.read_text
+
+    def failing_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self == unreadable:
+            raise PermissionError("access denied")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", failing_read_text)
+
+    status = cli_main(
+        ["replay-ocr-roster", "--debug-dir", str(debug_dir), "--snapshot", str(snapshot)]
+    )
+
+    captured = capsys.readouterr()
+    assert status == 2
+    assert "cannot replay the cap roster" in captured.err
+    assert "access denied" in captured.err
+    assert captured.out == ""

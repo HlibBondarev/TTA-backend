@@ -170,7 +170,9 @@ def test_rpm_pacer_reserves_distinct_slots_for_concurrent_threads() -> None:
     assert sorted(waits) == [pytest.approx(w) for w in (0.0, 0.5, 1.0, 1.5)]
 
 
-def test_pass_rpm_defaults_per_slot_come_from_settings() -> None:
+def test_pass_rpm_defaults_per_slot_come_from_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("GEMINI_PASS1_RPM", "GEMINI_PASS2_RPM", "GEMINI_PASS2_MODEL"):
+        monkeypatch.delenv(name, raising=False)
     settings = Settings(_env_file=None)
     pass1 = GeminiResilience.from_settings(settings, "pass1")
     pass2 = GeminiResilience.from_settings(settings, "pass2")

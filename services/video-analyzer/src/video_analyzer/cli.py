@@ -1407,7 +1407,7 @@ def _run_replay_ocr_roster(args: argparse.Namespace) -> int:
         return 2
     try:
         replay = _replay_ocr_roster(args)
-    except (KeyError, TypeError, ValueError, SnapshotSourceError) as exc:
+    except (KeyError, TypeError, ValueError, OSError, SnapshotSourceError) as exc:
         print(f"Error: cannot replay the cap roster: {exc}", file=sys.stderr)
         return 2
     print("\n".join(replay.render_lines()))
