@@ -161,6 +161,14 @@ def _lookup_model_pricing(
     return None
 
 
+def lookup_model_pricing(
+    model_name: str,
+    pricing_table: Mapping[str, Mapping[str, float]],
+) -> tuple[float, float] | None:
+    """Resolve (input_usd_per_1m, output_usd_per_1m) for a model, or ``None`` when unpriced."""
+    return _lookup_model_pricing(model_name, pricing_table)
+
+
 def _resolve_billable_tokens(usage: GeminiTokenUsage) -> tuple[int, int] | str:
     """Return (prompt_tokens, billable_output_tokens) or an explanatory error note."""
     if usage.prompt_tokens is None or usage.candidates_tokens is None:

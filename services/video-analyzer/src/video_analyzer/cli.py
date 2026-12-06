@@ -16,6 +16,8 @@ from uuid import UUID, uuid4
 import uvicorn
 from pydantic import ValidationError
 
+from video_analyzer.cli_cap_ocr import COMMAND_NAME as BENCHMARK_CAP_OCR_COMMAND
+from video_analyzer.cli_cap_ocr import add_cap_ocr_parser, run_benchmark_cap_ocr
 from video_analyzer.cli_pass2 import (
     add_pass2_parsers,
     run_render_frame_evidence,
@@ -321,6 +323,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_replay_goal_stoppages_parser(subparsers)
     _add_replay_duplicates_parser(subparsers)
     add_pass2_parsers(subparsers, _parse_pool_roi)
+    add_cap_ocr_parser(subparsers)
 
     return parser
 
@@ -732,6 +735,10 @@ def main(argv: list[str] | None = None) -> int:
     offline_runner = _OFFLINE_COMMANDS.get(args.command)
     if offline_runner is not None:
         return offline_runner(args)
+
+    # Loads settings itself, and only for paid Gemini variants: its free modes need no .env.
+    if args.command == BENCHMARK_CAP_OCR_COMMAND:
+        return run_benchmark_cap_ocr(args, _load_settings)
 
     settings = _load_settings(args.env_file)
     if settings is None:
