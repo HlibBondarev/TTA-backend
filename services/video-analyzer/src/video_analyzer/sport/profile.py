@@ -44,7 +44,9 @@ _DEFAULT_EVENT_PRE_SEC: float = 3.0
 _DEFAULT_EVENT_POST_SEC: float = 2.0
 _DEFAULT_ANCHOR_PRE_SEC: float = 2.0
 _DEFAULT_ANCHOR_POST_SEC: float = 3.0
-# A goal clip runs on to the centre restart, which reveals who conceded.
+# A goal clip runs on long enough to show the post-goal stoppage cues (ball in the net, goal
+# signal, goalkeeper retrieving the ball, both teams returning to their halves) that confirm the
+# goal (#212). The centre restart comes 15-50 s after the goal and is normally NOT in the clip.
 _WATER_POLO_GOAL_CLIP_POST_SEC: float = 12.0
 # Steal, save and other possession changes: who controls the ball afterwards decides the label.
 _WATER_POLO_POSSESSION_CLIP_POST_SEC: float = 4.0
@@ -57,7 +59,9 @@ _WATER_POLO_STOPPAGE_END_CLIP_PRE_SEC: float = 3.0
 _WATER_POLO_STOPPAGE_END_CLIP_POST_SEC: float = 15.0
 # Largest forward re-timing of an anchor by the verifier.
 _DEFAULT_MAX_RETIME_SEC: float = 30.0
-# A goal's own stoppage starts within this window around the goal (the goal whistle).
+# A goal's own stoppage starts within this window around the goal (the goal whistle). Shots and
+# goals are timestamped at ball release (#212); the goal whistle follows 0.5-2.5 s later, well
+# inside the +5 s bound (widen to +6 s only if a full-match run shows misses).
 _WATER_POLO_GOAL_STOPPAGE_PRE_SEC: float = 1.0
 _WATER_POLO_GOAL_STOPPAGE_POST_SEC: float = 5.0
 # A goal whose stoppage the verifier rejected at or above this confidence is dropped; a weaker
@@ -76,6 +80,17 @@ _WATER_POLO_DUPLICATE_WINDOW_SEC: float = 1.5
 # A goalkeeper save and a field player's steal of the rebound ~1 s later are two real actions:
 # they collapse only as one moment re-detected in overlapping chunks, at most this far apart.
 _WATER_POLO_SAVE_STEAL_DUPLICATE_WINDOW_SEC: float = 0.5
+# Water polo shot outcome rule shared by the Pass 1 and verifier prompts (#212).
+_SHOT_OUTCOME_RULE: str = (
+    "`Shot on Goal` vs `Missed Shot` vs `Goal`: a confirmed goal-line crossing always wins. A "
+    "shot that hits the goalpost or crossbar and does NOT cross the goal line (it rebounds back "
+    "into play or goes out) or is saved by the goalkeeper is a `Shot on Goal`, NEVER a "
+    "`Missed Shot` and NEVER a `Goal`. A shot that deflects off the goalpost or crossbar and "
+    "crosses the goal line into the net is a `Goal`. A shot that clearly misses wide or over "
+    "the goal frame or is blocked by a field player is a `Missed Shot`."
+)
+_SHOT_TIMING_TITLE: str = "Shot And Goal Timestamps"
+_SHOT_OUTCOME_TITLE: str = "Shot Outcome And Timing"
 
 
 class UnsupportedSnapshotError(ValueError):
@@ -579,6 +594,58 @@ class StoppageReason(StrEnum):
 STOPPAGE_REASON_NOT_CLOCK_STOPPING: str = "STOPPAGE_REASON_NOT_CLOCK_STOPPING"
 """Diagnostic of a ``StoppageStart`` removed because its reason never stops the clock (#211)."""
 
+
+class GoalCue(StrEnum):
+    """Post-goal cue the verifier observed in a goal clip (#212).
+
+    A real goal stops play; the cues seen in the seconds after it confirm the goal, while
+    ``PLAY_CONTINUES`` contradicts it (rebound contest, save and outlet, counterattack, or a
+    post/crossbar rebound staying in play).
+    """
+
+    BALL_IN_NET = "BALL_IN_NET"
+    REFEREE_GOAL_SIGNAL = "REFEREE_GOAL_SIGNAL"
+    GK_RETRIEVES_TO_CENTRE = "GK_RETRIEVES_TO_CENTRE"
+    TEAMS_RETURN_TO_HALVES = "TEAMS_RETURN_TO_HALVES"
+    PERIOD_END = "PERIOD_END"
+    PLAY_CONTINUES = "PLAY_CONTINUES"
+
+
+_STRONG_GOAL_CUES: frozenset[GoalCue] = frozenset(
+    {GoalCue.BALL_IN_NET, GoalCue.REFEREE_GOAL_SIGNAL}
+)
+"""Cues that confirm a goal on their own."""
+
+_SUPPORTING_GOAL_CUES: frozenset[GoalCue] = frozenset(
+    {GoalCue.GK_RETRIEVES_TO_CENTRE, GoalCue.TEAMS_RETURN_TO_HALVES, GoalCue.PERIOD_END}
+)
+"""Cues that confirm a goal only together with another supporting cue."""
+
+_MIN_SUPPORTING_GOAL_CUES: int = 2
+
+
+def goal_cues_confirm_goal(cues: Sequence[GoalCue]) -> bool:
+    """Return True when the post-goal cues confirm a goal (#212).
+
+    ``PLAY_CONTINUES`` always contradicts the goal. Otherwise ``BALL_IN_NET`` or
+    ``REFEREE_GOAL_SIGNAL`` confirms it on its own, and the supporting cues
+    (``GK_RETRIEVES_TO_CENTRE``, ``TEAMS_RETURN_TO_HALVES``, ``PERIOD_END``) confirm it when at
+    least two distinct ones are present. ``PERIOD_END`` alone (a miss at the buzzer) does not.
+
+    Args:
+        cues: The cues the verifier reported for one goal clip.
+
+    Returns:
+        Whether the goal is confirmed.
+    """
+    present = frozenset(cues)
+    if GoalCue.PLAY_CONTINUES in present:
+        return False
+    if present & _STRONG_GOAL_CUES:
+        return True
+    return len(present & _SUPPORTING_GOAL_CUES) >= _MIN_SUPPORTING_GOAL_CUES
+
+
 _STOPPAGE_RULE_TITLE = "Stoppage Clock Rule"
 _RESTART_RULE_TITLE = "Restart Whistle (`StoppageEnd`)"
 _PENALTY_TIMEOUT_RULE_TITLE = "Penalty And Timeout Cues"
@@ -843,6 +910,17 @@ class SportProfile(ABC):
         return ()
 
     @property
+    def verifier_one_way_relabels(
+        self,
+    ) -> Mapping[EventDefinitionId, frozenset[EventDefinitionId]]:
+        """Extra relabel targets allowed in one direction only (#212).
+
+        Keyed by the source definition; the reverse relabel stays forbidden unless a symmetric
+        confusable set also allows it.
+        """
+        return {}
+
+    @property
     def stoppage_clock_rule(self) -> StoppageClockRule | None:
         """Which whistles stop the game clock (#211); ``None`` disables the rule and its filter."""
         return None
@@ -1086,6 +1164,18 @@ class SportProfile(ABC):
             return False
         return any(first in group and second in group for group in self.verifier_confusable_sets)
 
+    def can_relabel(self, source: EventDefinitionId, target: EventDefinitionId) -> bool:
+        """Return True when the verifier may relabel ``source`` as ``target``.
+
+        Allowed for a symmetric confusable pair (:meth:`are_confusable`) or a one-way target of
+        ``source`` (:attr:`verifier_one_way_relabels`).
+        """
+        if self.are_confusable(source, target):
+            return True
+        return source != target and target in self.verifier_one_way_relabels.get(
+            source, frozenset()
+        )
+
     def relabel_changes_actor(
         self, previous: EventDefinitionId, relabeled: EventDefinitionId
     ) -> bool:
@@ -1223,6 +1313,13 @@ class WaterPoloProfile(SportProfile):
         frozenset({wp.GOAL, wp.GOAL_CONCEDED}),
         frozenset({wp.SPRINT_WON, wp.SPRINT_LOST}),
     )
+    # A rejected scored goal (crossbar or post rebound, save, miss) becomes the shot it really
+    # was; a rejected conceded goal saved by the tracked goalkeeper becomes a save (#212). Never
+    # the reverse: a shot or a save is never promoted to a goal by a relabel.
+    _ONE_WAY_RELABELS: Mapping[EventDefinitionId, frozenset[EventDefinitionId]] = {
+        wp.GOAL: frozenset({wp.SHOT_ON_GOAL, wp.MISSED_SHOT}),
+        wp.GOAL_CONCEDED: frozenset({wp.SAVE}),
+    }
     _GOAL_CLIP_WINDOW = ClipWindow(_DEFAULT_EVENT_PRE_SEC, _WATER_POLO_GOAL_CLIP_POST_SEC)
     _POSSESSION_CLIP_WINDOW = ClipWindow(
         _DEFAULT_EVENT_PRE_SEC, _WATER_POLO_POSSESSION_CLIP_POST_SEC
@@ -1317,9 +1414,7 @@ class WaterPoloProfile(SportProfile):
         PromptRuleBlock(
             title="Event Disambiguation",
             rules=(
-                "`Shot on Goal` vs `Missed Shot`: a shot stopped by the goalkeeper or hitting the "
-                "goal frame is a `Shot on Goal`; a shot that clearly misses the goal frame or is "
-                "blocked by a field player is a `Missed Shot`.",
+                _SHOT_OUTCOME_RULE,
                 "`Steal` vs `Save`: a `Steal` takes the ball from a field player; a `Save` is a "
                 "stop by the tracked team's own goalkeeper of an opponent shot.",
                 "Opponent misses: an opponent shot that misses the goal defended by the tracked "
@@ -1333,11 +1428,22 @@ class WaterPoloProfile(SportProfile):
                 "goalkeeper) is ALWAYS the NEGATIVE `Goal`, even when the pool zone is the "
                 "tracked team's own goal. A ball that enters the opponent's goal is ALWAYS the "
                 "POSITIVE `Goal`.",
-                "After a goal the team that CONCEDED it restarts play from the center. If the "
-                "tracked team restarts from the center, the tracked team conceded: report the "
-                "NEGATIVE "
-                "`Goal`. If the opponent restarts from the center, the tracked team scored: "
-                "report the POSITIVE `Goal`.",
+                "Only when the centre restart is visible in the chunk (it usually comes 15-50 s "
+                "after the goal): after a goal the team that CONCEDED it restarts play from the "
+                "center. If the tracked team restarts from the center, the tracked team "
+                "conceded: report the NEGATIVE `Goal`. If the opponent restarts from the center, "
+                "the tracked team scored: report the POSITIVE `Goal`.",
+            ),
+        ),
+        PromptRuleBlock(
+            title=_SHOT_TIMING_TITLE,
+            rules=(
+                "Timestamp every shot (`Shot on Goal`, `Missed Shot`) and every goal (`Goal` "
+                "POSITIVE / NEGATIVE, `Own Goal`) at BALL RELEASE: the moment the shooter's hand "
+                "releases the ball.",
+                "NEVER timestamp a shot or a goal at the net impact, the goalpost or crossbar "
+                "rebound, the goalkeeper save or the referee whistle; these come later than the "
+                "release.",
             ),
         ),
         PromptRuleBlock(
@@ -1391,14 +1497,59 @@ class WaterPoloProfile(SportProfile):
                 "entered the defended goal, answer `relabel` with the NEGATIVE `Goal`.",
                 "A goal scored into the OPPONENT's goal MUST be the POSITIVE `Goal`. If it is "
                 "labeled NEGATIVE, answer `relabel` with the POSITIVE `Goal`.",
-                "After a goal the team that CONCEDED it restarts play from the center: the "
-                "tracked team restarting from the center means a conceded (NEGATIVE) `Goal`; "
-                "the opponent restarting from the center means the tracked team scored "
-                "(POSITIVE) `Goal`.",
+                "Only if the centre restart happens to be visible: the team that CONCEDED a goal "
+                "restarts play from the center, so the tracked team restarting from the center "
+                "means a conceded (NEGATIVE) `Goal` and the opponent restarting from the center "
+                "means the tracked team scored (POSITIVE) `Goal`. The restart normally comes "
+                "15-50 s after the goal, long after the clip ends; never require it.",
                 "For a conceded goal the scorer belongs to the opponent (`acting_team` "
                 "`opponent`) and the actor cap color is the tracked goalkeeper's red.",
-                "Goal clips run on past the goal so the centre restart is visible; judge the "
-                "goal from the whole clip, including that restart.",
+            ),
+        ),
+        PromptRuleBlock(
+            title="Goal Confirmation Cues",
+            rules=(
+                "Goal clips run on for several seconds after the shot. Confirm a `Goal` "
+                "(POSITIVE or NEGATIVE) from the post-goal stoppage cues visible in the clip, "
+                "and report every cue you observe in `goal_cues`:",
+                f"`{GoalCue.BALL_IN_NET.value}`: the ball stays in the net or clearly crosses "
+                "behind the goal line;",
+                f"`{GoalCue.REFEREE_GOAL_SIGNAL.value}`: the referee's goal whistle and goal "
+                "arm signal;",
+                f"`{GoalCue.GK_RETRIEVES_TO_CENTRE.value}`: the goalkeeper retrieves the ball "
+                "from the net and passes it toward the centre instead of launching an attack;",
+                f"`{GoalCue.TEAMS_RETURN_TO_HALVES.value}`: BOTH teams stop live play and swim "
+                "back to their own halves to line up;",
+                f"`{GoalCue.PERIOD_END.value}`: for a goal at the period buzzer, the period-end "
+                "cues (horn or buzzer, teams leaving or lining up for the break) replace "
+                f"`{GoalCue.TEAMS_RETURN_TO_HALVES.value}`;",
+                f"`{GoalCue.PLAY_CONTINUES.value}`: live play continues after the shot (a "
+                "rebound contest, a save and outlet, a counterattack, or a post or crossbar "
+                "rebound staying in play).",
+                f"A goal is confirmed when `{GoalCue.PLAY_CONTINUES.value}` is absent and "
+                f"either `{GoalCue.BALL_IN_NET.value}` or "
+                f"`{GoalCue.REFEREE_GOAL_SIGNAL.value}` is present, or at least two of the "
+                "other cues are.",
+                "When play continues, the shot was NOT a goal. For a tracked-team `Goal` "
+                "(POSITIVE) whose ball hit the goalpost or crossbar or was saved by the opponent "
+                "goalkeeper, answer `relabel` with `Shot on Goal`; when it missed wide or over "
+                "or was blocked by a field player, answer `relabel` with `Missed Shot`.",
+                "For a conceded `Goal` (NEGATIVE) that the tracked goalkeeper saved, answer "
+                "`relabel` with `Save`. When the opponent shot missed or hit the goalpost or "
+                "crossbar without a touch of the tracked goalkeeper, answer `drop`: never relabel "
+                "a conceded goal to `Shot on Goal`.",
+                "Set `goal_cues` to an array (possibly empty) for every `Goal` clip and to null "
+                "for every other event clip and for every anchor clip.",
+            ),
+        ),
+        PromptRuleBlock(
+            title=_SHOT_OUTCOME_TITLE,
+            rules=(
+                _SHOT_OUTCOME_RULE,
+                "Shots and goals are timestamped at BALL RELEASE, so the net impact, rebound, "
+                "save or goal whistle normally comes 0.5-2.0 s AFTER the claimed moment. Never "
+                "reject a shot or a goal only because the whistle or impact arrives shortly "
+                "after the claimed release time.",
             ),
         ),
         PromptRuleBlock(
@@ -1573,6 +1724,12 @@ class WaterPoloProfile(SportProfile):
     @property
     def verifier_confusable_sets(self) -> tuple[frozenset[EventDefinitionId], ...]:
         return self._CONFUSABLE_SETS
+
+    @property
+    def verifier_one_way_relabels(
+        self,
+    ) -> Mapping[EventDefinitionId, frozenset[EventDefinitionId]]:
+        return self._ONE_WAY_RELABELS
 
     @property
     def stoppage_clock_rule(self) -> StoppageClockRule | None:

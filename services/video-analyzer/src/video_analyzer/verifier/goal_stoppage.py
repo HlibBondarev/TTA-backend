@@ -9,15 +9,22 @@ stops the clock (#211) is rejected too, because the verifier step removed it.
 
 The check is pure: it works on the verifier's anchor judgements (live pipeline) or on judgements
 rebuilt from a draft (offline replay), so both apply exactly the same rule.
+
+The reverse direction is the rejected-goal cascade (#212): a goal the verifier dropped or
+relabeled to a non-goal never stopped play, so its own ``goal``-reason stoppage pair is removed
+too (``REJECTED_GOAL_STOPPAGE_DROPPED``). A stoppage with any other reason, or one that also
+belongs to a surviving goal, is always kept.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections import defaultdict
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 
-from video_analyzer.pass1.models import Pass1EventCandidate
+from video_analyzer.pass1.models import Pass1AnchorCandidate, Pass1EventCandidate
 from video_analyzer.schemas.draft import TimeAnchorType
+from video_analyzer.sport.ids import EventDefinitionId
 from video_analyzer.sport.profile import (
     GoalStoppageRules,
     SportProfile,
@@ -26,6 +33,7 @@ from video_analyzer.sport.profile import (
 )
 from video_analyzer.verifier.models import (
     GOAL_WITHOUT_STOPPAGE_REASON,
+    REJECTED_GOAL_STOPPAGE_DROPPED,
     VerdictKind,
     VerdictRecord,
     VerdictStatus,
@@ -197,18 +205,26 @@ def _own_stoppage(
     """The goal's stoppage start and (when judged) its end, in time order.
 
     A rejected start right before the goal (for example an exclusion whistle, #211) must not
-    hide the goal's own confirmed or unjudged stoppage start later in the window.
+    hide the goal's own confirmed or unjudged stoppage start later in the window. A stoppage
+    whose paired end comes before the goal ended before it, so it never owns the goal.
     """
     starts = [
         index
         for index, judgement in enumerate(ordered)
         if judgement.anchor_type == TimeAnchorType.STOPPAGE_START
         and goal_sec - rules.pre_sec <= judgement.video_time_sec <= goal_sec + rules.post_sec
+        and not _ended_before(ordered, index, goal_sec)
     ]
     if not starts:
         return []
     own = next((index for index in starts if not ordered[index].rejected), starts[0])
     return [ordered[own], *_paired_end(ordered[own + 1 :])]
+
+
+def _ended_before(ordered: Sequence[StoppageJudgement], start: int, goal_sec: float) -> bool:
+    """True when the stoppage opened at ``ordered[start]`` ends strictly before ``goal_sec``."""
+    end = _paired_end(ordered[start + 1 :])
+    return bool(end) and end[0].video_time_sec < goal_sec
 
 
 def _paired_end(following: Sequence[StoppageJudgement]) -> list[StoppageJudgement]:
@@ -249,3 +265,171 @@ def _decide(
         if GOAL_WITHOUT_STOPPAGE_REASON not in goal.review_reasons:
             goal.review_reasons.append(GOAL_WITHOUT_STOPPAGE_REASON)
     return GoalStoppageDecision(goal=goal, rejected=rejection, dropped=dropped)
+
+
+# ----------------------------------------------------------------------------- rejected goals
+
+
+@dataclass(slots=True)
+class RejectedGoalCascade:
+    """Anchors after the rejected-goal cascade plus the anchors it removed (#212)."""
+
+    anchors: list[Pass1AnchorCandidate]
+    removed: list[Pass1AnchorCandidate] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def is_rejected_goal(record: VerdictRecord, goal_event_ids: Collection[EventDefinitionId]) -> bool:
+    """True for a submitted goal event that was dropped or relabeled to a non-goal.
+
+    A polarity relabel (``Goal`` <-> ``Goal Conceded``) is still a goal and is not rejected.
+    """
+    if record.is_anchor or record.event_definition_id not in goal_event_ids:
+        return False
+    if not record.survived:
+        return True
+    final = record.final_event_definition_id
+    return final is not None and final not in goal_event_ids
+
+
+def cascade_rejected_goal_stoppages(
+    records: Sequence[VerdictRecord],
+    events: Sequence[Pass1EventCandidate],
+    anchors: Sequence[Pass1AnchorCandidate],
+    profile: SportProfile,
+) -> RejectedGoalCascade:
+    """Remove the own ``goal``-reason stoppage pair of every rejected goal (#212).
+
+    A rejected goal (see :func:`is_rejected_goal`) owns the first ``StoppageStart`` within
+    ``[goal - pre_sec, goal + post_sec]`` whose stoppage does not end before the goal. That
+    start is removed only when its ``stoppage_reason`` is ``goal`` and it is not also within that
+    window of a surviving goal in ``events``; its directly paired ``StoppageEnd`` goes with it.
+    Stoppages with any other reason or none, and ends that were already unpaired, are never
+    touched. Input order is preserved.
+
+    Args:
+        records: Verdict records of the verification (events and anchors).
+        events: Events that survived verification and the goal-stoppage cross-check.
+        anchors: Anchors that survived verification.
+        profile: Sport profile; without goal-stoppage rules nothing changes.
+
+    Returns:
+        The remaining anchors, the removed anchors and one warning per removed anchor.
+    """
+    rules = profile.goal_stoppage_rules
+    result = RejectedGoalCascade(anchors=list(anchors))
+    if rules is None:
+        return result
+    goal_ids = profile.goal_event_ids
+    rejected = sorted(r.video_time_sec for r in records if is_rejected_goal(r, goal_ids))
+    surviving = [e.video_time_sec for e in events if e.definition.event_definition_id in goal_ids]
+    starts = sorted(
+        (a for a in anchors if a.type == TimeAnchorType.STOPPAGE_START),
+        key=lambda anchor: anchor.video_time_sec,
+    )
+    ends = paired_stoppage_ends(anchors)
+    dropped: dict[int, Pass1AnchorCandidate] = {}
+    for goal_sec in rejected:
+        start = _own_start(goal_sec, starts, ends, rules)
+        if start is None or id(start) in dropped:
+            continue
+        if _may_drop(start, surviving, rules):
+            dropped[id(start)] = start
+            result.warnings.append(
+                _dropped_warning(
+                    start,
+                    f"(stoppage_reason `{StoppageReason.GOAL.value}`) of the rejected goal at "
+                    f"{goal_sec}s",
+                )
+            )
+    if dropped:
+        _remove_with_paired_ends(result, dropped, ends)
+    return result
+
+
+def _in_window(goal_sec: float, time_sec: float, rules: GoalStoppageRules) -> bool:
+    return goal_sec - rules.pre_sec <= time_sec <= goal_sec + rules.post_sec
+
+
+def paired_stoppage_ends(
+    anchors: Sequence[Pass1AnchorCandidate],
+) -> dict[int, Pass1AnchorCandidate]:
+    """Map ``id()`` of each ``StoppageStart`` to the ``StoppageEnd`` that closes it.
+
+    Per period and in time order, an end closes the latest open start; a start followed by
+    another start before any end stays unpaired, as does an end without an open start.
+    """
+    by_period: dict[int, list[Pass1AnchorCandidate]] = defaultdict(list)
+    for anchor in anchors:
+        if anchor.type in _STOPPAGE_TYPES:
+            by_period[anchor.period_number].append(anchor)
+    pairs: dict[int, Pass1AnchorCandidate] = {}
+    for period_anchors in by_period.values():
+        open_start: Pass1AnchorCandidate | None = None
+        for anchor in sorted(period_anchors, key=lambda a: (a.video_time_sec, a.type.value)):
+            if anchor.type == TimeAnchorType.STOPPAGE_START:
+                open_start = anchor
+            elif open_start is not None:
+                pairs[id(open_start)] = anchor
+                open_start = None
+    return pairs
+
+
+def _own_start(
+    goal_sec: float,
+    starts: Sequence[Pass1AnchorCandidate],
+    ends: Mapping[int, Pass1AnchorCandidate],
+    rules: GoalStoppageRules,
+) -> Pass1AnchorCandidate | None:
+    """First start in the goal window whose stoppage does not end before the goal."""
+    return next(
+        (
+            start
+            for start in starts
+            if _in_window(goal_sec, start.video_time_sec, rules)
+            and not _anchor_ended_before(start, ends, goal_sec)
+        ),
+        None,
+    )
+
+
+def _anchor_ended_before(
+    start: Pass1AnchorCandidate, ends: Mapping[int, Pass1AnchorCandidate], goal_sec: float
+) -> bool:
+    end = ends.get(id(start))
+    return end is not None and end.video_time_sec < goal_sec
+
+
+def _may_drop(
+    start: Pass1AnchorCandidate, surviving_goals: Sequence[float], rules: GoalStoppageRules
+) -> bool:
+    """Reason guard and surviving-goal guard of the cascade."""
+    if start.stoppage_reason != StoppageReason.GOAL:
+        return False
+    return not any(_in_window(goal, start.video_time_sec, rules) for goal in surviving_goals)
+
+
+def _remove_with_paired_ends(
+    result: RejectedGoalCascade,
+    dropped: Mapping[int, Pass1AnchorCandidate],
+    ends: Mapping[int, Pass1AnchorCandidate],
+) -> None:
+    """Remove the dropped starts together with their directly paired ends.
+
+    Pairs are taken before any start is removed, so a dropped start's end can never close an
+    earlier unpaired start instead; an end that was already unpaired is left alone.
+    """
+    paired = [ends[key] for key in dropped if key in ends]
+    removed_ids = set(dropped) | {id(end) for end in paired}
+    result.anchors = [anchor for anchor in result.anchors if id(anchor) not in removed_ids]
+    result.removed = [*dropped.values(), *paired]
+    result.warnings.extend(
+        _dropped_warning(end, "paired with a removed goal stoppage") for end in paired
+    )
+
+
+def _dropped_warning(anchor: Pass1AnchorCandidate, context: str) -> str:
+    return (
+        f"{REJECTED_GOAL_STOPPAGE_DROPPED}: dropped {anchor.type.value} at "
+        f"{anchor.video_time_sec}s {context}."
+    )

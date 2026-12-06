@@ -503,7 +503,7 @@ class GeminiClipVerifier(BaseEventVerifier):
         alternatives = tuple(
             definition
             for definition in context.event_catalog
-            if context.profile.are_confusable(
+            if context.profile.can_relabel(
                 event.definition.event_definition_id, definition.event_definition_id
             )
         )
@@ -518,6 +518,7 @@ class GeminiClipVerifier(BaseEventVerifier):
             alternatives=alternatives,
             competing_labels=competing.get(id(event), ()),
             resolved_defended_side=event.orientation_defended_side,
+            asks_goal_cues=event.definition.event_definition_id in context.profile.goal_event_ids,
         )
 
     # ------------------------------------------------------------------ Gemini call
@@ -727,6 +728,7 @@ class GeminiClipVerifier(BaseEventVerifier):
         record.confidence = verdict.confidence
         record.rationale = verdict.reason
         record.stoppage_reason = verdict.stoppage_reason
+        record.goal_cues = None if verdict.goal_cues is None else list(verdict.goal_cues)
         logger.info(
             "Verifier verdict for item %d (%s at %.3fs): %s, confidence %.2f.",
             item.item_id,

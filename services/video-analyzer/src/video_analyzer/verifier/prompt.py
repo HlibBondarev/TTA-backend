@@ -9,7 +9,7 @@ from typing import Any, get_args
 from video_analyzer.pass1.models import ActingTeam, GoalSide
 from video_analyzer.sport.context import AnalysisContext
 from video_analyzer.sport.events import EventDefinition
-from video_analyzer.sport.profile import StoppageReason
+from video_analyzer.sport.profile import GoalCue, StoppageReason
 from video_analyzer.verifier.models import VerdictKind
 
 
@@ -33,6 +33,8 @@ class ClipDescriptor:
     asks_stoppage_reason: bool = False
     # Reason Pass 1 claimed for the StoppageStart (``None``: not reported).
     claimed_stoppage_reason: StoppageReason | None = None
+    # A goal clip asks for the post-goal ``goal_cues`` that confirm or reject the goal (#212).
+    asks_goal_cues: bool = False
 
 
 def build_verifier_response_schema(types_module: Any) -> Any:
@@ -69,6 +71,14 @@ def build_verifier_response_schema(types_module: Any) -> Any:
                 enum=[reason.value for reason in StoppageReason],
                 nullable=True,
             ),
+            "goal_cues": types_module.Schema(
+                type=types_module.Type.ARRAY,
+                items=types_module.Schema(
+                    type=types_module.Type.STRING,
+                    enum=[cue.value for cue in GoalCue],
+                ),
+                nullable=True,
+            ),
         },
         required=[
             "item_id",
@@ -77,6 +87,7 @@ def build_verifier_response_schema(types_module: Any) -> Any:
             "is_live_play",
             "confidence",
             "stoppage_reason",
+            "goal_cues",
         ],
     )
     return types_module.Schema(
@@ -101,6 +112,7 @@ def build_clip_header(clip: ClipDescriptor) -> str:
     ]
     lines.extend(_verdict_lines(clip))
     lines.extend(_stoppage_reason_lines(clip))
+    lines.extend(_goal_cue_lines(clip))
     side_line = _side_line(clip)
     if side_line:
         lines.append(side_line)
@@ -149,6 +161,16 @@ def _stoppage_reason_lines(clip: ClipDescriptor) -> list[str]:
         "never stops the clock is not a stoppage."
     )
     return lines
+
+
+def _goal_cue_lines(clip: ClipDescriptor) -> list[str]:
+    """For a goal clip: the request to report the observed post-goal cues (#212)."""
+    if not clip.asks_goal_cues:
+        return []
+    return [
+        "This is a goal clip: set `goal_cues` to every post-goal cue you observe, from the "
+        "enum (" + ", ".join(f"`{cue.value}`" for cue in GoalCue) + ")."
+    ]
 
 
 def _side_line(clip: ClipDescriptor) -> str | None:
@@ -210,6 +232,8 @@ def build_verifier_prompt(context: AnalysisContext, clips: Sequence[ClipDescript
         "restart, injury, review, between periods).\n"
         "7. `actor_cap_color`: the cap color of the acting player when visible, otherwise null.\n"
         "8. `confidence`: your certainty in the verdict between 0.0 and 1.0.\n"
-        "9. Use BOTH the video and the audio (whistles, horns) of each clip.\n\n"
+        "9. Use BOTH the video and the audio (whistles, horns) of each clip.\n"
+        "10. `goal_cues`: an array of the post-goal cues observed in a goal clip whose header "
+        "asks for them; null for every other clip.\n\n"
         f"{_format_sport_rules(context)}"
     )

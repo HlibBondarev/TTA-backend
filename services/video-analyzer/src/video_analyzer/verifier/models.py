@@ -18,7 +18,7 @@ from video_analyzer.pass1.models import (
 )
 from video_analyzer.pass1.models import UNVERIFIED_REASON as UNVERIFIED_REASON
 from video_analyzer.schemas.draft import GeminiTokenUsage
-from video_analyzer.sport.profile import StoppageReason
+from video_analyzer.sport.profile import GoalCue, StoppageReason
 
 RELABEL_REJECTED_REASON: str = "VERIFIER_RELABEL_REJECTED"
 LOW_VERIFIER_CONFIDENCE_REASON: str = "LOW_VERIFIER_CONFIDENCE"
@@ -27,6 +27,10 @@ RETIME_REJECTED_REASON: str = "VERIFIER_RETIME_REJECTED"
 GOAL_WITHOUT_STOPPAGE_REASON: str = "GOAL_WITHOUT_STOPPAGE"
 # A tracked-team action created from a goal back-tracking clip (#182).
 GOAL_CAUSE_BACKTRACKED_REASON: str = "GOAL_CAUSE_BACKTRACKED"
+# A goal whose post-goal cues did not confirm it and that had no valid non-goal relabel (#212).
+GOAL_CONFIRMATION_CUES_MISSING: str = "GOAL_CONFIRMATION_CUES_MISSING"
+# The goal-reason stoppage pair of a rejected or relabeled-away goal was removed (#212).
+REJECTED_GOAL_STOPPAGE_DROPPED: str = "REJECTED_GOAL_STOPPAGE_DROPPED"
 
 
 class VerdictKind(StrEnum):
@@ -61,6 +65,11 @@ class VerifierVerdict(BaseModel):
         default=None,
         description="What the whistle of a StoppageStart clip really was; null for event clips "
         "and other anchor types. Any value outside the enum is rejected.",
+    )
+    goal_cues: list[GoalCue] | None = Field(
+        default=None,
+        description="Post-goal cues observed in a goal clip (#212); null for every other event "
+        "clip and for anchor clips. Any value outside the enum is rejected.",
     )
 
 
@@ -108,6 +117,8 @@ class VerdictRecord:
     rationale: str | None = None
     # Stoppage reason the verifier reported for a StoppageStart clip (#211).
     stoppage_reason: StoppageReason | None = None
+    # Post-goal cues the verifier reported for a goal clip (#212).
+    goal_cues: list[GoalCue] | None = None
     final_label: str | None = None
     final_event_definition_id: UUID | None = None
     # Time of the candidate after the verdict (differs from ``video_time_sec`` after a retime).
