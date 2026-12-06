@@ -26,6 +26,7 @@ from video_analyzer.pass1.models import ActingTeam, AttackDirection, GoalSide, P
 from video_analyzer.pass1.prompt_builder import Pass1PromptBuilder
 from video_analyzer.schemas.draft import GeminiTokenUsage, TimeAnchorType
 from video_analyzer.sport.context import AnalysisContext
+from video_analyzer.sport.profile import StoppageReason
 from video_analyzer.usage import aggregate_token_usage, extract_usage_metadata
 
 logger = logging.getLogger(__name__)
@@ -84,8 +85,13 @@ def _build_pass1_response_schema(types_module: Any) -> Any:
                 type=types_module.Type.STRING,
                 nullable=True,
             ),
+            "stoppage_reason": types_module.Schema(
+                type=types_module.Type.STRING,
+                enum=[reason.value for reason in StoppageReason],
+                nullable=True,
+            ),
         },
-        required=["time_sec", "period_number", "type", "confidence"],
+        required=["time_sec", "period_number", "type", "confidence", "stoppage_reason"],
     )
     return types_module.Schema(
         type=types_module.Type.OBJECT,

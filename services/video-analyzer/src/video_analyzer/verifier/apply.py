@@ -12,8 +12,13 @@ from video_analyzer.pass1.models import (
     Pass1AnchorCandidate,
     Pass1EventCandidate,
 )
+from video_analyzer.schemas.draft import TimeAnchorType
 from video_analyzer.sport.events import EventDefinition
-from video_analyzer.sport.profile import SportProfile
+from video_analyzer.sport.profile import (
+    STOPPAGE_REASON_NOT_CLOCK_STOPPING,
+    SportProfile,
+    StoppageClockRule,
+)
 from video_analyzer.verifier.models import (
     LOW_VERIFIER_CONFIDENCE_REASON,
     LOW_VERIFIER_CONFIDENCE_THRESHOLD,
@@ -175,6 +180,7 @@ def apply_anchor_verdict(
     anchor: Pass1AnchorCandidate,
     verdict: VerifierVerdict,
     retime_bounds: RetimeBounds | None = None,
+    stoppage_clock_rule: StoppageClockRule | None = None,
 ) -> tuple[Pass1AnchorCandidate | None, str | None]:
     """Apply one verdict to an anchor (``keep``, ``drop`` or a bounded forward ``retime``).
 
@@ -183,11 +189,22 @@ def apply_anchor_verdict(
     re-timed) and the new time lies strictly after the claimed moment and at or before
     ``retime_bounds.latest_sec``; a rejected retime keeps the anchor at its time, unverified and
     flagged for review. Any other verdict (``RELABEL``) keeps the anchor unverified and flagged.
+
+    With a ``stoppage_clock_rule`` (#211), a ``StoppageStart`` whose verified
+    ``stoppage_reason`` never stops the clock is dropped whatever the verdict
+    (``STOPPAGE_REASON_NOT_CLOCK_STOPPING``); a kept one takes the verified clock-stopping
+    reason. A missing reason fails open and changes nothing.
     """
     if verdict.verdict == VerdictKind.DROP:
         return None, (
             f"Verifier dropped anchor {anchor.type.value} at {anchor.video_time_sec}s: "
             f"{verdict.reason or 'not confirmed'}."
+        )
+    if _stops_no_clock(anchor, verdict, stoppage_clock_rule):
+        return None, (
+            f"{STOPPAGE_REASON_NOT_CLOCK_STOPPING}: dropped {anchor.type.value} at "
+            f"{anchor.video_time_sec}s; the verifier heard a "
+            f"'{verdict.stoppage_reason}' whistle, which never stops the clock."
         )
     if verdict.verdict == VerdictKind.RETIME:
         return _apply_retime(anchor, verdict, retime_bounds)
@@ -195,7 +212,23 @@ def apply_anchor_verdict(
         mark_anchor_unverified(anchor)
         return anchor, None
     _confirm_anchor(anchor, verdict)
+    if stoppage_clock_rule is not None and _is_stoppage_start_with_reason(anchor, verdict):
+        anchor.stoppage_reason = verdict.stoppage_reason
     return anchor, None
+
+
+def _is_stoppage_start_with_reason(anchor: Pass1AnchorCandidate, verdict: VerifierVerdict) -> bool:
+    return anchor.type == TimeAnchorType.STOPPAGE_START and verdict.stoppage_reason is not None
+
+
+def _stops_no_clock(
+    anchor: Pass1AnchorCandidate, verdict: VerifierVerdict, rule: StoppageClockRule | None
+) -> bool:
+    """True when the verifier classified a ``StoppageStart`` whistle as non-clock-stopping."""
+    if rule is None or not _is_stoppage_start_with_reason(anchor, verdict):
+        return False
+    assert verdict.stoppage_reason is not None
+    return not rule.stops_clock(verdict.stoppage_reason)
 
 
 def _confirm_anchor(anchor: Pass1AnchorCandidate, verdict: VerifierVerdict) -> None:

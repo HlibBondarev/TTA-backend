@@ -520,6 +520,7 @@ class VideoAnalysisOrchestrator:
                 chunk_results=chunk_results,
                 total_duration_sec=probe.duration_sec,
                 period_rules=period_rules,
+                stoppage_clock_rule=analysis.profile.stoppage_clock_rule,
             )
             anchor_cands = reconciliation.anchors
             warnings.extend(reconciliation.warnings)

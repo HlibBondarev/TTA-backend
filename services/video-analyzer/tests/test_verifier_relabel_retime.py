@@ -131,7 +131,7 @@ def test_event_clip_windows_are_profile_constants_keyed_by_uuid(
     [
         (TimeAnchorType.PERIOD_START, ClipWindow(2.0, 12.0)),
         (TimeAnchorType.STOPPAGE_END, ClipWindow(3.0, 15.0)),
-        (TimeAnchorType.STOPPAGE_START, DEFAULT_ANCHOR_CLIP_WINDOW),
+        (TimeAnchorType.STOPPAGE_START, ClipWindow(2.0, 8.0)),
         (TimeAnchorType.PERIOD_END, DEFAULT_ANCHOR_CLIP_WINDOW),
     ],
 )
@@ -241,7 +241,8 @@ def test_stoppage_start_cannot_be_retimed(sample_context: AnalysisContext, tmp_p
     assert start.video_time_sec == 61.5
     assert start.verified is False
     header = next(h for h in _headers(models.requests[0]) if "StoppageStart" in h)
-    assert header.endswith("Allowed verdicts: keep or drop.")
+    assert "Allowed verdicts: keep or drop." in header
+    assert "retime" not in header
 
 
 def test_period_start_is_retimed_to_the_whistle(

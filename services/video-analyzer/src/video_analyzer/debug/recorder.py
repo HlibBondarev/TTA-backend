@@ -486,6 +486,7 @@ class ReplayRecorder:
             actor_cap_color=record.actor_cap_color,
             confidence=record.confidence,
             rationale=record.rationale,
+            stoppage_reason=record.stoppage_reason,
             final_label=record.final_label,
             final_event_definition_id=record.final_event_definition_id,
             final_video_time_sec=record.final_video_time_sec,
@@ -575,6 +576,7 @@ def _anchor_input_record(item: AnchorInput) -> AnchorInputRecord:
         type=item.type,
         confidence=item.confidence,
         evidence=item.evidence,
+        stoppage_reason=item.stoppage_reason,
     )
 
 
@@ -590,4 +592,5 @@ def _anchor_output_record(
         needs_review=anchor.needs_review,
         evidence=anchor.evidence,
         source_input_ids=source_input_ids,
+        stoppage_reason=anchor.stoppage_reason,
     )

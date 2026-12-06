@@ -18,6 +18,7 @@ from video_analyzer.pass1.models import (
 )
 from video_analyzer.pass1.models import UNVERIFIED_REASON as UNVERIFIED_REASON
 from video_analyzer.schemas.draft import GeminiTokenUsage
+from video_analyzer.sport.profile import StoppageReason
 
 RELABEL_REJECTED_REASON: str = "VERIFIER_RELABEL_REJECTED"
 LOW_VERIFIER_CONFIDENCE_REASON: str = "LOW_VERIFIER_CONFIDENCE"
@@ -56,6 +57,11 @@ class VerifierVerdict(BaseModel):
     actor_cap_color: str | None = Field(default=None)
     confidence: float = Field(ge=0.0, le=1.0)
     reason: str | None = Field(default=None)
+    stoppage_reason: StoppageReason | None = Field(
+        default=None,
+        description="What the whistle of a StoppageStart clip really was; null for event clips "
+        "and other anchor types. Any value outside the enum is rejected.",
+    )
 
 
 class VerifierBatchResponse(BaseModel):
@@ -100,6 +106,8 @@ class VerdictRecord:
     actor_cap_color: str | None = None
     confidence: float | None = None
     rationale: str | None = None
+    # Stoppage reason the verifier reported for a StoppageStart clip (#211).
+    stoppage_reason: StoppageReason | None = None
     final_label: str | None = None
     final_event_definition_id: UUID | None = None
     # Time of the candidate after the verdict (differs from ``video_time_sec`` after a retime).

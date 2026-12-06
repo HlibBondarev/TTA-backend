@@ -199,8 +199,11 @@ def test_water_polo_prompt_keeps_baseline_wording(
         "`PeriodStart` (the period clock starts at the first ball touch after the sprint "
         "swim-off whistle; report this anchor at the sprint swim-off WHISTLE, the pipeline "
         "moves it to the first touch), `PeriodEnd` (end-of-period buzzer/horn), "
-        "`StoppageStart` (timeout/goal/review pause), and `StoppageEnd` (the restart whistle "
-        "that RESUMES play after the pause, NOT the first whistle after a goal).",
+        "`StoppageStart` (a whistle that stops the clock: goal, timeout, penalty award, technical "
+        "delay or end of period, never a free throw, corner throw, goal throw or exclusion), and "
+        "`StoppageEnd` (the actual restart whistle when the ball is put back into live play, NOT "
+        "the first whistle after a goal nor an earlier call-back, substitution or premature "
+        "whistle).",
         "| polarity=POSITIVE | isShot=true | score=1 | foulImpact=None",
         "| foulImpact=PersonalFoul (18s)",
     ):
