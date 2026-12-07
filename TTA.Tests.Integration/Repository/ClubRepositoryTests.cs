@@ -1,4 +1,5 @@
-﻿using FluentAssertions;
+﻿using Dapper;
+using FluentAssertions;
 using Npgsql;
 using TTA.Common.Enums;
 using TTA.DataAccess.Models;
@@ -138,6 +139,55 @@ public class ClubRepositoryTests(DatabaseFixture fixture) : BaseIntegrationTest(
         result.Should().BeFalse();
     }
     #endregion
+
+    #region Catalog (list) queries
+
+    private static readonly Guid TrainingClubId = Guid.Parse("11111111-1111-1111-1111-000000000001");
+    private static readonly Guid MariupolClubId = Guid.Parse("11111111-1111-1111-0238-000000000001");
+    private const int SeededClubCount = 7;
+
+    /// <summary>
+    /// Verifies that all seeded clubs are returned in the same order PostgreSQL sorts them by name.
+    /// </summary>
+    [Fact]
+    public async Task GetClubs_ShouldReturnAllSeededClubsOrderedByName()
+    {
+        // Arrange
+        await ApplySuperleagueSeedsAsync();
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        var expectedOrder = (await conn.QueryAsync<Guid>("SELECT id FROM public.clubs ORDER BY name ASC")).ToList();
+
+        // Act
+        var result = (await _repository.GetAllAsync()).ToList();
+
+        // Assert
+        result.Should().HaveCount(SeededClubCount);
+        result.Select(c => c.Id).Should().Equal(expectedOrder);
+        result.Should().Contain(c => c.Id == TrainingClubId && c.Name == "TTA Training Club");
+        result.Should().Contain(c => c.Id == MariupolClubId && c.Name == "SHVSM VC \"Mariupol\"");
+    }
+
+    /// <summary>
+    /// Verifies that a club is found by identifier and an unknown identifier yields null.
+    /// </summary>
+    [Fact]
+    public async Task GetClubById_ShouldReturnClub_WhenItExists_AndNullOtherwise()
+    {
+        // Arrange
+        await ApplySuperleagueSeedsAsync();
+
+        // Act
+        var existing = await _repository.GetByIdAsync(MariupolClubId);
+        var missing = await _repository.GetByIdAsync(Guid.NewGuid());
+
+        // Assert
+        existing.Should().NotBeNull();
+        existing!.Name.Should().Be("SHVSM VC \"Mariupol\"");
+        missing.Should().BeNull();
+    }
+
+    #endregion
+
 
     #region Helper Methods for Data Seeding
     private async Task SeedUserAsync(string userId)

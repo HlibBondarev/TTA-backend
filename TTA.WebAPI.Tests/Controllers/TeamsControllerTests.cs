@@ -12,12 +12,12 @@ namespace TTA.WebAPI.Tests.Controllers;
 /// <summary>
 /// Unit tests for the catalog read action of <see cref="TeamsController"/>.
 /// </summary>
-public class TeamsControllerCatalogTests
+public class TeamsControllerTests
 {
     private readonly Mock<IMediator> _mediatorMock = new();
     private readonly TeamsController _controller;
 
-    public TeamsControllerCatalogTests()
+    public TeamsControllerTests()
     {
         _controller = new TeamsController(_mediatorMock.Object, Mock.Of<ILogger<TeamsController>>());
     }

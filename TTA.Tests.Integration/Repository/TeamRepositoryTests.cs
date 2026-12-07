@@ -145,6 +145,143 @@ public class TeamRepositoryTests(DatabaseFixture fixture) : BaseIntegrationTest(
         result.Should().BeNull();
     }
 
+    #region Catalog (list) queries
+
+    private static readonly Guid WaterpoloSportId = Guid.Parse("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f5f");
+    private static readonly Guid SuperLeagueTournamentId = Guid.Parse("33333333-3333-3333-0238-000000000001");
+    private static readonly Guid JitTournamentId = Guid.Parse("33333333-3333-3333-3333-000000000070");
+    private static readonly Guid TrainingClubId = Guid.Parse("11111111-1111-1111-1111-000000000001");
+    private static readonly Guid MariupolClubId = Guid.Parse("11111111-1111-1111-0238-000000000001");
+    private static readonly Guid MariupolTeamId = Guid.Parse("22222222-2222-2222-0238-000000000001");
+    private static readonly Guid HomeSquadTeamId = Guid.Parse("22222222-2222-2222-1111-000000000001");
+    private static readonly Guid OpponentSquadTeamId = Guid.Parse("22222222-2222-2222-2222-000000000001");
+    private const int SeededTeamCount = 8;
+    private static readonly Guid[] GroupBTeamIds =
+    [
+        Guid.Parse("22222222-2222-2222-0238-000000000001"),
+        Guid.Parse("22222222-2222-2222-0238-000000000005"),
+        Guid.Parse("22222222-2222-2222-0238-000000000006")
+    ];
+
+    /// <summary>
+    /// Verifies that the Group B tournament lists strictly its three registered teams.
+    /// </summary>
+    [Fact]
+    public async Task GetTournamentTeams_ShouldReturnStrictlyGroupBTeams_ForSuperLeagueTournament()
+    {
+        // Arrange
+        await ApplySuperleagueSeedsAsync();
+
+        // Act
+        var result = (await _repository.GetByTournamentIdAsync(SuperLeagueTournamentId)).ToList();
+
+        // Assert
+        result.Select(t => t.Id).Should().BeEquivalentTo(GroupBTeamIds);
+        result.Should().BeInAscendingOrder(t => t.Name, StringComparer.Ordinal);
+    }
+
+    /// <summary>
+    /// Verifies that a JIT tournament lists its two sandbox teams exactly once each despite many roster rows.
+    /// </summary>
+    [Fact]
+    public async Task GetTournamentTeams_ShouldReturnDistinctTeams_ForJitTournament()
+    {
+        // Arrange
+        await ApplySuperleagueSeedsAsync();
+
+        // Act
+        var result = (await _repository.GetByTournamentIdAsync(JitTournamentId)).ToList();
+
+        // Assert
+        result.Select(t => t.Id).Should().BeEquivalentTo([HomeSquadTeamId, OpponentSquadTeamId]);
+        result.Select(t => t.Name).Should().Equal("Home Squad", "Opponent Squad");
+    }
+
+    /// <summary>
+    /// Verifies that a tournament without rosters and an unknown tournament both yield an empty list.
+    /// </summary>
+    [Fact]
+    public async Task GetTournamentTeams_ShouldReturnEmpty_WhenTournamentHasNoRostersOrDoesNotExist()
+    {
+        // Arrange
+        await ApplySuperleagueSeedsAsync();
+        var emptyTournamentId = await InsertSuperLeagueTournamentCopyAsync("Empty Cup", new DateTime(2031, 1, 1, 10, 0, 0, DateTimeKind.Utc));
+
+        // Act
+        var withoutRosters = await _repository.GetByTournamentIdAsync(emptyTournamentId);
+        var unknown = await _repository.GetByTournamentIdAsync(Guid.NewGuid());
+
+        // Assert
+        withoutRosters.Should().BeEmpty();
+        unknown.Should().BeEmpty();
+    }
+
+    /// <summary>
+    /// Verifies that the club teams query returns the seeded teams of a club ordered by name.
+    /// </summary>
+    [Fact]
+    public async Task GetTeamsByClub_ShouldReturnSeededTeamsOrderedByName()
+    {
+        // Arrange
+        await ApplySuperleagueSeedsAsync();
+
+        // Act
+        var training = (await _repository.GetByClubIdAsync(TrainingClubId)).ToList();
+        var mariupol = (await _repository.GetByClubIdAsync(MariupolClubId)).ToList();
+
+        // Assert
+        training.Select(t => t.Name).Should().Equal("Home Squad", "Opponent Squad");
+        mariupol.Should().ContainSingle().Which.Id.Should().Be(MariupolTeamId);
+    }
+
+    /// <summary>
+    /// Verifies that the team catalog returns every seeded team when no sport filter is given.
+    /// </summary>
+    [Fact]
+    public async Task GetTeams_ShouldReturnAllSeededTeams_WhenNoSportFilterIsGiven()
+    {
+        // Arrange
+        await ApplySuperleagueSeedsAsync();
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        var expectedOrder = (await conn.QueryAsync<Guid>("SELECT id FROM public.teams ORDER BY name ASC")).ToList();
+
+        // Act
+        var result = (await _repository.GetAllAsync()).ToList();
+
+        // Assert
+        result.Should().HaveCount(SeededTeamCount);
+        result.Select(t => t.Id).Should().Equal(expectedOrder);
+    }
+
+    /// <summary>
+    /// Verifies that the sport filter keeps only the teams of the requested sport.
+    /// </summary>
+    [Fact]
+    public async Task GetTeams_ShouldFilterBySport()
+    {
+        // Arrange
+        await ApplySuperleagueSeedsAsync();
+        var otherSportId = await SeedOtherSportAsync();
+        var otherTeamId = Guid.NewGuid();
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        await conn.ExecuteAsync(
+            "INSERT INTO public.teams (id, clubid, sportid, name, gender, createdat) VALUES (@id, @clubId, @sportId, 'Other Sport Team', 0, NOW())",
+            new { id = otherTeamId, clubId = TrainingClubId, sportId = otherSportId });
+
+        // Act
+        var waterpolo = (await _repository.GetAllAsync(WaterpoloSportId)).ToList();
+        var other = (await _repository.GetAllAsync(otherSportId)).ToList();
+        var unknown = (await _repository.GetAllAsync(Guid.NewGuid())).ToList();
+
+        // Assert
+        waterpolo.Should().HaveCount(SeededTeamCount).And.OnlyContain(t => t.SportId == WaterpoloSportId);
+        other.Should().ContainSingle().Which.Id.Should().Be(otherTeamId);
+        unknown.Should().BeEmpty();
+    }
+
+    #endregion
+
+
     #region Helper Methods
 
     /// <summary>
