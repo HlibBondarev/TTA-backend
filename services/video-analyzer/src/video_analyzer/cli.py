@@ -18,6 +18,11 @@ from pydantic import ValidationError
 
 from video_analyzer.cli_cap_ocr import COMMAND_NAME as BENCHMARK_CAP_OCR_COMMAND
 from video_analyzer.cli_cap_ocr import add_cap_ocr_parser, run_benchmark_cap_ocr
+from video_analyzer.cli_goal_causes import (
+    REPLAY_GOAL_CAUSES_COMMAND,
+    add_replay_goal_causes_parser,
+    run_replay_goal_causes,
+)
 from video_analyzer.cli_pass2 import (
     add_pass2_parsers,
     run_render_frame_evidence,
@@ -324,6 +329,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_replay_goal_stoppages_parser(subparsers)
     _add_replay_duplicates_parser(subparsers)
     _add_replay_ocr_roster_parser(subparsers)
+    add_replay_goal_causes_parser(subparsers)
     add_pass2_parsers(subparsers, _parse_pool_roi)
     add_cap_ocr_parser(subparsers)
 
@@ -1832,6 +1838,7 @@ _OFFLINE_COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "replay-goal-stoppages": _run_replay_goal_stoppages,
     "replay-duplicates": _run_replay_duplicates,
     "replay-ocr-roster": _run_replay_ocr_roster,
+    REPLAY_GOAL_CAUSES_COMMAND: run_replay_goal_causes,
     "render-frame-evidence": run_render_frame_evidence,
 }
 """Commands that run fully offline, without settings, API keys or an ``.env`` file."""

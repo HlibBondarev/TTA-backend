@@ -231,6 +231,9 @@ class VerdictArtifactRecord(CamelCaseModel):
     stoppage_reason: StoppageReason | None = None
     # Post-goal cues the verifier reported for a goal clip (#212); absent in earlier artifacts.
     goal_cues: list[GoalCue] | None = None
+    # Actor box and clip-relative time the verifier reported (#213); absent in earlier artifacts.
+    actor_bbox_normalized: list[float] | None = None
+    actor_time_sec: float | None = None
     final_label: str | None = None
     final_event_definition_id: UUID | None = None
     final_video_time_sec: float | None = None
@@ -262,6 +265,10 @@ class GoalCauseArtifactRecord(CamelCaseModel):
     cause_video_time_sec: float | None = None
     confidence: float | None = None
     rationale: str | None = None
+    # Sanitized actor box of the cause and the absolute video time it was localized at (#213);
+    # absent in earlier artifacts.
+    actor_bbox_normalized: list[float] | None = None
+    actor_time_sec: float | None = None
 
 
 class GoalCausesArtifact(_Artifact):

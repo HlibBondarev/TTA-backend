@@ -472,7 +472,7 @@ def test_prompt_header_lists_the_goal_and_its_eligible_causes(context: AnalysisC
     assert header.startswith("Clip 1 (11.0s long): a verified goal `")
     assert "happens 10.0s into this clip. Eligible causes: " in header
     assert f"`{_code(context, 'Player Beaten', False)}` (Player Beaten, NEGATIVE)" in header
-    assert "Find the single TRACKED-TEAM action that caused that goal." in prompt
+    assert "Find the single TRACKED-TEAM action that caused that goal, if there is one." in prompt
     assert "`cause_offset_sec`: seconds from the START of the clip" in prompt
     assert "Never name a code outside the clip's eligible list" in prompt
 
@@ -558,8 +558,10 @@ def test_backtracking_schema_never_asks_for_is_lead_to_goal() -> None:
         "cause_offset_sec",
         "confidence",
         "reason",
+        "actor_bbox_normalized",
+        "actor_time_sec",
     }
-    assert answer.required == ["item_id", "confidence"]
+    assert answer.required == ["item_id", "confidence", "actor_bbox_normalized", "actor_time_sec"]
 
 
 # ------------------------------------------------------------------ review follow-ups (PR #198)
