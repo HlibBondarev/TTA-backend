@@ -6,14 +6,24 @@ using TTA.Tests.Integration.Infrastructure;
 namespace TTA.Tests.Integration.Repository;
 
 /// <summary>
-/// Integration tests verifying the Waterpolo disciplinary seed data (<c>maxpersonalfouls</c>, <c>foulimpact</c>
+/// Integration tests verifying the Waterpolo system event definition catalog (26 definitions, their
+/// <c>defaultposition</c> ordering and disciplinary attributes <c>maxpersonalfouls</c>, <c>foulimpact</c>
 /// and <c>penaltydurationseconds</c>) produced by <c>03-Infrastructure-and-Seed.sql</c>.
 /// </summary>
 public class WaterpoloSeedDataTests(DatabaseFixture fixture) : BaseIntegrationTest(fixture)
 {
     private static readonly Guid WaterpoloSportId = Guid.Parse("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f5f");
 
-    private sealed record SeededDefinition(string Name, string ShortName, bool IsPositive, int FoulImpact, int? PenaltyDurationSeconds);
+    private static readonly string[] ExpectedPositiveShortNamesInOrder =
+        ["G", "SOG", "ST", "A", "EE", "SP", "ASV", "FB", "SW", "PE"];
+
+    private static readonly string[] ExpectedNegativeShortNamesInOrder =
+        ["GC", "MS", "TO", "E", "BP", "PB", "OF", "SB", "GKE", "BU", "SL", "PC", "RC18", "RC4M", "RCP", "OG"];
+
+    private static readonly string[] RemovedShortNames = ["DA", "FT", "CAS", "PEO", "PED", "STO", "STD", "CAC"];
+
+    private sealed record SeededDefinition(
+        string Name, string ShortName, bool IsPositive, int FoulImpact, int? PenaltyDurationSeconds, int? DefaultPosition);
 
     /// <summary>
     /// Verifies that both Waterpolo configurations are seeded with <c>maxpersonalfouls = 3</c>.
@@ -76,17 +86,59 @@ public class WaterpoloSeedDataTests(DatabaseFixture fixture) : BaseIntegrationTe
         var others = definitions.Where(d => !disciplinaryShortNames.Contains(d.ShortName) || d.IsPositive).ToList();
 
         // Assert
-        definitions.Should().HaveCount(34);
-        others.Should().HaveCount(29);
+        definitions.Should().HaveCount(26);
+        others.Should().HaveCount(21);
         others.Should().OnlyContain(d => d.FoulImpact == (int)FoulImpact.None && d.PenaltyDurationSeconds == null);
 
         definitions.Where(d => d.IsPositive)
             .Select(d => d.ShortName)
-            .Should().BeEquivalentTo(["G", "ST", "SP", "DA", "SOG", "ASV", "FB", "A", "FT", "EE", "CAS", "SW", "PE"]);
+            .Should().BeEquivalentTo(ExpectedPositiveShortNamesInOrder);
 
         definitions.Where(d => !d.IsPositive)
             .Select(d => d.ShortName)
-            .Should().BeEquivalentTo(["GC", "TO", "BP", "PEO", "PED", "PB", "OF", "MS", "SB", "GKE", "E", "STO", "STD", "CAC", "BU", "SL", "PC", "RC18", "RC4M", "RCP", "OG"]);
+            .Should().BeEquivalentTo(ExpectedNegativeShortNamesInOrder);
+    }
+
+    /// <summary>
+    /// Verifies that the eight pruned Waterpolo definitions (<c>DA</c>, <c>FT</c>, <c>CAS</c>, <c>PEO</c>, <c>PED</c>,
+    /// <c>STO</c>, <c>STD</c>, <c>CAC</c>) are no longer seeded.
+    /// </summary>
+    [Fact]
+    public async Task Seed_ShouldNotContainPrunedDefinitions()
+    {
+        // Arrange
+        await ReapplySeedAsync();
+
+        // Act
+        var definitions = await GetWaterpoloDefinitionsAsync();
+
+        // Assert
+        definitions.Select(d => d.ShortName).Should().NotIntersectWith(RemovedShortNames);
+    }
+
+    /// <summary>
+    /// Verifies that positive and negative Waterpolo definitions are numbered contiguously from 1 by
+    /// <c>defaultposition</c> in the expected display order.
+    /// </summary>
+    /// <param name="isPositive">The polarity of the definitions under test.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Seed_ShouldOrderWaterpoloDefinitionsByDefaultPosition(bool isPositive)
+    {
+        // Arrange
+        await ReapplySeedAsync();
+        var expectedOrder = isPositive ? ExpectedPositiveShortNamesInOrder : ExpectedNegativeShortNamesInOrder;
+
+        // Act
+        var ordered = (await GetWaterpoloDefinitionsAsync())
+            .Where(d => d.IsPositive == isPositive)
+            .OrderBy(d => d.DefaultPosition)
+            .ToList();
+
+        // Assert
+        ordered.Select(d => d.ShortName).Should().Equal(expectedOrder);
+        ordered.Select(d => d.DefaultPosition).Should().Equal(Enumerable.Range(1, expectedOrder.Length).Select(i => (int?)i));
     }
 
     /// <summary>
@@ -111,7 +163,8 @@ public class WaterpoloSeedDataTests(DatabaseFixture fixture) : BaseIntegrationTe
         using var conn = Fixture.ConnectionFactory.CreateConnection();
         var rows = await conn.QueryAsync<SeededDefinition>(@"
             SELECT name AS Name, shortname AS ShortName, ispositive AS IsPositive,
-                   foulimpact AS FoulImpact, penaltydurationseconds AS PenaltyDurationSeconds
+                   foulimpact AS FoulImpact, penaltydurationseconds AS PenaltyDurationSeconds,
+                   defaultposition AS DefaultPosition
             FROM public.eventdefinitions
             WHERE sportid = @sportId AND ownerid IS NULL AND issoftdeleted = FALSE",
             new { sportId = WaterpoloSportId });

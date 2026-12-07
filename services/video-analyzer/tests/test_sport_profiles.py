@@ -135,7 +135,7 @@ def test_prompt_codes_are_unique_deterministic_and_bijective_with_ids() -> None:
 
     assert [d.prompt_code for d in first] == [d.prompt_code for d in second]
     codes = [d.prompt_code for d in first]
-    assert len(codes) == len(set(codes)) == 34
+    assert len(codes) == len(set(codes)) == 26
     assert {d.event_definition_id for d in first} == {d.id for d in definitions}
     assert [d.event_definition_id for d in first] == [d.id for d in definitions]
     assert all(c.startswith("EVT_") and c.endswith(("_POS", "_NEG")) for c in codes)

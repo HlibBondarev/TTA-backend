@@ -28,30 +28,22 @@ _EVENT_CONSTANT_SHORT_NAMES: dict[str, str] = {
     "GOAL": "G",
     "STEAL": "ST",
     "KEY_PASS": "SP",
-    "DRIBBLE_ADVANCE": "DA",
     "SHOT_ON_GOAL": "SOG",
     "SAVE": "ASV",
     "FIELD_BLOCK": "FB",
     "ASSIST": "A",
-    "FAST_TRANSITION": "FT",
     "EXCLUSION_EARNED": "EE",
-    "COUNTER_ATTACK_STOPPED": "CAS",
     "SPRINT_WON": "SW",
     "PENALTY_EARNED": "PE",
     "GOAL_CONCEDED": "GC",
     "TURNOVER": "TO",
     "BAD_PASS": "BP",
-    "POSITIONAL_ERROR_OFFENSE": "PEO",
-    "POSITIONAL_ERROR_DEFENSE": "PED",
     "PLAYER_BEATEN": "PB",
     "OFFENSIVE_FOUL": "OF",
     "MISSED_SHOT": "MS",
     "SHOT_BLOCKED": "SB",
     "GOALKEEPER_ERROR": "GKE",
     "EXCLUSION": "E",
-    "SLOW_TRANSITION_OFFENSE": "STO",
-    "SLOW_TRANSITION_DEFENSE": "STD",
-    "COUNTER_ATTACK_CONCEDED": "CAC",
     "BALL_UNDER": "BU",
     "SPRINT_LOST": "SL",
     "PENALTY_COMMITTED": "PC",
@@ -94,8 +86,8 @@ def test_seed_event_allowlist_matches_the_water_polo_profile() -> None:
     positive = {event_id for event_id, is_positive in events.values() if is_positive}
     negative = {event_id for event_id, is_positive in events.values() if not is_positive}
 
-    assert len(positive) == 13
-    assert len(negative) == 21
+    assert len(positive) == 10
+    assert len(negative) == 16
     assert wp.POSITIVE_EVENT_DEFINITION_IDS == positive
     assert wp.NEGATIVE_EVENT_DEFINITION_IDS == negative
     assert WaterPoloProfile().system_event_definition_ids == positive | negative
@@ -130,37 +122,66 @@ def test_seed_goalkeeper_position_id_matches_the_water_polo_profile() -> None:
 
 # ---------------------------------------------------------------------- id-kind isolation
 
-_COLLIDING_UUID = UUID("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f61")
+_REMOVED_EVENT_SHORT_NAMES = ("DA", "FT", "CAS", "PEO", "PED", "STO", "STD", "CAC")
+
+# Position UUIDs that the seed also uses as event definition ids: suffix -> (position, event).
+_COLLIDING_SUFFIXES: dict[str, tuple[str, str]] = {
+    "62": ("CF", "SW"),
+    "63": ("CB", "PE"),
+    "64": ("D", "TO"),
+    "65": ("W", "BP"),
+}
 
 
-def test_goalkeeper_position_uuid_collides_with_counter_attack_stopped_in_the_seed() -> None:
-    assert _seed_position_ids_by_short_name()["GK"] == _COLLIDING_UUID
-    assert _seed_events()["CAS"][0] == _COLLIDING_UUID
+def _shared_uuid(suffix: str) -> UUID:
+    return UUID(f"6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f{suffix}")
 
 
-def test_colliding_uuid_is_resolved_per_identifier_kind() -> None:
+def test_pruned_event_definitions_are_absent_from_the_seed_and_the_profile() -> None:
+    events = _seed_events()
+
+    assert set(_REMOVED_EVENT_SHORT_NAMES).isdisjoint(events)
+    for constant in ("DRIBBLE_ADVANCE", "COUNTER_ATTACK_STOPPED", "POSITIONAL_ERROR_OFFENSE"):
+        assert not hasattr(wp, constant)
+
+
+def test_goalkeeper_position_uuid_is_no_longer_an_event_definition_id() -> None:
+    goalkeeper_id = _seed_position_ids_by_short_name()["GK"]
+
+    assert goalkeeper_id == wp.GOALKEEPER_POSITION_ID
+    assert goalkeeper_id not in {event_id for event_id, _ in _seed_events().values()}
+    assert EventDefinitionId(goalkeeper_id) not in WaterPoloProfile().system_event_definition_ids
+
+
+@pytest.mark.parametrize(("suffix", "short_names"), sorted(_COLLIDING_SUFFIXES.items()))
+def test_position_uuid_collides_with_an_event_definition_in_the_seed(
+    suffix: str, short_names: tuple[str, str]
+) -> None:
+    position_short_name, event_short_name = short_names
+
+    assert _seed_position_ids_by_short_name()[position_short_name] == _shared_uuid(suffix)
+    assert _seed_events()[event_short_name][0] == _shared_uuid(suffix)
+
+
+@pytest.mark.parametrize("suffix", sorted(_COLLIDING_SUFFIXES))
+def test_colliding_uuid_is_resolved_per_identifier_kind(suffix: str) -> None:
+    shared = _shared_uuid(suffix)
     profile = WaterPoloProfile()
 
-    # As a positionId it is the goalkeeper position.
-    assert profile.is_goalkeeper(PositionId(_COLLIDING_UUID))
-    # As an eventDefinitionId it is Counter-Attack Stopped: a field event with no goalkeeper,
-    # conceded or field-only role.
-    event_id = EventDefinitionId(_COLLIDING_UUID)
+    # As a positionId it is a field position, never a goalkeeper.
+    assert not profile.is_goalkeeper(PositionId(shared))
+    # As an eventDefinitionId it is a field event with no goalkeeper or conceded role.
+    event_id = EventDefinitionId(shared)
     assert event_id in profile.system_event_definition_ids
     assert not profile.is_goalkeeper_event(event_id)
     assert not profile.is_conceded_event(event_id)
-    assert not profile.is_field_only_event(event_id)
-    assert profile.expected_actor_cap_color(event_id, "white") == "white"
 
 
-@pytest.mark.parametrize("suffix", ["62", "63", "64", "65", "66"])
-def test_other_colliding_position_uuids_are_never_goalkeepers(suffix: str) -> None:
-    shared = UUID(f"6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f{suffix}")
-    profile = WaterPoloProfile()
+def test_utility_position_uuid_is_no_longer_an_event_definition_id() -> None:
+    utility_id = _seed_position_ids_by_short_name()["UTL"]
 
-    assert shared in _seed_position_ids_by_short_name().values()
-    assert EventDefinitionId(shared) in profile.system_event_definition_ids
-    assert not profile.is_goalkeeper(PositionId(shared))
+    assert EventDefinitionId(utility_id) not in WaterPoloProfile().system_event_definition_ids
+    assert not WaterPoloProfile().is_goalkeeper(PositionId(utility_id))
 
 
 def test_role_maps_hold_only_their_own_identifier_kind() -> None:
@@ -170,7 +191,9 @@ def test_role_maps_hold_only_their_own_identifier_kind() -> None:
     )
 
     assert wp.GOALKEEPER_POSITION_ID not in event_roles
+    assert wp.GOALKEEPER_POSITION_ID not in profile.system_event_definition_ids
     assert profile.goalkeeper_position_ids.isdisjoint(event_roles)
+    assert profile.goalkeeper_position_ids.isdisjoint(profile.system_event_definition_ids)
 
 
 # ---------------------------------------------------------------------- no name branching
