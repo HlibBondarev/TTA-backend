@@ -27,7 +27,7 @@ public class TournamentRepositoryTests : RecordingRepositoryTestBase
         var command = Assert.Single(Connection.Commands);
         Assert.Equal(SqlStatements.ForTournaments.GetTournaments, command.Sql);
         Assert.Equal(sportId, command.Parameters[SqlParameters.SportId]);
-        Assert.Equal(true, command.Parameters[SqlParameters.IncludeJit]);
+        Assert.True(Assert.IsType<bool>(command.Parameters[SqlParameters.IncludeJit]));
         Assert.Equal(cts.Token, command.CancellationToken);
     }
 
@@ -46,6 +46,6 @@ public class TournamentRepositoryTests : RecordingRepositoryTestBase
         // Assert
         var command = Assert.Single(Connection.Commands);
         Assert.Null(command.Parameters[SqlParameters.SportId]);
-        Assert.Equal(false, command.Parameters[SqlParameters.IncludeJit]);
+        Assert.False(Assert.IsType<bool>(command.Parameters[SqlParameters.IncludeJit]));
     }
 }

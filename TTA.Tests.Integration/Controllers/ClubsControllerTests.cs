@@ -252,7 +252,7 @@ public class ClubsControllerTests(DatabaseFixture fixture, ITestOutputHelper out
         await ApplySuperleagueSeedsAsync();
 
         // Act
-        var response = await Client.GetAsync("/api/clubs");
+        var response = await ExecuteAnonymouslyAsync(() => Client.GetAsync("/api/clubs"));
 
         // Assert
         response.StatusCode.Should().Be(HttpStatusCode.OK);
@@ -271,7 +271,7 @@ public class ClubsControllerTests(DatabaseFixture fixture, ITestOutputHelper out
         await ApplySuperleagueSeedsAsync();
 
         // Act
-        var response = await Client.GetAsync($"/api/clubs/{MariupolClubId}/teams");
+        var response = await ExecuteAnonymouslyAsync(() => Client.GetAsync($"/api/clubs/{MariupolClubId}/teams"));
 
         // Assert
         response.StatusCode.Should().Be(HttpStatusCode.OK);
@@ -286,7 +286,7 @@ public class ClubsControllerTests(DatabaseFixture fixture, ITestOutputHelper out
     public async Task GetClubTeams_ShouldReturnNotFound_WhenClubDoesNotExist()
     {
         // Act
-        var response = await Client.GetAsync($"/api/clubs/{Guid.NewGuid()}/teams");
+        var response = await ExecuteAnonymouslyAsync(() => Client.GetAsync($"/api/clubs/{Guid.NewGuid()}/teams"));
 
         // Assert
         response.StatusCode.Should().Be(HttpStatusCode.NotFound);

@@ -311,9 +311,9 @@ public class TeamsControllerTests(DatabaseFixture fixture, ITestOutputHelper out
         await ApplySuperleagueSeedsAsync();
 
         // Act
-        var all = await Client.GetFromJsonAsync<List<TeamResponse>>("/api/teams", JsonOptions);
-        var waterpolo = await Client.GetFromJsonAsync<List<TeamResponse>>($"/api/teams?sportId={WaterpoloSportId}", JsonOptions);
-        var unknown = await Client.GetFromJsonAsync<List<TeamResponse>>($"/api/teams?sportId={Guid.NewGuid()}", JsonOptions);
+        var all = await ExecuteAnonymouslyAsync(() => Client.GetFromJsonAsync<List<TeamResponse>>("/api/teams", JsonOptions));
+        var waterpolo = await ExecuteAnonymouslyAsync(() => Client.GetFromJsonAsync<List<TeamResponse>>($"/api/teams?sportId={WaterpoloSportId}", JsonOptions));
+        var unknown = await ExecuteAnonymouslyAsync(() => Client.GetFromJsonAsync<List<TeamResponse>>($"/api/teams?sportId={Guid.NewGuid()}", JsonOptions));
 
         // Assert
         all.Should().HaveCount(8);

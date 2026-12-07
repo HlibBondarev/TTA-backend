@@ -333,7 +333,7 @@ public class TournamentsControllerTests(DatabaseFixture fixture, ITestOutputHelp
         await ApplySuperleagueSeedsAsync();
 
         // Act
-        var response = await Client.GetAsync("/api/tournaments");
+        var response = await ExecuteAnonymouslyAsync(() => Client.GetAsync("/api/tournaments"));
 
         // Assert
         response.StatusCode.Should().Be(HttpStatusCode.OK);
@@ -351,10 +351,10 @@ public class TournamentsControllerTests(DatabaseFixture fixture, ITestOutputHelp
         await ApplySuperleagueSeedsAsync();
 
         // Act
-        var withJit = await Client.GetFromJsonAsync<List<TournamentResponse>>(
-            $"/api/tournaments?sportId={WaterpoloSportId}&includeJit=true", JsonOptions);
-        var otherSport = await Client.GetFromJsonAsync<List<TournamentResponse>>(
-            $"/api/tournaments?sportId={Guid.NewGuid()}&includeJit=true", JsonOptions);
+        var withJit = await ExecuteAnonymouslyAsync(() => Client.GetFromJsonAsync<List<TournamentResponse>>(
+            $"/api/tournaments?sportId={WaterpoloSportId}&includeJit=true", JsonOptions));
+        var otherSport = await ExecuteAnonymouslyAsync(() => Client.GetFromJsonAsync<List<TournamentResponse>>(
+            $"/api/tournaments?sportId={Guid.NewGuid()}&includeJit=true", JsonOptions));
 
         // Assert
         withJit.Should().HaveCount(3);
@@ -371,7 +371,7 @@ public class TournamentsControllerTests(DatabaseFixture fixture, ITestOutputHelp
         await ApplySuperleagueSeedsAsync();
 
         // Act
-        var response = await Client.GetAsync($"/api/tournaments/{SuperLeagueTournamentId}/teams");
+        var response = await ExecuteAnonymouslyAsync(() => Client.GetAsync($"/api/tournaments/{SuperLeagueTournamentId}/teams"));
 
         // Assert
         response.StatusCode.Should().Be(HttpStatusCode.OK);
@@ -386,7 +386,7 @@ public class TournamentsControllerTests(DatabaseFixture fixture, ITestOutputHelp
     public async Task GetTournamentTeams_ShouldReturnNotFound_WhenTournamentDoesNotExist()
     {
         // Act
-        var response = await Client.GetAsync($"/api/tournaments/{Guid.NewGuid()}/teams");
+        var response = await ExecuteAnonymouslyAsync(() => Client.GetAsync($"/api/tournaments/{Guid.NewGuid()}/teams"));
 
         // Assert
         response.StatusCode.Should().Be(HttpStatusCode.NotFound);

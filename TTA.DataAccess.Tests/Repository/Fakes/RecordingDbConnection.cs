@@ -80,9 +80,9 @@ public sealed class RecordingDbConnection : DbConnection
             Record(CancellationToken.None);
 
         protected override Task<DbDataReader> ExecuteDbDataReaderAsync(CommandBehavior behavior, CancellationToken cancellationToken) =>
-            Task.FromResult(Record(cancellationToken));
+            Task.FromResult<DbDataReader>(Record(cancellationToken));
 
-        private DbDataReader Record(CancellationToken cancellationToken)
+        private DataTableReader Record(CancellationToken cancellationToken)
         {
             var values = _parameters.Items.ToDictionary(p => p.ParameterName, p => p.Value is DBNull ? null : p.Value);
             owner.Commands.Add(new RecordedCommand(CommandText, values, cancellationToken));
