@@ -36,4 +36,19 @@ public interface IClubRepository : IEntityRepositoryBase<Guid, Club>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>A task that represents the asynchronous operation. The task result contains the created club's identifier.</returns>
     Task<Guid> CreateWithOwnershipAsync(Club club, string userId, string userEmail, string userName, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Retrieves all clubs ordered by name.
+    /// </summary>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>A task that represents the asynchronous operation. The task result contains all clubs.</returns>
+    Task<IEnumerable<Club>> GetAllAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Retrieves a club by its unique identifier.
+    /// </summary>
+    /// <param name="id">The unique identifier of the club.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>A task that represents the asynchronous operation. The task result contains the club if found; otherwise, null.</returns>
+    Task<Club?> GetByIdAsync(Guid id, CancellationToken cancellationToken = default);
 }

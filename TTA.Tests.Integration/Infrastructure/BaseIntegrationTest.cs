@@ -163,6 +163,38 @@ public abstract class BaseIntegrationTest(DatabaseFixture fixture) : IAsyncLifet
                 }, tx);
         }
     }
+
+    /// <summary>
+    /// Resets the database (removing any seed applied by the shared fixture) and re-applies
+    /// <c>03-Infrastructure-and-Seed.sql</c> followed by <c>04-Superleague-26-27-R2-GB.sql</c>.
+    /// </summary>
+    /// <returns>A task representing the asynchronous seed operation.</returns>
+    protected async Task ApplySuperleagueSeedsAsync()
+    {
+        await Fixture.ResetDatabaseAsync();
+
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        await conn.ExecuteAsync(await ReadSqlScriptAsync("03-Infrastructure-and-Seed.sql"));
+        await conn.ExecuteAsync(await ReadSqlScriptAsync("04-Superleague-26-27-R2-GB.sql"));
+    }
+
+    private static async Task<string> ReadSqlScriptAsync(string fileName)
+    {
+        var current = new DirectoryInfo(AppContext.BaseDirectory);
+
+        while (current != null)
+        {
+            var candidate = Path.Combine(current.FullName, "TTA.DataAccess", "SQLScripts", fileName);
+            if (File.Exists(candidate))
+            {
+                return await File.ReadAllTextAsync(candidate);
+            }
+
+            current = current.Parent;
+        }
+
+        throw new FileNotFoundException($"Could not locate {fileName} walking up from the test output directory.");
+    }
 }
 
 // Definition of the shared fixture

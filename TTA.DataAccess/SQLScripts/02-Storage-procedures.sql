@@ -318,6 +318,29 @@ RETURNS BOOLEAN AS $$BEGIN
     );
 END;$$ LANGUAGE plpgsql;
 
+/******************************************************************************
+ * Retrieves all clubs ordered by name.
+ ******************************************************************************/
+CREATE OR REPLACE FUNCTION public.get_clubs()
+RETURNS SETOF public.clubs AS $$
+BEGIN
+    RETURN QUERY
+    SELECT * FROM public.clubs
+    ORDER BY name ASC;
+END;
+$$ LANGUAGE plpgsql;
+
+/******************************************************************************
+ * Retrieves a single club by its unique identifier.
+ ******************************************************************************/
+CREATE OR REPLACE FUNCTION public.get_club_by_id(p_id UUID)
+RETURNS SETOF public.clubs AS $$
+BEGIN
+    RETURN QUERY
+    SELECT * FROM public.clubs WHERE id = p_id;
+END;
+$$ LANGUAGE plpgsql;
+
 -- ====================================================
 -- TEAM MANAGEMENT STORED FUNCTIONS & PROCEDURES
 -- ====================================================
@@ -364,6 +387,37 @@ BEGIN
     SELECT * FROM public.teams 
     WHERE clubid = p_club_id
     ORDER BY name ASC;
+END;
+$$ LANGUAGE plpgsql;
+
+/*****************************************************************************
+ * Retrieves all teams ordered by name, optionally filtered by sport.
+ * A NULL p_sport_id returns the teams of every sport.
+ *****************************************************************************/
+CREATE OR REPLACE FUNCTION public.get_teams(p_sport_id UUID DEFAULT NULL)
+RETURNS SETOF public.teams AS $$
+BEGIN
+    RETURN QUERY
+    SELECT * FROM public.teams
+    WHERE (p_sport_id IS NULL OR sportid = p_sport_id)
+    ORDER BY name ASC;
+END;
+$$ LANGUAGE plpgsql;
+
+/*****************************************************************************
+ * Retrieves the distinct teams registered in the player rosters of a tournament,
+ * ordered by name.
+ *****************************************************************************/
+CREATE OR REPLACE FUNCTION public.get_tournament_teams(p_tournament_id UUID)
+RETURNS SETOF public.teams AS $$
+BEGIN
+    RETURN QUERY
+    SELECT t.* FROM public.teams t
+    WHERE EXISTS (
+        SELECT 1 FROM public.playerrosters pr
+        WHERE pr.tournamentid = p_tournament_id AND pr.teamid = t.id
+    )
+    ORDER BY t.name ASC;
 END;
 $$ LANGUAGE plpgsql;
 
@@ -688,6 +742,25 @@ RETURNS SETOF public.tournaments AS $$
 BEGIN
     RETURN QUERY
     SELECT * FROM public.tournaments WHERE id = p_id;
+END;
+$$ LANGUAGE plpgsql;
+
+/*****************************************************************************
+ * Retrieves tournaments ordered by start date (newest first) and then by name.
+ * A NULL p_sport_id returns the tournaments of every sport.
+ * JIT Quick Match sandboxes are excluded unless p_include_jit is TRUE.
+ *****************************************************************************/
+CREATE OR REPLACE FUNCTION public.get_tournaments(
+    p_sport_id UUID DEFAULT NULL,
+    p_include_jit BOOLEAN DEFAULT FALSE
+)
+RETURNS SETOF public.tournaments AS $$
+BEGIN
+    RETURN QUERY
+    SELECT * FROM public.tournaments
+    WHERE (p_sport_id IS NULL OR sportid = p_sport_id)
+      AND (p_include_jit OR isjit = FALSE)
+    ORDER BY startdate DESC, name ASC;
 END;
 $$ LANGUAGE plpgsql;
 

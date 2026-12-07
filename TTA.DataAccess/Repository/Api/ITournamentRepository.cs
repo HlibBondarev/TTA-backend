@@ -23,4 +23,13 @@ public interface ITournamentRepository : IEntityRepositoryBase<Guid, Tournament>
     /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
     /// <returns>A task that represents the asynchronous operation, containing the tournament if found; otherwise, null.</returns>
     Task<Tournament?> GetByIdAsync(Guid id, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Retrieves tournaments ordered by start date (newest first) and then by name using a database storage function.
+    /// </summary>
+    /// <param name="sportId">An optional sport identifier to filter by; <c>null</c> returns tournaments of every sport.</param>
+    /// <param name="includeJit">Whether JIT Quick Match tournaments are included; <c>false</c> by default.</param>
+    /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
+    /// <returns>A task that represents the asynchronous operation, containing the matching tournaments.</returns>
+    Task<IEnumerable<Tournament>> GetAllAsync(Guid? sportId = null, bool includeJit = false, CancellationToken cancellationToken = default);
 }
