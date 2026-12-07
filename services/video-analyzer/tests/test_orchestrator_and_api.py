@@ -213,10 +213,10 @@ def _build_mock_orchestrator(work_dir: Path | None = None) -> VideoAnalysisOrche
     )
 
 
-def test_sample_snapshot_contains_all_34_seeded_waterpolo_definitions(
+def test_sample_snapshot_contains_all_26_seeded_waterpolo_definitions(
     sample_snapshot: MatchSnapshot,
 ) -> None:
-    assert len(sample_snapshot.event_definitions) == 34
+    assert len(sample_snapshot.event_definitions) == 26
     goals = [d for d in sample_snapshot.event_definitions if d.name == "Goal"]
     assert len(goals) == 2
     assert {g.short_name for g in goals} == {"G", "GC"}

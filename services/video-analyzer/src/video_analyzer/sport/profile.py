@@ -1264,7 +1264,7 @@ class WaterPoloProfile(SportProfile):
     _CONCEDED_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.GOAL_CONCEDED})
     # Possession events whose actor holds or releases the ball (#183 event-time refinement).
     _BALL_ACTION_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
-        {wp.GOAL, wp.KEY_PASS, wp.ASSIST, wp.DRIBBLE_ADVANCE, wp.TURNOVER, wp.BAD_PASS}
+        {wp.GOAL, wp.KEY_PASS, wp.ASSIST, wp.TURNOVER, wp.BAD_PASS}
     )
     # An assist is a pass to the scorer: its actor is never the scorer of the linked goal (#207).
     _SCORER_DISTINCT_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.ASSIST})
@@ -1343,7 +1343,6 @@ class WaterPoloProfile(SportProfile):
         wp.TURNOVER: _POSSESSION_CLIP_WINDOW,
         wp.BAD_PASS: _POSSESSION_CLIP_WINDOW,
         wp.BALL_UNDER: _POSSESSION_CLIP_WINDOW,
-        wp.COUNTER_ATTACK_STOPPED: _POSSESSION_CLIP_WINDOW,
         wp.SPRINT_WON: _POSSESSION_CLIP_WINDOW,
         wp.SPRINT_LOST: _POSSESSION_CLIP_WINDOW,
     }
