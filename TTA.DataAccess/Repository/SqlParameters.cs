@@ -20,6 +20,15 @@ public static class SqlParameters
     /// <summary>Parameter name for the sport identifier.</summary>
     public const string SportId = "p_sport_id";
 
+    /// <summary>Parameter name for the club identifier.</summary>
+    public const string ClubId = "p_club_id";
+
+    /// <summary>Parameter name for the tournament identifier.</summary>
+    public const string TournamentId = "p_tournament_id";
+
+    /// <summary>Parameter name for the flag that includes JIT Quick Match tournaments.</summary>
+    public const string IncludeJit = "p_include_jit";
+
     /// <summary>Parameter name for the sport configuration identifier.</summary>
     public const string ConfigurationId = "p_configuration_id";
 

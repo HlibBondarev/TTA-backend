@@ -74,4 +74,16 @@ public class ClubRepository(IDbConnectionFactory connectionFactory)
             cancellationToken: cancellationToken
         );
     }
+
+    /// <inheritdoc />
+    public async Task<IEnumerable<Club>> GetAllAsync(CancellationToken cancellationToken = default)
+    {
+        return await GetAll(SqlStatements.ForClubs.GetClubs, cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public async Task<Club?> GetByIdAsync(Guid id, CancellationToken cancellationToken = default)
+    {
+        return await GetById(id, SqlStatements.ForClubs.GetClubById, cancellationToken);
+    }
 }

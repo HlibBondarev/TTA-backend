@@ -118,6 +118,18 @@ public static class SqlStatements
         /// </summary>
         public const string CheckUserOwnsAnyClub =
             "SELECT auth.check_user_owns_any_club(@UserId)";
+
+        /// <summary>
+        /// SQL to retrieve all clubs ordered by name using public.get_clubs.
+        /// </summary>
+        public const string GetClubs =
+            "SELECT * FROM public.get_clubs()";
+
+        /// <summary>
+        /// SQL to retrieve a single club by its ID using public.get_club_by_id.
+        /// </summary>
+        public const string GetClubById =
+            "SELECT * FROM public.get_club_by_id(@p_id)";
     }
 
     /// <summary>
@@ -142,6 +154,18 @@ public static class SqlStatements
         /// </summary>
         public const string GetTeamById =
             "SELECT * FROM public.get_team_by_id(@p_id)";
+
+        /// <summary>
+        /// SQL to retrieve all teams ordered by name, optionally filtered by sport, using public.get_teams.
+        /// </summary>
+        public const string GetTeams =
+            "SELECT * FROM public.get_teams(@p_sport_id)";
+
+        /// <summary>
+        /// SQL to retrieve the distinct teams registered in the rosters of a tournament using public.get_tournament_teams.
+        /// </summary>
+        public const string GetTournamentTeams =
+            "SELECT * FROM public.get_tournament_teams(@p_tournament_id)";
     }
 
     /// <summary>
@@ -230,6 +254,12 @@ public static class SqlStatements
         /// </summary>
         public const string GetTournamentById =
             "SELECT * FROM public.get_tournament_by_id(@p_id)";
+
+        /// <summary>
+        /// SQL to retrieve tournaments, optionally filtered by sport and including JIT Quick Match tournaments, using public.get_tournaments.
+        /// </summary>
+        public const string GetTournaments =
+            "SELECT * FROM public.get_tournaments(@p_sport_id, @p_include_jit)";
     }
 
     /// <summary>

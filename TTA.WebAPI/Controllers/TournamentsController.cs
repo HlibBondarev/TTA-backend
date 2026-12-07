@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using TTA.BusinessLogic.Features.Matches.DTOs;
 using TTA.BusinessLogic.Features.Matches.Queries;
+using TTA.BusinessLogic.Features.Teams.DTOs;
 using TTA.BusinessLogic.Features.Tournaments.DTOs;
 using TTA.BusinessLogic.Features.Tournaments.Queries;
 using TTA.WebAPI.Authorization;
@@ -30,6 +31,50 @@ public class TournamentsController(
     private readonly IMediator _mediator = mediator;
     private readonly ILogger<TournamentsController> _logger = logger;
     private readonly Auth0Settings _auth0Settings = auth0Settings;
+
+    /// <summary>
+    /// Retrieves the tournament catalog, ordered by start date (newest first) and then by name.
+    /// </summary>
+    /// <param name="sportId">An optional sport identifier to filter by.</param>
+    /// <param name="includeJit">Whether JIT Quick Match tournaments are included. Defaults to <c>false</c>.</param>
+    /// <param name="cancellationToken">The token to monitor for cancellation requests.</param>
+    /// <returns>The matching tournaments.</returns>
+    /// <response code="200">Returns the list of tournaments. Returns an empty list if none match.</response>
+    [AllowAnonymous]
+    [HttpGet]
+    [ProducesResponseType(typeof(IEnumerable<TournamentResponse>), StatusCodes.Status200OK)]
+    public async Task<IActionResult> GetAll(
+        [FromQuery] Guid? sportId,
+        [FromQuery] bool includeJit = false,
+        CancellationToken cancellationToken = default)
+    {
+        _logger.LogInformation("Executing GetAll action for tournaments (SportId: {SportId}, IncludeJit: {IncludeJit}).", sportId, includeJit);
+
+        var result = await _mediator.Send(new GetTournamentsQuery(sportId, includeJit), cancellationToken);
+
+        return Ok(result);
+    }
+
+    /// <summary>
+    /// Retrieves the teams registered in the player rosters of a tournament, ordered by name.
+    /// </summary>
+    /// <param name="tournamentId">The unique identifier of the tournament.</param>
+    /// <param name="cancellationToken">The token to monitor for cancellation requests.</param>
+    /// <returns>The teams registered in the tournament.</returns>
+    /// <response code="200">Returns the list of teams. Returns an empty list if the tournament has no rosters.</response>
+    /// <response code="404">If the tournament was not found.</response>
+    [AllowAnonymous]
+    [HttpGet("{tournamentId:guid}/teams")]
+    [ProducesResponseType(typeof(IEnumerable<TeamResponse>), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> GetTeams([FromRoute] Guid tournamentId, CancellationToken cancellationToken)
+    {
+        _logger.LogInformation("Executing GetTeams action for tournament {TournamentId}.", tournamentId);
+
+        var result = await _mediator.Send(new GetTournamentTeamsQuery(tournamentId), cancellationToken);
+
+        return Ok(result);
+    }
 
     /// <summary>
     /// Creates a new tournament.

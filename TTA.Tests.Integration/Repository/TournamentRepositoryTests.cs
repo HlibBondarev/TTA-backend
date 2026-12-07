@@ -141,6 +141,89 @@ public class TournamentRepositoryTests : BaseIntegrationTest
 
     #endregion
 
+    #region Catalog (list) queries
+
+    private static readonly Guid WaterpoloSportId = Guid.Parse("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f5f");
+    private static readonly Guid SuperLeagueTournamentId = Guid.Parse("33333333-3333-3333-0238-000000000001");
+    private static readonly Guid JitTournamentId = Guid.Parse("33333333-3333-3333-3333-000000000070");
+    private static readonly Guid JitAltTournamentId = Guid.Parse("33333333-3333-3333-3333-000000000071");
+
+    /// <summary>
+    /// Verifies that JIT Quick Match tournaments are hidden by default, leaving only the Super League tournament.
+    /// </summary>
+    [Fact]
+    public async Task GetTournaments_ShouldHideJitTournaments_ByDefault()
+    {
+        // Arrange
+        await ApplySuperleagueSeedsAsync();
+
+        // Act
+        var result = (await _repository.GetAllAsync(cancellationToken: CancellationToken.None)).ToList();
+
+        // Assert
+        result.Should().ContainSingle().Which.Id.Should().Be(SuperLeagueTournamentId);
+    }
+
+    /// <summary>
+    /// Verifies that <c>includeJit: true</c> adds both JIT sandboxes, newest tournaments first.
+    /// </summary>
+    [Fact]
+    public async Task GetTournaments_ShouldIncludeJitTournaments_WhenIncludeJitIsTrue()
+    {
+        // Arrange
+        await ApplySuperleagueSeedsAsync();
+
+        // Act
+        var result = (await _repository.GetAllAsync(includeJit: true)).ToList();
+
+        // Assert
+        result.Select(t => t.Id).Should().BeEquivalentTo([SuperLeagueTournamentId, JitTournamentId, JitAltTournamentId]);
+        result.Should().BeInDescendingOrder(t => t.StartDate);
+    }
+
+    /// <summary>
+    /// Verifies that tournaments are ordered by start date descending and then by name ascending.
+    /// </summary>
+    [Fact]
+    public async Task GetTournaments_ShouldOrderByStartDateDescendingThenNameAscending()
+    {
+        // Arrange
+        await ApplySuperleagueSeedsAsync();
+        var sameStart = new DateTime(2031, 1, 1, 10, 0, 0, DateTimeKind.Utc);
+        var zetaId = await InsertSuperLeagueTournamentCopyAsync("Zeta Cup", sameStart);
+        var alphaId = await InsertSuperLeagueTournamentCopyAsync("Alpha Cup", sameStart);
+
+        // Act
+        var result = (await _repository.GetAllAsync()).ToList();
+
+        // Assert
+        result.Select(t => t.Id).Should().Equal(alphaId, zetaId, SuperLeagueTournamentId);
+    }
+
+    /// <summary>
+    /// Verifies that the sport filter keeps matching tournaments only, and that an unknown sport yields an empty list.
+    /// </summary>
+    [Fact]
+    public async Task GetTournaments_ShouldFilterBySport()
+    {
+        // Arrange
+        await ApplySuperleagueSeedsAsync();
+        var otherSportId = await SeedOtherSportAsync();
+
+        // Act
+        var waterpolo = (await _repository.GetAllAsync(WaterpoloSportId, true)).ToList();
+        var other = (await _repository.GetAllAsync(otherSportId, true)).ToList();
+        var unknown = (await _repository.GetAllAsync(Guid.NewGuid(), true)).ToList();
+
+        // Assert
+        waterpolo.Should().HaveCount(3).And.OnlyContain(t => t.SportId == WaterpoloSportId);
+        other.Should().BeEmpty();
+        unknown.Should().BeEmpty();
+    }
+
+    #endregion
+
+
     #region Helpers
 
     /// <summary>

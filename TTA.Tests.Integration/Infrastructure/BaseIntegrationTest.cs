@@ -163,6 +163,67 @@ public abstract class BaseIntegrationTest(DatabaseFixture fixture) : IAsyncLifet
                 }, tx);
         }
     }
+
+    /// <summary>
+    /// Resets the database (removing any seed applied by the shared fixture) and re-applies
+    /// <c>03-Infrastructure-and-Seed.sql</c> followed by <c>04-Superleague-26-27-R2-GB.sql</c>.
+    /// </summary>
+    /// <returns>A task representing the asynchronous seed operation.</returns>
+    protected async Task ApplySuperleagueSeedsAsync()
+    {
+        await Fixture.ResetDatabaseAsync();
+
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        await conn.ExecuteAsync(await ReadSqlScriptAsync("03-Infrastructure-and-Seed.sql"));
+        await conn.ExecuteAsync(await ReadSqlScriptAsync("04-Superleague-26-27-R2-GB.sql"));
+    }
+
+    /// <summary>
+    /// Seeds an additional sport (with its default configuration) that has no tournaments or teams.
+    /// </summary>
+    /// <returns>The identifier of the seeded sport.</returns>
+    protected async Task<Guid> SeedOtherSportAsync()
+    {
+        var sportId = Guid.NewGuid();
+        await SeedSportWithConfigAsync(sportId, "Football", "FB", Guid.NewGuid());
+        return sportId;
+    }
+
+    /// <summary>
+    /// Inserts a copy of the seeded Super League tournament with a different name and start date.
+    /// </summary>
+    /// <param name="name">The name of the new tournament.</param>
+    /// <param name="startDate">The start date of the new tournament.</param>
+    /// <returns>The identifier of the inserted tournament.</returns>
+    protected async Task<Guid> InsertSuperLeagueTournamentCopyAsync(string name, DateTime startDate)
+    {
+        var id = Guid.NewGuid();
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        await conn.ExecuteAsync(@"
+            INSERT INTO public.tournaments (id, sportid, configurationid, cityid, ownerid, name, isjit, startdate, createdat)
+            SELECT @id, sportid, configurationid, cityid, ownerid, @name, FALSE, @startDate, NOW()
+            FROM public.tournaments WHERE id = @sourceId",
+            new { id, name, startDate, sourceId = Guid.Parse("33333333-3333-3333-0238-000000000001") });
+        return id;
+    }
+
+    private static async Task<string> ReadSqlScriptAsync(string fileName)
+    {
+        var current = new DirectoryInfo(AppContext.BaseDirectory);
+
+        while (current != null)
+        {
+            var candidate = Path.Combine(current.FullName, "TTA.DataAccess", "SQLScripts", fileName);
+            if (File.Exists(candidate))
+            {
+                return await File.ReadAllTextAsync(candidate);
+            }
+
+            current = current.Parent;
+        }
+
+        throw new FileNotFoundException($"Could not locate {fileName} walking up from the test output directory.");
+    }
 }
 
 // Definition of the shared fixture

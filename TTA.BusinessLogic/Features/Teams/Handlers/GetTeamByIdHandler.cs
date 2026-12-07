@@ -39,13 +39,6 @@ public class GetTeamByIdHandler(
             throw new NotFoundException($"Team with ID '{request.TeamId}' was not found.");
         }
 
-        return new TeamResponse(
-            team.Id,
-            team.ClubId,
-            team.SportId,
-            team.Name,
-            team.MinBirthYear,
-            (int)team.Gender,
-            team.CreatedAt);
+        return team.ToResponse();
     }
 }

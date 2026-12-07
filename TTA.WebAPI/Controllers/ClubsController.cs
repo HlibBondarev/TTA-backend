@@ -5,9 +5,11 @@ using Microsoft.AspNetCore.Mvc;
 using TTA.BusinessLogic.Features.Clubs.Commands;
 using TTA.BusinessLogic.Features.Clubs.DTOs;
 using TTA.BusinessLogic.Features.Players.Commands;
+using TTA.BusinessLogic.Features.Clubs.Queries;
 using TTA.BusinessLogic.Features.Players.DTOs;
 using TTA.BusinessLogic.Features.Teams.Commands;
 using TTA.BusinessLogic.Features.Teams.DTOs;
+using TTA.BusinessLogic.Features.Teams.Queries;
 using TTA.WebAPI.Authorization;
 using TTA.WebAPI.Extensions;
 
@@ -33,6 +35,45 @@ public class ClubsController(
     private readonly IMediator _mediator = mediator;
     private readonly ILogger<ClubsController> _logger = logger;
     private readonly Auth0Settings _auth0Settings = auth0Settings;
+
+    /// <summary>
+    /// Retrieves all clubs ordered by name.
+    /// </summary>
+    /// <param name="cancellationToken">The token to monitor for cancellation requests.</param>
+    /// <returns>The list of clubs.</returns>
+    /// <response code="200">Returns the list of clubs. Returns an empty list if none exist.</response>
+    [AllowAnonymous]
+    [HttpGet]
+    [ProducesResponseType(typeof(IEnumerable<ClubResponse>), StatusCodes.Status200OK)]
+    public async Task<IActionResult> GetAll(CancellationToken cancellationToken)
+    {
+        _logger.LogInformation("Executing GetAll action for clubs.");
+
+        var result = await _mediator.Send(new GetClubsQuery(), cancellationToken);
+
+        return Ok(result);
+    }
+
+    /// <summary>
+    /// Retrieves the teams of a specific club ordered by name.
+    /// </summary>
+    /// <param name="clubId">The unique identifier of the club.</param>
+    /// <param name="cancellationToken">The token to monitor for cancellation requests.</param>
+    /// <returns>The teams belonging to the club.</returns>
+    /// <response code="200">Returns the list of teams. Returns an empty list if the club has no teams.</response>
+    /// <response code="404">If the club was not found.</response>
+    [AllowAnonymous]
+    [HttpGet("{clubId:guid}/teams")]
+    [ProducesResponseType(typeof(IEnumerable<TeamResponse>), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> GetTeams([FromRoute] Guid clubId, CancellationToken cancellationToken)
+    {
+        _logger.LogInformation("Executing GetTeams action for club {ClubId}.", clubId);
+
+        var result = await _mediator.Send(new GetTeamsByClubQuery(clubId), cancellationToken);
+
+        return Ok(result);
+    }
 
     /// <summary>
     /// Creates a new club and assigns the current user as the owner.
