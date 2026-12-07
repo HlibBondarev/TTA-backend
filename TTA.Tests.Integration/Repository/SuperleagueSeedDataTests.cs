@@ -137,6 +137,41 @@ public class SuperleagueSeedDataTests(DatabaseFixture fixture) : BaseIntegration
     }
 
     /// <summary>
+    /// Verifies that when <c>Ukraine</c> already exists under a 3-letter ISO code (<c>UKR</c>), applying
+    /// <c>04-Superleague-26-27-R2-GB.sql</c> preserves the pre-existing country ID, attaches all four oblasts to it,
+    /// and remains idempotent on re-execution.
+    /// </summary>
+    [Fact]
+    public async Task Seed_ShouldPreservePreExistingUkraineCountryId_WhenCountryExistsWithThreeLetterCode()
+    {
+        // Arrange
+        await Fixture.ResetDatabaseAsync();
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        await conn.ExecuteAsync(await ReadSeedScriptAsync(BaseSeedFileName));
+        var preExistingId = await conn.ExecuteScalarAsync<int>(
+            "INSERT INTO public.countries (name, code) VALUES ('Ukraine', 'UKR') RETURNING id");
+        var superleagueSql = await ReadSeedScriptAsync(SuperleagueSeedFileName);
+
+        // Act
+        await conn.ExecuteAsync(superleagueSql);
+        await conn.ExecuteAsync(superleagueSql);
+
+        // Assert
+        var ukraineRows = (await conn.QueryAsync<(int Id, string Code)>(
+            "SELECT id, code FROM public.countries WHERE name = 'Ukraine' OR code = 'UA'")).ToList();
+        var regions = (await conn.QueryAsync<string>(
+            "SELECT name FROM public.regions WHERE countryid = @countryId",
+            new { countryId = preExistingId })).ToList();
+        var matches = await conn.ExecuteScalarAsync<int>(
+            "SELECT COUNT(*) FROM public.matches WHERE tournamentid = @tournamentId",
+            new { tournamentId = TournamentId });
+
+        ukraineRows.Should().ContainSingle().Which.Should().Be((preExistingId, "UKR"));
+        regions.Should().BeEquivalentTo(["Donetsk Oblast", "Lviv Oblast", "Kharkiv Oblast", "Dnipropetrovsk Oblast"]);
+        matches.Should().Be(MatchCount);
+    }
+
+    /// <summary>
     /// Verifies that six clubs are seeded, each with one male Waterpolo team of the same name and no birth year limit.
     /// </summary>
     [Fact]

@@ -59,7 +59,11 @@ BEGIN
     VALUES ('Ukraine', 'UA')
     ON CONFLICT DO NOTHING;
 
-    SELECT id INTO v_country_id FROM public.countries WHERE code = 'UA';
+    SELECT id INTO v_country_id
+    FROM public.countries
+    WHERE code = 'UA' OR name = 'Ukraine'
+    ORDER BY CASE WHEN code = 'UA' THEN 0 ELSE 1 END
+    LIMIT 1;
 
     INSERT INTO public.regions (countryid, name) VALUES
     (v_country_id, 'Donetsk Oblast'),
