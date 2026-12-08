@@ -1023,6 +1023,126 @@ public class CreateTimeAnchorsHandlerTests
     }
 
     /// <summary>
+    /// Verifies that an invalid (orphaned) stored timeline of the guest team, such as a <c>PeriodEnd</c> left after its
+    /// <c>PeriodStart</c> was deleted, does not block a valid home team batch, because only the timelines of the teams
+    /// present in the batch are validated.
+    /// </summary>
+    [Fact]
+    public async Task Handle_ShouldCreateHomeAnchor_WhenGuestStoredTimelineIsOrphaned()
+    {
+        // Arrange
+        var matchId = Guid.NewGuid();
+        var baseTime = new DateTime(2026, 8, 8, 14, 0, 0, DateTimeKind.Utc);
+        SetupMatchWithAnchors(matchId, [CreateOrphanedGuestPeriodEnd(matchId, baseTime)]);
+
+        var request = new CreateTimeAnchorRequest(Guid.NewGuid(), HomeTeamId, 1, TimeAnchorType.PeriodStart, baseTime.AddMinutes(1));
+        var command = new CreateTimeAnchorsCommand(matchId, [request]);
+
+        _timeAnchorRepositoryMock
+            .Setup(r => r.UpsertAsync(It.IsAny<IEnumerable<TimeAnchor>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((IEnumerable<TimeAnchor> anchors, CancellationToken _) => anchors);
+
+        // Act
+        var result = await _handler.Handle(command, CancellationToken.None);
+
+        // Assert
+        result.Should().ContainSingle().Which.Should().Be(request.Id);
+        _timeAnchorRepositoryMock.Verify(r => r.UpsertAsync(
+            It.Is<IEnumerable<TimeAnchor>>(a => a.Single().TeamId == HomeTeamId), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    /// <summary>
+    /// Verifies that a mixed-team batch still validates the stored timeline of every team it contains: an orphaned
+    /// guest <c>PeriodEnd</c> followed by a new guest <c>PeriodStart</c> is rejected even though the home anchor is valid.
+    /// </summary>
+    [Fact]
+    public async Task Handle_ShouldThrowConflictException_WhenMixedTeamBatchIncludesTeamWithOrphanedStoredTimeline()
+    {
+        // Arrange
+        var matchId = Guid.NewGuid();
+        var baseTime = new DateTime(2026, 8, 8, 14, 0, 0, DateTimeKind.Utc);
+        SetupMatchWithAnchors(matchId, [CreateOrphanedGuestPeriodEnd(matchId, baseTime)]);
+
+        var requests = new List<CreateTimeAnchorRequest>
+        {
+            new(Guid.NewGuid(), HomeTeamId, 1, TimeAnchorType.PeriodStart, baseTime.AddMinutes(1)),
+            new(Guid.NewGuid(), GuestTeamId, 1, TimeAnchorType.PeriodStart, baseTime.AddMinutes(2))
+        };
+        var command = new CreateTimeAnchorsCommand(matchId, requests);
+
+        // Act
+        var act = async () => await _handler.Handle(command, CancellationToken.None);
+
+        // Assert
+        await act.Should().ThrowAsync<ConflictException>()
+            .WithMessage("Cannot end period 1 before it starts.");
+
+        _timeAnchorRepositoryMock.Verify(r => r.UpsertAsync(
+            It.IsAny<IEnumerable<TimeAnchor>>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    /// <summary>
+    /// Verifies that stored anchors of a team absent from the batch are still used for identifier collision checks:
+    /// reusing the identifier of an orphaned guest anchor for a home anchor is rejected.
+    /// </summary>
+    [Fact]
+    public async Task Handle_ShouldThrowConflictException_WhenHomeBatchReusesIdOfExcludedGuestAnchor()
+    {
+        // Arrange
+        var matchId = Guid.NewGuid();
+        var baseTime = new DateTime(2026, 8, 8, 14, 0, 0, DateTimeKind.Utc);
+        var guestAnchor = CreateOrphanedGuestPeriodEnd(matchId, baseTime);
+        SetupMatchWithAnchors(matchId, [guestAnchor]);
+
+        var request = new CreateTimeAnchorRequest(guestAnchor.Id, HomeTeamId, 1, TimeAnchorType.PeriodStart, baseTime.AddMinutes(1));
+        var command = new CreateTimeAnchorsCommand(matchId, [request]);
+
+        // Act
+        var act = async () => await _handler.Handle(command, CancellationToken.None);
+
+        // Assert
+        await act.Should().ThrowAsync<ConflictException>()
+            .WithMessage($"Time anchor with ID {guestAnchor.Id} already exists with different parameters.");
+
+        _timeAnchorRepositoryMock.Verify(r => r.UpsertAsync(
+            It.IsAny<IEnumerable<TimeAnchor>>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    /// <summary>
+    /// Configures the match repository to return a match between the home and guest teams and the time anchor
+    /// repository to return the given persisted anchors for that match.
+    /// </summary>
+    /// <param name="matchId">The match identifier.</param>
+    /// <param name="existingAnchors">The persisted anchors of both teams.</param>
+    private void SetupMatchWithAnchors(Guid matchId, List<TimeAnchor> existingAnchors)
+    {
+        _matchRepositoryMock
+            .Setup(r => r.GetByIdAsync(matchId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Match { Id = matchId, HomeTeamId = HomeTeamId, GuestTeamId = GuestTeamId });
+
+        _timeAnchorRepositoryMock
+            .Setup(r => r.GetMatchAnchorsAsync(matchId, null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(existingAnchors);
+    }
+
+    /// <summary>
+    /// Creates a persisted guest <c>PeriodEnd</c> anchor for period 1 without a matching <c>PeriodStart</c>.
+    /// </summary>
+    /// <param name="matchId">The match identifier.</param>
+    /// <param name="timestamp">The anchor timestamp.</param>
+    /// <returns>The orphaned guest anchor.</returns>
+    private static TimeAnchor CreateOrphanedGuestPeriodEnd(Guid matchId, DateTime timestamp)
+        => new()
+        {
+            Id = Guid.NewGuid(),
+            MatchId = matchId,
+            TeamId = GuestTeamId,
+            PeriodNumber = 1,
+            Type = TimeAnchorType.PeriodEnd,
+            Timestamp = timestamp
+        };
+
+    /// <summary>
     /// Builds a complete four-period timeline (PeriodStart / PeriodEnd per period) for a team perspective.
     /// </summary>
     /// <param name="teamId">The team perspective identifier.</param>

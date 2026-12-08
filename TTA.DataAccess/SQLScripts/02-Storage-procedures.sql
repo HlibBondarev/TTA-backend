@@ -2537,6 +2537,7 @@ DECLARE
     v_segment_end TIMESTAMPTZ;
     v_count INT;
     v_i INT;
+    v_missing_period INT;
 BEGIN
     -- 1. Retrieve the nominal period duration from sport configuration
     SELECT sc.perioddurationminutes INTO v_nominal_minutes
@@ -2549,24 +2550,27 @@ BEGIN
         RAISE EXCEPTION 'Invalid sport configuration or nominal period duration for match %', p_match_id;
     END IF;
 
-    -- Check if the target team's time anchors are missing AND target team events actually exist
-    IF NOT EXISTS (
-        SELECT 1
-        FROM public.timeanchors
-        WHERE matchid = p_match_id
-          AND teamid = p_team_id
-    ) THEN
-        IF EXISTS (
-            SELECT 1 
-            FROM public.gameevents ge
-            INNER JOIN public.matchlineups ml ON ge.matchlineupid = ml.id
-            INNER JOIN public.playerrosters pr ON ml.playerrosterid = pr.id
-            WHERE ml.matchid = p_match_id
-              AND pr.teamid = p_team_id
-        ) THEN
-            RAISE EXCEPTION 'No time anchors found for match %, team %, but target team events exist', p_match_id, p_team_id
-                USING ERRCODE = 'P0001';
-        END IF;
+    -- Check that every period containing target team events has anchors for the target team
+    SELECT ge.periodnumber INTO v_missing_period
+    FROM public.gameevents ge
+    INNER JOIN public.matchlineups ml ON ge.matchlineupid = ml.id
+    INNER JOIN public.playerrosters pr ON ml.playerrosterid = pr.id
+    WHERE ml.matchid = p_match_id
+      AND pr.teamid = p_team_id
+      AND NOT EXISTS (
+          SELECT 1
+          FROM public.timeanchors ta
+          WHERE ta.matchid = p_match_id
+            AND ta.teamid = p_team_id
+            AND ta.periodnumber = ge.periodnumber
+      )
+    ORDER BY ge.periodnumber ASC
+    LIMIT 1;
+
+    IF v_missing_period IS NOT NULL THEN
+        RAISE EXCEPTION 'No time anchors found for match %, team %, period %, but target team events exist',
+            p_match_id, p_team_id, v_missing_period
+            USING ERRCODE = 'P0001';
     END IF;
 
     -- 2. Loop through each period scope represented in the target team's anchors

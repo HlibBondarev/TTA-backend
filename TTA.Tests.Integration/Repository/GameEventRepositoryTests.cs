@@ -307,6 +307,80 @@ public class GameEventRepositoryTests : BaseIntegrationTest
     }
 
     /// <summary>
+    /// Verifies that <see cref="GameEventRepository.NormalizeMatchEventsTimeAsync"/> rejects a period that contains target
+    /// team events but no target team anchors, even when the target team has anchors for another period and the opponent
+    /// has anchors for the missing period, and that the whole normalization is rolled back.
+    /// </summary>
+    [Fact]
+    public async Task NormalizeMatchEventsTimeAsync_ShouldRaiseP0001_WhenTargetTeamEventPeriodHasNoTargetTeamAnchors()
+    {
+        // Arrange
+        var context = await SeedEventEnvironmentAsync();
+        var guest = await SeedGuestTeamLineupAsync(context.MatchId);
+        var homeTeamId = await GetHomeTeamIdAsync(context.MatchId);
+        var start = new DateTime(2026, 8, 8, 14, 0, 0, DateTimeKind.Utc);
+        var secondPeriodStart = start.AddMinutes(15);
+
+        await InsertPeriodAnchorsAsync(context.MatchId, homeTeamId, 1,
+            (TimeAnchorType.PeriodStart, start),
+            (TimeAnchorType.PeriodEnd, start.AddMinutes(10)));
+        await InsertPeriodAnchorsAsync(context.MatchId, guest.TeamId, 2,
+            (TimeAnchorType.PeriodStart, secondPeriodStart),
+            (TimeAnchorType.PeriodEnd, secondPeriodStart.AddMinutes(10)));
+
+        var firstPeriodEvent = CreateEventModel(context.LineupId, context.DefinitionId);
+        firstPeriodEvent.EventTimestamp = start.AddMinutes(5);
+        var secondPeriodEvent = CreateEventModel(context.LineupId, context.DefinitionId);
+        secondPeriodEvent.PeriodNumber = 2;
+        secondPeriodEvent.EventTimestamp = secondPeriodStart.AddMinutes(5);
+        await _repository.UpsertAsync([firstPeriodEvent, secondPeriodEvent]);
+
+        // Act
+        var act = async () => await _repository.NormalizeMatchEventsTimeAsync(context.MatchId, homeTeamId);
+
+        // Assert
+        (await act.Should().ThrowAsync<PostgresException>()).Which.SqlState.Should().Be("P0001");
+
+        (await _repository.GetByIdAsync(firstPeriodEvent.Id))!.NormalizedMatchTime
+            .Should().Be(firstPeriodEvent.NormalizedMatchTime);
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="GameEventRepository.NormalizeMatchEventsTimeAsync"/> is a no-op when the target team has
+    /// no game events, whether or not the target team has (possibly incomplete) anchors, and that opponent events are untouched.
+    /// </summary>
+    /// <param name="withTargetTeamAnchors">Whether the target team has an incomplete anchor timeline.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NormalizeMatchEventsTimeAsync_ShouldBeNoOp_WhenTargetTeamHasNoEvents(bool withTargetTeamAnchors)
+    {
+        // Arrange
+        var context = await SeedEventEnvironmentAsync();
+        var guest = await SeedGuestTeamLineupAsync(context.MatchId);
+        var homeTeamId = await GetHomeTeamIdAsync(context.MatchId);
+        var start = new DateTime(2026, 8, 8, 14, 0, 0, DateTimeKind.Utc);
+
+        if (withTargetTeamAnchors)
+        {
+            await InsertAnchorsAsync(context.MatchId, homeTeamId, (TimeAnchorType.PeriodStart, start));
+        }
+
+        var guestEvent = CreateEventModel(guest.LineupId, context.DefinitionId);
+        guestEvent.EventTimestamp = start.AddMinutes(5);
+        await _repository.UpsertAsync([guestEvent]);
+
+        // Act
+        var act = async () => await _repository.NormalizeMatchEventsTimeAsync(context.MatchId, homeTeamId);
+
+        // Assert
+        await act.Should().NotThrowAsync();
+
+        (await _repository.GetByIdAsync(guestEvent.Id))!.NormalizedMatchTime
+            .Should().Be(guestEvent.NormalizedMatchTime);
+    }
+
+    /// <summary>
     /// Verifies that <see cref="GameEventRepository.UpsertAsync"/> correctly persists and retrieves both general location 
     /// coordinates and shot coordinates when the event definition has <c>isshot = true</c>.
     /// </summary>
@@ -590,15 +664,22 @@ public class GameEventRepositoryTests : BaseIntegrationTest
     /// <summary>
     /// Inserts period 1 time anchors for a team perspective of a match.
     /// </summary>
-    private async Task InsertAnchorsAsync(Guid matchId, Guid teamId, params (TimeAnchorType Type, DateTime Timestamp)[] anchors)
+    private Task InsertAnchorsAsync(Guid matchId, Guid teamId, params (TimeAnchorType Type, DateTime Timestamp)[] anchors)
+        => InsertPeriodAnchorsAsync(matchId, teamId, 1, anchors);
+
+    /// <summary>
+    /// Inserts time anchors of the given period for a team perspective of a match.
+    /// </summary>
+    private async Task InsertPeriodAnchorsAsync(
+        Guid matchId, Guid teamId, int periodNumber, params (TimeAnchorType Type, DateTime Timestamp)[] anchors)
     {
         using var conn = Fixture.ConnectionFactory.CreateConnection();
         foreach (var (type, timestamp) in anchors)
         {
             await conn.ExecuteAsync(@"
                 INSERT INTO public.timeanchors (id, matchid, teamid, periodnumber, type, timestamp)
-                VALUES (@id, @mid, @tid, 1, @type, @ts);",
-                new { id = Guid.NewGuid(), mid = matchId, tid = teamId, type = (int)type, ts = timestamp });
+                VALUES (@id, @mid, @tid, @period, @type, @ts);",
+                new { id = Guid.NewGuid(), mid = matchId, tid = teamId, period = periodNumber, type = (int)type, ts = timestamp });
         }
     }
 

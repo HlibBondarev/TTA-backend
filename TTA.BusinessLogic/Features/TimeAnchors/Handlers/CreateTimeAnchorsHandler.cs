@@ -107,16 +107,19 @@ public class CreateTimeAnchorsHandler(
 
     /// <summary>
     /// Merges persisted and candidate anchors into a single chronological timeline, with candidates
-    /// replacing persisted anchors that share the same identifier.
+    /// replacing persisted anchors that share the same identifier. Only persisted anchors of the team
+    /// perspectives present in the candidate batch are included, so an invalid stored timeline of a team
+    /// that is not being recorded cannot block the request.
     /// </summary>
-    /// <param name="existingAnchors">The anchors already persisted for the match.</param>
+    /// <param name="existingAnchors">The anchors already persisted for the match (both teams).</param>
     /// <param name="candidates">The candidate anchors being recorded.</param>
-    /// <returns>The merged anchors ordered by timestamp and identifier.</returns>
+    /// <returns>The merged anchors of the candidate teams, ordered by timestamp and identifier.</returns>
     private static List<TimeAnchor> MergeTimeline(List<TimeAnchor> existingAnchors, List<TimeAnchor> candidates)
     {
         var candidateIds = candidates.Select(c => c.Id).ToHashSet();
+        var candidateTeams = candidates.Select(c => c.TeamId).ToHashSet();
         return existingAnchors
-            .Where(a => !candidateIds.Contains(a.Id))
+            .Where(a => candidateTeams.Contains(a.TeamId) && !candidateIds.Contains(a.Id))
             .Concat(candidates)
             .OrderBy(a => a.Timestamp)
             .ThenBy(a => a.Id)
@@ -127,7 +130,7 @@ public class CreateTimeAnchorsHandler(
     /// Validates that the full chronological sequence of anchors follows state machine transition rules.
     /// Each team perspective and period pair has an independent state machine.
     /// </summary>
-    /// <param name="anchors">The complete list of match anchors (both teams), ordered by timestamp.</param>
+    /// <param name="anchors">The merged anchors of the team perspectives being recorded, ordered by timestamp.</param>
     private static void ValidateSequence(List<TimeAnchor> anchors)
     {
         var periodGroups = anchors.GroupBy(a => (a.TeamId, a.PeriodNumber));
