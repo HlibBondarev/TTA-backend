@@ -3,6 +3,8 @@ using Microsoft.Extensions.Logging;
 using Npgsql;
 using TTA.BusinessLogic.Features.Matches.Commands;
 using TTA.BusinessLogic.Features.Matches.DTOs;
+using TTA.BusinessLogic.Features.TimeAnchors;
+using TTA.BusinessLogic.Features.TimeAnchors.Commands;
 using TTA.Common.Exceptions;
 using TTA.DataAccess.Repository.Api;
 
@@ -21,13 +23,16 @@ public class SyncMatchBatchHandler(
     private readonly ILogger<SyncMatchBatchHandler> _logger = logger;
 
     /// <summary>
-    /// Validates match existence, maps DTO requests to domain models, and executes batch database synchronization.
+    /// Validates match existence and anchor team participation, maps DTO requests to domain models,
+    /// and executes batch database synchronization.
     /// </summary>
     /// <param name="request">The command containing batch requests and match context.</param>
     /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
     /// <returns>A response containing collections of confirmed entity identifiers.</returns>
     /// <exception cref="NotFoundException">Thrown when the specified match is not found.</exception>
-    /// <exception cref="ConflictException">Thrown when database constraints or business rules fail.</exception>
+    /// <exception cref="ConflictException">
+    /// Thrown when an anchor references a team that does not participate in the match, or when database constraints or business rules fail.
+    /// </exception>
     public async Task<MatchSyncBatchResponse> Handle(SyncMatchBatchCommand request, CancellationToken cancellationToken)
     {
         var matchId = request.MatchId;
@@ -41,7 +46,8 @@ public class SyncMatchBatchHandler(
         }
 
         var events = request.Request.Events.Select(e => e.ToModel());
-        var anchors = request.Request.Anchors.Select(a => a.ToModel(matchId));
+        var anchors = request.Request.Anchors.ToModel(matchId);
+        TimeAnchorTeamScopeGuard.EnsureTeamsParticipate(match, anchors);
         var presences = request.Request.Presences.Select(p => p.ToModel());
 
         try

@@ -40,6 +40,7 @@ public class MatchSyncBatchRequestValidatorTests
 
         var validAnchor = new CreateTimeAnchorRequest(
             Id: Guid.NewGuid(),
+            TeamId: Guid.NewGuid(),
             PeriodNumber: 1,
             Type: TimeAnchorType.PeriodStart,
             Timestamp: DateTime.UtcNow);
@@ -97,6 +98,33 @@ public class MatchSyncBatchRequestValidatorTests
         result.ShouldHaveValidationErrorFor("Events[0].Id");
         result.ShouldHaveValidationErrorFor("Presences[0].MatchLineupId");
         result.ShouldHaveValidationErrorFor("Presences[0].PeriodNumber");
+    }
+
+    /// <summary>
+    /// Verifies that the nested anchor validator rejects an anchor without a team perspective.
+    /// </summary>
+    [Fact]
+    public void Validator_ShouldHaveError_WhenAnchorTeamIdIsEmpty()
+    {
+        // Arrange
+        var anchorWithoutTeam = new CreateTimeAnchorRequest(
+            Id: Guid.NewGuid(),
+            TeamId: Guid.Empty,
+            PeriodNumber: 1,
+            Type: TimeAnchorType.PeriodStart,
+            Timestamp: DateTime.UtcNow);
+
+        var request = new MatchSyncBatchRequest(
+            Events: [],
+            Anchors: [anchorWithoutTeam],
+            Presences: []);
+
+        // Act
+        var result = _validator.TestValidate(request);
+
+        // Assert
+        result.ShouldHaveValidationErrorFor("Anchors[0].TeamId")
+            .WithErrorMessage("Team ID is required.");
     }
 
     /// <summary>

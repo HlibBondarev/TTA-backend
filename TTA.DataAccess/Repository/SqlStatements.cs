@@ -586,10 +586,11 @@ public static class SqlStatements
             "SELECT * FROM public.get_time_anchor_by_id(@p_id);";
 
         /// <summary>
-        /// Invokes the storage function to retrieve all time anchors for a specific match.
+        /// Invokes the storage function to retrieve the time anchors of a specific match,
+        /// optionally scoped to a single team perspective (a <c>NULL</c> <c>@p_team_id</c> returns both teams).
         /// </summary>
         public const string GetMatchAnchors =
-            "SELECT * FROM public.get_match_anchors(@p_match_id);";
+            "SELECT * FROM public.get_match_anchors(@p_match_id, @p_team_id);";
 
         /// <summary>
         /// Invokes the storage function to permanently remove a time anchor record.

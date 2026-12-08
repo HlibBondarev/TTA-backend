@@ -1,5 +1,6 @@
 ﻿using Dapper;
 using FluentAssertions;
+using Npgsql;
 using System.Data.Common;
 using TTA.DataAccess.Enums;
 using TTA.DataAccess.Models;
@@ -167,9 +168,11 @@ public class GameEventRepositoryTests : BaseIntegrationTest
             await conn.ExecuteAsync("DELETE FROM public.timeanchors WHERE matchid = @mid;", new { mid = context.MatchId });
 
             await conn.ExecuteAsync(@"
-                INSERT INTO public.timeanchors (id, matchid, periodnumber, type, timestamp) VALUES 
-                (@id1, @mid, 1, 0, @t0),
-                (@id2, @mid, 1, 1, @t10);",
+                INSERT INTO public.timeanchors (id, matchid, teamid, periodnumber, type, timestamp)
+                SELECT v.id, @mid, m.hometeamid, 1, v.type, v.ts
+                FROM public.matches m
+                CROSS JOIN (VALUES (@id1, 0, @t0), (@id2, 1, @t10)) AS v(id, type, ts)
+                WHERE m.id = @mid;",
                 new
                 {
                     id1 = Guid.NewGuid(),
@@ -224,6 +227,83 @@ public class GameEventRepositoryTests : BaseIntegrationTest
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="GameEventRepository.NormalizeMatchEventsTimeAsync"/> uses only the target team's anchors:
+    /// the home team (14:00 timeline, no stoppages) and the guest team (16:00 timeline, 4-minute stoppage) of the same
+    /// match produce exact, independent normalized match times.
+    /// </summary>
+    [Fact]
+    public async Task NormalizeMatchEventsTimeAsync_ShouldNormalizeEachTeamIndependently_WhenBothTeamsHaveAnchors()
+    {
+        // Arrange
+        var context = await SeedEventEnvironmentAsync();
+        var guest = await SeedGuestTeamLineupAsync(context.MatchId);
+        var homeTeamId = await GetHomeTeamIdAsync(context.MatchId);
+        await SetNominalPeriodMinutesAsync(context.MatchId, 8);
+
+        var homeStart = new DateTime(2026, 8, 8, 14, 0, 0, DateTimeKind.Utc);
+        var guestStart = new DateTime(2026, 8, 8, 16, 0, 0, DateTimeKind.Utc);
+
+        // Home: 10 active minutes -> K = 8 / 10 = 0.8
+        await InsertAnchorsAsync(context.MatchId, homeTeamId,
+            (TimeAnchorType.PeriodStart, homeStart),
+            (TimeAnchorType.PeriodEnd, homeStart.AddMinutes(10)));
+
+        // Guest: 3 + 5 = 8 active minutes (4-minute stoppage) -> K = 8 / 8 = 1.0
+        await InsertAnchorsAsync(context.MatchId, guest.TeamId,
+            (TimeAnchorType.PeriodStart, guestStart),
+            (TimeAnchorType.StoppageStart, guestStart.AddMinutes(3)),
+            (TimeAnchorType.StoppageEnd, guestStart.AddMinutes(7)),
+            (TimeAnchorType.PeriodEnd, guestStart.AddMinutes(12)));
+
+        var homeEvent = CreateEventModel(context.LineupId, context.DefinitionId);
+        homeEvent.EventTimestamp = homeStart.AddMinutes(5);
+        var guestEvent = CreateEventModel(guest.LineupId, context.DefinitionId);
+        guestEvent.EventTimestamp = guestStart.AddMinutes(9);
+        await _repository.UpsertAsync([homeEvent, guestEvent]);
+
+        // Act
+        await _repository.NormalizeMatchEventsTimeAsync(context.MatchId, homeTeamId);
+        await _repository.NormalizeMatchEventsTimeAsync(context.MatchId, guest.TeamId);
+
+        // Assert
+        // Home: 300 s active * 0.8 = 240 s
+        (await _repository.GetByIdAsync(homeEvent.Id))!.NormalizedMatchTime!.Value
+            .Should().BeCloseTo(TimeSpan.FromSeconds(240), TimeSpan.FromMilliseconds(500));
+
+        // Guest: (180 s + 120 s) active * 1.0 = 300 s
+        (await _repository.GetByIdAsync(guestEvent.Id))!.NormalizedMatchTime!.Value
+            .Should().BeCloseTo(TimeSpan.FromSeconds(300), TimeSpan.FromMilliseconds(500));
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="GameEventRepository.NormalizeMatchEventsTimeAsync"/> does not borrow the other team's anchors:
+    /// normalizing a team with events but without its own anchors raises P0001 even when the opponent has anchors.
+    /// </summary>
+    [Fact]
+    public async Task NormalizeMatchEventsTimeAsync_ShouldRaiseP0001_WhenOnlyOpponentHasAnchors()
+    {
+        // Arrange
+        var context = await SeedEventEnvironmentAsync();
+        var guest = await SeedGuestTeamLineupAsync(context.MatchId);
+        var homeTeamId = await GetHomeTeamIdAsync(context.MatchId);
+        var start = new DateTime(2026, 8, 8, 14, 0, 0, DateTimeKind.Utc);
+
+        await InsertAnchorsAsync(context.MatchId, homeTeamId,
+            (TimeAnchorType.PeriodStart, start),
+            (TimeAnchorType.PeriodEnd, start.AddMinutes(10)));
+
+        var guestEvent = CreateEventModel(guest.LineupId, context.DefinitionId);
+        guestEvent.EventTimestamp = start.AddMinutes(5);
+        await _repository.UpsertAsync([guestEvent]);
+
+        // Act
+        var act = async () => await _repository.NormalizeMatchEventsTimeAsync(context.MatchId, guest.TeamId);
+
+        // Assert
+        (await act.Should().ThrowAsync<PostgresException>()).Which.SqlState.Should().Be("P0001");
     }
 
     /// <summary>
@@ -436,6 +516,90 @@ public class GameEventRepositoryTests : BaseIntegrationTest
         await transaction.CommitAsync();
 
         return (matchId, lineupId, defId, sportId);
+    }
+
+    /// <summary>
+    /// Adds a distinct guest team (with a rostered player and a match lineup entry) to a match seeded by
+    /// <see cref="SeedEventEnvironmentAsync"/>, whose home and guest team are initially the same.
+    /// </summary>
+    /// <param name="matchId">The seeded match identifier.</param>
+    /// <returns>The guest team identifier and its lineup entry identifier.</returns>
+    private async Task<(Guid TeamId, Guid LineupId)> SeedGuestTeamLineupAsync(Guid matchId)
+    {
+        using var conn = (DbConnection)Fixture.ConnectionFactory.CreateConnection();
+        await conn.OpenAsync();
+        await using var transaction = await conn.BeginTransactionAsync();
+
+        var guestTeamId = Guid.NewGuid();
+        var playerId = Guid.NewGuid();
+        var rosterId = Guid.NewGuid();
+        var lineupId = Guid.NewGuid();
+        var suffix = Guid.NewGuid().ToString("N")[..6];
+
+        await conn.ExecuteAsync(@"
+            INSERT INTO public.teams (id, clubid, sportid, name, gender, createdat)
+            SELECT @gid, t.clubid, t.sportid, @name, 0, NOW()
+            FROM public.teams t JOIN public.matches m ON m.hometeamid = t.id
+            WHERE m.id = @mid;
+
+            UPDATE public.matches SET guestteamid = @gid WHERE id = @mid;
+
+            INSERT INTO public.players (id, homeclubid, firstname, lastname, birthdate, gender, createdat)
+            SELECT @pid, t.clubid, 'Guest', @name, '2000-01-01', 0, NOW()
+            FROM public.teams t WHERE t.id = @gid;
+
+            INSERT INTO public.playerrosters (id, playerid, tournamentid, teamid, number, positionid, createdat)
+            SELECT @rid, @pid, m.tournamentid, @gid, 7, ml.positionid, NOW()
+            FROM public.matches m JOIN public.matchlineups ml ON ml.matchid = m.id
+            WHERE m.id = @mid
+            LIMIT 1;
+
+            INSERT INTO public.matchlineups (id, matchid, playerrosterid, number, positionid)
+            SELECT @lid, @mid, pr.id, 7, pr.positionid
+            FROM public.playerrosters pr WHERE pr.id = @rid;",
+            new { gid = guestTeamId, mid = matchId, pid = playerId, rid = rosterId, lid = lineupId, name = $"Guest_{suffix}" },
+            transaction: transaction);
+
+        await transaction.CommitAsync();
+        return (guestTeamId, lineupId);
+    }
+
+    /// <summary>
+    /// Retrieves the home team identifier of a match.
+    /// </summary>
+    private async Task<Guid> GetHomeTeamIdAsync(Guid matchId)
+    {
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        return await conn.QuerySingleAsync<Guid>("SELECT hometeamid FROM public.matches WHERE id = @mid;", new { mid = matchId });
+    }
+
+    /// <summary>
+    /// Sets the nominal period duration of the sport configuration used by the match (unique per seed).
+    /// </summary>
+    private async Task SetNominalPeriodMinutesAsync(Guid matchId, int minutes)
+    {
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        await conn.ExecuteAsync(@"
+            UPDATE public.sportconfigurations sc
+            SET perioddurationminutes = @minutes
+            FROM public.tournaments t JOIN public.matches m ON m.tournamentid = t.id
+            WHERE m.id = @mid AND sc.id = t.configurationid;",
+            new { mid = matchId, minutes });
+    }
+
+    /// <summary>
+    /// Inserts period 1 time anchors for a team perspective of a match.
+    /// </summary>
+    private async Task InsertAnchorsAsync(Guid matchId, Guid teamId, params (TimeAnchorType Type, DateTime Timestamp)[] anchors)
+    {
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        foreach (var (type, timestamp) in anchors)
+        {
+            await conn.ExecuteAsync(@"
+                INSERT INTO public.timeanchors (id, matchid, teamid, periodnumber, type, timestamp)
+                VALUES (@id, @mid, @tid, 1, @type, @ts);",
+                new { id = Guid.NewGuid(), mid = matchId, tid = teamId, type = (int)type, ts = timestamp });
+        }
     }
 
     /// <summary>

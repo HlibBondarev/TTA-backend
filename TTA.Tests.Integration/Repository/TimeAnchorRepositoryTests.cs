@@ -1,5 +1,6 @@
 ﻿using Dapper;
 using FluentAssertions;
+using Npgsql;
 using System.Data.Common;
 using TTA.DataAccess.Enums;
 using TTA.DataAccess.Models;
@@ -34,9 +35,10 @@ public class TimeAnchorRepositoryTests : BaseIntegrationTest
     public async Task UpsertAsync_ShouldPersistNewAnchors_WhenDataIsValid()
     {
         // Arrange
-        var matchId = await SeedTimeAnchorEnvironmentAsync();
-        var anchor1 = CreateAnchorModel(matchId, 1, TimeAnchorType.PeriodStart);
-        var anchor2 = CreateAnchorModel(matchId, 1, TimeAnchorType.PeriodEnd);
+        var seed = await SeedTimeAnchorEnvironmentAsync();
+        var matchId = seed.MatchId;
+        var anchor1 = CreateAnchorModel(matchId, seed.HomeTeamId, 1, TimeAnchorType.PeriodStart);
+        var anchor2 = CreateAnchorModel(matchId, seed.HomeTeamId, 1, TimeAnchorType.PeriodEnd);
         anchor2.Timestamp = anchor1.Timestamp.AddMinutes(45);
 
         // Act
@@ -76,8 +78,9 @@ public class TimeAnchorRepositoryTests : BaseIntegrationTest
     public async Task GetByIdAsync_ShouldReturnEntity_WhenExists()
     {
         // Arrange
-        var matchId = await SeedTimeAnchorEnvironmentAsync();
-        var timeAnchor = CreateAnchorModel(matchId, 1, TimeAnchorType.PeriodStart);
+        var seed = await SeedTimeAnchorEnvironmentAsync();
+        var matchId = seed.MatchId;
+        var timeAnchor = CreateAnchorModel(matchId, seed.HomeTeamId, 1, TimeAnchorType.PeriodStart);
         await _repository.UpsertAsync([timeAnchor]);
 
         // Act
@@ -88,6 +91,120 @@ public class TimeAnchorRepositoryTests : BaseIntegrationTest
         result!.Id.Should().Be(timeAnchor.Id);
         result.PeriodNumber.Should().Be(timeAnchor.PeriodNumber);
         result.Type.Should().Be(timeAnchor.Type);
+        result.TeamId.Should().Be(seed.HomeTeamId);
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="TimeAnchorRepository.UpsertAsync"/> persists the team perspective of each anchor.
+    /// </summary>
+    [Fact]
+    public async Task UpsertAsync_ShouldPersistTeamId_ForBothTeams()
+    {
+        // Arrange
+        var seed = await SeedTimeAnchorEnvironmentAsync();
+        var homeAnchor = CreateAnchorModel(seed.MatchId, seed.HomeTeamId, 1, TimeAnchorType.PeriodStart);
+        var guestAnchor = CreateAnchorModel(seed.MatchId, seed.GuestTeamId, 1, TimeAnchorType.PeriodStart);
+
+        // Act
+        var result = (await _repository.UpsertAsync([homeAnchor, guestAnchor])).ToList();
+
+        // Assert
+        result.Single(a => a.Id == homeAnchor.Id).TeamId.Should().Be(seed.HomeTeamId);
+        result.Single(a => a.Id == guestAnchor.Id).TeamId.Should().Be(seed.GuestTeamId);
+        (await _repository.GetByIdAsync(guestAnchor.Id))!.TeamId.Should().Be(seed.GuestTeamId);
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="TimeAnchorRepository.GetMatchAnchorsAsync"/> returns both teams without a filter
+    /// and only the requested team's anchors when a team filter is supplied.
+    /// </summary>
+    [Fact]
+    public async Task GetMatchAnchorsAsync_ShouldFilterByTeam_WhenTeamIdIsSpecified()
+    {
+        // Arrange
+        var seed = await SeedTimeAnchorEnvironmentAsync();
+        var homeAnchor = CreateAnchorModel(seed.MatchId, seed.HomeTeamId, 1, TimeAnchorType.PeriodStart);
+        var guestAnchor = CreateAnchorModel(seed.MatchId, seed.GuestTeamId, 1, TimeAnchorType.PeriodStart);
+        guestAnchor.Timestamp = homeAnchor.Timestamp.AddHours(2);
+        await _repository.UpsertAsync([homeAnchor, guestAnchor]);
+
+        // Act
+        var all = (await _repository.GetMatchAnchorsAsync(seed.MatchId)).ToList();
+        var homeOnly = (await _repository.GetMatchAnchorsAsync(seed.MatchId, seed.HomeTeamId)).ToList();
+        var guestOnly = (await _repository.GetMatchAnchorsAsync(seed.MatchId, seed.GuestTeamId)).ToList();
+
+        // Assert
+        all.Select(a => a.Id).Should().BeEquivalentTo([homeAnchor.Id, guestAnchor.Id]);
+        homeOnly.Should().ContainSingle().Which.Id.Should().Be(homeAnchor.Id);
+        guestOnly.Should().ContainSingle().Which.Id.Should().Be(guestAnchor.Id);
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="TimeAnchorRepository.UpsertAsync"/> rejects (P0001) an anchor scoped to a team
+    /// that does not participate in the match, persisting nothing from the batch.
+    /// </summary>
+    [Fact]
+    public async Task UpsertAsync_ShouldRaiseP0001_WhenTeamDoesNotParticipateInMatch()
+    {
+        // Arrange
+        var seed = await SeedTimeAnchorEnvironmentAsync();
+        var validAnchor = CreateAnchorModel(seed.MatchId, seed.HomeTeamId, 1, TimeAnchorType.PeriodStart);
+        var foreignAnchor = CreateAnchorModel(seed.MatchId, seed.ForeignTeamId, 1, TimeAnchorType.PeriodStart);
+
+        // Act
+        var act = async () => await _repository.UpsertAsync([validAnchor, foreignAnchor]);
+
+        // Assert
+        (await act.Should().ThrowAsync<PostgresException>()).Which.SqlState.Should().Be("P0001");
+        (await _repository.GetByIdAsync(validAnchor.Id)).Should().BeNull("the whole batch must be rolled back");
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="TimeAnchorRepository.UpsertAsync"/> rejects (P0001) reusing an existing anchor
+    /// identifier for another team perspective and leaves the original anchor untouched.
+    /// </summary>
+    [Fact]
+    public async Task UpsertAsync_ShouldRaiseP0001_WhenExistingAnchorIsReassignedToAnotherTeam()
+    {
+        // Arrange
+        var seed = await SeedTimeAnchorEnvironmentAsync();
+        var homeAnchor = CreateAnchorModel(seed.MatchId, seed.HomeTeamId, 1, TimeAnchorType.PeriodStart);
+        await _repository.UpsertAsync([homeAnchor]);
+
+        var hijack = CreateAnchorModel(seed.MatchId, seed.GuestTeamId, 2, TimeAnchorType.PeriodEnd);
+        hijack.Id = homeAnchor.Id;
+        var bystander = CreateAnchorModel(seed.MatchId, seed.GuestTeamId, 1, TimeAnchorType.PeriodStart);
+
+        // Act
+        var act = async () => await _repository.UpsertAsync([hijack, bystander]);
+
+        // Assert
+        (await act.Should().ThrowAsync<PostgresException>()).Which.SqlState.Should().Be("P0001");
+
+        var persisted = await _repository.GetByIdAsync(homeAnchor.Id);
+        persisted!.TeamId.Should().Be(seed.HomeTeamId);
+        persisted.PeriodNumber.Should().Be(1);
+        persisted.Type.Should().Be(TimeAnchorType.PeriodStart);
+        (await _repository.GetByIdAsync(bystander.Id)).Should().BeNull("the whole batch must be rolled back");
+    }
+
+    /// <summary>
+    /// Verifies that an idempotent re-upsert of an existing anchor for the same match and team updates it successfully.
+    /// </summary>
+    [Fact]
+    public async Task UpsertAsync_ShouldUpdateAnchor_WhenMatchAndTeamAreUnchanged()
+    {
+        // Arrange
+        var seed = await SeedTimeAnchorEnvironmentAsync();
+        var anchor = CreateAnchorModel(seed.MatchId, seed.GuestTeamId, 1, TimeAnchorType.PeriodStart);
+        await _repository.UpsertAsync([anchor]);
+        anchor.Timestamp = anchor.Timestamp.AddSeconds(5);
+
+        // Act
+        var result = (await _repository.UpsertAsync([anchor])).ToList();
+
+        // Assert
+        result.Should().ContainSingle().Which.Timestamp.Should().BeCloseTo(anchor.Timestamp, TimeSpan.FromMilliseconds(1));
     }
 
     /// <summary>
@@ -97,10 +214,11 @@ public class TimeAnchorRepositoryTests : BaseIntegrationTest
     public async Task GetMatchAnchorsAsync_ShouldReturnTimeline_ForSpecificMatch()
     {
         // Arrange
-        var matchId = await SeedTimeAnchorEnvironmentAsync();
+        var seed = await SeedTimeAnchorEnvironmentAsync();
+        var matchId = seed.MatchId;
 
-        var anchor1 = CreateAnchorModel(matchId, 1, TimeAnchorType.PeriodStart);
-        var anchor2 = CreateAnchorModel(matchId, 1, TimeAnchorType.PeriodEnd);
+        var anchor1 = CreateAnchorModel(matchId, seed.HomeTeamId, 1, TimeAnchorType.PeriodStart);
+        var anchor2 = CreateAnchorModel(matchId, seed.HomeTeamId, 1, TimeAnchorType.PeriodEnd);
         // Ensure chronological difference
         anchor2.Timestamp = anchor1.Timestamp.AddMinutes(45);
 
@@ -125,8 +243,9 @@ public class TimeAnchorRepositoryTests : BaseIntegrationTest
     public async Task DeleteAsync_ShouldRemoveAnchor_WhenExists()
     {
         // Arrange
-        var matchId = await SeedTimeAnchorEnvironmentAsync();
-        var newAnchor = CreateAnchorModel(matchId, 1, TimeAnchorType.PeriodStart);
+        var seed = await SeedTimeAnchorEnvironmentAsync();
+        var matchId = seed.MatchId;
+        var newAnchor = CreateAnchorModel(matchId, seed.HomeTeamId, 1, TimeAnchorType.PeriodStart);
 
         // Ensure record exists before deletion
         await _repository.UpsertAsync([newAnchor]);
@@ -147,7 +266,8 @@ public class TimeAnchorRepositoryTests : BaseIntegrationTest
     public async Task GetMatchPeriodDurationMinutesAsync_ShouldReturnConfiguredMinutes_WhenMatchExists()
     {
         // Arrange
-        var matchId = await SeedTimeAnchorEnvironmentAsync();
+        var seed = await SeedTimeAnchorEnvironmentAsync();
+        var matchId = seed.MatchId;
 
         // Act
         var duration = await _repository.GetMatchPeriodDurationMinutesAsync(matchId);
@@ -182,8 +302,8 @@ public class TimeAnchorRepositoryTests : BaseIntegrationTest
     /// Creates the minimum required hierarchy up to a valid Match record.
     /// Uses explicit transaction to satisfy deferred FK constraints and updated Sport table schema.
     /// </summary>
-    /// <returns>The unique identifier of the created match.</returns>
-    private async Task<Guid> SeedTimeAnchorEnvironmentAsync()
+    /// <returns>The created match with its home and guest teams, plus a team that does not participate in the match.</returns>
+    private async Task<TimeAnchorSeed> SeedTimeAnchorEnvironmentAsync()
     {
         using var conn = (DbConnection)Fixture.ConnectionFactory.CreateConnection();
         await conn.OpenAsync();
@@ -244,30 +364,45 @@ public class TimeAnchorRepositoryTests : BaseIntegrationTest
             VALUES (@id, @sid, @configId, @cityid, @oid, @name, NOW(), NOW())",
             new { id = tournamentId, sid = sportId, configId, cityid = cityId, oid = userId, name = $"Tournament_{suffix}" }, transaction: transaction);
 
-        var teamId = Guid.NewGuid();
-        await conn.ExecuteAsync("INSERT INTO public.teams (id, clubid, sportid, name, gender, createdat) VALUES (@id, @cid, @sid, @name, 0, NOW())",
-            new { id = teamId, cid = clubId, sid = sportId, name = $"Team_{suffix}" }, transaction: transaction);
+        var homeTeamId = Guid.NewGuid();
+        var guestTeamId = Guid.NewGuid();
+        var foreignTeamId = Guid.NewGuid();
+        foreach (var (id, name) in new[] { (homeTeamId, "Home"), (guestTeamId, "Guest"), (foreignTeamId, "Foreign") })
+        {
+            await conn.ExecuteAsync("INSERT INTO public.teams (id, clubid, sportid, name, gender, createdat) VALUES (@id, @cid, @sid, @name, 0, NOW())",
+                new { id, cid = clubId, sid = sportId, name = $"{name}_{suffix}" }, transaction: transaction);
+        }
 
         var matchId = Guid.NewGuid();
         await conn.ExecuteAsync(@"
             INSERT INTO public.matches (id, tournamentid, hometeamid, guestteamid, scheduledat, createdat) 
-            VALUES (@id, @tid, @teamid, @teamid, NOW(), NOW())",
-            new { id = matchId, tid = tournamentId, teamid = teamId }, transaction: transaction);
+            VALUES (@id, @tid, @homeTeamId, @guestTeamId, NOW(), NOW())",
+            new { id = matchId, tid = tournamentId, homeTeamId, guestTeamId }, transaction: transaction);
 
         await transaction.CommitAsync();
 
-        return matchId;
+        return new TimeAnchorSeed(matchId, homeTeamId, guestTeamId, foreignTeamId);
     }
+
+    /// <summary>
+    /// Identifiers produced by <see cref="SeedTimeAnchorEnvironmentAsync"/>.
+    /// </summary>
+    /// <param name="MatchId">The seeded match.</param>
+    /// <param name="HomeTeamId">The home team of the match.</param>
+    /// <param name="GuestTeamId">The guest team of the match.</param>
+    /// <param name="ForeignTeamId">A team that does not participate in the match.</param>
+    private sealed record TimeAnchorSeed(Guid MatchId, Guid HomeTeamId, Guid GuestTeamId, Guid ForeignTeamId);
 
     /// <summary>
     /// Creates a standard <see cref="TimeAnchor"/> model for testing.
     /// </summary>
-    private static TimeAnchor CreateAnchorModel(Guid matchId, int periodNumber, TimeAnchorType type)
+    private static TimeAnchor CreateAnchorModel(Guid matchId, Guid teamId, int periodNumber, TimeAnchorType type)
     {
         return new TimeAnchor
         {
             Id = Guid.NewGuid(),
             MatchId = matchId,
+            TeamId = teamId,
             PeriodNumber = periodNumber,
             Type = type,
             Timestamp = DateTime.UtcNow

@@ -30,6 +30,7 @@ public class CreateTimeAnchorRequestValidatorTests
         // Arrange
         var request = new CreateTimeAnchorRequest(
             Id: Guid.NewGuid(),
+            TeamId: Guid.NewGuid(),
             PeriodNumber: 1,
             Type: TimeAnchorType.PeriodStart,
             Timestamp: DateTime.UtcNow.AddHours(-2)
@@ -51,6 +52,7 @@ public class CreateTimeAnchorRequestValidatorTests
         // Arrange
         var request = new CreateTimeAnchorRequest(
             Id: Guid.Empty,
+            TeamId: Guid.NewGuid(),
             PeriodNumber: 1,
             Type: TimeAnchorType.PeriodStart,
             Timestamp: DateTime.UtcNow
@@ -65,6 +67,29 @@ public class CreateTimeAnchorRequestValidatorTests
     }
 
     /// <summary>
+    /// Verifies that an error is returned when <see cref="CreateTimeAnchorRequest.TeamId"/> is empty.
+    /// </summary>
+    [Fact]
+    public void Validator_ShouldHaveError_WhenTeamIdIsEmpty()
+    {
+        // Arrange
+        var request = new CreateTimeAnchorRequest(
+            Id: Guid.NewGuid(),
+            TeamId: Guid.Empty,
+            PeriodNumber: 1,
+            Type: TimeAnchorType.PeriodStart,
+            Timestamp: DateTime.UtcNow
+        );
+
+        // Act
+        var result = _validator.TestValidate(request);
+
+        // Assert
+        result.ShouldHaveValidationErrorFor(x => x.TeamId)
+            .WithErrorMessage("Team ID is required.");
+    }
+
+    /// <summary>
     /// Verifies that an error is returned when <see cref="CreateTimeAnchorRequest.PeriodNumber"/> is zero or negative.
     /// </summary>
     /// <param name="invalidPeriod">The invalid period number value to test.</param>
@@ -76,6 +101,7 @@ public class CreateTimeAnchorRequestValidatorTests
         // Arrange
         var request = new CreateTimeAnchorRequest(
             Id: Guid.NewGuid(),
+            TeamId: Guid.NewGuid(),
             PeriodNumber: invalidPeriod,
             Type: TimeAnchorType.PeriodStart,
             Timestamp: DateTime.UtcNow
@@ -98,6 +124,7 @@ public class CreateTimeAnchorRequestValidatorTests
         // Arrange
         var request = new CreateTimeAnchorRequest(
             Id: Guid.NewGuid(),
+            TeamId: Guid.NewGuid(),
             PeriodNumber: 1,
             Type: (TimeAnchorType)999,
             Timestamp: DateTime.UtcNow
@@ -120,6 +147,7 @@ public class CreateTimeAnchorRequestValidatorTests
         // Arrange
         var request = new CreateTimeAnchorRequest(
             Id: Guid.NewGuid(),
+            TeamId: Guid.NewGuid(),
             PeriodNumber: 1,
             Type: TimeAnchorType.PeriodStart,
             Timestamp: default
@@ -142,6 +170,7 @@ public class CreateTimeAnchorRequestValidatorTests
         // Arrange
         var request = new CreateTimeAnchorRequest(
             Id: Guid.NewGuid(),
+            TeamId: Guid.NewGuid(),
             PeriodNumber: 1,
             Type: TimeAnchorType.PeriodStart,
             Timestamp: DateTime.UtcNow.AddMinutes(10)

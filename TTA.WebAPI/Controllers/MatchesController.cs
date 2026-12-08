@@ -515,9 +515,16 @@ public class MatchesController(
     /// <response code="200">Returns the collections of confirmed entity IDs.</response>
     /// <response code="400">If the request payload is invalid or validation fails.</response>
     /// <response code="401">If the user is not authenticated.</response>
-    /// <response code="403">If the user lacks edit rights for the match.</response>
+    /// <response code="403">
+    /// If the user lacks edit rights for the match, or (for non-owners) lacks Editor rights for a participating team
+    /// whose time anchors are included in the batch.
+    /// </response>
     /// <response code="404">If the specified match was not found.</response>
     /// <response code="409">If a business rule or database integrity constraint is violated.</response>
+    /// <remarks>
+    /// Time anchors are team-scoped: a non-owner may only sync anchors for teams of the match they are an Editor of.
+    /// The tournament owner may sync anchors for both teams.
+    /// </remarks>
     [HttpPost("{id:guid}/sync-batch")]
     [ProducesResponseType(typeof(MatchSyncBatchResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ValidationProblemDetails), StatusCodes.Status400BadRequest)]
@@ -541,8 +548,11 @@ public class MatchesController(
             return ValidationProblem(new ValidationProblemDetails(validationResult.ToDictionary()));
         }
 
-        // 2. Validate edit access permissions (Tournament Owner or Team Editor)
-        var authResult = await ValidateMatchEditAccess(id, cancellationToken);
+        // 2. Validate edit access permissions (Tournament Owner, or Team Editor of every anchor team perspective)
+        var anchorTeamIds = (request.Anchors ?? []).Select(a => a.TeamId).ToList();
+        var authResult = anchorTeamIds.Count == 0
+            ? await ValidateMatchEditAccess(id, cancellationToken)
+            : await ValidateTeamScopedEditAccess(id, anchorTeamIds, cancellationToken);
         if (authResult != null)
         {
             return authResult;
@@ -996,9 +1006,14 @@ public class MatchesController(
     // ==========================================================================================
 
     /// <summary>
-    /// Retrieves the complete chronological timeline of anchors recorded for a specific match.
+    /// Retrieves the chronological timeline of anchors recorded for a specific match,
+    /// optionally scoped to a single team perspective.
     /// </summary>
     /// <param name="matchId">The unique identifier of the match.</param>
+    /// <param name="teamId">
+    /// Optional identifier of the team perspective (home or guest team) to filter by.
+    /// When omitted, anchors of both teams are returned.
+    /// </param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A collection of time anchor details.</returns>
     /// <response code="200">Returns the list of time anchors.</response>
@@ -1009,10 +1024,13 @@ public class MatchesController(
     [ProducesResponseType(typeof(IEnumerable<TimeAnchorResponse>), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
-    public async Task<IActionResult> GetMatchAnchors(Guid matchId, CancellationToken cancellationToken)
+    public async Task<IActionResult> GetMatchAnchors(
+        Guid matchId,
+        [FromQuery] Guid? teamId = null,
+        CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Retrieving time anchors for match {MatchId}.", matchId);
-        var anchors = await _mediator.Send(new GetMatchAnchorsQuery(matchId), cancellationToken);
+        _logger.LogInformation("Retrieving time anchors for match {MatchId} (Team filter: {TeamId}).", matchId, teamId);
+        var anchors = await _mediator.Send(new GetMatchAnchorsQuery(matchId, teamId), cancellationToken);
 
         return Ok(anchors);
     }
@@ -1041,8 +1059,12 @@ public class MatchesController(
     }
 
     /// <summary>
-    /// Records a batch of time anchors for a match timeline.
+    /// Records a batch of team-scoped time anchors for a match timeline.
     /// </summary>
+    /// <remarks>
+    /// Allowed for the tournament owner (for both teams) or for a user holding the Editor role for every
+    /// distinct participating team referenced by the anchors in the batch.
+    /// </remarks>
     /// <param name="matchId">The unique identifier of the match from the route.</param>
     /// <param name="requests">The collection of time anchor requests to be recorded.</param>
     /// <param name="validator">The request validator injected from DI container.</param>
@@ -1051,14 +1073,16 @@ public class MatchesController(
     /// <response code="201">Returns the collection of identifiers for created time anchors.</response>
     /// <response code="400">If the request is empty or invalid.</response>
     /// <response code="401">If the user is not authenticated.</response>
-    /// <response code="403">If the user is not authorized to perform this action.</response>
+    /// <response code="403">If the user is not the tournament owner or an Editor of every participating team referenced by the anchors.</response>
     /// <response code="404">If the match or associated entities were not found.</response>
+    /// <response code="409">If an anchor references a non-participating team, reuses an existing identifier with different parameters, or breaks the period sequence.</response>
     [HttpPost("{matchId}/anchors")]
     [ProducesResponseType(typeof(IEnumerable<Guid>), StatusCodes.Status201Created)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
     public async Task<IActionResult> RecordTimeAnchor(
         Guid matchId,
         [FromBody] IEnumerable<CreateTimeAnchorRequest> requests,
@@ -1082,8 +1106,8 @@ public class MatchesController(
             }
         }
 
-        // 2. Access control check
-        var authResult = await ValidateMatchEditAccess(matchId, cancellationToken);
+        // 2. Access control check (Tournament Owner, or Team Editor of every anchor team perspective)
+        var authResult = await ValidateTeamScopedEditAccess(matchId, requestList.Select(r => r.TeamId), cancellationToken);
         if (authResult != null) return authResult;
 
         // 3. Map to command and execute
@@ -1096,13 +1120,17 @@ public class MatchesController(
     /// <summary>
     /// Permanently removes a specific time anchor record from the match timeline.
     /// </summary>
+    /// <remarks>
+    /// The tournament owner may delete anchors of both teams. Other users need match edit access and the
+    /// Editor role for the team perspective the anchor belongs to.
+    /// </remarks>
     /// <param name="matchId">The unique identifier of the match from the route.</param>
     /// <param name="id">The unique identifier of the time anchor to remove.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>An empty response indicating successful processing.</returns>
     /// <response code="204">Indicates successful deletion of the time anchor.</response>
     /// <response code="401">If the user is not authenticated.</response>
-    /// <response code="403">If the user is not authorized to perform this action.</response>
+    /// <response code="403">If the user is not authorized to modify the match or the team perspective of the anchor.</response>
     /// <response code="404">If the time anchor or associated match was not found.</response>
     [HttpDelete("{matchId}/anchors/{id}")]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
@@ -1113,8 +1141,8 @@ public class MatchesController(
     {
         _logger.LogInformation("Attempting to delete time anchor {Id} from match {MatchId}.", id, matchId);
 
-        // Verify user authorization rules before performing destructive database changes
-        var authResult = await ValidateMatchEditAccess(matchId, cancellationToken);
+        // Verify user authorization rules (including the anchor's team perspective) before destructive changes
+        var authResult = await ValidateTimeAnchorDeleteAccess(matchId, id, cancellationToken);
         if (authResult != null) return authResult;
 
         // Note: The handler for DeleteTimeAnchorCommand handles existence check and throws NotFoundException if anchor is missing,
@@ -1430,54 +1458,153 @@ public class MatchesController(
     /// <returns>A <see cref="IActionResult"/> representing the error (NotFound or Forbid), or null if validation passes.</returns>
     private async Task<IActionResult?> ValidateMatchEditAccess(Guid matchId, CancellationToken cancellationToken = default)
     {
-        // Fetch match details to retrieve tournament and team identifiers
+        var (context, error) = await ResolveMatchAccessContext(matchId, cancellationToken);
+        if (context == null)
+        {
+            return error;
+        }
+
+        if (context.IsTournamentOwner || await HasAnyTeamEditorAccess(context, cancellationToken))
+        {
+            return null; // Access Granted
+        }
+
+        _logger.LogWarning("User {UserId} is not authorized to modify match {MatchId}.", context.UserId, matchId);
+        return Forbid();
+    }
+
+    /// <summary>
+    /// Validates team-scoped edit access for a set of team perspectives (e.g., the teams referenced by time anchors).
+    /// Authorized: Tournament Owner, OR a user holding the Editor role for every distinct team, each of which
+    /// must participate in the match.
+    /// </summary>
+    /// <param name="matchId">The unique identifier of the match.</param>
+    /// <param name="teamIds">The team perspectives the user intends to modify.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>A <see cref="IActionResult"/> representing the error (NotFound or Forbid), or null if validation passes.</returns>
+    private async Task<IActionResult?> ValidateTeamScopedEditAccess(
+        Guid matchId,
+        IEnumerable<Guid> teamIds,
+        CancellationToken cancellationToken = default)
+    {
+        var (context, error) = await ResolveMatchAccessContext(matchId, cancellationToken);
+        if (context == null)
+        {
+            return error;
+        }
+
+        if (context.IsTournamentOwner)
+        {
+            return null; // Tournament owner may modify both team perspectives
+        }
+
+        foreach (var teamId in teamIds.Distinct())
+        {
+            if (!await IsParticipatingTeamEditor(context, teamId, cancellationToken))
+            {
+                _logger.LogWarning("User {UserId} is not authorized to modify team {TeamId} data in match {MatchId}.", context.UserId, teamId, matchId);
+                return Forbid();
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Validates whether the current user may delete the specified time anchor.
+    /// Authorized: Tournament Owner, OR a user with match edit access who holds the Editor role for the anchor's team.
+    /// Match-level access is verified before the anchor lookup so unauthorized callers cannot probe anchor existence.
+    /// </summary>
+    /// <param name="matchId">The unique identifier of the match.</param>
+    /// <param name="anchorId">The unique identifier of the time anchor.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>A <see cref="IActionResult"/> representing the error (NotFound or Forbid), or null if validation passes.</returns>
+    private async Task<IActionResult?> ValidateTimeAnchorDeleteAccess(Guid matchId, Guid anchorId, CancellationToken cancellationToken)
+    {
+        var (context, error) = await ResolveMatchAccessContext(matchId, cancellationToken);
+        if (context == null)
+        {
+            return error;
+        }
+
+        if (context.IsTournamentOwner)
+        {
+            return null;
+        }
+
+        if (!await HasAnyTeamEditorAccess(context, cancellationToken))
+        {
+            _logger.LogWarning("User {UserId} is not authorized to modify match {MatchId}.", context.UserId, matchId);
+            return Forbid();
+        }
+
+        // Throws NotFoundException (404 via middleware) when the anchor is missing or belongs to another match
+        var anchor = await _mediator.Send(new GetTimeAnchorByIdQuery(matchId, anchorId), cancellationToken);
+        if (!await IsParticipatingTeamEditor(context, anchor.TeamId, cancellationToken))
+        {
+            _logger.LogWarning("User {UserId} is not authorized to delete anchor {AnchorId} of team {TeamId} in match {MatchId}.", context.UserId, anchorId, anchor.TeamId, matchId);
+            return Forbid();
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Resolves the match, the current user and tournament ownership needed for access checks.
+    /// </summary>
+    /// <param name="matchId">The unique identifier of the match.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The resolved access context, or an error result (NotFound) when the tournament is missing.</returns>
+    private async Task<(MatchAccessContext? Context, IActionResult? Error)> ResolveMatchAccessContext(
+        Guid matchId,
+        CancellationToken cancellationToken)
+    {
+        // Throws NotFoundException (404 via middleware) when the match is missing
         var match = await _mediator.Send(new GetMatchByIdWithDetailsQuery(matchId), cancellationToken);
 
-        // Verify associated tournament existence and ownership
         var tournament = await _mediator.Send(new GetTournamentByIdQuery(match.TournamentId), cancellationToken);
         if (tournament == null)
         {
             _logger.LogWarning("Validation failed: Associated tournament for match {MatchId} not found.", matchId);
-            return NotFound("Associated tournament not found.");
+            return (null, NotFound("Associated tournament not found."));
         }
 
         string userId = this.GetUserId(_auth0Settings);
-        if (tournament.OwnerId == userId)
-        {
-            // User is the tournament creator -> Access Granted immediately
-            return null;
-        }
-
-        // Check Team Editor rights for the Home Team
-        bool isHomeEditor = await _accessService.HasAccessAsync(
-            userId,
-            AppRole.Editor,
-            TargetScope.Team,
-            match.HomeTeamId,
-            cancellationToken);
-
-        if (isHomeEditor)
-        {
-            return null; // Access Granted
-        }
-
-        // Check Team Editor rights for the Guest Team (Correction: Using GuestTeamId from MatchWithDetailsResponse)
-        bool isGuestEditor = await _accessService.HasAccessAsync(
-            userId,
-            AppRole.Editor,
-            TargetScope.Team,
-            match.GuestTeamId,
-            cancellationToken);
-
-        if (isGuestEditor)
-        {
-            return null; // Access Granted
-        }
-
-        // If none of the conditions above are met -> Access Denied
-        _logger.LogWarning("User {UserId} is not authorized to modify match {MatchId}.", userId, matchId);
-        return Forbid();
+        return (new MatchAccessContext(match, userId, tournament.OwnerId == userId), null);
     }
+
+    /// <summary>
+    /// Determines whether the current user holds the Editor role for either competing team of the match.
+    /// </summary>
+    private async Task<bool> HasAnyTeamEditorAccess(MatchAccessContext context, CancellationToken cancellationToken)
+        => await IsParticipatingTeamEditor(context, context.Match.HomeTeamId, cancellationToken)
+           || await IsParticipatingTeamEditor(context, context.Match.GuestTeamId, cancellationToken);
+
+    /// <summary>
+    /// Determines whether the team participates in the match and the current user holds the Editor role for it.
+    /// </summary>
+    private async Task<bool> IsParticipatingTeamEditor(MatchAccessContext context, Guid teamId, CancellationToken cancellationToken)
+    {
+        if (teamId != context.Match.HomeTeamId && teamId != context.Match.GuestTeamId)
+        {
+            return false;
+        }
+
+        return await _accessService.HasAccessAsync(
+            context.UserId,
+            AppRole.Editor,
+            TargetScope.Team,
+            teamId,
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Access-check context: the match, the current user and whether that user owns the match tournament.
+    /// </summary>
+    /// <param name="Match">The match details.</param>
+    /// <param name="UserId">The identifier of the current user.</param>
+    /// <param name="IsTournamentOwner">Whether the current user owns the tournament of the match.</param>
+    private sealed record MatchAccessContext(MatchWithDetailsResponse Match, string UserId, bool IsTournamentOwner);
 
     /// <summary>
     /// Validates whether the specified team is a participant in the match.

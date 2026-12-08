@@ -1265,9 +1265,20 @@ BEGIN
     IF v_anchors_count > 0 THEN
         IF EXISTS (
             SELECT 1 FROM jsonb_to_recordset(p_anchors) AS x(matchid UUID)
-            WHERE x.matchid <> p_match_id
+            WHERE x.matchid IS DISTINCT FROM p_match_id
         ) THEN
             RAISE EXCEPTION 'Batch anchors reference match outside %.', p_match_id USING ERRCODE = 'P0001';
+        END IF;
+
+        -- Every anchor must be scoped to a team participating in the match (home or guest)
+        IF EXISTS (
+            SELECT 1
+            FROM jsonb_to_recordset(p_anchors) AS x(teamid UUID)
+            CROSS JOIN public.matches m
+            WHERE m.id = p_match_id
+              AND (x.teamid IS NULL OR x.teamid NOT IN (m.hometeamid, m.guestteamid))
+        ) THEN
+            RAISE EXCEPTION 'Batch anchors reference a team that does not participate in match %.', p_match_id USING ERRCODE = 'P0001';
         END IF;
     END IF;
 
@@ -1346,6 +1357,7 @@ BEGIN
             INSERT INTO public.timeanchors (
                 id,
                 matchid,
+                teamid,
                 periodnumber,
                 type,
                 timestamp
@@ -1353,12 +1365,14 @@ BEGIN
             SELECT 
                 x.id, 
                 x.matchid, 
+                x.teamid, 
                 x.periodnumber, 
                 x.type, 
                 x.timestamp
             FROM jsonb_to_recordset(p_anchors) AS x(
                 id UUID,
                 matchid UUID,
+                teamid UUID,
                 periodnumber INT,
                 type INT,
                 timestamp TIMESTAMPTZ
@@ -1367,7 +1381,9 @@ BEGIN
                 periodnumber = EXCLUDED.periodnumber,
                 type = EXCLUDED.type,
                 timestamp = EXCLUDED.timestamp
+            -- Forbid reassigning an existing anchor to another match or team perspective
             WHERE public.timeanchors.matchid = p_match_id
+              AND public.timeanchors.teamid = EXCLUDED.teamid
             RETURNING id
         )
         SELECT COALESCE(array_agg(id), ARRAY[]::UUID[]) INTO v_anchor_ids FROM upserted_anchors;
@@ -2533,11 +2549,12 @@ BEGIN
         RAISE EXCEPTION 'Invalid sport configuration or nominal period duration for match %', p_match_id;
     END IF;
 
-    -- Check if time anchors are missing AND target team events actually exist
+    -- Check if the target team's time anchors are missing AND target team events actually exist
     IF NOT EXISTS (
         SELECT 1
         FROM public.timeanchors
         WHERE matchid = p_match_id
+          AND teamid = p_team_id
     ) THEN
         IF EXISTS (
             SELECT 1 
@@ -2547,16 +2564,17 @@ BEGIN
             WHERE ml.matchid = p_match_id
               AND pr.teamid = p_team_id
         ) THEN
-            RAISE EXCEPTION 'No time anchors found for match %, but target team events exist', p_match_id
+            RAISE EXCEPTION 'No time anchors found for match %, team %, but target team events exist', p_match_id, p_team_id
                 USING ERRCODE = 'P0001';
         END IF;
     END IF;
 
-    -- 2. Loop through each period scope represented in the match anchors
+    -- 2. Loop through each period scope represented in the target team's anchors
     FOR v_period IN 
         SELECT DISTINCT periodnumber 
         FROM public.timeanchors 
         WHERE matchid = p_match_id
+          AND teamid = p_team_id
     LOOP
         v_total_active_seconds := 0;
         
@@ -2565,7 +2583,9 @@ BEGIN
         CREATE TEMP TABLE temp_period_anchors AS
         SELECT type, timestamp, row_number() OVER (ORDER BY timestamp ASC) as row_num
         FROM public.timeanchors
-        WHERE matchid = p_match_id AND periodnumber = v_period.periodnumber;
+        WHERE matchid = p_match_id
+          AND teamid = p_team_id
+          AND periodnumber = v_period.periodnumber;
         
         SELECT COUNT(*) INTO v_count FROM temp_period_anchors;
         
@@ -2656,12 +2676,23 @@ END;$$ LANGUAGE plpgsql;
 /**********************************************************************************
  * Ingests a JSONB array of time anchors and performs set-based upsert operations.
  * Maps JSON properties directly to public.timeanchors table columns.
+ * Every anchor must reference an existing match and a team participating in it
+ * (home or guest). Existing anchors cannot be reassigned to another match or team;
+ * any rejected row aborts the whole statement with ERRCODE P0001.
  **********************************************************************************/
 CREATE OR REPLACE FUNCTION public.upsert_time_anchor(
     p_anchors JSONB
 )
 RETURNS SETOF public.timeanchors AS $$
+DECLARE
+    v_anchors_count INT := COALESCE(jsonb_array_length(p_anchors), 0);
+    v_affected_count INT := 0;
 BEGIN
+    -- 0. Nothing to persist for an empty payload
+    IF v_anchors_count = 0 THEN
+        RETURN;
+    END IF;
+
     -- 1. Validate that input JSONB array does not contain duplicate time anchor IDs
     IF EXISTS (
         SELECT 1
@@ -2672,11 +2703,26 @@ BEGIN
         RAISE EXCEPTION 'Batch payload contains duplicate time anchor identifiers.' USING ERRCODE = 'P0001';
     END IF;
 
-    -- 2. Execute set-based upsert operation
+    -- 2. Validate that every anchor references a match and a team participating in that match
+    IF EXISTS (
+        SELECT 1
+        FROM jsonb_to_recordset(p_anchors) AS x(matchid UUID, teamid UUID)
+        LEFT JOIN public.matches m
+               ON m.id = x.matchid
+              AND (m.hometeamid = x.teamid OR m.guestteamid = x.teamid)
+        WHERE x.matchid IS NULL
+           OR x.teamid IS NULL
+           OR m.id IS NULL
+    ) THEN
+        RAISE EXCEPTION 'Batch anchors must reference an existing match and a team participating in that match.' USING ERRCODE = 'P0001';
+    END IF;
+
+    -- 3. Execute set-based upsert operation (existing anchors keep their match and team scope)
     RETURN QUERY
     INSERT INTO public.timeanchors (
         id,
         matchid,
+        teamid,
         periodnumber,
         type,
         timestamp
@@ -2684,22 +2730,32 @@ BEGIN
     SELECT 
         x.id, 
         x.matchid, 
+        x.teamid, 
         x.periodnumber, 
         x.type, 
         x.timestamp
     FROM jsonb_to_recordset(p_anchors) AS x(
         id UUID,
         matchid UUID,
+        teamid UUID,
         periodnumber INT,
         type INT,
         timestamp TIMESTAMPTZ
     )
     ON CONFLICT (id) DO UPDATE SET
-        matchid = EXCLUDED.matchid,
         periodnumber = EXCLUDED.periodnumber,
         type = EXCLUDED.type,
         timestamp = EXCLUDED.timestamp
+    WHERE public.timeanchors.matchid = EXCLUDED.matchid
+      AND public.timeanchors.teamid = EXCLUDED.teamid
     RETURNING *;
+
+    -- 4. Reject cross-match or cross-team ID hijacking (skipped conflict rows) atomically
+    GET DIAGNOSTICS v_affected_count = ROW_COUNT;
+    IF v_affected_count <> v_anchors_count THEN
+        RAISE EXCEPTION 'Time anchor upsert count mismatch: expected %, affected %.', v_anchors_count, v_affected_count
+            USING ERRCODE = 'P0001';
+    END IF;
 END;$$ LANGUAGE plpgsql;
 
 /**********************************************************************************
@@ -2716,17 +2772,21 @@ BEGIN
 END;$$ LANGUAGE plpgsql;
 
 /**********************************************************************************
- * Retrieves all time anchors associated with a specific match.
- * Results are ordered chronologically by period and timestamp.
+ * Retrieves time anchors associated with a specific match, optionally scoped to a
+ * single team perspective (p_team_id). When p_team_id is NULL, anchors of both
+ * teams are returned. Results are ordered chronologically by period and timestamp.
  **********************************************************************************/
+DROP FUNCTION IF EXISTS public.get_match_anchors(UUID);
 CREATE OR REPLACE FUNCTION public.get_match_anchors(
-    p_match_id UUID
+    p_match_id UUID,
+    p_team_id UUID DEFAULT NULL
 )
 RETURNS SETOF public.timeanchors AS $$
 BEGIN
     RETURN QUERY
     SELECT * FROM public.timeanchors
     WHERE matchid = p_match_id
+      AND (p_team_id IS NULL OR teamid = p_team_id)
     ORDER BY periodnumber ASC, timestamp ASC;
 END;$$ LANGUAGE plpgsql;
 
@@ -2924,13 +2984,17 @@ RETURNS TABLE (
 DECLARE
     v_total_match_seconds DOUBLE PRECISION;
 BEGIN
-    -- 1. Calculate total match duration in seconds based on PeriodStart (0) and PeriodEnd (1) anchors
+    -- 1. Calculate total match duration in seconds based on the target team's
+    --    PeriodStart (0) and PeriodEnd (1) anchors (team-scoped to avoid a cross-team Cartesian product)
     SELECT COALESCE(SUM(EXTRACT(EPOCH FROM (end_anch.timestamp - start_anch.timestamp))), 0)
     INTO v_total_match_seconds
     FROM public.timeanchors start_anch
-    JOIN public.timeanchors end_anch ON start_anch.matchid = end_anch.matchid 
-         AND start_anch.periodnumber = end_anch.periodnumber
-    WHERE start_anch.matchid = p_match_id 
+    JOIN public.timeanchors end_anch
+      ON start_anch.matchid = end_anch.matchid
+     AND start_anch.teamid = end_anch.teamid
+     AND start_anch.periodnumber = end_anch.periodnumber
+    WHERE start_anch.matchid = p_match_id
+      AND start_anch.teamid = p_team_id
       AND start_anch.type = 0 -- PeriodStart
       AND end_anch.type = 1;  -- PeriodEnd
 

@@ -57,7 +57,7 @@ public class GetPlayersTimeInMatchQueryHandlerTests
         result.Should().BeEmpty();
 
         _timeNormalizationServiceMock
-            .Verify(s => s.GetNormalizedTimeCoefficientAsync(It.IsAny<Guid>(), It.IsAny<int>()), Times.Never);
+            .Verify(s => s.GetNormalizedTimeCoefficientAsync(It.IsAny<Guid>(), It.IsAny<Guid>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     /// <summary>
@@ -88,11 +88,11 @@ public class GetPlayersTimeInMatchQueryHandlerTests
 
         // Scale coefficients setup: Period 1 K = 0.8, Period 2 K = 1.2
         _timeNormalizationServiceMock
-            .Setup(s => s.GetNormalizedTimeCoefficientAsync(query.MatchId, 1))
+            .Setup(s => s.GetNormalizedTimeCoefficientAsync(query.MatchId, query.TeamId, 1, It.IsAny<CancellationToken>()))
             .ReturnsAsync(0.8);
 
         _timeNormalizationServiceMock
-            .Setup(s => s.GetNormalizedTimeCoefficientAsync(query.MatchId, 2))
+            .Setup(s => s.GetNormalizedTimeCoefficientAsync(query.MatchId, query.TeamId, 2, It.IsAny<CancellationToken>()))
             .ReturnsAsync(1.2);
 
         // Act
@@ -118,8 +118,8 @@ public class GetPlayersTimeInMatchQueryHandlerTests
         playerResultB.CleanTimeInMatch.Should().Be(TimeSpan.FromSeconds(120));
 
         // Verify service optimization: coefficient methods are hit exactly once per distinct period index
-        _timeNormalizationServiceMock.Verify(s => s.GetNormalizedTimeCoefficientAsync(query.MatchId, 1), Times.Once);
-        _timeNormalizationServiceMock.Verify(s => s.GetNormalizedTimeCoefficientAsync(query.MatchId, 2), Times.Once);
+        _timeNormalizationServiceMock.Verify(s => s.GetNormalizedTimeCoefficientAsync(query.MatchId, query.TeamId, 1, It.IsAny<CancellationToken>()), Times.Once);
+        _timeNormalizationServiceMock.Verify(s => s.GetNormalizedTimeCoefficientAsync(query.MatchId, query.TeamId, 2, It.IsAny<CancellationToken>()), Times.Once);
     }
 
     /// <summary>
@@ -145,7 +145,7 @@ public class GetPlayersTimeInMatchQueryHandlerTests
 
         // Simulate service failure (e.g., missing anchors or division by zero condition)
         _timeNormalizationServiceMock
-            .Setup(s => s.GetNormalizedTimeCoefficientAsync(query.MatchId, 1))
+            .Setup(s => s.GetNormalizedTimeCoefficientAsync(query.MatchId, query.TeamId, 1, It.IsAny<CancellationToken>()))
             .ThrowsAsync(new InvalidOperationException("Missing matching time anchors for the specified period."));
 
         // Act
@@ -161,7 +161,7 @@ public class GetPlayersTimeInMatchQueryHandlerTests
         // Due to the catch block, coefficient mapping is missing, triggering a 1:1 raw fallback calculation step
         playerResult.CleanTimeInMatch.Should().Be(TimeSpan.FromSeconds(300));
 
-        _timeNormalizationServiceMock.Verify(s => s.GetNormalizedTimeCoefficientAsync(query.MatchId, 1), Times.Once);
+        _timeNormalizationServiceMock.Verify(s => s.GetNormalizedTimeCoefficientAsync(query.MatchId, query.TeamId, 1, It.IsAny<CancellationToken>()), Times.Once);
     }
 
     /// <summary>
@@ -188,12 +188,12 @@ public class GetPlayersTimeInMatchQueryHandlerTests
 
         // Period 1 succeeds with an analytical coefficient K = 0.8
         _timeNormalizationServiceMock
-            .Setup(s => s.GetNormalizedTimeCoefficientAsync(query.MatchId, 1))
+            .Setup(s => s.GetNormalizedTimeCoefficientAsync(query.MatchId, query.TeamId, 1, It.IsAny<CancellationToken>()))
             .ReturnsAsync(0.8);
 
         // Period 2 throws an exception simulating missing anchors or configuration errors
         _timeNormalizationServiceMock
-            .Setup(s => s.GetNormalizedTimeCoefficientAsync(query.MatchId, 2))
+            .Setup(s => s.GetNormalizedTimeCoefficientAsync(query.MatchId, query.TeamId, 2, It.IsAny<CancellationToken>()))
             .ThrowsAsync(new InvalidOperationException("Missing matching anchors for period 2."));
 
         // Act
@@ -210,7 +210,103 @@ public class GetPlayersTimeInMatchQueryHandlerTests
         playerResult.DirtyTimeInMatch.Should().Be(TimeSpan.FromSeconds(500));
         playerResult.CleanTimeInMatch.Should().Be(TimeSpan.FromSeconds(440));
 
-        _timeNormalizationServiceMock.Verify(s => s.GetNormalizedTimeCoefficientAsync(query.MatchId, 1), Times.Once);
-        _timeNormalizationServiceMock.Verify(s => s.GetNormalizedTimeCoefficientAsync(query.MatchId, 2), Times.Once);
+        _timeNormalizationServiceMock.Verify(s => s.GetNormalizedTimeCoefficientAsync(query.MatchId, query.TeamId, 1, It.IsAny<CancellationToken>()), Times.Once);
+        _timeNormalizationServiceMock.Verify(s => s.GetNormalizedTimeCoefficientAsync(query.MatchId, query.TeamId, 2, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    /// <summary>
+    /// Verifies that clean time is computed from the coefficient of the requested team perspective only:
+    /// the same dirty time yields different clean times for the home and guest teams of the same match.
+    /// </summary>
+    [Fact]
+    public async Task Handle_ShouldUseTeamScopedCoefficients_ForHomeAndGuestTeams()
+    {
+        // Arrange
+        var matchId = Guid.NewGuid();
+        var homeTeamId = Guid.NewGuid();
+        var guestTeamId = Guid.NewGuid();
+        var homeLineupId = Guid.NewGuid();
+        var guestLineupId = Guid.NewGuid();
+
+        _playerPresenceRepositoryMock
+            .Setup(r => r.GetPlayersDirtyTimeByPeriodAsync(matchId, homeTeamId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new PlayersDirtyTimeByPeriodProjection(homeLineupId, 1, 300.0)]);
+        _playerPresenceRepositoryMock
+            .Setup(r => r.GetPlayersDirtyTimeByPeriodAsync(matchId, guestTeamId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new PlayersDirtyTimeByPeriodProjection(guestLineupId, 1, 300.0)]);
+
+        _timeNormalizationServiceMock
+            .Setup(s => s.GetNormalizedTimeCoefficientAsync(matchId, homeTeamId, 1, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(0.8);
+        _timeNormalizationServiceMock
+            .Setup(s => s.GetNormalizedTimeCoefficientAsync(matchId, guestTeamId, 1, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(1.2);
+
+        // Act
+        var homeResult = (await _handler.Handle(new GetPlayersTimeInMatchQuery(matchId, homeTeamId), CancellationToken.None)).Single();
+        var guestResult = (await _handler.Handle(new GetPlayersTimeInMatchQuery(matchId, guestTeamId), CancellationToken.None)).Single();
+
+        // Assert
+        homeResult.CleanTimeInMatch.Should().Be(TimeSpan.FromSeconds(240));
+        guestResult.CleanTimeInMatch.Should().Be(TimeSpan.FromSeconds(360));
+        homeResult.DirtyTimeInMatch.Should().Be(guestResult.DirtyTimeInMatch);
+    }
+
+    /// <summary>
+    /// Verifies that the cancellation token is forwarded to the normalization service.
+    /// </summary>
+    [Fact]
+    public async Task Handle_ShouldPropagateCancellationToken_ToNormalizationService()
+    {
+        // Arrange
+        var query = new GetPlayersTimeInMatchQuery(Guid.NewGuid(), Guid.NewGuid());
+        using var cts = new CancellationTokenSource();
+
+        _playerPresenceRepositoryMock
+            .Setup(r => r.GetPlayersDirtyTimeByPeriodAsync(query.MatchId, query.TeamId, cts.Token))
+            .ReturnsAsync([new PlayersDirtyTimeByPeriodProjection(Guid.NewGuid(), 1, 100.0)]);
+
+        _timeNormalizationServiceMock
+            .Setup(s => s.GetNormalizedTimeCoefficientAsync(query.MatchId, query.TeamId, 1, cts.Token))
+            .ReturnsAsync(1.0);
+
+        // Act
+        await _handler.Handle(query, cts.Token);
+
+        // Assert
+        _timeNormalizationServiceMock.Verify(
+            s => s.GetNormalizedTimeCoefficientAsync(query.MatchId, query.TeamId, 1, cts.Token),
+            Times.Once);
+    }
+
+    /// <summary>
+    /// Verifies that a cancellation raised while resolving coefficients is rethrown instead of being swallowed by the
+    /// raw-time fallback path.
+    /// </summary>
+    [Fact]
+    public async Task Handle_ShouldRethrowOperationCanceledException_WhenCancellationIsRequested()
+    {
+        // Arrange
+        var query = new GetPlayersTimeInMatchQuery(Guid.NewGuid(), Guid.NewGuid());
+        using var cts = new CancellationTokenSource();
+
+        _playerPresenceRepositoryMock
+            .Setup(r => r.GetPlayersDirtyTimeByPeriodAsync(query.MatchId, query.TeamId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new PlayersDirtyTimeByPeriodProjection(Guid.NewGuid(), 1, 100.0)]);
+
+        _timeNormalizationServiceMock
+            .Setup(s => s.GetNormalizedTimeCoefficientAsync(query.MatchId, query.TeamId, 1, It.IsAny<CancellationToken>()))
+            .Returns(async () =>
+            {
+                await cts.CancelAsync();
+                cts.Token.ThrowIfCancellationRequested();
+                return 1.0;
+            });
+
+        // Act
+        var act = async () => await _handler.Handle(query, cts.Token);
+
+        // Assert
+        await act.Should().ThrowAsync<OperationCanceledException>();
     }
 }

@@ -51,7 +51,7 @@ public class GetMatchAnchorsHandlerTests
         };
 
         _timeAnchorRepositoryMock
-            .Setup(r => r.GetMatchAnchorsAsync(matchId, It.IsAny<CancellationToken>()))
+            .Setup(r => r.GetMatchAnchorsAsync(matchId, null, It.IsAny<CancellationToken>()))
             .ReturnsAsync(rawAnchors);
 
         // Act
@@ -65,12 +65,13 @@ public class GetMatchAnchorsHandlerTests
         resultList[0].Type.Should().Be(TimeAnchorType.PeriodStart);
         resultList[0].PeriodNumber.Should().Be(1);
         resultList[0].MatchId.Should().Be(matchId);
+        resultList[0].TeamId.Should().Be(rawAnchors[0].TeamId);
 
         resultList[1].Type.Should().Be(TimeAnchorType.PeriodEnd);
         resultList[1].PeriodNumber.Should().Be(1);
         resultList[1].MatchId.Should().Be(matchId);
 
-        _timeAnchorRepositoryMock.Verify(r => r.GetMatchAnchorsAsync(matchId, It.IsAny<CancellationToken>()), Times.Once);
+        _timeAnchorRepositoryMock.Verify(r => r.GetMatchAnchorsAsync(matchId, null, It.IsAny<CancellationToken>()), Times.Once);
     }
 
     /// <summary>
@@ -84,7 +85,7 @@ public class GetMatchAnchorsHandlerTests
         var query = new GetMatchAnchorsQuery(matchId);
 
         _timeAnchorRepositoryMock
-            .Setup(r => r.GetMatchAnchorsAsync(matchId, It.IsAny<CancellationToken>()))
+            .Setup(r => r.GetMatchAnchorsAsync(matchId, null, It.IsAny<CancellationToken>()))
             .ReturnsAsync([]);
 
         // Act
@@ -94,7 +95,7 @@ public class GetMatchAnchorsHandlerTests
         result.Should().NotBeNull();
         result.Should().BeEmpty();
 
-        _timeAnchorRepositoryMock.Verify(r => r.GetMatchAnchorsAsync(matchId, It.IsAny<CancellationToken>()), Times.Once);
+        _timeAnchorRepositoryMock.Verify(r => r.GetMatchAnchorsAsync(matchId, null, It.IsAny<CancellationToken>()), Times.Once);
     }
 
     /// <summary>
@@ -118,7 +119,7 @@ public class GetMatchAnchorsHandlerTests
         var rawAnchors = new List<TimeAnchor> { anchor3, anchor1, anchor4, anchor2 };
 
         _timeAnchorRepositoryMock
-            .Setup(r => r.GetMatchAnchorsAsync(matchId, It.IsAny<CancellationToken>()))
+            .Setup(r => r.GetMatchAnchorsAsync(matchId, null, It.IsAny<CancellationToken>()))
             .ReturnsAsync(rawAnchors);
 
         // Act
@@ -138,6 +139,67 @@ public class GetMatchAnchorsHandlerTests
     }
 
     /// <summary>
+    /// Verifies that the optional team filter is forwarded to the repository together with the cancellation token
+    /// and that the team perspective is mapped into each <see cref="TimeAnchorResponse"/>.
+    /// </summary>
+    [Fact]
+    public async Task Handle_ShouldForwardTeamFilterAndMapTeamId_WhenTeamIdIsSpecified()
+    {
+        // Arrange
+        var matchId = Guid.NewGuid();
+        var teamId = Guid.NewGuid();
+        var query = new GetMatchAnchorsQuery(matchId, teamId);
+        using var cts = new CancellationTokenSource();
+
+        var rawAnchors = new List<TimeAnchor>
+        {
+            CreateRawAnchor(Guid.NewGuid(), matchId, 1, TimeAnchorType.PeriodStart, DateTime.UtcNow.AddMinutes(-10), teamId)
+        };
+
+        _timeAnchorRepositoryMock
+            .Setup(r => r.GetMatchAnchorsAsync(matchId, teamId, cts.Token))
+            .ReturnsAsync(rawAnchors);
+
+        // Act
+        var result = (await _handler.Handle(query, cts.Token)).ToList();
+
+        // Assert
+        result.Should().ContainSingle().Which.TeamId.Should().Be(teamId);
+        _timeAnchorRepositoryMock.Verify(r => r.GetMatchAnchorsAsync(matchId, teamId, cts.Token), Times.Once);
+        _timeAnchorRepositoryMock.Verify(r => r.GetMatchAnchorsAsync(matchId, null, It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    /// <summary>
+    /// Verifies that without a team filter the anchors of both team perspectives are returned with their own team identifiers.
+    /// </summary>
+    [Fact]
+    public async Task Handle_ShouldReturnAnchorsOfBothTeams_WhenTeamIdIsNull()
+    {
+        // Arrange
+        var matchId = Guid.NewGuid();
+        var homeTeamId = Guid.NewGuid();
+        var guestTeamId = Guid.NewGuid();
+        var query = new GetMatchAnchorsQuery(matchId);
+        var baseTime = DateTime.UtcNow.AddHours(-3);
+
+        var rawAnchors = new List<TimeAnchor>
+        {
+            CreateRawAnchor(Guid.NewGuid(), matchId, 1, TimeAnchorType.PeriodStart, baseTime, homeTeamId),
+            CreateRawAnchor(Guid.NewGuid(), matchId, 1, TimeAnchorType.PeriodStart, baseTime.AddHours(2), guestTeamId)
+        };
+
+        _timeAnchorRepositoryMock
+            .Setup(r => r.GetMatchAnchorsAsync(matchId, null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(rawAnchors);
+
+        // Act
+        var result = (await _handler.Handle(query, CancellationToken.None)).ToList();
+
+        // Assert
+        result.Select(a => a.TeamId).Should().Equal(homeTeamId, guestTeamId);
+    }
+
+    /// <summary>
     /// Helper method to create a TimeAnchor model object with populated data.
     /// </summary>
     /// <param name="id">The unique identifier for the time anchor.</param>
@@ -145,18 +207,21 @@ public class GetMatchAnchorsHandlerTests
     /// <param name="period">The period number.</param>
     /// <param name="type">The specific type of the time anchor.</param>
     /// <param name="timestamp">The exact UTC timestamp when the anchor occurred.</param>
+    /// <param name="teamId">The optional team perspective identifier; a new identifier is generated when omitted.</param>
     /// <returns>A populated TimeAnchor instance.</returns>
     private static TimeAnchor CreateRawAnchor(
         Guid id,
         Guid matchId,
         int period,
         TimeAnchorType type,
-        DateTime timestamp)
+        DateTime timestamp,
+        Guid? teamId = null)
     {
         return new TimeAnchor
         {
             Id = id,
             MatchId = matchId,
+            TeamId = teamId ?? Guid.NewGuid(),
             PeriodNumber = period,
             Type = type,
             Timestamp = timestamp

@@ -8,32 +8,28 @@ namespace TTA.BusinessLogic.Services;
 /// Implements the piecewise-linear timeline segment parsing logic to compute match clock scale coefficients.
 /// Interacts strictly with the data access layer via <see cref="ITimeAnchorRepository"/>.
 /// </summary>
-public class TimeNormalizationService : ITimeNormalizationService
+/// <param name="timeAnchorRepository">The repository for retrieving match timeline anchor data.</param>
+public class TimeNormalizationService(ITimeAnchorRepository timeAnchorRepository) : ITimeNormalizationService
 {
-    private readonly ITimeAnchorRepository _timeAnchorRepository;
-
-    /// <summary>
-    /// Initializes a new instance of the <see cref="TimeNormalizationService"/> class.
-    /// </summary>
-    /// <param name="timeAnchorRepository">The repository for retrieving match timeline anchor data.</param>
-    public TimeNormalizationService(ITimeAnchorRepository timeAnchorRepository)
-    {
-        _timeAnchorRepository = timeAnchorRepository;
-    }
+    private readonly ITimeAnchorRepository _timeAnchorRepository = timeAnchorRepository;
 
     /// <inheritdoc />
-    public async Task<double> GetNormalizedTimeCoefficientAsync(Guid matchId, int periodNumber)
+    public async Task<double> GetNormalizedTimeCoefficientAsync(
+        Guid matchId,
+        Guid teamId,
+        int periodNumber,
+        CancellationToken cancellationToken = default)
     {
         // 1. Fetch the nominal rule configuration from the database via the repository chain
-        var nominalDurationMinutes = await _timeAnchorRepository.GetMatchPeriodDurationMinutesAsync(matchId);
+        var nominalDurationMinutes = await _timeAnchorRepository.GetMatchPeriodDurationMinutesAsync(matchId, cancellationToken);
         if (nominalDurationMinutes <= 0)
         {
             throw new InvalidOperationException(
                 $"Invalid or missing sport configuration for Match {matchId}. Nominal period duration must be greater than zero.");
         }
 
-        // 2. Fetch all recorded match anchors ordered chronologically
-        var allAnchors = await _timeAnchorRepository.GetMatchAnchorsAsync(matchId);
+        // 2. Fetch the target team's recorded anchors (each team keeps an independent timeline)
+        var allAnchors = await _timeAnchorRepository.GetMatchAnchorsAsync(matchId, teamId, cancellationToken);
 
         // 3. Filter and isolate anchors strictly belonging to the requested period scope
         var periodAnchors = allAnchors
@@ -44,7 +40,7 @@ public class TimeNormalizationService : ITimeNormalizationService
         if (periodAnchors.Count < 2)
         {
             throw new InvalidOperationException(
-                $"Cannot calculate normalization coefficient for Match {matchId}, Period {periodNumber}. Insufficient time anchors recorded.");
+                $"Cannot calculate normalization coefficient for Match {matchId}, Team {teamId}, Period {periodNumber}. Insufficient time anchors recorded.");
         }
 
         double totalEffectiveRealSeconds = 0;
@@ -81,7 +77,7 @@ public class TimeNormalizationService : ITimeNormalizationService
         if (totalEffectiveRealMinutes <= 0)
         {
             throw new InvalidOperationException(
-                $"Total effective real duration for Match {matchId}, Period {periodNumber} evaluated to zero. Scaling coefficient cannot be computed.");
+                $"Total effective real duration for Match {matchId}, Team {teamId}, Period {periodNumber} evaluated to zero. Scaling coefficient cannot be computed.");
         }
 
         // 7. Calculate and return final coefficient: K = NominalMinutes / RealEffectiveMinutes

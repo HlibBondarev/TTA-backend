@@ -11,6 +11,8 @@ namespace TTA.BusinessLogic.Features.TimeAnchors.Handlers;
 
 /// <summary>
 /// Handles the atomic persistence of a batch of time anchors with state sequence validation.
+/// Anchors are scoped by team perspective <c>(MatchId, TeamId)</c>: the home and guest teams keep
+/// independent period timelines within the same match.
 /// </summary>
 /// <param name="timeAnchorRepository">The repository for time anchor data operations.</param>
 /// <param name="matchRepository">The repository for validating match existence.</param>
@@ -25,46 +27,41 @@ public class CreateTimeAnchorsHandler(
     private readonly ILogger<CreateTimeAnchorsHandler> _logger = logger;
 
     /// <summary>
-    /// Validates match existence, sequence order, and persists a batch of time anchors.
+    /// Maximum timestamp difference tolerated when an existing anchor identifier is replayed idempotently.
+    /// </summary>
+    private static readonly TimeSpan IdempotentTimestampTolerance = TimeSpan.FromMilliseconds(1);
+
+    /// <summary>
+    /// Validates match existence, team participation, idempotent replays and per-team sequence order,
+    /// then persists a batch of time anchors.
     /// </summary>
     /// <param name="request">The command containing batch anchor details and match context.</param>
     /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
     /// <returns>A collection of identifiers for the created time anchors.</returns>
     /// <exception cref="NotFoundException">Thrown when the specified match does not exist.</exception>
-    /// <exception cref="ConflictException">Thrown when state machine transition or parameter rules fail.</exception>
+    /// <exception cref="ConflictException">
+    /// Thrown when an anchor references a non-participating team, an existing anchor identifier is reused with
+    /// different parameters (including a different team), or state machine transition rules fail.
+    /// </exception>
     public async Task<IEnumerable<Guid>> Handle(CreateTimeAnchorsCommand request, CancellationToken cancellationToken)
     {
         var anchorReqs = request.Anchors.ToList();
         _logger.LogInformation("Attempting to create batch of {Count} TimeAnchors for Match {MatchId}.",
             anchorReqs.Count, request.MatchId);
 
-        _ = await _matchRepository.GetByIdAsync(request.MatchId, cancellationToken)
+        var match = await _matchRepository.GetByIdAsync(request.MatchId, cancellationToken)
             ?? throw new NotFoundException($"Match with ID {request.MatchId} was not found.");
 
-        var existingAnchors = (await _timeAnchorRepository.GetMatchAnchorsAsync(request.MatchId, cancellationToken)).ToList();
         var candidateModels = anchorReqs.ToModel(request.MatchId);
+        TimeAnchorTeamScopeGuard.EnsureTeamsParticipate(match, candidateModels);
 
-        foreach (var candidate in candidateModels)
-        {
-            var existingAnchor = existingAnchors.FirstOrDefault(a => a.Id == candidate.Id);
-            if (existingAnchor != null &&
-                (existingAnchor.Type != candidate.Type ||
-                 existingAnchor.PeriodNumber != candidate.PeriodNumber ||
-                 (existingAnchor.Timestamp - candidate.Timestamp).Duration() > TimeSpan.FromMilliseconds(1)))
-            {
-                throw new ConflictException($"Time anchor with ID {candidate.Id} already exists with different parameters.");
-            }
-        }
+        // Load anchors of both teams so that cross-team identifier collisions are detected
+        var existingAnchors = (await _timeAnchorRepository.GetMatchAnchorsAsync(
+            request.MatchId,
+            cancellationToken: cancellationToken)).ToList();
 
-        var candidateIds = candidateModels.Select(c => c.Id).ToHashSet();
-        var mergedPeriodAnchors = existingAnchors
-            .Where(a => !candidateIds.Contains(a.Id))
-            .Concat(candidateModels)
-            .OrderBy(a => a.Timestamp)
-            .ThenBy(a => a.Id)
-            .ToList();
-
-        ValidateSequence(mergedPeriodAnchors);
+        EnsureIdempotentReplays(existingAnchors, candidateModels);
+        ValidateSequence(MergeTimeline(existingAnchors, candidateModels));
 
         try
         {
@@ -79,12 +76,61 @@ public class CreateTimeAnchorsHandler(
     }
 
     /// <summary>
-    /// Validates that the full chronological sequence of anchors follows state machine transition rules.
+    /// Ensures that candidate anchors reusing an existing identifier are exact (idempotent) replays.
     /// </summary>
-    /// <param name="anchors">The complete list of period anchors, ordered by timestamp.</param>
+    /// <param name="existingAnchors">The anchors already persisted for the match (both teams).</param>
+    /// <param name="candidates">The candidate anchors being recorded.</param>
+    /// <exception cref="ConflictException">Thrown when an existing identifier is reused with different parameters.</exception>
+    private static void EnsureIdempotentReplays(List<TimeAnchor> existingAnchors, List<TimeAnchor> candidates)
+    {
+        var existingById = existingAnchors.ToDictionary(a => a.Id);
+        foreach (var candidate in candidates)
+        {
+            if (existingById.TryGetValue(candidate.Id, out var existingAnchor) && !IsSameAnchor(existingAnchor, candidate))
+            {
+                throw new ConflictException($"Time anchor with ID {candidate.Id} already exists with different parameters.");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Determines whether two anchors describe the same team-scoped timeline point.
+    /// </summary>
+    /// <param name="existing">The persisted anchor.</param>
+    /// <param name="candidate">The candidate anchor.</param>
+    /// <returns><c>true</c> if team, type, period and timestamp (within tolerance) are equal; otherwise, <c>false</c>.</returns>
+    private static bool IsSameAnchor(TimeAnchor existing, TimeAnchor candidate)
+        => existing.TeamId == candidate.TeamId
+           && existing.Type == candidate.Type
+           && existing.PeriodNumber == candidate.PeriodNumber
+           && (existing.Timestamp - candidate.Timestamp).Duration() <= IdempotentTimestampTolerance;
+
+    /// <summary>
+    /// Merges persisted and candidate anchors into a single chronological timeline, with candidates
+    /// replacing persisted anchors that share the same identifier.
+    /// </summary>
+    /// <param name="existingAnchors">The anchors already persisted for the match.</param>
+    /// <param name="candidates">The candidate anchors being recorded.</param>
+    /// <returns>The merged anchors ordered by timestamp and identifier.</returns>
+    private static List<TimeAnchor> MergeTimeline(List<TimeAnchor> existingAnchors, List<TimeAnchor> candidates)
+    {
+        var candidateIds = candidates.Select(c => c.Id).ToHashSet();
+        return existingAnchors
+            .Where(a => !candidateIds.Contains(a.Id))
+            .Concat(candidates)
+            .OrderBy(a => a.Timestamp)
+            .ThenBy(a => a.Id)
+            .ToList();
+    }
+
+    /// <summary>
+    /// Validates that the full chronological sequence of anchors follows state machine transition rules.
+    /// Each team perspective and period pair has an independent state machine.
+    /// </summary>
+    /// <param name="anchors">The complete list of match anchors (both teams), ordered by timestamp.</param>
     private static void ValidateSequence(List<TimeAnchor> anchors)
     {
-        var periodGroups = anchors.GroupBy(a => a.PeriodNumber);
+        var periodGroups = anchors.GroupBy(a => (a.TeamId, a.PeriodNumber));
         foreach (var group in periodGroups)
         {
             var state = new PeriodState();

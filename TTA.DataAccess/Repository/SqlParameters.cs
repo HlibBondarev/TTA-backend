@@ -17,6 +17,15 @@ public static class SqlParameters
     /// <summary>Parameter name for the team identifier.</summary>
     public const string TeamId = "p_team_id";
 
+    /// <summary>Parameter name for the JSONB array of time anchors.</summary>
+    public const string Anchors = "p_anchors";
+
+    /// <summary>Parameter name for the JSONB array of game events.</summary>
+    public const string Events = "p_events";
+
+    /// <summary>Parameter name for the JSONB array of player presences.</summary>
+    public const string Presences = "p_presences";
+
     /// <summary>Parameter name for the sport identifier.</summary>
     public const string SportId = "p_sport_id";
 

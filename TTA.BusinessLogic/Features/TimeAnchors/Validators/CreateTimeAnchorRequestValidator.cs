@@ -17,6 +17,10 @@ public class CreateTimeAnchorRequestValidator : AbstractValidator<CreateTimeAnch
             .NotEmpty()
             .WithMessage("Time anchor ID is required.");
 
+        RuleFor(x => x.TeamId)
+            .NotEmpty()
+            .WithMessage("Team ID is required.");
+
         RuleFor(x => x.PeriodNumber)
             .GreaterThan(0)
             .WithMessage("Period number must be greater than zero.");
