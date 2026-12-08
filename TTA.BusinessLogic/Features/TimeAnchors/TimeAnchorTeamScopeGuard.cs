@@ -26,13 +26,11 @@ public static class TimeAnchorTeamScopeGuard
     /// <exception cref="ConflictException">Thrown when an anchor references a team that does not participate in the match.</exception>
     public static void EnsureTeamsParticipate(Match match, IEnumerable<TimeAnchor> anchors)
     {
-        foreach (var teamId in anchors.Select(a => a.TeamId).Distinct())
+        var nonParticipatingAnchor = anchors.FirstOrDefault(a => !match.IsParticipant(a.TeamId));
+        if (nonParticipatingAnchor != null)
         {
-            if (!match.IsParticipant(teamId))
-            {
-                throw new ConflictException(
-                    $"Time anchors reference team {teamId} that does not participate in match {match.Id}.");
-            }
+            throw new ConflictException(
+                $"Time anchors reference team {nonParticipatingAnchor.TeamId} that does not participate in match {match.Id}.");
         }
     }
 }
