@@ -1,4 +1,5 @@
 ﻿using Dapper;
+using System.Data;
 using System.Text.Json;
 using TTA.DataAccess.Models;
 using TTA.DataAccess.Repository.Api;
@@ -23,20 +24,19 @@ public class TimeAnchorRepository(IDbConnectionFactory connectionFactory)
         {
             id = e.Id,
             matchid = e.MatchId,
+            teamid = e.TeamId,
             periodnumber = e.PeriodNumber,
             type = (int)e.Type,
             timestamp = e.Timestamp
         }));
 
         var parameters = new DynamicParameters();
-        parameters.Add("p_anchors", jsonPayload);
+        parameters.Add(SqlParameters.Anchors, jsonPayload);
 
-        using var connection = await OpenConnectionAsync(cancellationToken);
-
-        return await connection.QueryAsync<TimeAnchor>(new CommandDefinition(
+        return await GetByPropValues(
             SqlStatements.ForTimeAnchors.UpsertTimeAnchor,
             parameters,
-            cancellationToken: cancellationToken));
+            cancellationToken);
     }
 
     /// <inheritdoc />
@@ -46,17 +46,19 @@ public class TimeAnchorRepository(IDbConnectionFactory connectionFactory)
     }
 
     /// <inheritdoc />
-    public async Task<IEnumerable<TimeAnchor>> GetMatchAnchorsAsync(Guid matchId, CancellationToken cancellationToken = default)
+    public async Task<IEnumerable<TimeAnchor>> GetMatchAnchorsAsync(
+        Guid matchId,
+        Guid? teamId = null,
+        CancellationToken cancellationToken = default)
     {
         var parameters = new DynamicParameters();
-        parameters.Add("p_match_id", matchId);
+        parameters.Add(SqlParameters.MatchId, matchId, DbType.Guid);
+        parameters.Add(SqlParameters.TeamId, teamId, DbType.Guid);
 
-        using var connection = await OpenConnectionAsync(cancellationToken);
-
-        return await connection.QueryAsync<TimeAnchor>(new CommandDefinition(
+        return await GetByPropValues(
             SqlStatements.ForTimeAnchors.GetMatchAnchors,
             parameters,
-            cancellationToken: cancellationToken));
+            cancellationToken);
     }
 
     /// <inheritdoc />
@@ -69,7 +71,7 @@ public class TimeAnchorRepository(IDbConnectionFactory connectionFactory)
     public async Task<int> GetMatchPeriodDurationMinutesAsync(Guid matchId, CancellationToken cancellationToken = default)
     {
         var parameters = new DynamicParameters();
-        parameters.Add("p_match_id", matchId);
+        parameters.Add(SqlParameters.MatchId, matchId);
 
         return await ExecuteQueryInTransaction<int>(
             SqlStatements.ForTimeAnchors.GetMatchPeriodDuration,

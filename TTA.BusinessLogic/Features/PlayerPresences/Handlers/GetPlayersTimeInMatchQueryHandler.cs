@@ -43,24 +43,9 @@ public class GetPlayersTimeInMatchQueryHandler(
             return Enumerable.Empty<PlayerTimeInMatchResponse>();
         }
 
-        // 2. Optimization: Pre-fetch scale coefficients 'K' for each unique period in the match scope
+        // 2. Optimization: Pre-fetch the team-scoped scale coefficients 'K' for each unique period
         var uniquePeriods = projectionsList.Select(r => r.PeriodNumber).Distinct().ToList();
-        var periodCoefficients = new Dictionary<int, double>();
-
-        foreach (var periodNumber in uniquePeriods)
-        {
-            try
-            {
-                double coefficientK = await _timeNormalizationService.GetNormalizedTimeCoefficientAsync(request.MatchId, periodNumber);
-                periodCoefficients[periodNumber] = coefficientK;
-            }
-            catch (Exception ex)
-            {
-                // CodeRabbit Fix: Prevent a single period normalization error from aborting the entire request.
-                // Incomplete matches or missing anchors will degrade gracefully using the fallback path.
-                _logger.LogWarning(ex, "Failed to retrieve normalization coefficient for Match {MatchId}, Period {PeriodNumber}. Falling back to raw linear time.", request.MatchId, periodNumber);
-            }
-        }
+        var periodCoefficients = await GetPeriodCoefficientsAsync(request.MatchId, request.TeamId, uniquePeriods, cancellationToken);
 
         // 3. Group the projection rows by individual player (MatchLineupId)
         var groupedByPlayer = projectionsList.GroupBy(r => r.MatchLineupId);
@@ -98,5 +83,44 @@ public class GetPlayersTimeInMatchQueryHandler(
         _logger.LogInformation("Successfully completed performance analytics execution for {Count} players in Match {MatchId}.", responseAnalytics.Count, request.MatchId);
 
         return responseAnalytics;
+    }
+
+    /// <summary>
+    /// Retrieves the normalization coefficient 'K' of each period from the perspective (time anchors) of the given team.
+    /// Periods whose coefficient cannot be computed are omitted so that callers fall back to raw linear time.
+    /// </summary>
+    /// <param name="matchId">The unique identifier of the match.</param>
+    /// <param name="teamId">The unique identifier of the team perspective whose anchors are used.</param>
+    /// <param name="periodNumbers">The distinct period numbers to resolve.</param>
+    /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
+    /// <returns>A dictionary mapping period numbers to their resolved coefficients.</returns>
+    /// <exception cref="OperationCanceledException">Thrown when the operation is cancelled via <paramref name="cancellationToken"/>.</exception>
+    private async Task<Dictionary<int, double>> GetPeriodCoefficientsAsync(
+        Guid matchId,
+        Guid teamId,
+        IEnumerable<int> periodNumbers,
+        CancellationToken cancellationToken)
+    {
+        var periodCoefficients = new Dictionary<int, double>();
+
+        foreach (var periodNumber in periodNumbers)
+        {
+            try
+            {
+                periodCoefficients[periodNumber] = await _timeNormalizationService.GetNormalizedTimeCoefficientAsync(
+                    matchId,
+                    teamId,
+                    periodNumber,
+                    cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                // Prevent a single period normalization error from aborting the entire request.
+                // Incomplete matches or missing anchors will degrade gracefully using the fallback path.
+                _logger.LogWarning(ex, "Failed to retrieve normalization coefficient for Match {MatchId}, Team {TeamId}, Period {PeriodNumber}. Falling back to raw linear time.", matchId, teamId, periodNumber);
+            }
+        }
+
+        return periodCoefficients;
     }
 }

@@ -414,8 +414,8 @@ public class MatchRepositoryTests : BaseIntegrationTest
         {
             await conn.OpenAsync();
             await conn.ExecuteAsync(@"
-                INSERT INTO public.timeanchors (id, matchid, periodnumber, type, timestamp)
-                VALUES (@id, @matchId, 1, 0, NOW())",
+                INSERT INTO public.timeanchors (id, matchid, teamid, periodnumber, type, timestamp)
+                SELECT @id, m.id, m.hometeamid, 1, 0, NOW() FROM public.matches m WHERE m.id = @matchId",
                 new { id = Guid.NewGuid(), matchId = firstMatchId });
         }
 
@@ -712,15 +712,16 @@ public class MatchRepositoryTests : BaseIntegrationTest
         var endTime = startTime.AddMinutes(10);
 
         await conn.ExecuteAsync(@"
-            INSERT INTO public.timeanchors (id, matchid, periodnumber, type, timestamp) 
+            INSERT INTO public.timeanchors (id, matchid, teamid, periodnumber, type, timestamp) 
             VALUES 
-            (@idStart, @matchId, 1, 0, @startTs),
-            (@idEnd, @matchId, 1, 1, @endTs);",
+            (@idStart, @matchId, @teamId, 1, 0, @startTs),
+            (@idEnd, @matchId, @teamId, 1, 1, @endTs);",
             new
             {
                 idStart = Guid.NewGuid(),
                 idEnd = Guid.NewGuid(),
                 matchId = match.Id,
+                teamId = context.HomeTeamId,
                 startTs = startTime,
                 endTs = endTime
             });
@@ -774,6 +775,88 @@ public class MatchRepositoryTests : BaseIntegrationTest
     }
 
     /// <summary>
+    /// Regression test: when both the home and the guest team record PeriodStart / PeriodEnd anchors for the same period
+    /// at different wall-clock times, <see cref="MatchRepository.GetTeamSummaryReportAsync"/> must compute the play percentage
+    /// from the target team's anchors only (no cross-team Cartesian product in the total match duration).
+    /// </summary>
+    /// <returns>A task representing the asynchronous test operation.</returns>
+    [Fact]
+    public async Task GetTeamSummaryReportAsync_ShouldComputePlayPercentageFromTeamAnchorsOnly_WhenBothTeamsHaveAnchors()
+    {
+        // Arrange
+        var context = await SeedMatchEnvironmentAsync();
+        var match = CreateMatchModel(context.TournamentId, context.HomeTeamId, context.GuestTeamId);
+        await _repository.UpsertMatchAsync(match, CancellationToken.None);
+
+        using var conn = (DbConnection)Fixture.ConnectionFactory.CreateConnection();
+        await conn.OpenAsync();
+
+        var homeStart = DateTime.UtcNow.AddHours(-3);
+        var guestStart = homeStart.AddHours(1);
+
+        // Home: 10-minute period; Guest: 20-minute period one hour later (a Cartesian product would yield 10 + 20 + 70 - 50 = 50 minutes)
+        await conn.ExecuteAsync(@"
+            INSERT INTO public.timeanchors (id, matchid, teamid, periodnumber, type, timestamp) VALUES
+            (@id1, @matchId, @homeId, 1, 0, @homeStart),
+            (@id2, @matchId, @homeId, 1, 1, @homeEnd),
+            (@id3, @matchId, @guestId, 1, 0, @guestStart),
+            (@id4, @matchId, @guestId, 1, 1, @guestEnd);",
+            new
+            {
+                id1 = Guid.NewGuid(),
+                id2 = Guid.NewGuid(),
+                id3 = Guid.NewGuid(),
+                id4 = Guid.NewGuid(),
+                matchId = match.Id,
+                homeId = context.HomeTeamId,
+                guestId = context.GuestTeamId,
+                homeStart,
+                homeEnd = homeStart.AddMinutes(10),
+                guestStart,
+                guestEnd = guestStart.AddMinutes(20)
+            });
+
+        var homeLineupId = await SeedLineupWithPresenceAsync(conn, context.TournamentId, match.Id, context.HomeTeamId, homeStart, homeStart.AddMinutes(5));
+        var guestLineupId = await SeedLineupWithPresenceAsync(conn, context.TournamentId, match.Id, context.GuestTeamId, guestStart, guestStart.AddMinutes(5));
+
+        // Act
+        var homeReport = (await _repository.GetTeamSummaryReportAsync(match.Id, context.HomeTeamId, CancellationToken.None)).ToList();
+        var guestReport = (await _repository.GetTeamSummaryReportAsync(match.Id, context.GuestTeamId, CancellationToken.None)).ToList();
+
+        // Assert
+        homeReport.Single(r => r.MatchLineupId == homeLineupId).PlayPercentage.Should().Be(50.0, "5 of the home team's 10 minutes");
+        guestReport.Single(r => r.MatchLineupId == guestLineupId).PlayPercentage.Should().Be(25.0, "5 of the guest team's 20 minutes");
+    }
+
+    /// <summary>
+    /// Seeds a match lineup entry for the first rostered player of a team together with a single period 1 presence.
+    /// </summary>
+    /// <returns>The created match lineup identifier.</returns>
+    private static async Task<Guid> SeedLineupWithPresenceAsync(
+        DbConnection conn,
+        Guid tournamentId,
+        Guid matchId,
+        Guid teamId,
+        DateTime timeIn,
+        DateTime timeOut)
+    {
+        var rosterData = await conn.QueryFirstAsync<(Guid id, Guid positionid)>(
+            "SELECT id, positionid FROM public.playerrosters WHERE tournamentid = @tId AND teamid = @teamId LIMIT 1",
+            new { tId = tournamentId, teamId });
+
+        var lineupId = Guid.NewGuid();
+        await conn.ExecuteAsync(
+            "INSERT INTO public.matchlineups (id, matchid, playerrosterid, number, positionid) VALUES (@id, @mId, @rId, 10, @posId)",
+            new { id = lineupId, mId = matchId, rId = rosterData.id, posId = rosterData.positionid });
+
+        await conn.ExecuteAsync(
+            "INSERT INTO public.playerpresences (id, matchlineupid, periodnumber, timein, timeout) VALUES (@id, @lineupId, 1, @in, @out)",
+            new { id = Guid.NewGuid(), lineupId, @in = timeIn, @out = timeOut });
+
+        return lineupId;
+    }
+
+    /// <summary>
     /// Verifies that <see cref="MatchRepository.GetTeamSummaryReportAsync"/> correctly aggregates 
     /// player statistics, separating scored goals (ispositive = true) from conceded goals (ispositive = false),
     /// and accurately counting positive and negative goal-leading actions.
@@ -794,15 +877,16 @@ public class MatchRepositoryTests : BaseIntegrationTest
         var endTime = startTime.AddMinutes(10);
 
         await conn.ExecuteAsync(@"
-            INSERT INTO public.timeanchors (id, matchid, periodnumber, type, timestamp) 
+            INSERT INTO public.timeanchors (id, matchid, teamid, periodnumber, type, timestamp) 
             VALUES 
-            (@idStart, @matchId, 1, 0, @startTs),
-            (@idEnd, @matchId, 1, 1, @endTs);",
+            (@idStart, @matchId, @teamId, 1, 0, @startTs),
+            (@idEnd, @matchId, @teamId, 1, 1, @endTs);",
             new
             {
                 idStart = Guid.NewGuid(),
                 idEnd = Guid.NewGuid(),
                 matchId = match.Id,
+                teamId = context.HomeTeamId,
                 startTs = startTime,
                 endTs = endTime
             });
@@ -1223,6 +1307,7 @@ public class MatchRepositoryTests : BaseIntegrationTest
         {
             Id = Guid.NewGuid(),
             MatchId = match.Id,
+            TeamId = context.HomeTeamId,
             PeriodNumber = 1,
             Type = TTA.DataAccess.Enums.TimeAnchorType.PeriodStart,
             Timestamp = DateTime.UtcNow
@@ -1568,6 +1653,7 @@ public class MatchRepositoryTests : BaseIntegrationTest
         {
             Id = Guid.NewGuid(),
             MatchId = match2Id,
+            TeamId = context1.HomeTeamId,
             PeriodNumber = 1,
             Type = TTA.DataAccess.Enums.TimeAnchorType.PeriodStart,
             Timestamp = DateTime.UtcNow
@@ -1607,15 +1693,16 @@ public class MatchRepositoryTests : BaseIntegrationTest
         {
             await conn.OpenAsync();
             await conn.ExecuteAsync(@"
-                INSERT INTO public.timeanchors (id, matchid, periodnumber, type, timestamp)
-                VALUES (@id, @mId, 1, 0, NOW())",
-                new { id = anchorIdInMatch2, mId = match2.Id });
+                INSERT INTO public.timeanchors (id, matchid, teamid, periodnumber, type, timestamp)
+                VALUES (@id, @mId, @teamId, 1, 0, NOW())",
+                new { id = anchorIdInMatch2, mId = match2.Id, teamId = context2.HomeTeamId });
         }
 
         var hijackingAnchor = new TimeAnchor
         {
             Id = anchorIdInMatch2,
             MatchId = match1.Id,
+            TeamId = context1.HomeTeamId,
             PeriodNumber = 1,
             Type = TTA.DataAccess.Enums.TimeAnchorType.PeriodEnd,
             Timestamp = DateTime.UtcNow
@@ -1634,9 +1721,107 @@ public class MatchRepositoryTests : BaseIntegrationTest
         exception.Which.SqlState.Should().Be("P0001");
     }
 
+    /// <summary>
+    /// Verifies that <see cref="MatchRepository.SyncMatchBatchAsync"/> persists anchors for both participating teams
+    /// with their own team perspective.
+    /// </summary>
+    [Fact]
+    public async Task SyncMatchBatchAsync_ShouldPersistAnchorsForBothTeams()
+    {
+        // Arrange
+        var context = await SeedMatchEnvironmentAsync();
+        var match = CreateMatchModel(context.TournamentId, context.HomeTeamId, context.GuestTeamId);
+        await _repository.UpsertMatchAsync(match, CancellationToken.None);
+
+        var homeAnchor = CreateAnchor(match.Id, context.HomeTeamId, TTA.DataAccess.Enums.TimeAnchorType.PeriodStart, DateTime.UtcNow.AddHours(-3));
+        var guestAnchor = CreateAnchor(match.Id, context.GuestTeamId, TTA.DataAccess.Enums.TimeAnchorType.PeriodStart, DateTime.UtcNow.AddHours(-1));
+
+        // Act
+        var result = await _repository.SyncMatchBatchAsync(match.Id, [], [homeAnchor, guestAnchor], [], CancellationToken.None);
+
+        // Assert
+        result.SyncedAnchorIds.Should().BeEquivalentTo([homeAnchor.Id, guestAnchor.Id]);
+
+        using var conn = (DbConnection)Fixture.ConnectionFactory.CreateConnection();
+        await conn.OpenAsync();
+        var persisted = (await conn.QueryAsync<(Guid Id, Guid TeamId)>(
+            "SELECT id, teamid FROM public.timeanchors WHERE matchid = @mId", new { mId = match.Id })).ToList();
+
+        persisted.Should().BeEquivalentTo([(homeAnchor.Id, context.HomeTeamId), (guestAnchor.Id, context.GuestTeamId)]);
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="MatchRepository.SyncMatchBatchAsync"/> raises P0001 when an anchor is scoped to a team
+    /// that does not participate in the match.
+    /// </summary>
+    [Fact]
+    public async Task SyncMatchBatchAsync_ShouldThrowPostgresException_WhenAnchorTeamDoesNotParticipateInMatch()
+    {
+        // Arrange
+        var context1 = await SeedMatchEnvironmentAsync();
+        var match1 = CreateMatchModel(context1.TournamentId, context1.HomeTeamId, context1.GuestTeamId);
+        await _repository.UpsertMatchAsync(match1, CancellationToken.None);
+
+        var context2 = await SeedMatchEnvironmentAsync();
+        var foreignAnchor = CreateAnchor(match1.Id, context2.HomeTeamId, TTA.DataAccess.Enums.TimeAnchorType.PeriodStart, DateTime.UtcNow);
+
+        // Act
+        Func<Task> act = async () => await _repository.SyncMatchBatchAsync(match1.Id, [], [foreignAnchor], [], CancellationToken.None);
+
+        // Assert
+        var exception = await act.Should().ThrowAsync<Npgsql.PostgresException>();
+        exception.Which.SqlState.Should().Be("P0001");
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="MatchRepository.SyncMatchBatchAsync"/> raises P0001 when an existing anchor identifier of one
+    /// team is resubmitted for the other team of the same match (cross-team ID hijacking), leaving the original untouched.
+    /// </summary>
+    [Fact]
+    public async Task SyncMatchBatchAsync_ShouldThrowPostgresException_WhenAttemptingCrossTeamIdHijacking()
+    {
+        // Arrange
+        var context = await SeedMatchEnvironmentAsync();
+        var match = CreateMatchModel(context.TournamentId, context.HomeTeamId, context.GuestTeamId);
+        await _repository.UpsertMatchAsync(match, CancellationToken.None);
+
+        var homeAnchor = CreateAnchor(match.Id, context.HomeTeamId, TTA.DataAccess.Enums.TimeAnchorType.PeriodStart, DateTime.UtcNow.AddMinutes(-20));
+        await _repository.SyncMatchBatchAsync(match.Id, [], [homeAnchor], [], CancellationToken.None);
+
+        var hijackingAnchor = CreateAnchor(match.Id, context.GuestTeamId, TTA.DataAccess.Enums.TimeAnchorType.PeriodEnd, DateTime.UtcNow);
+        hijackingAnchor.Id = homeAnchor.Id;
+
+        // Act
+        Func<Task> act = async () => await _repository.SyncMatchBatchAsync(match.Id, [], [hijackingAnchor], [], CancellationToken.None);
+
+        // Assert
+        var exception = await act.Should().ThrowAsync<Npgsql.PostgresException>();
+        exception.Which.SqlState.Should().Be("P0001");
+
+        using var conn = (DbConnection)Fixture.ConnectionFactory.CreateConnection();
+        await conn.OpenAsync();
+        var persisted = await conn.QuerySingleAsync<(Guid TeamId, int Type)>(
+            "SELECT teamid, type FROM public.timeanchors WHERE id = @id", new { id = homeAnchor.Id });
+        persisted.TeamId.Should().Be(context.HomeTeamId);
+        persisted.Type.Should().Be((int)TTA.DataAccess.Enums.TimeAnchorType.PeriodStart);
+    }
+
     #endregion
 
     #region Helpers
+
+    private static TimeAnchor CreateAnchor(Guid matchId, Guid teamId, TTA.DataAccess.Enums.TimeAnchorType type, DateTime timestamp)
+    {
+        return new TimeAnchor
+        {
+            Id = Guid.NewGuid(),
+            MatchId = matchId,
+            TeamId = teamId,
+            PeriodNumber = 1,
+            Type = type,
+            Timestamp = timestamp
+        };
+    }
 
     private sealed record RowCounts(long Teams, long Tournaments, long Rosters);
 

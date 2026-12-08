@@ -27,6 +27,9 @@ public class SyncMatchBatchHandlerTests
     private readonly Mock<ILogger<SyncMatchBatchHandler>> _loggerMock;
     private readonly SyncMatchBatchHandler _handler;
 
+    private static readonly Guid HomeTeamId = Guid.NewGuid();
+    private static readonly Guid GuestTeamId = Guid.NewGuid();
+
     /// <summary>
     /// Initializes a new instance of the <see cref="SyncMatchBatchHandlerTests"/> class.
     /// </summary>
@@ -49,7 +52,7 @@ public class SyncMatchBatchHandlerTests
     {
         // Arrange
         var matchId = Guid.NewGuid();
-        var match = new Match { Id = matchId };
+        var match = new Match { Id = matchId, HomeTeamId = HomeTeamId, GuestTeamId = GuestTeamId };
 
         var eventReq = new CreateGameEventRequest(
             Id: Guid.NewGuid(),
@@ -65,6 +68,7 @@ public class SyncMatchBatchHandlerTests
 
         var anchorReq = new CreateTimeAnchorRequest(
             Id: Guid.NewGuid(),
+            TeamId: GuestTeamId,
             PeriodNumber: 1,
             Type: TimeAnchorType.PeriodStart,
             Timestamp: DateTime.UtcNow);
@@ -100,7 +104,10 @@ public class SyncMatchBatchHandlerTests
                     events.Single().ShotLocationY == 2.25m &&
                     events.Single().LocationX == 12.34m &&
                     events.Single().LocationY == 56.78m),
-                It.IsAny<IEnumerable<TimeAnchor>>(),
+                It.Is<IEnumerable<TimeAnchor>>(anchors =>
+                    anchors.Single().Id == anchorReq.Id &&
+                    anchors.Single().MatchId == matchId &&
+                    anchors.Single().TeamId == GuestTeamId),
                 It.IsAny<IEnumerable<PlayerPresence>>(),
                 It.IsAny<CancellationToken>()))
             .ReturnsAsync(projection);
@@ -162,7 +169,7 @@ public class SyncMatchBatchHandlerTests
     {
         // Arrange
         var matchId = Guid.NewGuid();
-        var match = new Match { Id = matchId };
+        var match = new Match { Id = matchId, HomeTeamId = HomeTeamId, GuestTeamId = GuestTeamId };
         var command = new SyncMatchBatchCommand(matchId, new MatchSyncBatchRequest([], [], []));
         var pgException = new PostgresException("FK Violation", "ERROR", "ERROR", "23503");
 
@@ -195,7 +202,7 @@ public class SyncMatchBatchHandlerTests
     {
         // Arrange
         var matchId = Guid.NewGuid();
-        var match = new Match { Id = matchId };
+        var match = new Match { Id = matchId, HomeTeamId = HomeTeamId, GuestTeamId = GuestTeamId };
         var command = new SyncMatchBatchCommand(matchId, new MatchSyncBatchRequest([], [], []));
         var pgException = new PostgresException("Check Violation", "ERROR", "ERROR", "23514");
 
@@ -228,7 +235,7 @@ public class SyncMatchBatchHandlerTests
     {
         // Arrange
         var matchId = Guid.NewGuid();
-        var match = new Match { Id = matchId };
+        var match = new Match { Id = matchId, HomeTeamId = HomeTeamId, GuestTeamId = GuestTeamId };
         var command = new SyncMatchBatchCommand(matchId, new MatchSyncBatchRequest([], [], []));
         var pgException = new PostgresException("Match is already finalized.", "ERROR", "ERROR", "P0001");
 
@@ -251,5 +258,82 @@ public class SyncMatchBatchHandlerTests
         // Assert
         await act.Should().ThrowAsync<ConflictException>()
             .WithMessage("Match is already finalized.");
+    }
+
+    /// <summary>
+    /// Verifies that an anchor referencing a team that does not participate in the match is rejected with a
+    /// <see cref="ConflictException"/> before the batch reaches the repository.
+    /// </summary>
+    [Fact]
+    public async Task Handle_ShouldThrowConflictException_WhenAnchorTeamDoesNotParticipateInMatch()
+    {
+        // Arrange
+        var matchId = Guid.NewGuid();
+        var foreignTeamId = Guid.NewGuid();
+        var match = new Match { Id = matchId, HomeTeamId = HomeTeamId, GuestTeamId = GuestTeamId };
+        var anchorReq = new CreateTimeAnchorRequest(Guid.NewGuid(), foreignTeamId, 1, TimeAnchorType.PeriodStart, DateTime.UtcNow);
+        var command = new SyncMatchBatchCommand(matchId, new MatchSyncBatchRequest([], [anchorReq], []));
+
+        _matchRepositoryMock
+            .Setup(r => r.GetByIdAsync(matchId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(match);
+
+        // Act
+        var act = async () => await _handler.Handle(command, CancellationToken.None);
+
+        // Assert
+        await act.Should().ThrowAsync<ConflictException>()
+            .WithMessage($"*{foreignTeamId}*does not participate*");
+
+        _matchRepositoryMock.Verify(r => r.SyncMatchBatchAsync(
+            It.IsAny<Guid>(),
+            It.IsAny<IEnumerable<GameEvent>>(),
+            It.IsAny<IEnumerable<TimeAnchor>>(),
+            It.IsAny<IEnumerable<PlayerPresence>>(),
+            It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    /// <summary>
+    /// Verifies that anchors of both participating teams are mapped with their own team perspective and forwarded in a single batch.
+    /// </summary>
+    [Fact]
+    public async Task Handle_ShouldForwardAnchorsOfBothTeams_WhenBothTeamsParticipate()
+    {
+        // Arrange
+        var matchId = Guid.NewGuid();
+        var match = new Match { Id = matchId, HomeTeamId = HomeTeamId, GuestTeamId = GuestTeamId };
+        var homeAnchor = new CreateTimeAnchorRequest(Guid.NewGuid(), HomeTeamId, 1, TimeAnchorType.PeriodStart, DateTime.UtcNow.AddHours(-2));
+        var guestAnchor = new CreateTimeAnchorRequest(Guid.NewGuid(), GuestTeamId, 1, TimeAnchorType.PeriodStart, DateTime.UtcNow);
+        var command = new SyncMatchBatchCommand(matchId, new MatchSyncBatchRequest([], [homeAnchor, guestAnchor], []));
+        using var cts = new CancellationTokenSource();
+
+        _matchRepositoryMock
+            .Setup(r => r.GetByIdAsync(matchId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(match);
+
+        _matchRepositoryMock
+            .Setup(r => r.SyncMatchBatchAsync(
+                matchId,
+                It.IsAny<IEnumerable<GameEvent>>(),
+                It.IsAny<IEnumerable<TimeAnchor>>(),
+                It.IsAny<IEnumerable<PlayerPresence>>(),
+                cts.Token))
+            .ReturnsAsync(new MatchSyncBatchProjection([], [homeAnchor.Id, guestAnchor.Id], []));
+
+        // Act
+        var result = await _handler.Handle(command, cts.Token);
+
+        // Assert
+        result.SyncedAnchorIds.Should().BeEquivalentTo([homeAnchor.Id, guestAnchor.Id]);
+
+        _matchRepositoryMock.Verify(r => r.SyncMatchBatchAsync(
+            matchId,
+            It.IsAny<IEnumerable<GameEvent>>(),
+            It.Is<IEnumerable<TimeAnchor>>(anchors =>
+                anchors.Count() == 2 &&
+                anchors.Single(a => a.Id == homeAnchor.Id).TeamId == HomeTeamId &&
+                anchors.Single(a => a.Id == guestAnchor.Id).TeamId == GuestTeamId),
+            It.IsAny<IEnumerable<PlayerPresence>>(),
+            cts.Token), Times.Once);
     }
 }

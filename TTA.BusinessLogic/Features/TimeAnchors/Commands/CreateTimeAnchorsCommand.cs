@@ -19,7 +19,9 @@ public record CreateTimeAnchorsCommand(
 public static class CreateTimeAnchorsCommandExtensions
 {
     /// <summary>
-    /// Maps a time anchor request DTO to a domain entity preserving client-supplied parameters.
+    /// Maps a time anchor request DTO to a domain entity preserving client-supplied parameters
+    /// (including the team perspective) with UTC normalization of the timestamp.
+    /// Shared by direct anchor creation and offline batch synchronization.
     /// </summary>
     /// <param name="req">The request DTO.</param>
     /// <param name="matchId">The unique identifier of the match.</param>
@@ -28,6 +30,7 @@ public static class CreateTimeAnchorsCommandExtensions
     {
         Id = req.Id,
         MatchId = matchId,
+        TeamId = req.TeamId,
         PeriodNumber = req.PeriodNumber,
         Type = req.Type,
         Timestamp = req.Timestamp.Kind switch

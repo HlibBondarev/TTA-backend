@@ -7,7 +7,7 @@ using TTA.DataAccess.Repository.Api;
 namespace TTA.BusinessLogic.Features.TimeAnchors.Handlers;
 
 /// <summary>
-/// Handles the retrieval of all time anchors for a specific match.
+/// Handles the retrieval of time anchors for a specific match, optionally scoped to a single team perspective.
 /// </summary>
 /// <param name="timeAnchorRepository">The repository for time anchor data operations.</param>
 /// <param name="logger">The logger instance for tracking execution flow.</param>
@@ -23,15 +23,14 @@ public class GetMatchAnchorsHandler(
     /// Fetches time anchors for a match and maps them to response DTOs.
     /// Sorting is applied chronologically based on the UTC timestamp.
     /// </summary>
-    /// <param name="request">The query containing the match identifier.</param>
+    /// <param name="request">The query containing the match identifier and the optional team filter.</param>
     /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
     /// <returns>A collection of time anchor responses ordered by time.</returns>
     public async Task<IEnumerable<TimeAnchorResponse>> Handle(GetMatchAnchorsQuery request, CancellationToken cancellationToken)
     {
-        _logger.LogInformation("Fetching time anchors for Match {MatchId}.", request.MatchId);
+        _logger.LogInformation("Fetching time anchors for Match {MatchId} (Team filter: {TeamId}).", request.MatchId, request.TeamId);
 
-        // Using the correct repository method as defined in ITimeAnchorRepository
-        var anchors = await _timeAnchorRepository.GetMatchAnchorsAsync(request.MatchId, cancellationToken);
+        var anchors = await _timeAnchorRepository.GetMatchAnchorsAsync(request.MatchId, request.TeamId, cancellationToken);
 
         // Sorting by Timestamp is sufficient as it represents the absolute timeline of the match
         var response = anchors
@@ -39,6 +38,7 @@ public class GetMatchAnchorsHandler(
             .Select(a => new TimeAnchorResponse(
                 Id: a.Id,
                 MatchId: a.MatchId,
+                TeamId: a.TeamId,
                 PeriodNumber: a.PeriodNumber,
                 Type: a.Type,
                 Timestamp: a.Timestamp

@@ -2,7 +2,6 @@
 using TTA.BusinessLogic.Features.GameEvents.DTOs;
 using TTA.BusinessLogic.Features.Matches.DTOs;
 using TTA.BusinessLogic.Features.PlayerPresences.DTOs;
-using TTA.BusinessLogic.Features.TimeAnchors.DTOs;
 using TTA.DataAccess.Models;
 
 namespace TTA.BusinessLogic.Features.Matches.Commands;
@@ -18,6 +17,8 @@ public record SyncMatchBatchCommand(
 
 /// <summary>
 /// Extension methods for mapping DTOs to domain models during batch sync.
+/// Time anchor requests are mapped by the shared
+/// <see cref="TTA.BusinessLogic.Features.TimeAnchors.Commands.CreateTimeAnchorsCommandExtensions"/> extensions.
 /// </summary>
 public static class SyncMatchBatchCommandExtensions
 {
@@ -41,22 +42,6 @@ public static class SyncMatchBatchCommandExtensions
         ShotLocationX = req.ShotLocationX,
         ShotLocationY = req.ShotLocationY,
         CreatedAt = DateTime.UtcNow
-    };
-
-    /// <summary>
-    /// Maps a <see cref="CreateTimeAnchorRequest"/> to a <see cref="TimeAnchor"/> domain model with UTC normalization.
-    /// </summary>
-    public static TimeAnchor ToModel(this CreateTimeAnchorRequest req, Guid matchId) => new()
-    {
-        Id = req.Id,
-        MatchId = matchId,
-        PeriodNumber = req.PeriodNumber,
-        Type = req.Type,
-        Timestamp = req.Timestamp.Kind switch
-        {
-            DateTimeKind.Unspecified => DateTime.SpecifyKind(req.Timestamp, DateTimeKind.Utc),
-            _ => req.Timestamp.ToUniversalTime()
-        }
     };
 
     /// <summary>

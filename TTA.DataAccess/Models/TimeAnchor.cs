@@ -20,6 +20,12 @@ public class TimeAnchor : IKeyedEntity<Guid>
     public Guid MatchId { get; set; }
 
     /// <summary>
+    /// Gets or sets the identifier of the team perspective (home or guest team of the match)
+    /// for which this anchor was recorded. Each team keeps an independent anchor timeline.
+    /// </summary>
+    public Guid TeamId { get; set; }
+
+    /// <summary>
     /// Gets or sets the period number (e.g., 1, 2, 3) during which the anchor was recorded.
     /// </summary>
     public int PeriodNumber { get; set; }

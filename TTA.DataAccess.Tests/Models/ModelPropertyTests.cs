@@ -1030,6 +1030,14 @@ public class TimeAnchorTests
     }
 
     [Fact]
+    public void TimeAnchor_TeamId_CanBeSetAndRetrieved()
+    {
+        var teamId = Guid.NewGuid();
+        var anchor = new TimeAnchor { TeamId = teamId };
+        Assert.Equal(teamId, anchor.TeamId);
+    }
+
+    [Fact]
     public void TimeAnchor_PeriodNumber_CanBeSetAndRetrieved()
     {
         var anchor = new TimeAnchor { PeriodNumber = 1 };
