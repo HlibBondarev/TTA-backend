@@ -257,12 +257,14 @@ public class PlayerPresenceRepositoryTests : BaseIntegrationTest
 
         // Act - First call (initial bulk insert)
         await _repository.InitializePeriodPresenceAsync(
+            matchId: context.MatchId,
             periodNumber: 1,
             timeIn: exactTimeIn,
             presences: presences);
 
         // Act - Second call (idempotency verification)
         await _repository.InitializePeriodPresenceAsync(
+            matchId: context.MatchId,
             periodNumber: 1,
             timeIn: exactTimeIn,
             presences: presences);
@@ -290,6 +292,74 @@ public class PlayerPresenceRepositoryTests : BaseIntegrationTest
     }
 
     /// <summary>
+    /// Verifies that <see cref="PlayerPresenceRepository.InitializePeriodPresenceAsync"/> rejects lineup entries of another match
+    /// and persists nothing (cross-match lineup injection).
+    /// </summary>
+    [Fact]
+    public async Task InitializePeriodPresenceAsync_ShouldRaiseP0001_WhenLineupBelongsToAnotherMatch()
+    {
+        // Arrange
+        var context = await SeedPresenceEnvironmentAsync();
+        var foreign = await SeedPresenceEnvironmentAsync();
+        var presences = new List<(Guid Id, Guid LineupId)>
+        {
+            (Guid.NewGuid(), context.LineupId1),
+            (Guid.NewGuid(), foreign.LineupId1)
+        };
+
+        // Act
+        var act = async () => await _repository.InitializePeriodPresenceAsync(context.MatchId, 1, DateTime.UtcNow, presences);
+
+        // Assert
+        var exception = await act.Should().ThrowAsync<PostgresException>();
+        exception.Which.SqlState.Should().Be("P0001");
+        (await _repository.GetMatchPresenceAsync(context.MatchId)).Should().BeEmpty();
+        (await _repository.GetMatchPresenceAsync(foreign.MatchId)).Should().BeEmpty();
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="PlayerPresenceRepository.RecordPresenceAsync"/> cannot hijack a presence of another match
+    /// by reusing its ID: the call is rejected and the original presence keeps its time-out.
+    /// </summary>
+    [Fact]
+    public async Task RecordPresenceAsync_ShouldRaiseP0001AndKeepOriginal_WhenPresenceIdBelongsToAnotherLineup()
+    {
+        // Arrange
+        var context = await SeedPresenceEnvironmentAsync();
+        var foreign = await SeedPresenceEnvironmentAsync();
+        var timeIn = DateTime.UtcNow.AddMinutes(-10);
+        var foreignPresence = new PlayerPresence
+        {
+            Id = Guid.NewGuid(),
+            MatchLineupId = foreign.LineupId1,
+            PeriodNumber = 1,
+            TimeIn = timeIn,
+            TimeOut = null
+        };
+        await _repository.RecordPresenceAsync(foreignPresence);
+
+        var hijack = new PlayerPresence
+        {
+            Id = foreignPresence.Id,
+            MatchLineupId = context.LineupId1,
+            PeriodNumber = 1,
+            TimeIn = timeIn,
+            TimeOut = DateTime.UtcNow
+        };
+
+        // Act
+        var act = async () => await _repository.RecordPresenceAsync(hijack);
+
+        // Assert
+        var exception = await act.Should().ThrowAsync<PostgresException>();
+        exception.Which.SqlState.Should().Be("P0001");
+
+        var persisted = (await _repository.GetMatchPresenceAsync(foreign.MatchId)).Single();
+        persisted.Id.Should().Be(foreignPresence.Id);
+        persisted.TimeOut.Should().BeNull();
+    }
+
+    /// <summary>
     /// Verifies that <see cref="PlayerPresenceRepository.CloseActivePresencesAsync"/> correctly identifies and updates open sessions for a specific period.
     /// </summary>
     [Fact]
@@ -306,7 +376,7 @@ public class PlayerPresenceRepositoryTests : BaseIntegrationTest
         };
 
         // Bulk insert two players with open sessions for Period 1
-        await _repository.InitializePeriodPresenceAsync(1, exactTimeIn, presences);
+        await _repository.InitializePeriodPresenceAsync(context.MatchId, 1, exactTimeIn, presences);
 
         // Insert a third record that is already CLOSED (TimeOut is not null) - should not be modified
         var closedPresenceId = Guid.NewGuid();
@@ -351,7 +421,7 @@ public class PlayerPresenceRepositoryTests : BaseIntegrationTest
         };
 
         // Bulk insert open sessions for Player 1 and Player 2
-        await _repository.InitializePeriodPresenceAsync(1, exactTimeIn, presences);
+        await _repository.InitializePeriodPresenceAsync(context.MatchId, 1, exactTimeIn, presences);
 
         // Act - Terminate presence ONLY for Lineup 1
         await _repository.CloseActivePresencesAsync(
@@ -387,7 +457,7 @@ public class PlayerPresenceRepositoryTests : BaseIntegrationTest
             (Guid.NewGuid(), context.LineupId1)
         };
 
-        await _repository.InitializePeriodPresenceAsync(1, exactTimeIn, presences);
+        await _repository.InitializePeriodPresenceAsync(context.MatchId, 1, exactTimeIn, presences);
 
         // Act
         var act = async () => await _repository.CloseActivePresencesAsync(

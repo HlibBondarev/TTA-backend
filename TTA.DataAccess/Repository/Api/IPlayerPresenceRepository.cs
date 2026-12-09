@@ -38,12 +38,16 @@ public interface IPlayerPresenceRepository : IEntityRepositoryBase<Guid, PlayerP
 
     /// <summary>
     /// Bulk inserts presence records using client-generated identifiers and explicit entry timestamps.
+    /// Every lineup entry must belong to <paramref name="matchId"/>; otherwise nothing is inserted
+    /// and PostgreSQL ERRCODE P0001 is raised.
     /// </summary>
+    /// <param name="matchId">The unique identifier of the match the lineup entries belong to.</param>
     /// <param name="periodNumber">The specific match period sequence number being initialized.</param>
     /// <param name="timeIn">The exact UTC timestamp marking when players entered the field.</param>
     /// <param name="presences">Collection of tuples containing client-generated presence IDs and match lineup IDs.</param>
     /// <param name="cancellationToken">A token to monitor for cancellation requests during the asynchronous operation.</param>
     Task InitializePeriodPresenceAsync(
+        Guid matchId,
         int periodNumber,
         DateTime timeIn,
         IEnumerable<(Guid Id, Guid LineupId)> presences,

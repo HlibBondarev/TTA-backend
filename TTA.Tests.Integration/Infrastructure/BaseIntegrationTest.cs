@@ -1,5 +1,6 @@
 ﻿using Dapper;
 using System.Data.Common;
+using TTA.Common.Enums;
 
 namespace TTA.Tests.Integration.Infrastructure;
 
@@ -176,6 +177,57 @@ public abstract class BaseIntegrationTest(DatabaseFixture fixture) : IAsyncLifet
         using var conn = Fixture.ConnectionFactory.CreateConnection();
         await conn.ExecuteAsync(await ReadSqlScriptAsync("03-Infrastructure-and-Seed.sql"));
         await conn.ExecuteAsync(await ReadSqlScriptAsync("04-Superleague-26-27-R2-GB.sql"));
+    }
+
+    /// <summary>
+    /// Grants the user an active Global <see cref="AppRole.FullControl"/> policy (Global Admin).
+    /// The user record is created when it does not exist yet.
+    /// </summary>
+    /// <param name="userId">The identifier of the user to promote.</param>
+    /// <returns>A task representing the asynchronous seed operation.</returns>
+    protected Task GrantGlobalAdminAsync(string userId)
+        => GrantAccessPolicyAsync(userId, AppRole.FullControl, TargetScope.Global, null);
+
+    /// <summary>
+    /// Grants the user an active team-level <see cref="AppRole.Editor"/> policy (legacy TeamEditor access).
+    /// The user record is created when it does not exist yet.
+    /// </summary>
+    /// <param name="userId">The identifier of the user.</param>
+    /// <param name="teamId">The identifier of the team.</param>
+    /// <returns>A task representing the asynchronous seed operation.</returns>
+    protected Task GrantTeamEditorAsync(string userId, Guid teamId)
+        => GrantAccessPolicyAsync(userId, AppRole.Editor, TargetScope.Team, teamId);
+
+    /// <summary>
+    /// Ensures the user exists and upserts an active access policy for the given scope.
+    /// </summary>
+    /// <param name="userId">The identifier of the user.</param>
+    /// <param name="role">The granted role.</param>
+    /// <param name="scope">The policy scope.</param>
+    /// <param name="targetId">The scoped resource identifier (<c>null</c> for the Global scope).</param>
+    /// <returns>A task representing the asynchronous seed operation.</returns>
+    protected async Task GrantAccessPolicyAsync(string userId, AppRole role, TargetScope scope, Guid? targetId)
+    {
+        await using var conn = (DbConnection)Fixture.ConnectionFactory.CreateConnection();
+        await conn.OpenAsync();
+
+        await conn.ExecuteAsync(@"
+            INSERT INTO public.users (id, email, displayname, createdat)
+            VALUES (@userId, @email, 'Policy Holder', NOW())
+            ON CONFLICT (id) DO NOTHING;
+
+            INSERT INTO auth.accesspolicies (id, userid, role, targettype, targetid, createdat)
+            VALUES (@id, @userId, @role, @scope, @targetId, NOW())
+            ON CONFLICT (userid, targettype, targetid) DO UPDATE SET role = EXCLUDED.role, expiresat = NULL;",
+            new
+            {
+                id = Guid.NewGuid(),
+                userId,
+                email = $"{Guid.NewGuid():N}@policy.test",
+                role = (int)role,
+                scope = (int)scope,
+                targetId
+            });
     }
 
     /// <summary>

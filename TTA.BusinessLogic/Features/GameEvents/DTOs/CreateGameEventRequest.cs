@@ -37,8 +37,13 @@ public static class CreateGameEventRequestExtensions
     /// </summary>
     /// <param name="requests">Collection of request DTOs.</param>
     /// <param name="matchId">The match identifier from route context.</param>
+    /// <param name="teamId">The optional team identifier from a team-scoped route context.</param>
     /// <returns>A configured <see cref="CreateGameEventsCommand"/>.</returns>
-    public static CreateGameEventsCommand ToCommand(this IEnumerable<CreateGameEventRequest> requests, Guid matchId) => new(
+    public static CreateGameEventsCommand ToCommand(
+        this IEnumerable<CreateGameEventRequest> requests,
+        Guid matchId,
+        Guid? teamId = null) => new(
         MatchId: matchId,
-        Events: requests);
+        Events: requests,
+        TeamId: teamId);
 }
