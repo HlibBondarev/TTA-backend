@@ -7,6 +7,10 @@ using TTA.DataAccess.Repository.Base;
 
 namespace TTA.Tests.Integration.Infrastructure;
 
+/// <summary>
+/// Shared xUnit fixture that manages the lifecycle of a containerized PostgreSQL instance
+/// for integration tests, applying SQL schema/seed scripts and resetting data between tests.
+/// </summary>
 public class DatabaseFixture : IAsyncLifetime
 {
     static DatabaseFixture()
@@ -22,27 +26,46 @@ public class DatabaseFixture : IAsyncLifetime
         .WithPassword("test_password")
         .Build();
 
+    /// <summary>
+    /// Gets the connection factory targeting the running PostgreSQL test container.
+    /// </summary>
     public IDbConnectionFactory ConnectionFactory { get; private set; } = null!;
+
+    internal PostgreSqlContainer Container => _dbContainer;
+
     private Respawner _respawner = null!;
 
+    /// <summary>
+    /// Starts the PostgreSQL container, applies all SQL scripts, and initializes Respawn.
+    /// Disposes the container if initialization fails so no orphaned container is left behind.
+    /// </summary>
+    /// <returns>A task representing the asynchronous initialization operation.</returns>
     public async Task InitializeAsync()
     {
-        await _dbContainer.StartAsync();
-        var connString = _dbContainer.GetConnectionString();
-
-        ConnectionFactory = new TestConnectionFactory(connString);
-
-        await ApplyMigrationsAsync(connString);
-
-        // Prepare Respawner
-        using var conn = new NpgsqlConnection(connString);
-        await conn.OpenAsync();
-
-        _respawner = await Respawner.CreateAsync(conn, new RespawnerOptions
+        try
         {
-            DbAdapter = DbAdapter.Postgres,
-            SchemasToInclude = ["public", "auth"]
-        });
+            await _dbContainer.StartAsync();
+            var connString = _dbContainer.GetConnectionString();
+
+            ConnectionFactory = new TestConnectionFactory(connString);
+
+            await ApplyMigrationsAsync(connString);
+
+            // Prepare Respawner
+            using var conn = new NpgsqlConnection(connString);
+            await conn.OpenAsync();
+
+            _respawner = await Respawner.CreateAsync(conn, new RespawnerOptions
+            {
+                DbAdapter = DbAdapter.Postgres,
+                SchemasToInclude = ["public", "auth"]
+            });
+        }
+        catch
+        {
+            await _dbContainer.DisposeAsync();
+            throw;
+        }
     }
 
     private static async Task ApplyMigrationsAsync(string connectionString)
@@ -89,7 +112,10 @@ public class DatabaseFixture : IAsyncLifetime
             "Ensure TTA.DataAccess/SQLScripts exists in the solution.");
     }
 
-    // Pass a connection instead of a string
+    /// <summary>
+    /// Resets the test database tables to a clean state using Respawn.
+    /// </summary>
+    /// <returns>A task representing the asynchronous reset operation.</returns>
     public async Task ResetDatabaseAsync()
     {
         using var conn = new NpgsqlConnection(_dbContainer.GetConnectionString());
@@ -97,5 +123,9 @@ public class DatabaseFixture : IAsyncLifetime
         await _respawner.ResetAsync(conn);
     }
 
-    public async Task DisposeAsync() => await _dbContainer.StopAsync();
+    /// <summary>
+    /// Stops and removes the PostgreSQL test container and releases its resources.
+    /// </summary>
+    /// <returns>A task representing the asynchronous disposal operation.</returns>
+    public async Task DisposeAsync() => await _dbContainer.DisposeAsync();
 }
