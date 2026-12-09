@@ -10,7 +10,8 @@ namespace TTA.Tests.Integration.Controllers;
 
 /// <summary>
 /// Integration tests for the RostersController.
-/// Validates roster management while ensuring proper authorization and data integrity.
+/// Validates roster management while ensuring proper authorization (tournament owner or Global Admin only)
+/// and data integrity.
 /// </summary>
 public class RostersControllerTests(DatabaseFixture fixture, ITestOutputHelper output)
     : BaseApiTest(fixture, output)
@@ -45,8 +46,7 @@ public class RostersControllerTests(DatabaseFixture fixture, ITestOutputHelper o
     }
 
     /// <summary>
-    /// Validates that a player can be added to a tournament team roster.
-    /// Requires TeamEditor policy (Role <= 1).
+    /// Validates that the tournament owner (holding no team-level policy) can add a player to a team roster.
     /// </summary>
     [Fact]
     public async Task AddPlayer_ShouldReturnCreated_WhenRequestIsValid()
@@ -111,6 +111,54 @@ public class RostersControllerTests(DatabaseFixture fixture, ITestOutputHelper o
     }
 
     /// <summary>
+    /// Verifies that a user who does not own the tournament cannot add players to its rosters.
+    /// </summary>
+    [Fact]
+    public async Task AddPlayer_ShouldReturnForbidden_WhenUserIsNotOwner()
+    {
+        // Arrange
+        var ownerId = await SeedUserAsync($"auth0|roster-owner-{Guid.NewGuid():N}");
+        var tournamentId = Guid.NewGuid();
+        var teamId = Guid.NewGuid();
+        var clubId = await SeedRequiredDataForRosterAsync(tournamentId, teamId, Guid.NewGuid(), ownerId);
+
+        var newPlayerId = Guid.NewGuid();
+        await SeedPlayerAsync(newPlayerId, "Not", "Allowed", clubId);
+        var positionId = await SeedPositionAsync(await GetSportIdByTournament(tournamentId), "Center", "CE");
+
+        // Act
+        var response = await Client.PostAsJsonAsync(
+            $"{GetBaseUrl(tournamentId)}/{teamId}", new AddPlayerToRosterRequest(newPlayerId, positionId, 42));
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+    }
+
+    /// <summary>
+    /// Verifies that a team-level Editor of the team (not the tournament owner) cannot remove roster players
+    /// and the roster is unchanged.
+    /// </summary>
+    [Fact]
+    public async Task RemovePlayer_ShouldReturnForbidden_WhenUserIsOnlyTeamEditor()
+    {
+        // Arrange
+        var ownerId = await SeedUserAsync($"auth0|roster-owner-{Guid.NewGuid():N}");
+        var tournamentId = Guid.NewGuid();
+        var teamId = Guid.NewGuid();
+        var playerId = Guid.NewGuid();
+        await SeedRequiredDataForRosterAsync(tournamentId, teamId, playerId, ownerId);
+        await GrantTeamEditorAsync(TestUserId, teamId);
+
+        // Act
+        var response = await Client.DeleteAsync($"{GetBaseUrl(tournamentId)}/{teamId}/{playerId}");
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        var roster = await Client.GetFromJsonAsync<List<RosterPlayerResponse>>($"{GetBaseUrl(tournamentId)}/{teamId}");
+        roster.Should().Contain(p => p.PlayerId == playerId);
+    }
+
+    /// <summary>
     /// Verifies player removal from a roster and ensures the state is updated in the database.
     /// </summary>
     [Fact]
@@ -151,7 +199,8 @@ public class RostersControllerTests(DatabaseFixture fixture, ITestOutputHelper o
     #region Seeding Helpers
 
     /// <summary>
-    /// Seeds the full dependency graph for a roster test case including authorization policies.
+    /// Seeds the full dependency graph for a roster test case: a tournament owned by <paramref name="userId"/>,
+    /// a team and a rostered player (no access policies are seeded; ownership alone grants write access).
     /// </summary>
     private async Task<Guid> SeedRequiredDataForRosterAsync(Guid tournamentId, Guid teamId, Guid playerId, string userId)
     {
@@ -168,38 +217,11 @@ public class RostersControllerTests(DatabaseFixture fixture, ITestOutputHelper o
         await SeedTeamAsync(teamId, "Test Team", sportId, clubId);
         await SeedTournamentAsync(tournamentId, sportId, configId, cityId, userId, "Test Tournament");
 
-        // IMPORTANT: Seed access policy so AccessService returns a valid role (Editor = 1)
-        // TargetType 2 corresponds to TargetScope.Team
-        await SeedAccessPolicyAsync(userId, teamId, 2, 1);
-
         var positionId = await SeedPositionAsync(sportId, "Forward", "FW");
         await SeedPlayerAsync(playerId, "First", "Last", clubId);
         await SeedPlayerRosterAsync(tournamentId, teamId, playerId, positionId, 10);
 
         return clubId;
-    }
-
-    /// <summary>
-    /// Seeds an access policy in the auth schema to allow the test user to perform actions.
-    /// </summary>
-    /// <param name="userId">The ID of the user.</param>
-    /// <param name="targetId">The ID of the Team or Club.</param>
-    /// <param name="targetType">0: Global, 1: Club, 2: Team.</param>
-    /// <param name="role">0: FullControl, 1: Editor, 2: Viewer.</param>
-    private async Task SeedAccessPolicyAsync(string userId, Guid targetId, int targetType, int role)
-    {
-        using var conn = (NpgsqlConnection)Fixture.ConnectionFactory.CreateConnection();
-        await conn.OpenAsync();
-        const string sql = @"
-            INSERT INTO auth.accesspolicies (id, userid, role, targettype, targetid, createdat) 
-            VALUES (@id, @userId, @role, @targetType, @targetId, NOW())";
-        using var cmd = new NpgsqlCommand(sql, conn);
-        cmd.Parameters.AddWithValue("id", Guid.NewGuid());
-        cmd.Parameters.AddWithValue("userId", userId);
-        cmd.Parameters.AddWithValue("role", role);
-        cmd.Parameters.AddWithValue("targetType", targetType);
-        cmd.Parameters.AddWithValue("targetId", targetId);
-        await cmd.ExecuteNonQueryAsync();
     }
 
     private async Task SeedTournamentAsync(Guid id, Guid sportId, Guid configId, Guid cityId, string userId, string name)

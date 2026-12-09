@@ -7,6 +7,7 @@ using TTA.BusinessLogic.Features.Matches.Queries;
 using TTA.BusinessLogic.Features.Teams.DTOs;
 using TTA.BusinessLogic.Features.Tournaments.DTOs;
 using TTA.BusinessLogic.Features.Tournaments.Queries;
+using TTA.BusinessLogic.Services.Api;
 using TTA.WebAPI.Authorization;
 using TTA.WebAPI.Extensions;
 
@@ -19,16 +20,20 @@ namespace TTA.WebAPI.Controllers;
 /// Initializes a new instance of the <see cref="TournamentsController"/> class.
 /// </remarks>
 /// <param name="mediator">The mediator instance for dispatching commands and queries.</param>
+/// <param name="matchAccessService">Service enforcing tournament management permissions (tournament owner or Global Admin).</param>
 /// <param name="logger">The logger instance for diagnostic information.</param>
+/// <param name="auth0Settings">The settings for Auth0 authentication.</param>
 [Authorize]
 [ApiController]
 [Route("api/[controller]")]
 public class TournamentsController(
     IMediator mediator,
+    IMatchAccessService matchAccessService,
     ILogger<TournamentsController> logger,
     Auth0Settings auth0Settings) : ControllerBase
 {
     private readonly IMediator _mediator = mediator;
+    private readonly IMatchAccessService _matchAccessService = matchAccessService;
     private readonly ILogger<TournamentsController> _logger = logger;
     private readonly Auth0Settings _auth0Settings = auth0Settings;
 
@@ -120,6 +125,7 @@ public class TournamentsController(
 
     /// <summary>
     /// Updates an existing tournament.
+    /// Allowed for the tournament owner or a Global Admin; the original owner is always preserved.
     /// </summary>
     /// <param name="id">The unique identifier of the tournament to update.</param>
     /// <param name="request">The tournament update request data.</param>
@@ -128,7 +134,7 @@ public class TournamentsController(
     /// <response code="200">Returns the updated tournament.</response>
     /// <response code="400">If the request data is invalid or validation fails.</response>
     /// <response code="401">If the user is not authenticated.</response>
-    /// <response code="403">If the user does not have permission to manage this tournament.</response>
+    /// <response code="403">If the user is neither the tournament owner nor a Global Admin.</response>
     /// <response code="404">If the tournament or associated entities were not found.</response>
     /// <response code="409">If a tournament with the same name already exists.</response>
     [HttpPut("{id:guid}")]
@@ -192,15 +198,17 @@ public class TournamentsController(
 
     /// <summary>
     /// Schedules a new match.
+    /// Allowed for the tournament owner or a Global Admin (also for JIT Quick Match sandbox tournaments).
     /// </summary>
     /// <param name="tournamentId">The unique identifier of the tournament.</param>
     /// <param name="request">The match creation request data.</param>
     /// <param name="validator">The validator for the creation request.</param>
+    /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
     /// <returns>The newly created match entity.</returns>
     /// <response code="201">Returns the created match.</response>
     /// <response code="400">If the request data is invalid or validation fails.</response>
     /// <response code="401">If the user is not authenticated.</response>
-    /// <response code="403">If the user does not have sufficient permissions.</response>
+    /// <response code="403">If the user is neither the tournament owner nor a Global Admin.</response>
     /// <response code="404">If the tournament, teams or associated entities were not found.</response>
     /// <response code="409">If ScheduledAt is not within the tournament's active dates.</response>
     [HttpPost("{tournamentId:guid}/matches")]
@@ -213,12 +221,13 @@ public class TournamentsController(
     public async Task<IActionResult> ScheduleMatch(
         [FromRoute] Guid tournamentId,
         [FromBody] ScheduleMatchRequest request,
-        [FromServices] IValidator<ScheduleMatchRequest> validator)
+        [FromServices] IValidator<ScheduleMatchRequest> validator,
+        CancellationToken cancellationToken)
     {
         _logger.LogInformation("Executing Create action for match in tournament with ID: {TournamentId}.", tournamentId);
 
         // 1) Validate the incoming request
-        var validationResult = await validator.ValidateAsync(request);
+        var validationResult = await validator.ValidateAsync(request, cancellationToken);
 
         if (!validationResult.IsValid)
         {
@@ -226,25 +235,13 @@ public class TournamentsController(
             return BadRequest(validationResult.Errors);
         }
 
-        // 2) Check the User access rights
+        // 2) Check the User access rights (tournament owner or Global Admin; throws NotFound/Forbidden)
         string userId = this.GetUserId(_auth0Settings);
-        var query = new GetTournamentByIdQuery(tournamentId);
-        var currentTournament = await _mediator.Send(query);
-
-        if (currentTournament == null)
-        {
-            return NotFound();
-        }
-
-        if (currentTournament.OwnerId != userId)
-        {
-            _logger.LogWarning("User {UserId} attempted to create a match in tournament {TournamentId} without sufficient permissions.", userId, tournamentId);
-            return Forbid();
-        }
+        await _matchAccessService.EnsureCanManageTournamentAsync(userId, tournamentId, cancellationToken);
 
         // 3) Map the request to a command and send it to the mediator
         var command = request.ToCommand(tournamentId);
-        var result = await _mediator.Send(command);
+        var result = await _mediator.Send(command, cancellationToken);
 
         return StatusCode(StatusCodes.Status201Created, result);
     }

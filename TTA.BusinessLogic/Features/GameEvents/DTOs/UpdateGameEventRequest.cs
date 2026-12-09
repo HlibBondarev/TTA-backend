@@ -34,8 +34,11 @@ public static class UpdateGameEventRequestExtensions
     /// <param name="request">The request DTO.</param>
     /// <param name="id">The unique identifier of the event to update.</param>
     /// <param name="matchId">The unique identifier of the match from the route.</param>
+    /// <param name="teamId">
+    /// The optional team perspective from the route; when set, both the existing and the new lineup entry must belong to this team.
+    /// </param>
     /// <returns>A configured <see cref="UpdateGameEventCommand"/>.</returns>
-    public static UpdateGameEventCommand ToCommand(this UpdateGameEventRequest request, Guid id, Guid matchId) => new(
+    public static UpdateGameEventCommand ToCommand(this UpdateGameEventRequest request, Guid id, Guid matchId, Guid? teamId = null) => new(
         Id: id,
         MatchId: matchId,
         MatchLineupId: request.MatchLineupId,
@@ -45,5 +48,6 @@ public static class UpdateGameEventRequestExtensions
         LocationX: request.LocationX,
         LocationY: request.LocationY,
         ShotLocationX: request.ShotLocationX,
-        ShotLocationY: request.ShotLocationY);
+        ShotLocationY: request.ShotLocationY,
+        TeamId: teamId);
 }

@@ -3,24 +3,22 @@ using Microsoft.Extensions.Logging;
 using Npgsql;
 using TTA.BusinessLogic.Features.Matches.Commands;
 using TTA.BusinessLogic.Features.Matches.DTOs;
-using TTA.Common.Enums;
 using TTA.Common.Exceptions;
 using TTA.DataAccess.Models;
-using TTA.DataAccess.Models.Auth;
 using TTA.DataAccess.Repository.Api;
-using TTA.DataAccess.Repository.Auth;
 
 namespace TTA.BusinessLogic.Features.Matches.Handlers;
 
 /// <summary>
 /// Handles the execution of <see cref="CreateQuickMatchCommand"/> to create a match on top of the seeded quick match sandbox
-/// (teams, JIT tournament and rosters), assign access policies for both Home and Guest teams,
+/// (teams, JIT tournament and rosters), record the requesting user as the match creator,
 /// initialize starting lineups for both competing teams, and automatically track the selected team context in the database.
 /// Only the user record is provisioned just-in-time; the sandbox itself is seeded by the database scripts.
+/// No team access policies are granted: the sandbox teams are shared by every Quick Match, so write access
+/// is scoped to the match creator (see <see cref="TTA.BusinessLogic.Services.Api.IMatchAccessService"/>).
 /// </summary>
 /// <param name="userRepository">The user repository for JIT user provisioning and rollbacks.</param>
 /// <param name="matchRepository">The match repository for database operations and JIT provisioning.</param>
-/// <param name="accessRepository">The access repository for checking and granting team access policies.</param>
 /// <param name="sportConfigurationRepository">The sport configuration repository for retrieving sport configuration rules.</param>
 /// <param name="rosterRepository">The roster repository for fetching tournament rosters.</param>
 /// <param name="matchLineupRepository">The match lineup repository for copying players into match lineups.</param>
@@ -28,7 +26,6 @@ namespace TTA.BusinessLogic.Features.Matches.Handlers;
 public class CreateQuickMatchHandler(
     IUserRepository userRepository,
     IMatchRepository matchRepository,
-    IAccessRepository accessRepository,
     ISportConfigurationRepository sportConfigurationRepository,
     IRosterRepository rosterRepository,
     IMatchLineupRepository matchLineupRepository,
@@ -36,7 +33,6 @@ public class CreateQuickMatchHandler(
 {
     private readonly IUserRepository _userRepository = userRepository;
     private readonly IMatchRepository _matchRepository = matchRepository;
-    private readonly IAccessRepository _accessRepository = accessRepository;
     private readonly ISportConfigurationRepository _sportConfigurationRepository = sportConfigurationRepository;
     private readonly IRosterRepository _rosterRepository = rosterRepository;
     private readonly IMatchLineupRepository _matchLineupRepository = matchLineupRepository;
@@ -52,7 +48,7 @@ public class CreateQuickMatchHandler(
     private const string SqlStateSandboxNotProvisioned = "P0006";
 
     /// <summary>
-    /// Creates the quick match on the seeded sandbox, verifies or grants team editor access policies for both competing teams, 
+    /// Creates the quick match on the seeded sandbox (owned by the requesting user as its creator)
     /// and copies starter roster entries into the match lineup for both Home and Guest teams.
     /// Performs compensating cleanup if post-creation provisioning fails.
     /// </summary>
@@ -72,24 +68,11 @@ public class CreateQuickMatchHandler(
 
         var isNewUser = false;
         Match? quickMatch = null;
-        var createdPolicyIds = new List<Guid>();
 
         try
         {
             isNewUser = await ProvisionJitUserAsync(command, cancellationToken);
             quickMatch = await CreateQuickMatchEntityAsync(command, cancellationToken);
-
-            var homePolicyId = await EnsureTeamEditorPolicyAsync(command.UserId, quickMatch.HomeTeamId, cancellationToken);
-            if (homePolicyId.HasValue)
-            {
-                createdPolicyIds.Add(homePolicyId.Value);
-            }
-
-            var guestPolicyId = await EnsureTeamEditorPolicyAsync(command.UserId, quickMatch.GuestTeamId, cancellationToken);
-            if (guestPolicyId.HasValue)
-            {
-                createdPolicyIds.Add(guestPolicyId.Value);
-            }
 
             await PopulateStartingLineupsAsync(quickMatch, command, cancellationToken);
 
@@ -99,7 +82,7 @@ public class CreateQuickMatchHandler(
         }
         catch
         {
-            await RollbackOnFailureAsync(quickMatch?.Id, createdPolicyIds, isNewUser ? command.UserId : null);
+            await RollbackOnFailureAsync(quickMatch?.Id, isNewUser ? command.UserId : null);
             throw;
         }
     }
@@ -185,55 +168,6 @@ public class CreateQuickMatchHandler(
     }
 
     /// <summary>
-    /// Ensures the requesting user possesses an active TeamEditor (or higher) policy for the specified team.
-    /// If an active policy exists with a Viewer role, it is promoted to TeamEditor and persisted via AddAccessAsync (upsert).
-    /// </summary>
-    /// <param name="userId">The unique identifier of the user.</param>
-    /// <param name="teamId">The unique identifier of the team.</param>
-    /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
-    /// <returns>The unique identifier of the newly created access policy if one was granted; otherwise, <c>null</c>.</returns>
-    private async Task<Guid?> EnsureTeamEditorPolicyAsync(string userId, Guid teamId, CancellationToken cancellationToken)
-    {
-        var activePolicy = await _accessRepository.GetActiveTeamPolicyAsync(userId, teamId, cancellationToken);
-        if (activePolicy != null)
-        {
-            if (IsEditorOrHigher(activePolicy.Role))
-            {
-                return null;
-            }
-
-            _logger.LogInformation("Promoting existing Viewer policy {PolicyId} to TeamEditor for User {UserId} on Team {TeamId}.",
-                activePolicy.Id, userId, teamId);
-
-            activePolicy.Role = AppRole.Editor;
-            await _accessRepository.AddAccessAsync(activePolicy, cancellationToken);
-            return null;
-        }
-
-        _logger.LogDebug("Granting TeamEditor policy for User {UserId} on Team {TeamId}.", userId, teamId);
-
-        var newPolicy = new AccessPolicy
-        {
-            Id = Guid.NewGuid(),
-            UserId = userId,
-            TargetType = TargetScope.Team,
-            TargetId = teamId,
-            Role = AppRole.Editor,
-            CreatedAt = DateTime.UtcNow
-        };
-
-        await _accessRepository.AddAccessAsync(newPolicy, cancellationToken);
-        return newPolicy.Id;
-    }
-
-    /// <summary>
-    /// Determines whether the specified role provides Editor-level or higher access.
-    /// </summary>
-    /// <param name="role">The access role to evaluate.</param>
-    /// <returns><c>true</c> if the role is Editor or FullControl; otherwise, <c>false</c>.</returns>
-    private static bool IsEditorOrHigher(AppRole role) => role == AppRole.Editor || role == AppRole.FullControl;
-
-    /// <summary>
     /// Resolves sport configuration rules and coordinates starting lineup population for both Home and Guest teams.
     /// </summary>
     /// <param name="quickMatch">The newly created match entity.</param>
@@ -277,12 +211,11 @@ public class CreateQuickMatchHandler(
     }
 
     /// <summary>
-    /// Executes isolated compensating cleanup steps to delete created match, access policy entities, and user entities if provisioning fails.
+    /// Executes isolated compensating cleanup steps to delete the created match and user entities if provisioning fails.
     /// </summary>
     /// <param name="matchId">The optional match identifier to delete.</param>
-    /// <param name="accessPolicyIds">The collection of access policy identifiers created during this request to purge.</param>
     /// <param name="newUserId">The optional user identifier to delete if provisioned during this request.</param>
-    private async Task RollbackOnFailureAsync(Guid? matchId, IEnumerable<Guid> accessPolicyIds, string? newUserId)
+    private async Task RollbackOnFailureAsync(Guid? matchId, string? newUserId)
     {
         if (matchId.HasValue)
         {
@@ -293,18 +226,6 @@ public class CreateQuickMatchHandler(
             catch
             {
                 // Suppress rollback exception to preserve the original business exception
-            }
-        }
-
-        foreach (var policyId in accessPolicyIds)
-        {
-            try
-            {
-                await _accessRepository.DeleteAsync(policyId, CancellationToken.None);
-            }
-            catch
-            {
-                // Suppress rollback exception
             }
         }
 

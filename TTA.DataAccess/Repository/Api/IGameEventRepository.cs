@@ -10,12 +10,15 @@ namespace TTA.DataAccess.Repository.Api;
 public interface IGameEventRepository : IEntityRepositoryBase<Guid, GameEvent>
 {
     /// <summary>
-    /// Persists a batch of game events to the database using a JSONB upsert operation.
+    /// Persists a batch of game events of a single match to the database using a JSONB upsert operation.
+    /// Every event must reference a lineup entry of <paramref name="matchId"/>, and an existing event can only be
+    /// updated while it belongs to that match; otherwise the whole batch is rejected (PostgreSQL ERRCODE P0001).
     /// </summary>
+    /// <param name="matchId">The unique identifier of the match the events belong to.</param>
     /// <param name="entities">The collection of game event entities to save.</param>
     /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
     /// <returns>The collection of persisted game event entities.</returns>
-    Task<IEnumerable<GameEvent>> UpsertAsync(IEnumerable<GameEvent> entities, CancellationToken cancellationToken = default);
+    Task<IEnumerable<GameEvent>> UpsertAsync(Guid matchId, IEnumerable<GameEvent> entities, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Retrieves a single game event by its unique identifier.

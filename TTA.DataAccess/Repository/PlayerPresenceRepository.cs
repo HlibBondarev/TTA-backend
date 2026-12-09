@@ -75,6 +75,7 @@ public class PlayerPresenceRepository(IDbConnectionFactory connectionFactory)
 
     /// <inheritdoc />
     public async Task InitializePeriodPresenceAsync(
+        Guid matchId,
         int periodNumber,
         DateTime timeIn,
         IEnumerable<(Guid Id, Guid LineupId)> presences,
@@ -83,6 +84,7 @@ public class PlayerPresenceRepository(IDbConnectionFactory connectionFactory)
         var presenceList = presences.ToList();
 
         var parameters = new DynamicParameters();
+        parameters.Add(SqlParameters.MatchId, matchId);
         parameters.Add("p_period_number", periodNumber);
         parameters.Add("p_time_in", timeIn);
         parameters.Add("p_ids", presenceList.Select(x => x.Id).ToArray());

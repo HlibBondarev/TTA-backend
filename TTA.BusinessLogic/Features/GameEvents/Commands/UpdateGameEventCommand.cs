@@ -17,6 +17,10 @@ namespace TTA.BusinessLogic.Features.GameEvents.Commands;
 /// <param name="LocationY">The updated optional Y coordinate on the field (0.00 to 100.00 percentage scale).</param>
 /// <param name="ShotLocationX">The updated optional X coordinate on the goal shot map (0.00 to 100.00 percentage scale).</param>
 /// <param name="ShotLocationY">The updated optional Y coordinate on the goal shot map (0.00 to 100.00 percentage scale).</param>
+/// <param name="TeamId">
+/// The optional team perspective (from a team-scoped route). When set, both the event's current lineup entry
+/// and the new lineup entry must belong to this team.
+/// </param>
 public record UpdateGameEventCommand(
     Guid Id,
     Guid MatchId,
@@ -27,7 +31,8 @@ public record UpdateGameEventCommand(
     decimal? LocationX = null,
     decimal? LocationY = null,
     decimal? ShotLocationX = null,
-    decimal? ShotLocationY = null) : IRequest<Guid>;
+    decimal? ShotLocationY = null,
+    Guid? TeamId = null) : IRequest<Guid>;
 
 /// <summary>
 /// Extensions for mapping UpdateGameEventCommand to domain models.

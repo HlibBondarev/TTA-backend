@@ -461,10 +461,10 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
     }
 
     /// <summary>
-    /// Verifies that a user with the TeamEditor role can successfully copy selected players to the match lineup.
+    /// Verifies that the tournament owner (holding no team-level policy) can copy selected players to the match lineup.
     /// </summary>
     [Fact]
-    public async Task CopyFromRosterByTeam_ShouldReturnOk_WhenUserIsTeamEditor()
+    public async Task CopyFromRosterByTeam_ShouldReturnOk_WhenUserIsOwnerWithoutTeamPolicy()
     {
         // Arrange
         var context = await SetupTournamentContextAsync(TestUserId);
@@ -474,11 +474,6 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
 
         var teamId = await SeedTeamAsync(context.CityId, context.SportId, "Editor Team");
         var guestId = await SeedTeamAsync(context.CityId, context.SportId, "Other Team");
-
-        await conn.ExecuteAsync(@"
-            INSERT INTO auth.accesspolicies (id, userid, role, targettype, targetid, createdat) 
-            VALUES (@id, @uId, 1, 2, @tId, now())",
-            new { id = Guid.NewGuid(), uId = TestUserId, tId = teamId });
 
         var positionId = Guid.NewGuid();
         await conn.ExecuteAsync(@"
@@ -519,6 +514,30 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
     }
 
     /// <summary>
+    /// Verifies that a team-level Editor of a participating team (not the tournament owner, not a Global Admin)
+    /// receives 403 Forbidden when copying players into an official tournament match lineup.
+    /// </summary>
+    [Fact]
+    public async Task CopyFromRosterByTeam_ShouldReturnForbidden_WhenUserIsOnlyTeamEditor()
+    {
+        // Arrange
+        var context = await SetupTournamentContextAsync($"auth0|official-owner-{Guid.NewGuid():N}");
+        var teamId = await SeedTeamAsync(context.CityId, context.SportId, "Editor Team");
+        var guestId = await SeedTeamAsync(context.CityId, context.SportId, "Other Team");
+        var matchId = Guid.NewGuid();
+        await SeedMatchAsync(matchId, context.TournamentId, teamId, guestId, "M-603");
+        await GrantTeamEditorAsync(TestUserId, teamId);
+
+        var request = new CopyTeamRosterToMatchLineupRequest(new[] { Guid.NewGuid() });
+
+        // Act
+        var response = await Client.PostAsJsonAsync($"{BaseUrl}/{matchId}/teams/{teamId}/lineup/copy-by-team", request);
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+    }
+
+    /// <summary>
     /// Verifies that the endpoint returns 400 BadRequest when the authorized team is not a participant in the match.
     /// </summary>
     [Fact]
@@ -529,14 +548,6 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
         var homeId = await SeedTeamAsync(context.CityId, context.SportId, "Match Home");
         var guestId = await SeedTeamAsync(context.CityId, context.SportId, "Match Guest");
         var nonParticipantTeamId = await SeedTeamAsync(context.CityId, context.SportId, "External Team");
-
-        using var conn = (NpgsqlConnection)Fixture.ConnectionFactory.CreateConnection();
-        await conn.OpenAsync();
-
-        await conn.ExecuteAsync(@"
-            INSERT INTO auth.accesspolicies (id, userid, role, targettype, targetid, createdat) 
-            VALUES (@id, @uId, 1, 2, @tId, now())",
-            new { id = Guid.NewGuid(), uId = TestUserId, tId = nonParticipantTeamId });
 
         var matchId = Guid.NewGuid();
         await SeedMatchAsync(matchId, context.TournamentId, homeId, guestId, "M-602");
@@ -1214,7 +1225,6 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
         var matchId = Guid.NewGuid();
 
         await SeedMatchAsync(matchId, context.TournamentId, homeTeamId, guestTeamId, "M-03");
-        await SeedAccessPolicyAsync(TestUserId, 0, 2, homeTeamId);
 
         var eventDefId = await SeedEventDefinitionAsync(context.SportId, "Timeout", true);
         var lineupId = await SeedMatchLineupAsync(matchId, homeTeamId, context.CityId, context.TournamentId, context.SportId);
@@ -1260,7 +1270,6 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
         var matchId = Guid.NewGuid();
 
         await SeedMatchAsync(matchId, context.TournamentId, homeTeamId, guestTeamId, "M-NULL-TEST");
-        await SeedAccessPolicyAsync(TestUserId, 0, 2, homeTeamId);
 
         // Act
         var response = await Client.PostAsJsonAsync<IEnumerable<CreateGameEventRequest>>($"{BaseUrl}/{matchId}/teams/{homeTeamId}/events", null!);
@@ -1283,7 +1292,6 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
         var matchId = Guid.NewGuid();
 
         await SeedMatchAsync(matchId, context.TournamentId, homeTeamId, guestTeamId, "M-VAL-COORD-TEAM");
-        await SeedAccessPolicyAsync(TestUserId, 0, 2, homeTeamId);
 
         var eventDefId = await SeedEventDefinitionAsync(context.SportId, "Out of Bounds Shot", false);
         var lineupId = await SeedMatchLineupAsync(matchId, homeTeamId, context.CityId, context.TournamentId, context.SportId);
@@ -1320,7 +1328,6 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
         var matchId = Guid.NewGuid();
 
         await SeedMatchAsync(matchId, context.TournamentId, homeTeamId, guestTeamId, "M-COORD-TEAM-OK");
-        await SeedAccessPolicyAsync(TestUserId, 0, 2, homeTeamId);
 
         var eventDefId = await SeedEventDefinitionAsync(context.SportId, "Valid Shot", true);
         var lineupId = await SeedMatchLineupAsync(matchId, homeTeamId, context.CityId, context.TournamentId, context.SportId);
@@ -1395,7 +1402,6 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
         var matchId = Guid.NewGuid();
 
         await SeedMatchAsync(matchId, context.TournamentId, homeTeamId, guestTeamId, "M-05");
-        await SeedAccessPolicyAsync(TestUserId, 0, 2, homeTeamId);
 
         var lineupId = await SeedMatchLineupAsync(matchId, homeTeamId, context.CityId, context.TournamentId, context.SportId);
         var eventDefId = await SeedEventDefinitionAsync(context.SportId, "Foul", false);
@@ -1423,7 +1429,6 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
         var matchId = Guid.NewGuid();
 
         await SeedMatchAsync(matchId, context.TournamentId, homeTeamId, guestTeamId, "M-06");
-        await SeedAccessPolicyAsync(TestUserId, 0, 2, homeTeamId);
 
         var eventDefId = await SeedEventDefinitionAsync(context.SportId, "Technical Foul", false);
         var lineupId = await SeedMatchLineupAsync(matchId, homeTeamId, context.CityId, context.TournamentId, context.SportId);
@@ -1840,15 +1845,15 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
     }
 
     /// <summary>
-    /// Verifies that a home team Editor (not the tournament owner) can record home anchors but receives
-    /// 403 Forbidden when recording anchors for the guest team.
+    /// Verifies that a home team Editor (not the tournament owner, not a Global Admin) receives 403 Forbidden
+    /// when recording anchors for any team of an official tournament match, including their own team, and nothing is persisted.
     /// </summary>
     [Fact]
-    public async Task RecordTimeAnchor_ShouldReturnForbidden_WhenHomeEditorRecordsGuestAnchors()
+    public async Task RecordTimeAnchor_ShouldReturnForbidden_WhenUserIsOnlyTeamEditor()
     {
         // Arrange
         var scope = await SetupTeamScopedAnchorMatchAsync($"auth0|anchor-owner-{Guid.NewGuid():N}", "TA-E1");
-        await GrantHomeTeamEditorAsync(scope.HomeTeamId);
+        await GrantTeamEditorAsync(TestUserId, scope.HomeTeamId);
 
         var homeRequest = new CreateTimeAnchorRequest(Guid.NewGuid(), scope.HomeTeamId, 1, TimeAnchorType.PeriodStart, DateTime.UtcNow.AddMinutes(-30));
         var guestRequest = new CreateTimeAnchorRequest(Guid.NewGuid(), scope.GuestTeamId, 1, TimeAnchorType.PeriodStart, DateTime.UtcNow.AddMinutes(-20));
@@ -1856,39 +1861,35 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
         // Act
         var homeResponse = await Client.PostAsJsonAsync($"{BaseUrl}/{scope.MatchId}/anchors", new[] { homeRequest });
         var guestResponse = await Client.PostAsJsonAsync($"{BaseUrl}/{scope.MatchId}/anchors", new[] { guestRequest });
-        var mixedResponse = await Client.PostAsJsonAsync(
-            $"{BaseUrl}/{scope.MatchId}/anchors",
-            new[] { guestRequest with { Id = Guid.NewGuid() }, homeRequest with { Id = Guid.NewGuid(), PeriodNumber = 2 } });
 
         // Assert
-        homeResponse.StatusCode.Should().Be(HttpStatusCode.Created, await homeResponse.Content.ReadAsStringAsync());
+        homeResponse.StatusCode.Should().Be(HttpStatusCode.Forbidden);
         guestResponse.StatusCode.Should().Be(HttpStatusCode.Forbidden);
-        mixedResponse.StatusCode.Should().Be(HttpStatusCode.Forbidden);
 
-        var guestOnly = await ReadAnchorsAsync(await Client.GetAsync($"{BaseUrl}/{scope.MatchId}/anchors?teamId={scope.GuestTeamId}"));
-        guestOnly.Should().BeEmpty();
+        var anchors = await ReadAnchorsAsync(await Client.GetAsync($"{BaseUrl}/{scope.MatchId}/anchors"));
+        anchors.Should().BeEmpty();
     }
 
     /// <summary>
-    /// Verifies that a home team Editor can sync home anchors but receives 403 Forbidden when the batch contains guest anchors.
+    /// Verifies that a home team Editor (not the tournament owner, not a Global Admin) receives 403 Forbidden
+    /// when syncing a batch for an official tournament match, even when it only contains home anchors.
     /// </summary>
     [Fact]
-    public async Task SyncBatch_ShouldReturnForbidden_WhenHomeEditorSyncsGuestAnchors()
+    public async Task SyncBatch_ShouldReturnForbidden_WhenUserIsOnlyTeamEditor()
     {
         // Arrange
         var scope = await SetupTeamScopedAnchorMatchAsync($"auth0|anchor-owner-{Guid.NewGuid():N}", "TA-E2");
-        await GrantHomeTeamEditorAsync(scope.HomeTeamId);
+        await GrantTeamEditorAsync(TestUserId, scope.HomeTeamId);
 
         var homeAnchor = new CreateTimeAnchorRequest(Guid.NewGuid(), scope.HomeTeamId, 1, TimeAnchorType.PeriodStart, DateTime.UtcNow.AddMinutes(-30));
-        var guestAnchor = new CreateTimeAnchorRequest(Guid.NewGuid(), scope.GuestTeamId, 1, TimeAnchorType.PeriodStart, DateTime.UtcNow.AddMinutes(-20));
 
         // Act
-        var homeResponse = await Client.PostAsJsonAsync($"{BaseUrl}/{scope.MatchId}/sync-batch", new MatchSyncBatchRequest([], [homeAnchor], []));
-        var guestResponse = await Client.PostAsJsonAsync($"{BaseUrl}/{scope.MatchId}/sync-batch", new MatchSyncBatchRequest([], [guestAnchor], []));
+        var response = await Client.PostAsJsonAsync($"{BaseUrl}/{scope.MatchId}/sync-batch", new MatchSyncBatchRequest([], [homeAnchor], []));
 
         // Assert
-        homeResponse.StatusCode.Should().Be(HttpStatusCode.OK, await homeResponse.Content.ReadAsStringAsync());
-        guestResponse.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        response.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        var anchors = await ReadAnchorsAsync(await Client.GetAsync($"{BaseUrl}/{scope.MatchId}/anchors"));
+        anchors.Should().BeEmpty();
     }
 
     /// <summary>
@@ -1912,30 +1913,28 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
     }
 
     /// <summary>
-    /// Verifies that a home team Editor can delete a home anchor but receives 403 Forbidden when deleting a guest anchor,
-    /// and 404 Not Found for an anchor that does not exist.
+    /// Verifies that a home team Editor (not the tournament owner, not a Global Admin) receives 403 Forbidden
+    /// when deleting anchors of either team, and both anchors are preserved.
     /// </summary>
     [Fact]
-    public async Task DeleteTimeAnchor_ShouldReturnForbidden_WhenHomeEditorDeletesGuestAnchor()
+    public async Task DeleteTimeAnchor_ShouldReturnForbidden_WhenUserIsOnlyTeamEditor()
     {
         // Arrange
         var scope = await SetupTeamScopedAnchorMatchAsync($"auth0|anchor-owner-{Guid.NewGuid():N}", "TA-E3");
-        await GrantHomeTeamEditorAsync(scope.HomeTeamId);
+        await GrantTeamEditorAsync(TestUserId, scope.HomeTeamId);
         var homeAnchorId = await SeedTimeAnchorAsync(scope.MatchId, 1, (int)TimeAnchorType.PeriodStart, scope.HomeTeamId);
         var guestAnchorId = await SeedTimeAnchorAsync(scope.MatchId, 1, (int)TimeAnchorType.PeriodStart, scope.GuestTeamId);
 
         // Act
-        var guestResponse = await Client.DeleteAsync($"{BaseUrl}/{scope.MatchId}/anchors/{guestAnchorId}");
         var homeResponse = await Client.DeleteAsync($"{BaseUrl}/{scope.MatchId}/anchors/{homeAnchorId}");
-        var missingResponse = await Client.DeleteAsync($"{BaseUrl}/{scope.MatchId}/anchors/{Guid.NewGuid()}");
+        var guestResponse = await Client.DeleteAsync($"{BaseUrl}/{scope.MatchId}/anchors/{guestAnchorId}");
 
         // Assert
+        homeResponse.StatusCode.Should().Be(HttpStatusCode.Forbidden);
         guestResponse.StatusCode.Should().Be(HttpStatusCode.Forbidden);
-        homeResponse.StatusCode.Should().Be(HttpStatusCode.NoContent);
-        missingResponse.StatusCode.Should().Be(HttpStatusCode.NotFound);
 
         var remaining = await ReadAnchorsAsync(await Client.GetAsync($"{BaseUrl}/{scope.MatchId}/anchors"));
-        remaining.Should().ContainSingle().Which.Id.Should().Be(guestAnchorId);
+        remaining.Select(a => a.Id).Should().BeEquivalentTo([homeAnchorId, guestAnchorId]);
     }
 
     /// <summary>
@@ -2016,15 +2015,6 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
         await SeedMatchAsync(matchId, context.TournamentId, homeId, guestId, $"{matchNumberPrefix}-{Guid.NewGuid():N}"[..20]);
 
         return (matchId, homeId, guestId, context.CityId, context.SportId);
-    }
-
-    /// <summary>
-    /// Grants the authenticated test user the Editor role for the given team.
-    /// </summary>
-    private async Task GrantHomeTeamEditorAsync(Guid teamId)
-    {
-        await SeedUserAsync(TestUserId, "test@example.com", "Test User");
-        await SeedAccessPolicyAsync(TestUserId, (int)TTA.Common.Enums.AppRole.Editor, (int)TTA.Common.Enums.TargetScope.Team, teamId);
     }
 
     /// <summary>
@@ -2366,15 +2356,14 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
     }
 
     /// <summary>
-    /// Verifies that <see cref="MatchesController.GetPlayersTimeInMatchByTeam"/> returns 200 OK with calculated metrics.
+    /// Verifies that <see cref="MatchesController.GetPlayersTimeInMatchByTeam"/> returns 200 OK with calculated metrics
+    /// for the tournament owner (holding no team-level policy).
     /// </summary>
     [Fact]
     public async Task GetPlayersTimeInMatchByTeam_ShouldReturnOk_WhenRequestIsValidAndTeamBelongsToMatch()
     {
         // Arrange
-        var context = await SeedAnalyticsEnvironmentAsync(ownerId: "auth0|different-owner");
-
-        await GrantAccessPolicyAsync(BaseApiTest.TestUserId, targetType: 2, targetId: context.TeamId, role: 1);
+        var context = await SeedAnalyticsEnvironmentAsync(ownerId: BaseApiTest.TestUserId);
 
         // Act
         var response = await Client.GetAsync($"{BaseUrl}/{context.MatchId}/teams/{context.TeamId}/presence/calculate");
@@ -2394,16 +2383,32 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
 
     /// <summary>
     /// Verifies that <see cref="MatchesController.GetPlayersTimeInMatchByTeam"/> returns 403 Forbidden
-    /// when the team is outside match boundaries.
+    /// to a team-level Editor of the match team who is neither the tournament owner nor a Global Admin.
+    /// </summary>
+    [Fact]
+    public async Task GetPlayersTimeInMatchByTeam_ShouldReturnForbidden_WhenUserIsOnlyTeamEditor()
+    {
+        // Arrange
+        var context = await SeedAnalyticsEnvironmentAsync(ownerId: "auth0|different-owner");
+        await GrantTeamEditorAsync(BaseApiTest.TestUserId, context.TeamId);
+
+        // Act
+        var response = await Client.GetAsync($"{BaseUrl}/{context.MatchId}/teams/{context.TeamId}/presence/calculate");
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="MatchesController.GetPlayersTimeInMatchByTeam"/> returns 403 Forbidden
+    /// to the tournament owner when the team is outside match boundaries.
     /// </summary>
     [Fact]
     public async Task GetPlayersTimeInMatchByTeam_ShouldReturnForbidden_WhenTeamIdIsOutsideMatchBoundaries()
     {
         // Arrange
-        var context = await SeedAnalyticsEnvironmentAsync(ownerId: "auth0|different-owner");
+        var context = await SeedAnalyticsEnvironmentAsync(ownerId: BaseApiTest.TestUserId);
         var completelyRandomTeamId = Guid.NewGuid();
-
-        await GrantAccessPolicyAsync(BaseApiTest.TestUserId, targetType: 2, targetId: completelyRandomTeamId, role: 1);
 
         // Act
         var response = await Client.GetAsync($"{BaseUrl}/{context.MatchId}/teams/{completelyRandomTeamId}/presence/calculate");
@@ -2420,8 +2425,6 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
     {
         // Arrange
         var validTeamId = Guid.NewGuid();
-
-        await GrantAccessPolicyAsync(BaseApiTest.TestUserId, targetType: 0, targetId: null, role: 1);
 
         // Act
         var response = await Client.GetAsync($"{BaseUrl}/{Guid.Empty}/teams/{validTeamId}/presence/calculate");
@@ -2480,8 +2483,6 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
 
         var homeTeamId = await SeedTeamAsync(cityId, sportId, "Team A");
         var guestTeamId = await SeedTeamAsync(cityId, sportId, "Team B");
-
-        await SeedAccessPolicyAsync(TestUserId, 1, 2, homeTeamId);
 
         await SeedMatchAsync(matchId, tournamentId, homeTeamId, guestTeamId, $"M-NORM-{Guid.NewGuid().ToString("N").Substring(0, 5)}");
         await SeedTimeAnchorAsync(matchId, 1, 0);
@@ -3323,23 +3324,6 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
         return (matchId, teamId, lineupId);
     }
 
-    private async Task GrantAccessPolicyAsync(string userId, int targetType, Guid? targetId, int role)
-    {
-        using var conn = Fixture.ConnectionFactory.CreateConnection();
-
-        await conn.ExecuteAsync(@"
-            INSERT INTO public.users (id, email, displayname, createdat)
-            VALUES (@id, @email, 'Integration Policy User', NOW())
-            ON CONFLICT (id) DO NOTHING",
-            new { id = userId, email = $"{userId.Replace("|", "_")}@tta.com" });
-
-        await conn.ExecuteAsync(@"
-            INSERT INTO auth.accesspolicies (id, userid, targettype, targetid, role, createdat)
-            VALUES (@id, @userid, @targettype, @targetid, @role, NOW())
-            ON CONFLICT DO NOTHING",
-            new { id = Guid.NewGuid(), userid = userId, targettype = targetType, targetid = targetId, role = role });
-    }
-
     private async Task<(Guid MatchId, Guid LineupId1, Guid LineupId2)> SetupPresenceMatchContextAsync(string tournamentOwnerId)
     {
         using var conn = (NpgsqlConnection)Fixture.ConnectionFactory.CreateConnection();
@@ -3454,15 +3438,6 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
         await cmd.ExecuteNonQueryAsync();
 
         return id;
-    }
-
-    private async Task SeedAccessPolicyAsync(string userId, int role, int targetType, Guid targetId)
-    {
-        using var conn = (NpgsqlConnection)Fixture.ConnectionFactory.CreateConnection();
-        await conn.ExecuteAsync(
-            @"INSERT INTO auth.accesspolicies (id, userid, role, targettype, targetid, createdat) 
-              VALUES (@id, @userId, @role, @targetType, @targetId, @now)",
-            new { id = Guid.NewGuid(), userId, role, targetType, targetId, now = DateTime.UtcNow });
     }
 
     private async Task<Guid> SeedEventDefinitionAsync(

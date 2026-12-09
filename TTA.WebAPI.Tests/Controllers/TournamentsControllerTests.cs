@@ -6,6 +6,7 @@ using Moq;
 using TTA.BusinessLogic.Features.Teams.DTOs;
 using TTA.BusinessLogic.Features.Tournaments.DTOs;
 using TTA.BusinessLogic.Features.Tournaments.Queries;
+using TTA.BusinessLogic.Services.Api;
 using TTA.WebAPI.Authorization;
 using TTA.WebAPI.Controllers;
 
@@ -23,6 +24,7 @@ public class TournamentsControllerTests
     {
         _controller = new TournamentsController(
             _mediatorMock.Object,
+            Mock.Of<IMatchAccessService>(),
             Mock.Of<ILogger<TournamentsController>>(),
             new Auth0Settings("https://test.auth0.com/", "test-client", "test-api", "https://tta-api.com/"));
     }

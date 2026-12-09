@@ -7,17 +7,20 @@ using TTA.BusinessLogic.Features.PlayerPresences.Handlers;
 using TTA.Common.Exceptions;
 using TTA.DataAccess.Models;
 using TTA.DataAccess.Repository.Api;
+using TTA.DataAccess.Repository.Projections;
 using Match = TTA.DataAccess.Models.Match;
 
 namespace TTA.BusinessLogic.Tests.Features.PlayerPresences.Handlers;
 /// <summary>
 /// Unit tests for the <see cref="SubstitutePlayerHandler"/> class.
-/// Ensures validation logic, active player state checks, atomic repository interaction, and exception mapping are correct.
+/// Ensures validation logic (including cross-match and cross-team lineup guards), active player state checks,
+/// atomic repository interaction, and exception mapping are correct.
 /// </summary>
 public class SubstitutePlayerHandlerTests
 {
     private readonly Mock<IPlayerPresenceRepository> _playerPresenceRepositoryMock;
     private readonly Mock<IMatchRepository> _matchRepositoryMock;
+    private readonly Mock<IMatchLineupRepository> _matchLineupRepositoryMock;
     private readonly Mock<ILogger<SubstitutePlayerHandler>> _loggerMock;
     private readonly SubstitutePlayerHandler _handler;
 
@@ -29,11 +32,13 @@ public class SubstitutePlayerHandlerTests
     {
         _playerPresenceRepositoryMock = new Mock<IPlayerPresenceRepository>();
         _matchRepositoryMock = new Mock<IMatchRepository>();
+        _matchLineupRepositoryMock = new Mock<IMatchLineupRepository>();
         _loggerMock = new Mock<ILogger<SubstitutePlayerHandler>>();
 
         _handler = new SubstitutePlayerHandler(
             _playerPresenceRepositoryMock.Object,
             _matchRepositoryMock.Object,
+            _matchLineupRepositoryMock.Object,
             _loggerMock.Object);
     }
 
@@ -325,12 +330,74 @@ public class SubstitutePlayerHandlerTests
     }
 
     /// <summary>
+    /// Verifies that an incoming lineup entry of another match is rejected with a <see cref="NotFoundException"/>
+    /// before any presence is persisted (cross-match lineup injection).
+    /// </summary>
+    [Fact]
+    public async Task Handle_Should_Throw_NotFoundException_When_IncomingLineupBelongsToAnotherMatch()
+    {
+        // Arrange
+        var command = CreateCommand();
+        ArrangeMatch(command.MatchId);
+        ArrangeMatchLineups(command.MatchId, (command.PlayerOutLineupId, Guid.NewGuid()));
+
+        // Act
+        var act = async () => await _handler.Handle(command, CancellationToken.None);
+
+        // Assert
+        await act.Should().ThrowAsync<NotFoundException>()
+            .WithMessage($"One or more specified player lineup IDs do not belong to Match {command.MatchId}.");
+        VerifySubstitutionNeverRecorded();
+    }
+
+    /// <summary>
+    /// Verifies that an outgoing lineup entry of another match is rejected with a <see cref="NotFoundException"/>.
+    /// </summary>
+    [Fact]
+    public async Task Handle_Should_Throw_NotFoundException_When_OutgoingLineupBelongsToAnotherMatch()
+    {
+        // Arrange
+        var command = CreateCommand();
+        ArrangeMatch(command.MatchId);
+        ArrangeMatchLineups(command.MatchId, (command.PlayerInLineupId, Guid.NewGuid()));
+
+        // Act
+        var act = async () => await _handler.Handle(command, CancellationToken.None);
+
+        // Assert
+        await act.Should().ThrowAsync<NotFoundException>();
+        VerifySubstitutionNeverRecorded();
+    }
+
+    /// <summary>
+    /// Verifies that substituting a player of one team with a player of the other team is rejected
+    /// with a <see cref="ConflictException"/>.
+    /// </summary>
+    [Fact]
+    public async Task Handle_Should_Throw_ConflictException_When_PlayersBelongToDifferentTeams()
+    {
+        // Arrange
+        var command = CreateCommand();
+        ArrangeMatch(command.MatchId);
+        ArrangeMatchLineups(command.MatchId, (command.PlayerOutLineupId, Guid.NewGuid()), (command.PlayerInLineupId, Guid.NewGuid()));
+
+        // Act
+        var act = async () => await _handler.Handle(command, CancellationToken.None);
+
+        // Assert
+        await act.Should().ThrowAsync<ConflictException>()
+            .WithMessage("The outgoing and incoming players must belong to the same team.");
+        VerifySubstitutionNeverRecorded();
+    }
+
+    /// <summary>
     /// Helper method to create a valid <see cref="SubstitutePlayerCommand"/> for testing.
+    /// Both lineup entries are arranged as members of the same team of the match.
     /// </summary>
     /// <returns>A populated command instance containing client-generated ID and timestamp.</returns>
-    private static SubstitutePlayerCommand CreateCommand()
+    private SubstitutePlayerCommand CreateCommand()
     {
-        return new SubstitutePlayerCommand(
+        var command = new SubstitutePlayerCommand(
             MatchId: Guid.NewGuid(),
             PeriodNumber: 1,
             PlayerOutLineupId: Guid.NewGuid(),
@@ -338,5 +405,40 @@ public class SubstitutePlayerHandlerTests
             IncomingPresenceId: Guid.NewGuid(),
             SubstitutionTime: DateTime.UtcNow.AddMinutes(-5)
         );
+
+        var teamId = Guid.NewGuid();
+        ArrangeMatchLineups(command.MatchId, (command.PlayerOutLineupId, teamId), (command.PlayerInLineupId, teamId));
+
+        return command;
     }
+
+    /// <summary>
+    /// Arranges the target match lookup.
+    /// </summary>
+    /// <param name="matchId">The match identifier.</param>
+    private void ArrangeMatch(Guid matchId)
+        => _matchRepositoryMock
+            .Setup(r => r.GetByIdAsync(matchId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Match { Id = matchId });
+
+    /// <summary>
+    /// Arranges the lineup protocol of the target match.
+    /// </summary>
+    /// <param name="matchId">The match identifier.</param>
+    /// <param name="lineups">The lineup entries of the match with their team identifiers.</param>
+    private void ArrangeMatchLineups(Guid matchId, params (Guid LineupId, Guid TeamId)[] lineups)
+        => _matchLineupRepositoryMock
+            .Setup(r => r.GetMatchLineupsAsync(matchId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(lineups
+                .Select(l => new MatchLineupProjection(l.LineupId, matchId, l.TeamId, Guid.NewGuid(), "John", "Doe", 1, Guid.NewGuid(), "Field"))
+                .ToList());
+
+    /// <summary>
+    /// Verifies that no substitution was persisted.
+    /// </summary>
+    private void VerifySubstitutionNeverRecorded()
+        => _playerPresenceRepositoryMock.Verify(r => r.RecordSubstitutionAsync(
+            It.IsAny<PlayerPresence>(),
+            It.IsAny<PlayerPresence>(),
+            It.IsAny<CancellationToken>()), Times.Never);
 }

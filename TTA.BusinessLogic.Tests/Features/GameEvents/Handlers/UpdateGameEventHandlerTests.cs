@@ -7,12 +7,14 @@ using TTA.BusinessLogic.Features.GameEvents.Handlers;
 using TTA.Common.Exceptions;
 using TTA.DataAccess.Models;
 using TTA.DataAccess.Repository.Api;
+using TTA.DataAccess.Repository.Projections;
 
 namespace TTA.BusinessLogic.Tests.Features.GameEvents.Handlers;
 
 /// <summary>
 /// Unit tests for the <see cref="UpdateGameEventHandler"/> class.
-/// Ensures validation logic, repository interaction, and exception mapping match the handler implementation.
+/// Ensures validation logic (including cross-match and cross-team guards), repository interaction,
+/// and exception mapping match the handler implementation.
 /// </summary>
 public class UpdateGameEventHandlerTests
 {
@@ -38,27 +40,16 @@ public class UpdateGameEventHandlerTests
 
     /// <summary>
     /// Verifies that the handler successfully updates a game event when the data is valid
-    /// and the player belongs to the correct match.
+    /// and the player belongs to the correct match, persisting it within the match scope.
     /// </summary>
     [Fact]
     public async Task Handle_Should_UpdateEvent_When_DataIsValid()
     {
         // Arrange
         var command = CreateCommand();
-        var existingEvent = new GameEvent { Id = command.Id };
-        var matchLineup = new MatchLineup { Id = command.MatchLineupId, MatchId = command.MatchId };
-
-        _gameEventRepositoryMock
-            .Setup(r => r.GetByIdAsync(command.Id, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(existingEvent);
-
-        _matchLineupRepositoryMock
-            .Setup(r => r.GetByIdAsync(command.MatchLineupId, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(matchLineup);
-
-        _gameEventRepositoryMock
-            .Setup(r => r.UpsertAsync(It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync([existingEvent]);
+        var existingEvent = ArrangeExistingEvent(command, command.MatchLineupId);
+        ArrangeMatchLineups(command.MatchId, (command.MatchLineupId, Guid.NewGuid()));
+        ArrangeUpsertReturns(command.MatchId, existingEvent);
 
         // Act
         var result = await _handler.Handle(command, CancellationToken.None);
@@ -66,6 +57,7 @@ public class UpdateGameEventHandlerTests
         // Assert
         result.Should().Be(command.Id);
         _gameEventRepositoryMock.Verify(r => r.UpsertAsync(
+            command.MatchId,
             It.Is<IEnumerable<GameEvent>>(events =>
                 events.Count() == 1 &&
                 events.Single().Id == command.Id &&
@@ -97,7 +89,54 @@ public class UpdateGameEventHandlerTests
     }
 
     /// <summary>
-    /// Verifies that a <see cref="ConflictException"/> is thrown when the lineup entry 
+    /// Verifies that an event whose original lineup entry belongs to another match cannot be hijacked
+    /// into the target match, even when the new lineup entry is valid.
+    /// </summary>
+    [Fact]
+    public async Task Handle_Should_Throw_ConflictException_When_ExistingEventBelongsToAnotherMatch()
+    {
+        // Arrange
+        var command = CreateCommand();
+        var foreignLineupId = Guid.NewGuid();
+        ArrangeExistingEvent(command, foreignLineupId);
+        ArrangeMatchLineups(command.MatchId, (command.MatchLineupId, Guid.NewGuid()));
+
+        // Act
+        var act = async () => await _handler.Handle(command, CancellationToken.None);
+
+        // Assert
+        await act.Should().ThrowAsync<ConflictException>()
+            .WithMessage("The game event does not belong to this match.");
+        VerifyUpsertNeverCalled();
+    }
+
+    /// <summary>
+    /// Verifies that a <see cref="NotFoundException"/> is thrown when the new lineup entry does not exist.
+    /// </summary>
+    [Fact]
+    public async Task Handle_Should_Throw_NotFoundException_When_LineupDoesNotExist()
+    {
+        // Arrange
+        var command = CreateCommand();
+        var originalLineupId = Guid.NewGuid();
+        ArrangeExistingEvent(command, originalLineupId);
+        ArrangeMatchLineups(command.MatchId, (originalLineupId, Guid.NewGuid()));
+
+        _matchLineupRepositoryMock
+            .Setup(r => r.GetByIdAsync(command.MatchLineupId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync((MatchLineup?)null);
+
+        // Act
+        var act = async () => await _handler.Handle(command, CancellationToken.None);
+
+        // Assert
+        await act.Should().ThrowAsync<NotFoundException>()
+            .WithMessage($"Match lineup with ID {command.MatchLineupId} was not found.");
+        VerifyUpsertNeverCalled();
+    }
+
+    /// <summary>
+    /// Verifies that a <see cref="ConflictException"/> is thrown when the lineup entry
     /// is not part of the specified match protocol.
     /// </summary>
     [Fact]
@@ -105,17 +144,13 @@ public class UpdateGameEventHandlerTests
     {
         // Arrange
         var command = CreateCommand();
-        var existingEvent = new GameEvent { Id = command.Id };
-        var differentMatchId = Guid.NewGuid();
-        var matchLineup = new MatchLineup { Id = command.MatchLineupId, MatchId = differentMatchId };
-
-        _gameEventRepositoryMock
-            .Setup(r => r.GetByIdAsync(command.Id, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(existingEvent);
+        var originalLineupId = Guid.NewGuid();
+        ArrangeExistingEvent(command, originalLineupId);
+        ArrangeMatchLineups(command.MatchId, (originalLineupId, Guid.NewGuid()));
 
         _matchLineupRepositoryMock
             .Setup(r => r.GetByIdAsync(command.MatchLineupId, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(matchLineup);
+            .ReturnsAsync(new MatchLineup { Id = command.MatchLineupId, MatchId = Guid.NewGuid() });
 
         // Act
         var act = async () => await _handler.Handle(command, CancellationToken.None);
@@ -123,6 +158,70 @@ public class UpdateGameEventHandlerTests
         // Assert
         await act.Should().ThrowAsync<ConflictException>()
             .WithMessage("The selected player is not part of this match's protocol.");
+        VerifyUpsertNeverCalled();
+    }
+
+    /// <summary>
+    /// Verifies that a team-scoped update succeeds when both the original and the new lineup entry belong to the team.
+    /// </summary>
+    [Fact]
+    public async Task Handle_Should_UpdateEvent_When_TeamScopeMatchesBothLineups()
+    {
+        // Arrange
+        var teamId = Guid.NewGuid();
+        var originalLineupId = Guid.NewGuid();
+        var command = CreateCommand() with { TeamId = teamId };
+        var existingEvent = ArrangeExistingEvent(command, originalLineupId);
+        ArrangeMatchLineups(command.MatchId, (originalLineupId, teamId), (command.MatchLineupId, teamId));
+        ArrangeUpsertReturns(command.MatchId, existingEvent);
+
+        // Act
+        var result = await _handler.Handle(command, CancellationToken.None);
+
+        // Assert
+        result.Should().Be(command.Id);
+    }
+
+    /// <summary>
+    /// Verifies that a team-scoped update is forbidden when the event currently belongs to the other team of the match.
+    /// </summary>
+    [Fact]
+    public async Task Handle_Should_Throw_ForbiddenException_When_ExistingEventBelongsToAnotherTeam()
+    {
+        // Arrange
+        var teamId = Guid.NewGuid();
+        var originalLineupId = Guid.NewGuid();
+        var command = CreateCommand() with { TeamId = teamId };
+        ArrangeExistingEvent(command, originalLineupId);
+        ArrangeMatchLineups(command.MatchId, (originalLineupId, Guid.NewGuid()), (command.MatchLineupId, teamId));
+
+        // Act
+        var act = async () => await _handler.Handle(command, CancellationToken.None);
+
+        // Assert
+        await act.Should().ThrowAsync<ForbiddenException>();
+        VerifyUpsertNeverCalled();
+    }
+
+    /// <summary>
+    /// Verifies that a team-scoped update is forbidden when the new lineup entry belongs to the other team of the match.
+    /// </summary>
+    [Fact]
+    public async Task Handle_Should_Throw_ForbiddenException_When_NewLineupBelongsToAnotherTeam()
+    {
+        // Arrange
+        var teamId = Guid.NewGuid();
+        var originalLineupId = Guid.NewGuid();
+        var command = CreateCommand() with { TeamId = teamId };
+        ArrangeExistingEvent(command, originalLineupId);
+        ArrangeMatchLineups(command.MatchId, (originalLineupId, teamId), (command.MatchLineupId, Guid.NewGuid()));
+
+        // Act
+        var act = async () => await _handler.Handle(command, CancellationToken.None);
+
+        // Assert
+        await act.Should().ThrowAsync<ForbiddenException>();
+        VerifyUpsertNeverCalled();
     }
 
     /// <summary>
@@ -134,21 +233,9 @@ public class UpdateGameEventHandlerTests
     {
         // Arrange
         var command = CreateCommand();
-        var existingEvent = new GameEvent { Id = command.Id };
-        var matchLineup = new MatchLineup { Id = command.MatchLineupId, MatchId = command.MatchId };
-        var pgException = new PostgresException("FK Violation", "ERROR", "ERROR", "23503");
-
-        _gameEventRepositoryMock
-            .Setup(r => r.GetByIdAsync(command.Id, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(existingEvent);
-
-        _matchLineupRepositoryMock
-            .Setup(r => r.GetByIdAsync(command.MatchLineupId, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(matchLineup);
-
-        _gameEventRepositoryMock
-            .Setup(r => r.UpsertAsync(It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<CancellationToken>()))
-            .ThrowsAsync(pgException);
+        ArrangeExistingEvent(command, command.MatchLineupId);
+        ArrangeMatchLineups(command.MatchId, (command.MatchLineupId, Guid.NewGuid()));
+        ArrangeUpsertThrows(new PostgresException("FK Violation", "ERROR", "ERROR", "23503"));
 
         // Act
         var act = async () => await _handler.Handle(command, CancellationToken.None);
@@ -160,28 +247,16 @@ public class UpdateGameEventHandlerTests
 
     /// <summary>
     /// Verifies that a <see cref="ConflictException"/> is thrown when a database business rule (P0001)
-    /// is violated during the update.
+    /// is violated during the update (for example, the SQL cross-match guard).
     /// </summary>
     [Fact]
     public async Task Handle_Should_Throw_ConflictException_On_Postgres_BusinessRule_Violation()
     {
         // Arrange
         var command = CreateCommand();
-        var existingEvent = new GameEvent { Id = command.Id };
-        var matchLineup = new MatchLineup { Id = command.MatchLineupId, MatchId = command.MatchId };
-        var pgException = new PostgresException("Business rule violation", "ERROR", "ERROR", "P0001");
-
-        _gameEventRepositoryMock
-            .Setup(r => r.GetByIdAsync(command.Id, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(existingEvent);
-
-        _matchLineupRepositoryMock
-            .Setup(r => r.GetByIdAsync(command.MatchLineupId, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(matchLineup);
-
-        _gameEventRepositoryMock
-            .Setup(r => r.UpsertAsync(It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<CancellationToken>()))
-            .ThrowsAsync(pgException);
+        ArrangeExistingEvent(command, command.MatchLineupId);
+        ArrangeMatchLineups(command.MatchId, (command.MatchLineupId, Guid.NewGuid()));
+        ArrangeUpsertThrows(new PostgresException("Business rule violation", "ERROR", "ERROR", "P0001"));
 
         // Act
         var act = async () => await _handler.Handle(command, CancellationToken.None);
@@ -198,19 +273,11 @@ public class UpdateGameEventHandlerTests
     {
         // Arrange
         var command = CreateCommand();
-        var existingEvent = new GameEvent { Id = command.Id };
-        var matchLineup = new MatchLineup { Id = command.MatchLineupId, MatchId = command.MatchId };
+        ArrangeExistingEvent(command, command.MatchLineupId);
+        ArrangeMatchLineups(command.MatchId, (command.MatchLineupId, Guid.NewGuid()));
 
         _gameEventRepositoryMock
-            .Setup(r => r.GetByIdAsync(command.Id, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(existingEvent);
-
-        _matchLineupRepositoryMock
-            .Setup(r => r.GetByIdAsync(command.MatchLineupId, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(matchLineup);
-
-        _gameEventRepositoryMock
-            .Setup(r => r.UpsertAsync(It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<CancellationToken>()))
+            .Setup(r => r.UpsertAsync(command.MatchId, It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync([]);
 
         // Act
@@ -228,36 +295,17 @@ public class UpdateGameEventHandlerTests
     public async Task Handle_Should_UpdateCoordinates_When_CoordinatesProvidedInCommand()
     {
         // Arrange
-        var command = new UpdateGameEventCommand(
-            Id: Guid.NewGuid(),
-            MatchId: Guid.NewGuid(),
-            MatchLineupId: Guid.NewGuid(),
-            EventDefinitionId: Guid.NewGuid(),
-            PeriodNumber: 1,
-            IsLeadToGoal: false,
-            LocationX: 10.00m,
-            LocationY: 20.00m);
-
-        var existingEvent = new GameEvent { Id = command.Id, LocationX = null, LocationY = null };
-        var matchLineup = new MatchLineup { Id = command.MatchLineupId, MatchId = command.MatchId };
-
-        _gameEventRepositoryMock
-            .Setup(r => r.GetByIdAsync(command.Id, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(existingEvent);
-
-        _matchLineupRepositoryMock
-            .Setup(r => r.GetByIdAsync(command.MatchLineupId, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(matchLineup);
-
-        _gameEventRepositoryMock
-            .Setup(r => r.UpsertAsync(It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync([existingEvent]);
+        var command = CreateCommand() with { LocationX = 10.00m, LocationY = 20.00m };
+        var existingEvent = ArrangeExistingEvent(command, command.MatchLineupId);
+        ArrangeMatchLineups(command.MatchId, (command.MatchLineupId, Guid.NewGuid()));
+        ArrangeUpsertReturns(command.MatchId, existingEvent);
 
         // Act
         await _handler.Handle(command, CancellationToken.None);
 
         // Assert
         _gameEventRepositoryMock.Verify(r => r.UpsertAsync(
+            command.MatchId,
             It.Is<IEnumerable<GameEvent>>(events =>
                 events.Single().LocationX == 10.00m &&
                 events.Single().LocationY == 20.00m),
@@ -279,4 +327,68 @@ public class UpdateGameEventHandlerTests
             PeriodNumber: 1,
             IsLeadToGoal: false);
     }
+
+    /// <summary>
+    /// Arranges the existing game event returned by the repository.
+    /// </summary>
+    /// <param name="command">The update command.</param>
+    /// <param name="originalLineupId">The lineup entry the existing event currently references.</param>
+    /// <returns>The arranged existing event.</returns>
+    private GameEvent ArrangeExistingEvent(UpdateGameEventCommand command, Guid originalLineupId)
+    {
+        var existingEvent = new GameEvent { Id = command.Id, MatchLineupId = originalLineupId };
+
+        _gameEventRepositoryMock
+            .Setup(r => r.GetByIdAsync(command.Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(existingEvent);
+
+        return existingEvent;
+    }
+
+    /// <summary>
+    /// Arranges the lineup protocol of the target match.
+    /// </summary>
+    /// <param name="matchId">The target match identifier.</param>
+    /// <param name="lineups">The lineup entries of the match with their team identifiers.</param>
+    private void ArrangeMatchLineups(Guid matchId, params (Guid LineupId, Guid TeamId)[] lineups)
+    {
+        var projections = lineups
+            .Select(l => new MatchLineupProjection(l.LineupId, matchId, l.TeamId, Guid.NewGuid(), "John", "Doe", 1, Guid.NewGuid(), "Field"))
+            .ToList();
+
+        _matchLineupRepositoryMock
+            .Setup(r => r.GetMatchLineupsAsync(matchId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(projections);
+    }
+
+    /// <summary>
+    /// Arranges a successful upsert returning the given event.
+    /// </summary>
+    /// <param name="matchId">The expected match scope of the upsert.</param>
+    /// <param name="updatedEvent">The event returned by the upsert.</param>
+    private void ArrangeUpsertReturns(Guid matchId, GameEvent updatedEvent)
+    {
+        _gameEventRepositoryMock
+            .Setup(r => r.UpsertAsync(matchId, It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([updatedEvent]);
+    }
+
+    /// <summary>
+    /// Arranges an upsert failing with the given database exception.
+    /// </summary>
+    /// <param name="exception">The exception thrown by the upsert.</param>
+    private void ArrangeUpsertThrows(PostgresException exception)
+    {
+        _gameEventRepositoryMock
+            .Setup(r => r.UpsertAsync(It.IsAny<Guid>(), It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(exception);
+    }
+
+    /// <summary>
+    /// Verifies that no upsert was attempted.
+    /// </summary>
+    private void VerifyUpsertNeverCalled()
+        => _gameEventRepositoryMock.Verify(
+            r => r.UpsertAsync(It.IsAny<Guid>(), It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<CancellationToken>()),
+            Times.Never);
 }

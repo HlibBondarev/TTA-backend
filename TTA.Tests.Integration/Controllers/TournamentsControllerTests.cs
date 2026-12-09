@@ -1,4 +1,5 @@
 ﻿using TTA.BusinessLogic.Features.Teams.DTOs;
+using Dapper;
 using FluentAssertions;
 using Npgsql;
 using System.Net;
@@ -151,6 +152,59 @@ public class TournamentsControllerTests(DatabaseFixture fixture, ITestOutputHelp
         response.StatusCode.Should().Be(HttpStatusCode.Forbidden);
     }
 
+    /// <summary>
+    /// Verifies that a Global Admin can update another user's tournament and that the original owner is preserved.
+    /// </summary>
+    [Fact]
+    public async Task Update_ShouldReturnOkAndPreserveOwner_WhenUserIsGlobalAdmin()
+    {
+        // Arrange
+        var originalOwnerId = $"auth0|owner-{Guid.NewGuid().ToString("N")[..8]}";
+        var context = await SetupTournamentContextAsync(originalOwnerId);
+        await GrantGlobalAdminAsync(TestUserId);
+
+        var configId = await GetTournamentConfigurationIdAsync(context.TournamentId);
+        var updateRequest = new UpdateTournamentRequest(
+            context.SportId, configId, context.CityId, "Admin Renamed Tournament", DateTime.UtcNow.AddDays(3), DateTime.UtcNow.AddDays(9));
+
+        // Act
+        var response = await Client.PutAsJsonAsync($"{BaseUrl}/{context.TournamentId}", updateRequest);
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+        var result = await response.Content.ReadFromJsonAsync<TournamentResponse>();
+        result!.Name.Should().Be("Admin Renamed Tournament");
+        result.OwnerId.Should().Be(originalOwnerId);
+
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        var persisted = await conn.QuerySingleAsync<(string OwnerId, string Name)>(
+            "SELECT ownerid, name FROM public.tournaments WHERE id = @id", new { id = context.TournamentId });
+        persisted.Should().Be((originalOwnerId, "Admin Renamed Tournament"));
+    }
+
+    /// <summary>
+    /// Verifies that a team-level Editor of a participating team cannot update the tournament.
+    /// </summary>
+    [Fact]
+    public async Task Update_ShouldReturnForbidden_WhenUserIsOnlyTeamEditor()
+    {
+        // Arrange
+        var context = await SetupTournamentContextAsync($"auth0|owner-{Guid.NewGuid().ToString("N")[..8]}");
+        var teamId = await SeedTeamAsync(context.CityId, context.SportId, "Editor Team");
+        await SeedRosterAsync(context.TournamentId, teamId);
+        await GrantTeamEditorAsync(TestUserId, teamId);
+
+        var configId = await GetTournamentConfigurationIdAsync(context.TournamentId);
+        var updateRequest = new UpdateTournamentRequest(
+            context.SportId, configId, context.CityId, "Editor Renamed Tournament", DateTime.UtcNow.AddDays(3), null);
+
+        // Act
+        var response = await Client.PutAsJsonAsync($"{BaseUrl}/{context.TournamentId}", updateRequest);
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+    }
+
     #endregion
 
     #region Match Association Tests
@@ -216,6 +270,59 @@ public class TournamentsControllerTests(DatabaseFixture fixture, ITestOutputHelp
 
         // Act
         // Current user (TestUserId) tries to modify otherOwner's tournament
+        var response = await Client.PostAsJsonAsync($"{BaseUrl}/{context.TournamentId}/matches", request);
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+    }
+
+    /// <summary>
+    /// Verifies that a Global Admin can schedule a match in another user's tournament,
+    /// and that scheduled matches have no Quick Match creator.
+    /// </summary>
+    [Fact]
+    public async Task ScheduleMatch_ShouldReturnCreated_WhenUserIsGlobalAdmin()
+    {
+        // Arrange
+        var context = await SetupTournamentContextAsync($"auth0|owner-{Guid.NewGuid().ToString("N")[..8]}");
+        var homeTeamId = await SeedTeamAsync(context.CityId, context.SportId, "Admin Home Team");
+        var guestTeamId = await SeedTeamAsync(context.CityId, context.SportId, "Admin Guest Team");
+        await SeedRosterAsync(context.TournamentId, homeTeamId);
+        await SeedRosterAsync(context.TournamentId, guestTeamId);
+        await GrantGlobalAdminAsync(TestUserId);
+
+        var request = new ScheduleMatchRequest(homeTeamId, guestTeamId, DateTime.UtcNow.AddDays(1), "ADMIN-1", "Admin Arena");
+
+        // Act
+        var response = await Client.PostAsJsonAsync($"{BaseUrl}/{context.TournamentId}/matches", request);
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.Created, await response.Content.ReadAsStringAsync());
+        var matchId = await response.Content.ReadFromJsonAsync<Guid>();
+
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        var createdBy = await conn.QuerySingleAsync<string?>("SELECT createdbyuserid FROM public.matches WHERE id = @matchId", new { matchId });
+        createdBy.Should().BeNull();
+    }
+
+    /// <summary>
+    /// Verifies that a team-level Editor of both participating teams cannot schedule matches in the tournament.
+    /// </summary>
+    [Fact]
+    public async Task ScheduleMatch_ShouldReturnForbidden_WhenUserIsOnlyTeamEditor()
+    {
+        // Arrange
+        var context = await SetupTournamentContextAsync($"auth0|owner-{Guid.NewGuid().ToString("N")[..8]}");
+        var homeTeamId = await SeedTeamAsync(context.CityId, context.SportId, "Editor Home Team");
+        var guestTeamId = await SeedTeamAsync(context.CityId, context.SportId, "Editor Guest Team");
+        await SeedRosterAsync(context.TournamentId, homeTeamId);
+        await SeedRosterAsync(context.TournamentId, guestTeamId);
+        await GrantTeamEditorAsync(TestUserId, homeTeamId);
+        await GrantTeamEditorAsync(TestUserId, guestTeamId);
+
+        var request = new ScheduleMatchRequest(homeTeamId, guestTeamId, DateTime.UtcNow.AddDays(1), "EDITOR-1", null);
+
+        // Act
         var response = await Client.PostAsJsonAsync($"{BaseUrl}/{context.TournamentId}/matches", request);
 
         // Assert
@@ -412,6 +519,15 @@ public class TournamentsControllerTests(DatabaseFixture fixture, ITestOutputHelp
         await SeedTournamentAsync(tournamentId, sportId, configId, cityId, ownerId, "Tourney-" + Guid.NewGuid());
 
         return (tournamentId, cityId, sportId);
+    }
+
+    /// <summary>
+    /// Reads the sport configuration of a tournament.
+    /// </summary>
+    private async Task<Guid> GetTournamentConfigurationIdAsync(Guid tournamentId)
+    {
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        return await conn.QuerySingleAsync<Guid>("SELECT configurationid FROM public.tournaments WHERE id = @tournamentId", new { tournamentId });
     }
 
     /// <summary>

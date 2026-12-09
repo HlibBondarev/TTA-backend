@@ -15,7 +15,7 @@ public class GameEventRepository(IDbConnectionFactory connectionFactory)
     : EntityRepositoryBase<Guid, GameEvent>(connectionFactory), IGameEventRepository
 {
     /// <inheritdoc />
-    public async Task<IEnumerable<GameEvent>> UpsertAsync(IEnumerable<GameEvent> entities, CancellationToken cancellationToken = default)
+    public async Task<IEnumerable<GameEvent>> UpsertAsync(Guid matchId, IEnumerable<GameEvent> entities, CancellationToken cancellationToken = default)
     {
         var list = entities.ToList();
         if (list.Count == 0) return [];
@@ -37,7 +37,8 @@ public class GameEventRepository(IDbConnectionFactory connectionFactory)
         }));
 
         var parameters = new DynamicParameters();
-        parameters.Add("p_events", jsonPayload);
+        parameters.Add(SqlParameters.MatchId, matchId);
+        parameters.Add(SqlParameters.Events, jsonPayload);
 
         using var connection = await OpenConnectionAsync(cancellationToken);
 

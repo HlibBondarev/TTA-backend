@@ -34,7 +34,7 @@ public class Tournament : IKeyedEntity<Guid>
 
     /// <summary>
     /// Gets or sets the unique identifier of the user who created and owns this tournament.
-    /// Only this user has permission to update the tournament details.
+    /// Only this user (or a Global Admin) has permission to manage the tournament; the owner is preserved on updates.
     /// </summary>
     [Column("ownerid")]
     public string OwnerId { get; set; } = null!;
@@ -43,6 +43,13 @@ public class Tournament : IKeyedEntity<Guid>
     /// Gets or sets the name of the tournament.
     /// </summary>
     public string Name { get; set; } = null!;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether this is a system JIT (Quick Match) sandbox tournament.
+    /// Write access to matches of a JIT tournament is granted to the match creator instead of the tournament owner.
+    /// This flag is read-only from the application perspective: it is not persisted by tournament upserts.
+    /// </summary>
+    public bool IsJit { get; set; }
 
     /// <summary>
     /// Gets or sets the date and time when the tournament starts.

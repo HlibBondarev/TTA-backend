@@ -54,7 +54,7 @@ public class CreateGameEventsHandlerTests
             .ReturnsAsync(matchLineup);
 
         _gameEventRepositoryMock
-            .Setup(r => r.UpsertAsync(It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<CancellationToken>()))
+            .Setup(r => r.UpsertAsync(It.IsAny<Guid>(), It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(createdEvents);
 
         // Act
@@ -62,7 +62,8 @@ public class CreateGameEventsHandlerTests
 
         // Assert
         result.Should().ContainSingle().Which.Should().Be(request.Id);
-        _gameEventRepositoryMock.Verify(r => r.UpsertAsync(It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<CancellationToken>()), Times.Once);
+        // The batch must be persisted within the route match scope (SQL cross-match guard)
+        _gameEventRepositoryMock.Verify(r => r.UpsertAsync(command.MatchId, It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     /// <summary>
@@ -127,7 +128,7 @@ public class CreateGameEventsHandlerTests
             .ReturnsAsync(matchLineup);
 
         _gameEventRepositoryMock
-            .Setup(r => r.UpsertAsync(It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<CancellationToken>()))
+            .Setup(r => r.UpsertAsync(It.IsAny<Guid>(), It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(pgException);
 
         // Act
@@ -156,7 +157,7 @@ public class CreateGameEventsHandlerTests
             .ReturnsAsync(matchLineup);
 
         _gameEventRepositoryMock
-            .Setup(r => r.UpsertAsync(It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<CancellationToken>()))
+            .Setup(r => r.UpsertAsync(It.IsAny<Guid>(), It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(pgException);
 
         // Act
@@ -206,7 +207,7 @@ public class CreateGameEventsHandlerTests
         var createdEvents = new List<GameEvent> { request1.ToModel(), request2.ToModel() };
 
         _gameEventRepositoryMock
-            .Setup(r => r.UpsertAsync(It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<CancellationToken>()))
+            .Setup(r => r.UpsertAsync(It.IsAny<Guid>(), It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(createdEvents);
 
         // Act
@@ -218,6 +219,7 @@ public class CreateGameEventsHandlerTests
         resultList.Should().Contain([request1.Id, request2.Id]);
 
         _gameEventRepositoryMock.Verify(r => r.UpsertAsync(
+            It.IsAny<Guid>(),
             It.Is<IEnumerable<GameEvent>>(events => events.Count() == 2),
             It.IsAny<CancellationToken>()),
             Times.Once);
@@ -266,6 +268,7 @@ public class CreateGameEventsHandlerTests
         await act.Should().ThrowAsync<NotFoundException>();
 
         _gameEventRepositoryMock.Verify(r => r.UpsertAsync(
+            It.IsAny<Guid>(),
             It.IsAny<IEnumerable<GameEvent>>(),
             It.IsAny<CancellationToken>()),
             Times.Never);
@@ -316,7 +319,7 @@ public class CreateGameEventsHandlerTests
             .ReturnsAsync(matchLineup);
 
         _gameEventRepositoryMock
-            .Setup(r => r.UpsertAsync(It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<CancellationToken>()))
+            .Setup(r => r.UpsertAsync(It.IsAny<Guid>(), It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync([request.ToModel()]);
 
         // Act
@@ -324,6 +327,7 @@ public class CreateGameEventsHandlerTests
 
         // Assert
         _gameEventRepositoryMock.Verify(r => r.UpsertAsync(
+            It.IsAny<Guid>(),
             It.Is<IEnumerable<GameEvent>>(events =>
                 events.Single().LocationX == 25.50m &&
                 events.Single().LocationY == 75.00m),

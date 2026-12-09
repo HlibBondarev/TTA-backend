@@ -124,6 +124,34 @@ public abstract class BaseApiTest : BaseIntegrationTest
     }
 
     /// <summary>
+    /// Executes a request authenticated as the given user, restoring the previous user and email claims afterwards.
+    /// </summary>
+    /// <typeparam name="T">The result type of the request.</typeparam>
+    /// <param name="userId">The user identifier placed in the authentication claims.</param>
+    /// <param name="request">The request to execute.</param>
+    /// <param name="email">
+    /// Optional email claim. When omitted, a stable address unique to <paramref name="userId"/> is used, because the
+    /// user synchronization middleware upserts the caller from its claims and e-mail addresses are unique.
+    /// </param>
+    /// <returns>The result of the request.</returns>
+    protected static async Task<T> ExecuteAsUserAsync<T>(string userId, Func<Task<T>> request, string? email = null)
+    {
+        var previousUserId = TestAuthHandler.CustomUserId;
+        var previousEmail = TestAuthHandler.CustomEmail;
+        try
+        {
+            TestAuthHandler.CustomUserId = userId;
+            TestAuthHandler.CustomEmail = email ?? $"{userId.Replace('|', '.')}@users.test";
+            return await request();
+        }
+        finally
+        {
+            TestAuthHandler.CustomUserId = previousUserId;
+            TestAuthHandler.CustomEmail = previousEmail;
+        }
+    }
+
+    /// <summary>
     /// Disposes the HTTP client and test web application factory before resetting the database state.
     /// </summary>
     /// <returns>A task representing the asynchronous dispose operation.</returns>
