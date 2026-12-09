@@ -268,6 +268,7 @@ class PolarityRepairer:
         if actor_changed:
             # The old box and cap color point at a player of the other role or team.
             event.actor_bbox_normalized = None
+            event.actor_time_sec = None
             event.cap_color_hint = self._profile.expected_actor_cap_color(
                 target.event_definition_id, self._tracked_hint
             )

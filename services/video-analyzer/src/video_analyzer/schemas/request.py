@@ -156,6 +156,10 @@ class MatchSnapshot(CamelCaseModel):
         return self
 
 
+MIN_POOL_ROI_POINTS = 3
+"""A pool polygon needs at least a triangle."""
+
+
 class RuntimeHints(CamelCaseModel):
     """Optional visual hints supplied per job or CLI run, separate from the DB snapshot."""
 
@@ -164,10 +168,27 @@ class RuntimeHints(CamelCaseModel):
     # Goal the tracked team defends in period 1. When provided it is authoritative for the
     # match orientation; the sport's end-swap rule derives every later period from it.
     period1_defended_side: Literal["left", "right"] | None = None
-    # Cap number of the goalkeeper who starts the match. It only ranks that goalkeeper first
-    # among the candidates of conceded goals and saves; with several goalkeepers in the lineup
-    # those events still need review. Must match a goalkeeper lineup entry.
+    # Cap number of the goalkeeper who starts the match. With several goalkeepers in the lineup
+    # it ranks that goalkeeper first among the candidates of conceded goals and saves and
+    # resolves it, but those events still need review (STARTING_GOALKEEPER_ASSUMED). Must match
+    # a goalkeeper lineup entry.
     starting_goalkeeper_cap_number: int | None = Field(default=None, ge=0)
+    # Normalized pool polygon ``[[x, y], ...]`` (fractions of the frame width and height). When
+    # given it replaces the Pass 2 water-color mask (#204); only meaningful for a fixed camera.
+    pool_roi: list[tuple[float, float]] | None = None
+
+    @field_validator("pool_roi")
+    @classmethod
+    def _validate_pool_roi(
+        cls, value: list[tuple[float, float]] | None
+    ) -> list[tuple[float, float]] | None:
+        if value is None:
+            return None
+        if len(value) < MIN_POOL_ROI_POINTS:
+            raise ValueError(f"poolRoi needs at least {MIN_POOL_ROI_POINTS} points.")
+        if not all(0.0 <= coordinate <= 1.0 for point in value for coordinate in point):
+            raise ValueError("poolRoi coordinates must be fractions within [0, 1].")
+        return value
 
 
 class AnalysisOptions(CamelCaseModel):
@@ -183,6 +204,8 @@ class AnalysisOptions(CamelCaseModel):
     pass2_sample_fps: float = Field(default=4.0, gt=0.0, le=30.0)
     pass2_max_crops_per_track: int = Field(default=6, ge=1, le=12)
     min_event_confidence: float = Field(default=0.65, ge=0.0, le=1.0)
+    # Calibrated in #209 on gemini-3.8-flash + strict prompt: 6/6 = 100% precision at >= 0.80 and
+    # 9/9 at >= 0.70; the only two wrong readings of the whole match were at 0.52.
     min_cap_confidence: float = Field(default=0.80, ge=0.0, le=1.0)
     generate_player_presences: bool = False
     skip_pass2: bool = False

@@ -45,6 +45,7 @@ public class GetTimeAnchorByIdHandler(
         var response = new TimeAnchorResponse(
             Id: anchor.Id,
             MatchId: anchor.MatchId,
+            TeamId: anchor.TeamId,
             PeriodNumber: anchor.PeriodNumber,
             Type: anchor.Type,
             Timestamp: anchor.Timestamp

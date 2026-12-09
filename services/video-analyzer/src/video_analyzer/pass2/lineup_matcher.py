@@ -7,10 +7,16 @@ from dataclasses import dataclass, field
 from uuid import UUID
 
 from video_analyzer.pass1.models import Pass1EventCandidate
-from video_analyzer.pass2.auto_confirm_gates import goal_side_inconsistent, low_actor_margin
+from video_analyzer.pass2.auto_confirm_gates import (
+    ball_evidence_missing,
+    goal_side_inconsistent,
+    low_actor_margin,
+)
 from video_analyzer.pass2.cap_resolver import CapResolutionResult
 from video_analyzer.pass2.failure_reasons import (
     REVIEW_ACTOR_TEAM_UNVERIFIED,
+    REVIEW_BALL_EVIDENCE_MISSING,
+    REVIEW_CAP_OUTSIDE_EVENT_ROLE,
     REVIEW_CONFLICTING_EVENT_NEARBY,
     REVIEW_GOAL_SIDE_INCONSISTENT,
     REVIEW_GOALKEEPER_ACTOR_ON_FIELD_ONLY_EVENT,
@@ -24,6 +30,7 @@ from video_analyzer.pass2.goalkeeper_attribution import (
     goalkeeper_entries,
     ranked_goalkeeper_candidates,
 )
+from video_analyzer.pass2.roster_filter import role_filtered_lineup
 from video_analyzer.pass2.team_classifier import TeamClass
 from video_analyzer.schemas.draft import CandidateLineup
 from video_analyzer.schemas.request import LineupEntry
@@ -32,6 +39,9 @@ from video_analyzer.sport.profile import SportProfile
 
 _MISSING_SPATIAL_HINT_REASON = "MISSING_ACTOR_SPATIAL_HINT"
 _GOALKEEPER_EVENT_NON_GOALKEEPER_REASON = "GOALKEEPER_EVENT_NON_GOALKEEPER_ACTOR"
+
+DEFAULT_MAX_CANDIDATES: int = 5
+"""Ranked lineup candidates kept on an event for review."""
 
 MIN_AUTO_CONFIRM_MATCH_SCORE: float = 0.35
 """Minimum actor-to-tracklet match score required to auto-confirm a lineup entry."""
@@ -54,6 +64,8 @@ class ActorEvidence:
     team_class: TeamClass
     runner_up_margin: float | None = None
     """Best minus second-best actor score; ``None`` when no other tracklet was scored."""
+    has_ball_evidence: bool | None = None
+    """The tracklet was near the ball or held it (#207); ``None`` when unknown."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +96,29 @@ class LineupMatchOutcome:
     review_reasons: list[str]
     gate_outcomes: dict[str, bool] = field(default_factory=dict)
     """Auto-confirm gate name to ``True`` when that gate blocked the match (debug only)."""
+
+
+def flag_for_review(
+    outcome: LineupMatchOutcome,
+    reason: str,
+    candidates: list[CandidateLineup] | None = None,
+) -> LineupMatchOutcome:
+    """Send ``outcome`` to review for ``reason`` and record it as a blocking gate.
+
+    Review-only: the lineup entry is cleared, never replaced. ``candidates`` replaces the
+    ranked candidates when given (for example without the player the guardrail ruled out).
+    """
+    review_reasons = list(outcome.review_reasons)
+    _add_reason(review_reasons, reason)
+    return LineupMatchOutcome(
+        match_lineup_id=None,
+        resolved_cap_number=None,
+        cap_confidence=outcome.cap_confidence,
+        candidate_lineup_ids=outcome.candidate_lineup_ids if candidates is None else candidates,
+        needs_review=True,
+        review_reasons=review_reasons,
+        gate_outcomes={**outcome.gate_outcomes, reason: True},
+    )
 
 
 def _needs_review_outcome(
@@ -144,17 +179,23 @@ def _ambiguity_gates(
 ) -> dict[str, bool]:
     """Gates for events where spatial matching cannot tell the right teammate apart (#179).
 
-    Candidates stay ranked; these gates only stop the auto-confirmation.
+    Candidates stay ranked; these gates only stop the auto-confirmation. The ball-evidence
+    gate of #207 needs actor evidence and runs only on ball-action events.
     """
     outcomes = {
         REVIEW_SHOT_ACTOR_AMBIGUOUS: candidate.definition.is_shot,
         REVIEW_CONFLICTING_EVENT_NEARBY: signals.conflicting_event_nearby,
         REVIEW_GOAL_SIDE_INCONSISTENT: goal_side_inconsistent(candidate, profile),
     }
-    if actor_evidence is not None and signals.min_actor_margin is not None:
+    if actor_evidence is None:
+        return outcomes
+    if signals.min_actor_margin is not None:
         outcomes[REVIEW_LOW_ACTOR_MARGIN] = low_actor_margin(
             actor_evidence.runner_up_margin, signals.min_actor_margin
         )
+    missing_ball = ball_evidence_missing(candidate, profile, actor_evidence.has_ball_evidence)
+    if missing_ball is not None:
+        outcomes[REVIEW_BALL_EVIDENCE_MISSING] = missing_ball
     return outcomes
 
 
@@ -176,7 +217,7 @@ class LineupMatcher:
         cap_result: CapResolutionResult | None,
         context: AnalysisContext,
         min_cap_confidence: float,
-        max_candidates: int = 5,
+        max_candidates: int = DEFAULT_MAX_CANDIDATES,
         has_spatial_hint: bool = True,
         actor_match_tied: bool = False,
         cap_ambiguous: bool = False,
@@ -196,10 +237,10 @@ class LineupMatcher:
             conflicting_event_nearby: Another verified event lies within 1.0 s of this one;
                 spatial matching cannot tell the two actors apart, so both go to review.
         """
-        team_lineup = list(context.lineup)
-        by_number: dict[int, list[LineupEntry]] = defaultdict(list)
-        for entry in team_lineup:
-            by_number[entry.number].append(entry)
+        team_lineup = role_filtered_lineup(
+            context.lineup, candidate.definition.event_definition_id, context.profile
+        )
+        by_number = self._entries_by_number(team_lineup)
 
         missing_spatial_hint = (not has_spatial_hint) or (candidate.actor_bbox_normalized is None)
         review_reasons = self._initial_review_reasons(candidate, actor_match_tied, cap_ambiguous)
@@ -231,9 +272,13 @@ class LineupMatcher:
 
         resolved_num = cap_result.resolved_cap_number
         matching_entries = by_number.get(resolved_num, []) if resolved_num is not None else []
+        self._flag_out_of_role_reading(
+            review_reasons, candidate, context, team_lineup, resolved_num
+        )
 
-        # Collision guard: never pick arbitrarily if two lineup entries share the same cap number
-        if len(matching_entries) > 1:
+        # Collision guard: never pick arbitrarily if two lineup entries share the same cap number,
+        # checked on the whole lineup so the role filter cannot hide a cross-role duplicate.
+        if self._is_duplicate_cap(context.lineup, resolved_num):
             _add_reason(review_reasons, "DUPLICATE_CAP_NUMBER_IN_LINEUP")
             return _needs_review_outcome(
                 cap_result.confidence, ranked_candidates, review_reasons, gate_outcomes
@@ -269,6 +314,59 @@ class LineupMatcher:
             review_reasons=review_reasons,
             gate_outcomes=gate_outcomes,
         )
+
+    def lineup_candidates(
+        self,
+        candidate: Pass1EventCandidate,
+        context: AnalysisContext,
+        exclude_caps: frozenset[int] = frozenset(),
+        max_candidates: int = DEFAULT_MAX_CANDIDATES,
+    ) -> list[CandidateLineup]:
+        """Team lineup candidates for review without a usable cap reading.
+
+        Args:
+            exclude_caps: Caps ruled out as the actor, e.g. the scorer of the goal an assist
+                leads to (#207). They are left out before the list is cut to ``max_candidates``.
+        """
+        role_lineup = role_filtered_lineup(
+            context.lineup, candidate.definition.event_definition_id, context.profile
+        )
+        lineup = [entry for entry in role_lineup if entry.number not in exclude_caps]
+        return self._fallback_candidates(candidate, lineup, max_candidates, context.profile)
+
+    @staticmethod
+    def _is_duplicate_cap(lineup: list[LineupEntry], cap_number: int | None) -> bool:
+        """Return True when more than one entry of the whole lineup wears ``cap_number``."""
+        return cap_number is not None and sum(e.number == cap_number for e in lineup) > 1
+
+    @staticmethod
+    def _entries_by_number(lineup: list[LineupEntry]) -> dict[int, list[LineupEntry]]:
+        """Group ``lineup`` entries by cap number."""
+        by_number: dict[int, list[LineupEntry]] = defaultdict(list)
+        for entry in lineup:
+            by_number[entry.number].append(entry)
+        return by_number
+
+    @classmethod
+    def _flag_out_of_role_reading(
+        cls,
+        review_reasons: list[str],
+        candidate: Pass1EventCandidate,
+        context: AnalysisContext,
+        role_lineup: list[LineupEntry],
+        resolved_num: int | None,
+    ) -> None:
+        """Record why a reading of a lineup cap outside the event's role never resolves (#210).
+
+        The role-filtered roster holds no entry for such a reading, so the event stays in review
+        with role-valid candidates; the specific role reason keeps the reviewer informed.
+        """
+        in_role = {entry.id for entry in role_lineup}
+        for entry in context.lineup:
+            if entry.number == resolved_num and entry.id not in in_role:
+                reason = cls._role_mismatch_reason(candidate, entry, context.profile)
+                _add_reason(review_reasons, reason or REVIEW_CAP_OUTSIDE_EVENT_ROLE)
+                return
 
     @classmethod
     def _apply_gates(
@@ -352,7 +450,12 @@ class LineupMatcher:
             resolved_cap_number=None,
             cap_confidence=None,
             candidate_lineup_ids=self._fallback_candidates(
-                candidate, list(context.lineup), max_candidates, context.profile
+                candidate,
+                role_filtered_lineup(
+                    context.lineup, candidate.definition.event_definition_id, context.profile
+                ),
+                max_candidates,
+                context.profile,
             ),
             needs_review=True,
             review_reasons=review_reasons,

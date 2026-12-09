@@ -10,12 +10,24 @@ import sys
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 import uvicorn
 from pydantic import ValidationError
 
+from video_analyzer.cli_cap_ocr import COMMAND_NAME as BENCHMARK_CAP_OCR_COMMAND
+from video_analyzer.cli_cap_ocr import add_cap_ocr_parser, run_benchmark_cap_ocr
+from video_analyzer.cli_goal_causes import (
+    REPLAY_GOAL_CAUSES_COMMAND,
+    add_replay_goal_causes_parser,
+    run_replay_goal_causes,
+)
+from video_analyzer.cli_pass2 import (
+    add_pass2_parsers,
+    run_render_frame_evidence,
+    run_replay_pass2,
+)
 from video_analyzer.config import Settings
 from video_analyzer.eval.actor_gate_replay import (
     PASS2_RECORD_GLOB,
@@ -24,8 +36,32 @@ from video_analyzer.eval.actor_gate_replay import (
     load_pass2_records,
     replay_actor_gates,
 )
-from video_analyzer.eval.actor_refinement_replay import replay_actor_refinement
-from video_analyzer.eval.anchor_replay import AnchorReplay, replay_anchor_refinement
+from video_analyzer.eval.actor_refinement_replay import (
+    BALL_FILTER_MODES,
+    BALL_FILTER_NONE,
+    ActorRefinementReplay,
+    BallFilterComparison,
+    compare_ball_filter,
+    replay_actor_refinement,
+    static_ball_filter,
+)
+from video_analyzer.eval.actor_track_labels import (
+    ActorTrackScore,
+    load_actor_track_labels,
+    require_matching_run,
+    score_actor_tracks,
+)
+from video_analyzer.eval.anchor_replay import (
+    AnchorReplay,
+    artifact_end_judgements,
+    replay_anchor_refinement,
+)
+from video_analyzer.eval.duplicate_replay import (
+    DuplicateReplay,
+    artifact_conflict_groups,
+    artifact_goal_sides,
+    replay_duplicates,
+)
 from video_analyzer.eval.full_match import (
     MatchMode,
     available_match_modes,
@@ -46,12 +82,19 @@ from video_analyzer.eval.goal_stoppage_replay import (
     replay_goal_stoppages,
 )
 from video_analyzer.eval.goalkeeper_replay import GoalkeeperReplay, replay_goalkeepers
+from video_analyzer.eval.guardrail_replay import (
+    DEFAULT_MIN_CAP_CONFIDENCE,
+    GuardrailReplay,
+    replay_guardrails,
+)
+from video_analyzer.eval.ocr_roster_replay import RosterReplay, replay_ocr_roster
 from video_analyzer.eval.orientation_replay import (
     OrientationReplay,
     hinted_orientation,
     oracle_period1_defended_side,
     replay_orientation,
 )
+from video_analyzer.eval.pass2_run import PASS2_RUN_MANIFEST_NAME, read_manifest
 from video_analyzer.eval.period_replay import (
     PeriodReplay,
     oracle_boundary_anchors,
@@ -89,9 +132,34 @@ if TYPE_CHECKING:
     from video_analyzer.debug.models import VerdictsArtifact
 
 _GOAL_SIDES: tuple[str, ...] = ("left", "right")
+_POOL_ROI_POINT_SEPARATOR = ";"
+_POOL_ROI_COORDINATE_SEPARATOR = ","
+
+
+def _parse_pool_roi(text: str) -> list[tuple[float, float]]:
+    """Parse ``'x1,y1;x2,y2;...'`` into points; range checks belong to ``RuntimeHints``.
+
+    Raises:
+        argparse.ArgumentTypeError: When a point is not two comma-separated numbers.
+    """
+    points: list[tuple[float, float]] = []
+    for raw_point in text.split(_POOL_ROI_POINT_SEPARATOR):
+        parts = [part.strip() for part in raw_point.split(_POOL_ROI_COORDINATE_SEPARATOR)]
+        try:
+            x, y = (float(part) for part in parts)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(
+                f"invalid pool ROI point {raw_point.strip()!r}: expected 'x,y'."
+            ) from exc
+        points.append((x, y))
+    return points
+
+
 _DRAFT_HELP = "Path to a generated draft JSON file."
 _REPLAY_SUMMARY_HELP = "Optional path to write the replay summary JSON."
 _DISTINCT_OUTPUTS_ERROR = "--draft-out and --json-out must be different files."
+_TOLERANCE_ERROR = "--tolerance-sec must be a non-negative number."
+_DEBUG_DIR_HELP = "The draft run's --debug-dir holding the event_NNN_pass2.json records."
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -156,9 +224,19 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=(
-            "Optional runtime hint: cap number of the starting goalkeeper. It only ranks that "
-            "goalkeeper first for conceded goals and saves; it must match a goalkeeper lineup "
+            "Optional runtime hint: cap number of the starting goalkeeper. With two or more "
+            "goalkeepers it ranks that goalkeeper first for conceded goals and saves and "
+            "resolves it in review (never auto-confirmed); it must match a goalkeeper lineup "
             "entry."
+        ),
+    )
+    analyze_cmd.add_argument(
+        "--pool-roi",
+        type=_parse_pool_roi,
+        default=None,
+        help=(
+            "Optional runtime hint: pool polygon as normalized 'x1,y1;x2,y2;x3,y3;...' points "
+            "(fractions of the frame). Replaces the Pass 2 water-color mask; fixed cameras only."
         ),
     )
     analyze_cmd.add_argument(
@@ -245,11 +323,68 @@ def build_parser() -> argparse.ArgumentParser:
     _add_replay_orientation_parser(subparsers)
     _add_replay_goal_links_parser(subparsers)
     _add_replay_actor_gates_parser(subparsers)
+    _add_replay_guardrails_parser(subparsers)
     _add_replay_actor_refinement_parser(subparsers)
     _add_replay_goalkeepers_parser(subparsers)
     _add_replay_goal_stoppages_parser(subparsers)
+    _add_replay_duplicates_parser(subparsers)
+    _add_replay_ocr_roster_parser(subparsers)
+    add_replay_goal_causes_parser(subparsers)
+    add_pass2_parsers(subparsers, _parse_pool_roi)
+    add_cap_ocr_parser(subparsers)
 
     return parser
+
+
+def _add_replay_ocr_roster_parser(subparsers: argparse._SubParsersAction) -> None:
+    replay_cmd = subparsers.add_parser(
+        "replay-ocr-roster",
+        help=(
+            "Re-parse the persisted OCR rawResponse of each Pass 2 record with the event-role "
+            "cap roster (goalkeeper caps off field events) and compare before and after "
+            "(fully offline, no API calls)."
+        ),
+    )
+    replay_cmd.add_argument("--debug-dir", required=True, help=_DEBUG_DIR_HELP)
+    replay_cmd.add_argument(
+        "--snapshot", required=True, help="MatchSnapshot JSON whose lineup supplies the roles."
+    )
+    replay_cmd.add_argument(
+        "--min-cap-confidence",
+        type=float,
+        default=DEFAULT_MIN_CAP_CONFIDENCE,
+        help=f"Confidence of a confident resolution (default {DEFAULT_MIN_CAP_CONFIDENCE}).",
+    )
+    replay_cmd.add_argument("--json-out", default=None, help=_REPLAY_SUMMARY_HELP)
+
+
+def _add_replay_duplicates_parser(subparsers: argparse._SubParsersAction) -> None:
+    replay_cmd = subparsers.add_parser(
+        "replay-duplicates",
+        help=(
+            "Re-apply the post-verification near-duplicate suppression to an existing draft "
+            "(fully offline, no API calls)."
+        ),
+    )
+    replay_cmd.add_argument("--draft", required=True, help=_DRAFT_HELP)
+    replay_cmd.add_argument(
+        "--draft-out", required=True, help="Path for the suppressed draft JSON file."
+    )
+    replay_cmd.add_argument(
+        "--debug-dir",
+        default=None,
+        help=(
+            "The draft run's --debug-dir: its Pass 1 label-conflict groups gate the Save/Steal "
+            "pair (without it a Save/Steal pair is always kept)."
+        ),
+    )
+    replay_cmd.add_argument(
+        "--period1-defended-side",
+        choices=_GOAL_SIDES,
+        default=None,
+        help="Goal the tracked team defends in period 1 (default: the draft's own orientation).",
+    )
+    replay_cmd.add_argument("--json-out", default=None, help=_REPLAY_SUMMARY_HELP)
 
 
 def _add_replay_goal_stoppages_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -310,7 +445,10 @@ def _add_replay_goalkeepers_parser(subparsers: argparse._SubParsersAction) -> No
         "--starting-gk-cap",
         type=int,
         default=None,
-        help="Starting goalkeeper cap, ranked first (must match a goalkeeper lineup entry).",
+        help=(
+            "Starting goalkeeper cap, ranked first and resolved in review (must match a "
+            "goalkeeper lineup entry)."
+        ),
     )
     replay_cmd.add_argument(
         "--labels", default=None, help="Full-match ground truth used to score the rows."
@@ -372,7 +510,7 @@ def _add_replay_actor_gates_parser(subparsers: argparse._SubParsersAction) -> No
     replay_cmd.add_argument(
         "--debug-dir",
         required=True,
-        help="The draft run's --debug-dir holding the event_NNN_pass2.json records.",
+        help=_DEBUG_DIR_HELP,
     )
     replay_cmd.add_argument(
         "--labels", default=None, help="Full-match ground truth used to judge each auto-confirm."
@@ -404,6 +542,61 @@ def _add_replay_actor_gates_parser(subparsers: argparse._SubParsersAction) -> No
     replay_cmd.add_argument("--json-out", default=None, help=_REPLAY_SUMMARY_HELP)
 
 
+def _add_replay_guardrails_parser(subparsers: argparse._SubParsersAction) -> None:
+    replay_cmd = subparsers.add_parser(
+        "replay-guardrails",
+        help=(
+            "Replay the #207 SHOT_DIRECTION_INCONSISTENT and ASSIST_SAME_AS_SCORER guardrails "
+            "on a run's Pass 2 debug JSON (fully offline)."
+        ),
+    )
+    replay_cmd.add_argument("--draft", required=True, help=_DRAFT_HELP)
+    replay_cmd.add_argument(
+        "--debug-dir",
+        required=True,
+        help=_DEBUG_DIR_HELP,
+    )
+    replay_cmd.add_argument(
+        "--labels", default=None, help="Full-match ground truth marking the real shots."
+    )
+    replay_cmd.add_argument(
+        "--tolerance-sec",
+        type=float,
+        default=DEFAULT_TOLERANCE_SEC,
+        help=f"Time tolerance against the labels (default {DEFAULT_TOLERANCE_SEC}).",
+    )
+    replay_cmd.add_argument(
+        "--refined",
+        action="store_true",
+        help="Use the #183 refined picks recomputed from the per-frame evidence.",
+    )
+    replay_cmd.add_argument(
+        "--ball-filter",
+        choices=BALL_FILTER_MODES,
+        default=BALL_FILTER_NONE,
+        help="'static' removes world-static ball clutter (#204) from pre-#204 records first.",
+    )
+    replay_cmd.add_argument(
+        "--min-cap-confidence",
+        type=float,
+        default=DEFAULT_MIN_CAP_CONFIDENCE,
+        help=f"Cap readings below this are unresolved (default {DEFAULT_MIN_CAP_CONFIDENCE}).",
+    )
+    side = replay_cmd.add_mutually_exclusive_group()
+    side.add_argument(
+        "--period1-defended-side",
+        choices=("left", "right"),
+        default=None,
+        help="Goal the tracked team defends in period 1, for the shot direction.",
+    )
+    side.add_argument(
+        "--oracle-orientation",
+        action="store_true",
+        help="Take the period-1 defended side from --labels.",
+    )
+    replay_cmd.add_argument("--json-out", default=None, help=_REPLAY_SUMMARY_HELP)
+
+
 def _add_replay_actor_refinement_parser(subparsers: argparse._SubParsersAction) -> None:
     replay_cmd = subparsers.add_parser(
         "replay-actor-refinement",
@@ -416,7 +609,7 @@ def _add_replay_actor_refinement_parser(subparsers: argparse._SubParsersAction) 
     replay_cmd.add_argument(
         "--debug-dir",
         required=True,
-        help="The draft run's --debug-dir holding the event_NNN_pass2.json records.",
+        help=_DEBUG_DIR_HELP,
     )
     replay_cmd.add_argument(
         "--labels", default=None, help="Full-match ground truth used to score picks and times."
@@ -426,6 +619,24 @@ def _add_replay_actor_refinement_parser(subparsers: argparse._SubParsersAction) 
         type=float,
         default=DEFAULT_TOLERANCE_SEC,
         help=f"Time tolerance against the labels (default {DEFAULT_TOLERANCE_SEC}).",
+    )
+    replay_cmd.add_argument(
+        "--ball-filter",
+        choices=BALL_FILTER_MODES,
+        default=BALL_FILTER_NONE,
+        help=(
+            "Filter the persisted ball samples before refinement (#204). 'static' removes "
+            "world-static clutter (cones, trees) and reports the metrics before and after."
+        ),
+    )
+    replay_cmd.add_argument(
+        "--actor-labels",
+        default=None,
+        help=(
+            "Local actor-track labels (eval_labels/full_match_actor_tracks.json) of a "
+            "replay-pass2 run: reports the OCR-free baseline and refined top-1. Refused unless "
+            "its jobId is the draft's (and the --debug-dir run manifest's)."
+        ),
     )
     replay_cmd.add_argument("--json-out", default=None, help=_REPLAY_SUMMARY_HELP)
 
@@ -501,6 +712,14 @@ def _add_replay_anchors_parser(subparsers: argparse._SubParsersAction) -> None:
         default=None,
         help="Full-match ground truth; adds the PeriodStart error against the first ball touch.",
     )
+    replay_cmd.add_argument(
+        "--debug-dir",
+        default=None,
+        help=(
+            "The draft run's --debug-dir: its verifier verdicts remove inferred stoppages whose "
+            "dropped StoppageEnd the verifier judged live play."
+        ),
+    )
     replay_cmd.add_argument("--json-out", default=None, help=_REPLAY_SUMMARY_HELP)
 
 
@@ -547,6 +766,10 @@ def main(argv: list[str] | None = None) -> int:
     if offline_runner is not None:
         return offline_runner(args)
 
+    # Loads settings itself, and only for paid Gemini variants: its free modes need no .env.
+    if args.command == BENCHMARK_CAP_OCR_COMMAND:
+        return run_benchmark_cap_ocr(args, _load_settings)
+
     settings = _load_settings(args.env_file)
     if settings is None:
         return 2
@@ -570,6 +793,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "analyze":
         return _run_analyze(args, settings)
+
+    if args.command == "replay-pass2":
+        return run_replay_pass2(args, settings, _format_gemini_usage_summary)
 
     parser.print_help()
     return 1
@@ -688,7 +914,14 @@ def _run_replay_anchors(args: argparse.Namespace) -> int:
     try:
         draft = json.loads(inputs[0].read_text(encoding="utf-8"))
         truth = _load_full_match_truth(inputs[1] if len(inputs) > 1 else None)
-        replay = replay_anchor_refinement(draft, _replay_profile(truth), truth)
+        inputs = (*inputs, *_consumed_debug_artifacts(args.debug_dir))
+        verdicts = _replay_verdicts(args.debug_dir, _NO_VERDICTS_ANCHOR_NOTE)
+        replay = replay_anchor_refinement(
+            draft,
+            _replay_profile(truth),
+            truth,
+            end_judgements=artifact_end_judgements(verdicts) if verdicts is not None else (),
+        )
     except (KeyError, TypeError, ValueError) as exc:
         print(f"Error: cannot replay the anchor refinement: {exc}", file=sys.stderr)
         return 2
@@ -704,6 +937,7 @@ def _format_anchor_replay(replay: AnchorReplay) -> str:
         "Anchor refinement replay",
         f"  Dropped stoppages: {replay.dropped_stoppages or 'none'}",
         f"  Flagged stoppages: {replay.flagged_stoppages or 'none'}",
+        f"  Live-play contradicted stoppages: {replay.contradicted_stoppages or 'none'}",
     ]
     for item in replay.period_starts:
         error = f", error {item.after_error_sec:+.2f}s" if item.after_error_sec is not None else ""
@@ -761,6 +995,63 @@ def _run_replay_goal_stoppages(args: argparse.Namespace) -> int:
     return _write_json_report(args.json_out, replay.to_dict(), inputs)
 
 
+def _replay_duplicates_inputs(args: argparse.Namespace) -> tuple[Path, ...] | str:
+    """Validated input paths, or an error message."""
+    draft_path = Path(args.draft).resolve()
+    if not draft_path.is_file():
+        return f"input file not found: {draft_path}"
+    if args.debug_dir is not None and not Path(args.debug_dir).is_dir():
+        return f"debug directory not found: {Path(args.debug_dir).resolve()}"
+    if args.json_out is not None and _same_destination(args.draft_out, args.json_out):
+        return _DISTINCT_OUTPUTS_ERROR
+    return (draft_path, *_consumed_debug_artifacts(args.debug_dir))
+
+
+def _run_replay_duplicates(args: argparse.Namespace) -> int:
+    inputs = _replay_duplicates_inputs(args)
+    if isinstance(inputs, str):
+        print(f"Error: {inputs}", file=sys.stderr)
+        return 2
+    try:
+        replay = _replay_duplicates(args, inputs[0])
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        print(f"Error: cannot replay the duplicate suppression: {exc}", file=sys.stderr)
+        return 2
+    print("\n".join(replay.render_lines()))
+    status = _write_json_report(args.draft_out, replay.draft, inputs)
+    if status != 0:
+        return status
+    return _write_json_report(args.json_out, replay.to_dict(), inputs)
+
+
+def _replay_duplicates(args: argparse.Namespace, draft_path: Path) -> DuplicateReplay:
+    """Replay ``--draft`` with the conflict groups and observed goal sides of ``--debug-dir``.
+
+    Raises:
+        ValueError: When the draft or the replay bundle cannot be read.
+        OSError: When the draft file cannot be opened.
+    """
+    draft = json.loads(draft_path.read_text(encoding="utf-8"))
+    profile = WaterPoloProfile()
+    groups: list[list[UUID]] = []
+    goal_sides: dict[UUID, str] | None = None
+    if args.debug_dir is not None:
+        # Imported here: importing the debug package first would close a debug <-> verifier cycle.
+        from video_analyzer.debug import load_replay_bundle
+
+        bundle = load_replay_bundle(Path(args.debug_dir))
+        groups = artifact_conflict_groups(bundle.merged_candidates, bundle.stages)
+        goal_sides = artifact_goal_sides(bundle.merged_candidates, bundle.stages)
+    side = args.period1_defended_side
+    return replay_duplicates(
+        draft,
+        profile,
+        orientation=hinted_orientation(profile, side) if side else None,
+        conflict_groups=groups,
+        goal_sides=goal_sides,
+    )
+
+
 def _consumed_debug_artifacts(debug_dir: str | None) -> tuple[Path, ...]:
     """Every file the replay bundle loader reads, protected from ``--draft-out``/``--json-out``.
 
@@ -775,8 +1066,16 @@ def _consumed_debug_artifacts(debug_dir: str | None) -> tuple[Path, ...]:
     return tuple(path.resolve() for path in replay_bundle_paths(Path(debug_dir)))
 
 
-def _replay_verdicts(debug_dir: str | None) -> VerdictsArtifact | None:
+_NO_VERDICTS_GOAL_NOTE: str = "the judgements are rebuilt from the draft."
+_NO_VERDICTS_ANCHOR_NOTE: str = "the live-play contradiction is not replayed."
+
+
+def _replay_verdicts(
+    debug_dir: str | None, missing_note: str = _NO_VERDICTS_GOAL_NOTE
+) -> VerdictsArtifact | None:
     """The run's verifier verdicts, or ``None`` without a debug directory or verdicts in it.
+
+    ``missing_note`` tells the user what the replay does without verdicts.
 
     Raises:
         ValueError: When the replay bundle cannot be read (``ReplayBundleError``).
@@ -789,8 +1088,7 @@ def _replay_verdicts(debug_dir: str | None) -> VerdictsArtifact | None:
     verdicts = load_replay_bundle(Path(debug_dir)).verdicts
     if verdicts is None:
         print(
-            "Note: the debug directory has no verifier verdicts; the judgements are rebuilt "
-            "from the draft.",
+            f"Note: the debug directory has no verifier verdicts; {missing_note}",
             file=sys.stderr,
         )
     return verdicts
@@ -923,7 +1221,7 @@ def _replay_actor_gates_inputs(args: argparse.Namespace) -> tuple[Path, ...] | s
     if args.oracle_orientation and not args.labels:
         return "--oracle-orientation needs --labels."
     if not math.isfinite(args.tolerance_sec) or args.tolerance_sec < 0:
-        return "--tolerance-sec must be a non-negative number."
+        return _TOLERANCE_ERROR
     margin = args.min_actor_margin
     if margin is not None and (not math.isfinite(margin) or not 0.0 <= margin <= 1.0):
         return "--min-actor-margin must be between 0 and 1."
@@ -956,24 +1254,65 @@ def _run_replay_actor_refinement(args: argparse.Namespace) -> int:
         return 2
     try:
         draft = json.loads(inputs[0].read_text(encoding="utf-8"))
-        truth = _load_full_match_truth(Path(args.labels).resolve() if args.labels else None)
-        replay = replay_actor_refinement(
-            draft,
-            load_pass2_records(Path(args.debug_dir)),
-            truth=truth,
-            tolerance_sec=args.tolerance_sec,
-        )
+        report = _actor_refinement_report(args, draft)
+        replay = report.after if isinstance(report, BallFilterComparison) else report
+        track_score = _actor_track_score(args, draft, replay)
     except (KeyError, TypeError, ValueError) as exc:
         print(f"Error: cannot replay the refined actor matching: {exc}", file=sys.stderr)
         return 2
-    print("\n".join(replay.render_lines()))
+    print("\n".join(report.render_lines()))
+    payload = report.to_dict()
+    if track_score is not None:
+        print("\n".join(track_score.render_lines()))
+        payload["actorTrackScore"] = track_score.to_dict()
     if not replay.complete:
         print(
             f"Warning: {len(replay.incomplete_rows)} event(s) have no usable per-frame evidence "
             "(missing record, pre-#183 record or invalid block); the replay is incomplete.",
             file=sys.stderr,
         )
-    return _write_json_report(args.json_out, replay.to_dict(), inputs)
+    guarded = inputs
+    if args.actor_labels:
+        manifest_path = Path(args.debug_dir) / PASS2_RUN_MANIFEST_NAME
+        guarded = (*inputs, Path(args.actor_labels).resolve(), manifest_path.resolve())
+    return _write_json_report(args.json_out, payload, guarded)
+
+
+def _actor_track_score(
+    args: argparse.Namespace, draft: dict[str, Any], replay: ActorRefinementReplay
+) -> ActorTrackScore | None:
+    """Score the picks against ``--actor-labels``; ``ActorTrackLabelError`` is a ``ValueError``."""
+    if not args.actor_labels:
+        return None
+    labels = load_actor_track_labels(Path(args.actor_labels))
+    require_matching_run(
+        labels,
+        draft_job_id=draft.get("jobId"),
+        manifest=read_manifest(Path(args.debug_dir)),
+    )
+    return score_actor_tracks(replay, labels)
+
+
+def _actor_refinement_report(
+    args: argparse.Namespace, draft: dict[str, Any]
+) -> ActorRefinementReplay | BallFilterComparison:
+    """The plain replay, or the before/after comparison when a ball filter is requested."""
+    truth = _load_full_match_truth(Path(args.labels).resolve() if args.labels else None)
+    records = load_pass2_records(Path(args.debug_dir))
+    profile = _replay_profile(truth)
+    if args.ball_filter == BALL_FILTER_NONE:
+        return replay_actor_refinement(
+            draft, records, truth=truth, tolerance_sec=args.tolerance_sec, profile=profile
+        )
+    return compare_ball_filter(
+        draft,
+        records,
+        mode=args.ball_filter,
+        ball_filter=static_ball_filter(profile.ball_filter_spec),
+        truth=truth,
+        tolerance_sec=args.tolerance_sec,
+        profile=profile,
+    )
 
 
 def _run_replay_actor_gates(args: argparse.Namespace) -> int:
@@ -1001,10 +1340,102 @@ def _run_replay_actor_gates(args: argparse.Namespace) -> int:
     return _write_json_report(args.json_out, replay.to_dict(), inputs)
 
 
+def _replay_guardrails_inputs(args: argparse.Namespace) -> tuple[Path, ...] | str:
+    """Validated input paths, or an error message."""
+    if args.oracle_orientation and not args.labels:
+        return "--oracle-orientation needs --labels."
+    if not math.isfinite(args.tolerance_sec) or args.tolerance_sec < 0:
+        return _TOLERANCE_ERROR
+    confidence = args.min_cap_confidence
+    if not math.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
+        return "--min-cap-confidence must be between 0 and 1."
+    return _pass2_record_inputs(args)
+
+
+def _run_replay_guardrails(args: argparse.Namespace) -> int:
+    inputs = _replay_guardrails_inputs(args)
+    if isinstance(inputs, str):
+        print(f"Error: {inputs}", file=sys.stderr)
+        return 2
+    try:
+        replay = _replay_guardrails(args)
+    except (KeyError, TypeError, ValueError) as exc:
+        print(f"Error: cannot replay the guardrails: {exc}", file=sys.stderr)
+        return 2
+    print("\n".join(replay.render_lines()))
+    return _write_json_report(args.json_out, replay.to_dict(), inputs)
+
+
+def _replay_guardrails(args: argparse.Namespace) -> GuardrailReplay:
+    truth = _load_full_match_truth(Path(args.labels).resolve() if args.labels else None)
+    profile = _replay_profile(truth)
+    side = (
+        oracle_period1_defended_side(truth)
+        if args.oracle_orientation and truth is not None
+        else args.period1_defended_side
+    )
+    draft = json.loads(Path(args.draft).resolve().read_text(encoding="utf-8"))
+    return replay_guardrails(
+        draft,
+        load_pass2_records(Path(args.debug_dir)),
+        profile,
+        orientation=hinted_orientation(profile, side) if side else None,
+        refined=args.refined,
+        truth=truth,
+        tolerance_sec=args.tolerance_sec,
+        min_cap_confidence=args.min_cap_confidence,
+        ball_filter=(
+            None
+            if args.ball_filter == BALL_FILTER_NONE
+            else static_ball_filter(profile.ball_filter_spec)
+        ),
+    )
+
+
+def _replay_ocr_roster_inputs(args: argparse.Namespace) -> tuple[Path, ...] | str:
+    """Validated input paths (the snapshot and every Pass 2 record), or an error message."""
+    if not math.isfinite(args.min_cap_confidence) or not 0.0 <= args.min_cap_confidence <= 1.0:
+        return "--min-cap-confidence must be between 0 and 1."
+    debug_dir = Path(args.debug_dir).resolve()
+    snapshot = Path(args.snapshot).resolve()
+    if not debug_dir.is_dir():
+        return f"debug directory not found: {debug_dir}"
+    if not snapshot.is_file():
+        return f"input file not found: {snapshot}"
+    records = sorted(debug_dir.glob(PASS2_RECORD_GLOB))
+    return (snapshot, *(path.resolve() for path in records))
+
+
+def _run_replay_ocr_roster(args: argparse.Namespace) -> int:
+    inputs = _replay_ocr_roster_inputs(args)
+    if isinstance(inputs, str):
+        print(f"Error: {inputs}", file=sys.stderr)
+        return 2
+    try:
+        replay = _replay_ocr_roster(args)
+    except (KeyError, TypeError, ValueError, OSError, SnapshotSourceError) as exc:
+        print(f"Error: cannot replay the cap roster: {exc}", file=sys.stderr)
+        return 2
+    print("\n".join(replay.render_lines()))
+    return _write_json_report(args.json_out, replay.to_dict(), inputs)
+
+
+def _replay_ocr_roster(args: argparse.Namespace) -> RosterReplay:
+    """Replay the OCR readings of ``--debug-dir`` with the lineup and sport of ``--snapshot``."""
+    snapshot = load_snapshot_file(Path(args.snapshot))
+    return replay_ocr_roster(
+        load_pass2_records(Path(args.debug_dir)),
+        snapshot.lineup,
+        snapshot.event_definitions,
+        resolve_sport_profile(snapshot.sport.id),
+        min_cap_confidence=args.min_cap_confidence,
+    )
+
+
 def _replay_goalkeepers_inputs(args: argparse.Namespace) -> tuple[Path, ...] | str:
     """Validated input paths, or an error message."""
     if not math.isfinite(args.tolerance_sec) or args.tolerance_sec < 0:
-        return "--tolerance-sec must be a non-negative number."
+        return _TOLERANCE_ERROR
     paths = (args.draft, args.snapshot, args.labels)
     inputs = tuple(Path(path).resolve() for path in paths if path)
     missing = next((path for path in inputs if not path.is_file()), None)
@@ -1307,6 +1738,7 @@ def _build_analyze_request(
             opponent_cap_color_hint=args.opponent_cap_color,
             period1_defended_side=args.period1_defended_side,
             starting_goalkeeper_cap_number=args.starting_gk_cap,
+            pool_roi=args.pool_roi,
         ),
         analysis_options=AnalysisOptions(
             generate_player_presences=args.generate_presences,
@@ -1400,9 +1832,14 @@ _OFFLINE_COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "replay-orientation": _run_replay_orientation,
     "replay-goal-links": _run_replay_goal_links,
     "replay-actor-gates": _run_replay_actor_gates,
+    "replay-guardrails": _run_replay_guardrails,
     "replay-actor-refinement": _run_replay_actor_refinement,
     "replay-goalkeepers": _run_replay_goalkeepers,
     "replay-goal-stoppages": _run_replay_goal_stoppages,
+    "replay-duplicates": _run_replay_duplicates,
+    "replay-ocr-roster": _run_replay_ocr_roster,
+    REPLAY_GOAL_CAUSES_COMMAND: run_replay_goal_causes,
+    "render-frame-evidence": run_render_frame_evidence,
 }
 """Commands that run fully offline, without settings, API keys or an ``.env`` file."""
 

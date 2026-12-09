@@ -29,6 +29,25 @@ public class TeamsController(
     private readonly ILogger<TeamsController> _logger = logger;
 
     /// <summary>
+    /// Retrieves the team catalog ordered by name.
+    /// </summary>
+    /// <param name="sportId">An optional sport identifier to filter by.</param>
+    /// <param name="cancellationToken">The token to monitor for cancellation requests.</param>
+    /// <returns>The matching teams.</returns>
+    /// <response code="200">Returns the list of teams. Returns an empty list if none match.</response>
+    [AllowAnonymous]
+    [HttpGet]
+    [ProducesResponseType(typeof(IEnumerable<TeamResponse>), StatusCodes.Status200OK)]
+    public async Task<IActionResult> GetAll([FromQuery] Guid? sportId, CancellationToken cancellationToken)
+    {
+        _logger.LogInformation("Executing GetAll action for teams (SportId: {SportId}).", sportId);
+
+        var result = await _mediator.Send(new GetTeamsQuery(sportId), cancellationToken);
+
+        return Ok(result);
+    }
+
+    /// <summary>
     /// Retrieves details of a specific team by its unique identifier.
     /// </summary>
     /// <param name="teamId">The unique identifier of the team.</param>

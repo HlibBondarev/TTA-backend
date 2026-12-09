@@ -38,6 +38,13 @@ PASS2_RECORD_GLOB = "event_*_pass2.json"
 _EVENT_INDEX_KEY = "eventIndex"
 _REVIEW_REASONS_KEY = "reviewReasons"
 _MATCHED_KEY = "matchedTracklet"
+_TRACK_ID_KEY = "trackId"
+_BALL_BONUS_KEY = "ballBonus"
+_BALL_EVIDENCE_KEY = "ballEvidence"
+_CARRIER_KEYS = ("possession", "origin")
+_CANDIDATES_KEY = "candidates"
+_REFINED_MATCH_KEY = "refinedMatch"
+_PRESENT_KEY = "present"
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,7 +190,7 @@ def replay_actor_gates(
     validate_draft(draft)
     items: list[dict[str, Any]] = draft.get("events", [])
     events = [draft_event_candidate(item) for item in items]
-    _annotate_orientation(events, orientation)
+    annotate_orientation(events, orientation)
     conflicts = verified_conflict_indices(events)
     replay = ActorGateReplay(
         min_actor_margin=min_actor_margin,
@@ -235,7 +242,7 @@ def gated_draft(draft: dict[str, Any], replay: ActorGateReplay) -> dict[str, Any
     return gated
 
 
-def _annotate_orientation(
+def annotate_orientation(
     events: Sequence[Pass1EventCandidate], orientation: MatchOrientation | None
 ) -> None:
     """Store the orientation side on every event, as the pipeline does before Pass 2."""
@@ -257,7 +264,7 @@ def _actor_evidence(record: Mapping[str, Any]) -> ActorEvidence | None:
         return None
     scores = [
         float(candidate["finalScore"])
-        for candidate in record.get("candidates", [])
+        for candidate in record.get(_CANDIDATES_KEY, [])
         if candidate.get("finalScore") is not None
     ]
     team_class = str(matched.get("teamClass") or TeamClass.UNKNOWN)
@@ -265,7 +272,40 @@ def _actor_evidence(record: Mapping[str, Any]) -> ActorEvidence | None:
         match_score=float(matched.get("matchScore") or 0.0),
         team_class=TeamClass(team_class),
         runner_up_margin=runner_up_margin(scores),
+        has_ball_evidence=record_ball_evidence(record),
     )
+
+
+def record_ball_evidence(record: Mapping[str, Any]) -> bool | None:
+    """Whether a record's matched tracklet was near the ball or held it (#207).
+
+    Records written since #207 carry the live decision; older ones are rebuilt from the
+    single-frame ``ballBonus`` and, when refined matching ran, the carrier vote. ``None`` when
+    the record holds neither (the gate is then not evaluated).
+    """
+    matched = record.get(_MATCHED_KEY)
+    if not isinstance(matched, Mapping):
+        return None
+    persisted = matched.get(_BALL_EVIDENCE_KEY)
+    if isinstance(persisted, Mapping):
+        return bool(persisted.get(_PRESENT_KEY))
+    values = _ball_values(record, matched.get(_TRACK_ID_KEY))
+    return max(values) > 0.0 if values else None
+
+
+def _ball_values(record: Mapping[str, Any], track_id: Any) -> list[float]:
+    """Persisted ball bonus and carrier values of ``track_id`` (empty when none was recorded)."""
+    values = [
+        float(candidate.get(_BALL_BONUS_KEY) or 0.0)
+        for candidate in record.get(_CANDIDATES_KEY, [])
+        if candidate.get(_TRACK_ID_KEY) == track_id and _BALL_BONUS_KEY in candidate
+    ]
+    refined = record.get(_REFINED_MATCH_KEY)
+    carriers = refined.get(_CANDIDATES_KEY, []) if isinstance(refined, Mapping) else []
+    for carrier in carriers:
+        if carrier.get(_TRACK_ID_KEY) == track_id:
+            values.extend(float(carrier.get(key) or 0.0) for key in _CARRIER_KEYS)
+    return values
 
 
 def _is_correct(

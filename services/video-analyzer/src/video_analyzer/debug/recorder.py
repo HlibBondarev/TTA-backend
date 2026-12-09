@@ -486,6 +486,10 @@ class ReplayRecorder:
             actor_cap_color=record.actor_cap_color,
             confidence=record.confidence,
             rationale=record.rationale,
+            stoppage_reason=record.stoppage_reason,
+            goal_cues=None if record.goal_cues is None else list(record.goal_cues),
+            actor_bbox_normalized=_list_or_none(record.actor_bbox_normalized),
+            actor_time_sec=record.actor_time_sec,
             final_label=record.final_label,
             final_event_definition_id=record.final_event_definition_id,
             final_video_time_sec=record.final_video_time_sec,
@@ -507,6 +511,8 @@ class ReplayRecorder:
             cause_video_time_sec=outcome.cause_video_time_sec,
             confidence=outcome.confidence,
             rationale=outcome.detail,
+            actor_bbox_normalized=_list_or_none(outcome.actor_bbox_normalized),
+            actor_time_sec=outcome.actor_time_sec,
         )
 
     def _remove_stale_artifacts(self) -> None:
@@ -559,6 +565,11 @@ class ReplayRecorder:
             logger.warning("Could not write debug artifact %s: %s", path, exc)
 
 
+def _list_or_none(values: Sequence[float] | None) -> list[float] | None:
+    """A copy of ``values`` for an artifact, or ``None``."""
+    return None if values is None else list(values)
+
+
 def _raw_anchor_id_of(item: AnchorInput) -> str:
     return raw_anchor_id(item.chunk_index, item.anchor_index)
 
@@ -575,6 +586,7 @@ def _anchor_input_record(item: AnchorInput) -> AnchorInputRecord:
         type=item.type,
         confidence=item.confidence,
         evidence=item.evidence,
+        stoppage_reason=item.stoppage_reason,
     )
 
 
@@ -590,4 +602,5 @@ def _anchor_output_record(
         needs_review=anchor.needs_review,
         evidence=anchor.evidence,
         source_input_ids=source_input_ids,
+        stoppage_reason=anchor.stoppage_reason,
     )

@@ -1,4 +1,5 @@
-﻿using FluentAssertions;
+﻿using TTA.BusinessLogic.Features.Teams.DTOs;
+using FluentAssertions;
 using Npgsql;
 using System.Net;
 using System.Net.Http.Json;
@@ -316,6 +317,83 @@ public class TournamentsControllerTests(DatabaseFixture fixture, ITestOutputHelp
     }
 
     #endregion
+
+    #region Catalog Endpoints
+
+    private static readonly Guid WaterpoloSportId = Guid.Parse("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f5f");
+    private static readonly Guid SuperLeagueTournamentId = Guid.Parse("33333333-3333-3333-0238-000000000001");
+
+    /// <summary>
+    /// Verifies that the tournament catalog hides JIT tournaments by default.
+    /// </summary>
+    [Fact]
+    public async Task GetTournaments_ShouldReturnOnlyNonJitTournaments_ByDefault()
+    {
+        // Arrange
+        await ApplySuperleagueSeedsAsync();
+
+        // Act
+        var response = await ExecuteAnonymouslyAsync(() => Client.GetAsync("/api/tournaments"));
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        var result = await response.Content.ReadFromJsonAsync<List<TournamentResponse>>(JsonOptions);
+        result.Should().ContainSingle().Which.Id.Should().Be(SuperLeagueTournamentId);
+    }
+
+    /// <summary>
+    /// Verifies that <c>includeJit=true</c> and the sport filter are honoured by the tournament catalog.
+    /// </summary>
+    [Fact]
+    public async Task GetTournaments_ShouldIncludeJitTournaments_WhenRequested()
+    {
+        // Arrange
+        await ApplySuperleagueSeedsAsync();
+
+        // Act
+        var withJit = await ExecuteAnonymouslyAsync(() => Client.GetFromJsonAsync<List<TournamentResponse>>(
+            $"/api/tournaments?sportId={WaterpoloSportId}&includeJit=true", JsonOptions));
+        var otherSport = await ExecuteAnonymouslyAsync(() => Client.GetFromJsonAsync<List<TournamentResponse>>(
+            $"/api/tournaments?sportId={Guid.NewGuid()}&includeJit=true", JsonOptions));
+
+        // Assert
+        withJit.Should().HaveCount(3);
+        otherSport.Should().BeEmpty();
+    }
+
+    /// <summary>
+    /// Verifies that the tournament teams endpoint returns the three Group B teams.
+    /// </summary>
+    [Fact]
+    public async Task GetTournamentTeams_ShouldReturnGroupBTeams_WhenTournamentExists()
+    {
+        // Arrange
+        await ApplySuperleagueSeedsAsync();
+
+        // Act
+        var response = await ExecuteAnonymouslyAsync(() => Client.GetAsync($"/api/tournaments/{SuperLeagueTournamentId}/teams"));
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        var result = await response.Content.ReadFromJsonAsync<List<TeamResponse>>(JsonOptions);
+        result.Should().HaveCount(3).And.OnlyContain(t => t.SportId == WaterpoloSportId);
+    }
+
+    /// <summary>
+    /// Verifies that the tournament teams endpoint returns 404 for an unknown tournament.
+    /// </summary>
+    [Fact]
+    public async Task GetTournamentTeams_ShouldReturnNotFound_WhenTournamentDoesNotExist()
+    {
+        // Act
+        var response = await ExecuteAnonymouslyAsync(() => Client.GetAsync($"/api/tournaments/{Guid.NewGuid()}/teams"));
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.NotFound);
+    }
+
+    #endregion
+
 
     #region Helpers
 

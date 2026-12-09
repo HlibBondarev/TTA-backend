@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Annotated, Literal
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
 from pydantic.json_schema import SkipJsonSchema
 
 from video_analyzer.schemas.draft import GeminiTokenUsage, TimeAnchorType
 from video_analyzer.sport.events import EventDefinition
-from video_analyzer.sport.profile import zone_side
+from video_analyzer.sport.profile import StoppageReason, zone_side
 
 ActingTeam = Literal["tracked", "opponent", "unknown"]
 AttackDirection = Literal["left", "right", "unknown"]
@@ -21,6 +22,11 @@ ATTACK_DIRECTION_UNKNOWN: AttackDirection = "unknown"
 # Review reason of a candidate kept although the verifier never confirmed it (fail open).
 UNVERIFIED_REASON: str = "UNVERIFIED"
 GoalSide = Literal["left", "right"]
+
+
+def new_event_id() -> UUID:
+    """A fresh id for a candidate's future draft event (looked up at call time)."""
+    return uuid4()
 
 
 class Pass1RawEvent(BaseModel):
@@ -85,6 +91,13 @@ class Pass1RawAnchor(BaseModel):
             "Audio/visual evidence such as referee sprint whistle, period horn, or timeout signal."
         ),
     )
+    stoppage_reason: StoppageReason | None = Field(
+        default=None,
+        description=(
+            "Why the whistle of a StoppageStart sounded; null for every other anchor type. Any "
+            "value outside the enum is rejected."
+        ),
+    )
 
 
 class Pass1ChunkResult(BaseModel):
@@ -125,6 +138,12 @@ class Pass1EventCandidate:
     orientation_period_number: int | None = None
     # Absolute goal nearest the action as reported by Pass 1 (#182); ``None`` when not reported.
     goal_side: GoalSide | None = None
+    # Absolute video time at which ``actor_bbox_normalized`` was localized (#213), e.g. by a
+    # verifier relabel or goal back-tracking; ``None``: the box applies to ``video_time_sec``.
+    actor_time_sec: float | None = None
+    # Id of the draft event built from this candidate, known before the draft so diagnostics
+    # (e.g. ``DUPLICATE_SUPPRESSED``, #203) can name the event that was kept.
+    event_id: UUID = field(default_factory=lambda: new_event_id())
 
     def effective_attack_direction(self) -> AttackDirection:
         """Goal the tracked team attacks: the resolved orientation first, else Pass 1's report."""
@@ -152,6 +171,9 @@ class Pass1AnchorCandidate:
     evidence: str | None = None
     # True only after the clip verifier explicitly confirmed this anchor (keep verdict).
     verified: bool = False
+    # Why a StoppageStart's whistle sounded (#211): from Pass 1, then the verifier's verified
+    # reason; ``None`` for other anchor types and for pre-#211 results.
+    stoppage_reason: StoppageReason | None = None
 
     def add_evidence_note(self, note: str) -> None:
         """Append a diagnostic ``note`` to ``evidence`` (once), keeping the original text first."""

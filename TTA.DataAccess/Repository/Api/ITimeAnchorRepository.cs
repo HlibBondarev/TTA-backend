@@ -25,12 +25,18 @@ public interface ITimeAnchorRepository : IEntityRepositoryBase<Guid, TimeAnchor>
     Task<TimeAnchor?> GetByIdAsync(Guid id, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Retrieves all time anchors associated with a specific match.
+    /// Retrieves the time anchors associated with a specific match, optionally scoped to a single team perspective.
     /// </summary>
     /// <param name="matchId">The unique identifier of the match.</param>
+    /// <param name="teamId">
+    /// The optional identifier of the team perspective to filter by; when <c>null</c>, anchors of both teams are returned.
+    /// </param>
     /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
-    /// <returns>A collection of time anchor entities.</returns>
-    Task<IEnumerable<TimeAnchor>> GetMatchAnchorsAsync(Guid matchId, CancellationToken cancellationToken = default);
+    /// <returns>A collection of time anchor entities ordered by period number and timestamp.</returns>
+    Task<IEnumerable<TimeAnchor>> GetMatchAnchorsAsync(
+        Guid matchId,
+        Guid? teamId = null,
+        CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Removes a time anchor from the database by its unique identifier.

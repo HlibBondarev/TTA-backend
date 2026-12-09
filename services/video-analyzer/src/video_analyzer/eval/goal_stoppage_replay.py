@@ -36,12 +36,17 @@ from video_analyzer.eval.schema import FullMatchGroundTruth
 from video_analyzer.pass1.models import Pass1AnchorCandidate, Pass1EventCandidate
 from video_analyzer.pipeline.budget_scaling import scale_job_limits
 from video_analyzer.schemas.draft import TimeAnchorType
-from video_analyzer.sport.profile import SportProfile
+from video_analyzer.sport.profile import (
+    STOPPAGE_REASON_NOT_CLOCK_STOPPING,
+    SportProfile,
+    StoppageClockRule,
+)
 from video_analyzer.verifier.clip_budget import ClipBudgetEstimate, estimate_clip_budget
 from video_analyzer.verifier.goal_stoppage import (
     GoalStoppageCheck,
     StoppageJudgement,
     cross_check_goal_stoppages,
+    is_stoppage_reason_rejected,
     stoppage_judgement,
 )
 from video_analyzer.verifier.models import GOAL_WITHOUT_STOPPAGE_REASON
@@ -61,6 +66,12 @@ ACTION_FLAGGED: str = "flagged"
 _DROPPED_ANCHOR = re.compile(
     r"^Verifier dropped anchor (StoppageStart|StoppageEnd|PeriodStart|PeriodEnd) at "
     r"(-?\d+(?:\.\d+)?)s"
+)
+# A StoppageStart dropped for a non-clock-stopping verifier reason, even on a keep verdict (#211).
+_NON_CLOCK_STOPPING_START = re.compile(
+    "^"
+    + re.escape(STOPPAGE_REASON_NOT_CLOCK_STOPPING)
+    + r": dropped StoppageStart at (-?\d+(?:\.\d+)?)s"
 )
 _SUPERSEDED_START = re.compile(
     r"^Removed unpaired StoppageStart at (-?\d+(?:\.\d+)?)s .*superseded by a later start"
@@ -180,7 +191,8 @@ def replay_goal_stoppages(
     items: list[dict[str, Any]] = replayed.get(_EVENTS_KEY, [])
     events = [draft_event_candidate(item) for item in items]
     if verdicts is not None:
-        judgements, source, assumed = artifact_judgements(verdicts), SOURCE_VERDICTS, None
+        judgements = artifact_judgements(verdicts, profile.stoppage_clock_rule)
+        source, assumed = SOURCE_VERDICTS, None
     else:
         judgements = draft_judgements(replayed, assumed_drop_confidence)
         source, assumed = SOURCE_DRAFT_WARNINGS, assumed_drop_confidence
@@ -191,10 +203,13 @@ def replay_goal_stoppages(
     return replay
 
 
-def artifact_judgements(verdicts: VerdictsArtifact) -> list[StoppageJudgement]:
+def artifact_judgements(
+    verdicts: VerdictsArtifact, stoppage_clock_rule: StoppageClockRule | None = None
+) -> list[StoppageJudgement]:
     """Judgements of every submitted stoppage anchor in ``verdicts.json``.
 
-    Anchors without a verdict are kept as unjudged pairing barriers, as in the pipeline.
+    Anchors without a verdict are kept as unjudged pairing barriers, and a non-clock-stopping
+    ``stoppageReason`` rejects a ``StoppageStart`` like a ``drop``, as in the pipeline.
     """
     judgements: list[StoppageJudgement] = []
     for record in verdicts.verdicts:
@@ -202,12 +217,16 @@ def artifact_judgements(verdicts: VerdictsArtifact) -> list[StoppageJudgement]:
         if anchor_type is None:
             continue
         judged = record.status == _VERDICT_STATUS and record.confidence is not None
+        never_stops_clock = is_stoppage_reason_rejected(
+            anchor_type, record.stoppage_reason, stoppage_clock_rule
+        )
         judgements.append(
             stoppage_judgement(
                 anchor_type,
                 record.video_time_sec,
-                rejected=judged and record.verdict == _DROP_VERDICT,
+                rejected=record.verdict == _DROP_VERDICT or never_stops_clock,
                 confidence=record.confidence if judged else None,
+                never_stops_clock=never_stops_clock,
             )
         )
     return judgements
@@ -235,6 +254,14 @@ def _warning_judgement(warning: str, assumed_drop_confidence: float) -> Stoppage
         if anchor_type is None:
             return None
         return StoppageJudgement(anchor_type, float(match.group(2)), True, assumed_drop_confidence)
+    if match := _NON_CLOCK_STOPPING_START.match(warning):
+        return StoppageJudgement(
+            TimeAnchorType.STOPPAGE_START,
+            float(match.group(1)),
+            True,
+            assumed_drop_confidence,
+            never_stops_clock=True,
+        )
     if match := _SUPERSEDED_START.match(warning):
         return StoppageJudgement(
             TimeAnchorType.STOPPAGE_START, float(match.group(1)), False, assumed_drop_confidence
@@ -423,7 +450,7 @@ def _dropped_anchors(draft: dict[str, Any]) -> list[Pass1AnchorCandidate]:
         if match := _DROPPED_ANCHOR.match(warning):
             anchor_type = TimeAnchorType(match.group(1))
             anchors.append(Pass1AnchorCandidate(float(match.group(2)), 1, anchor_type, 0.0))
-        elif match := _SUPERSEDED_START.match(warning):
+        elif match := _NON_CLOCK_STOPPING_START.match(warning) or _SUPERSEDED_START.match(warning):
             anchors.append(
                 Pass1AnchorCandidate(float(match.group(1)), 1, TimeAnchorType.STOPPAGE_START, 0.0)
             )

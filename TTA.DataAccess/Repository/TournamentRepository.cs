@@ -1,4 +1,5 @@
 ﻿using Dapper;
+using System.Data;
 using TTA.DataAccess.Models;
 using TTA.DataAccess.Repository.Api;
 using TTA.DataAccess.Repository.Base;
@@ -29,7 +30,7 @@ public class TournamentRepository(IDbConnectionFactory connectionFactory)
         using var connection = GetConnection();
 
         var parameters = new DynamicParameters();
-        parameters.Add("p_id", id);
+        parameters.Add(SqlParameters.Id, id);
 
         return await connection.QueryFirstOrDefaultAsync<Tournament>(
             new CommandDefinition(
@@ -37,5 +38,18 @@ public class TournamentRepository(IDbConnectionFactory connectionFactory)
                 parameters,
                 cancellationToken: cancellationToken)
         );
+    }
+
+    /// <inheritdoc />
+    public async Task<IEnumerable<Tournament>> GetAllAsync(Guid? sportId = null, bool includeJit = false, CancellationToken cancellationToken = default)
+    {
+        var parameters = new DynamicParameters();
+        parameters.Add(SqlParameters.SportId, sportId, DbType.Guid);
+        parameters.Add(SqlParameters.IncludeJit, includeJit, DbType.Boolean);
+
+        return await GetByPropValues(
+            SqlStatements.ForTournaments.GetTournaments,
+            parameters,
+            cancellationToken);
     }
 }

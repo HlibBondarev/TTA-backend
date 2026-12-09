@@ -423,7 +423,7 @@ def test_replay_with_the_snapshot_catalog_relabels_like_the_live_stage() -> None
 
     relabelled = replay.draft["events"][0]
     assert relabelled["eventDefinitionId"] == GOAL_CONCEDED_ID
-    assert relabelled["promptCode"] == "EVT_18_GC_NEG"
+    assert relabelled["promptCode"] == "EVT_14_GC_NEG"
     assert replay.relabelled == 1
 
 

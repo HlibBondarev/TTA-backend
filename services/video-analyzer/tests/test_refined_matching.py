@@ -9,17 +9,22 @@ import pytest
 
 from tests.support import make_candidate, make_context
 from video_analyzer.config import Settings
-from video_analyzer.pass2.actor_matcher import ActorMatcher
+from video_analyzer.pass2.actor_matcher import EXCLUDED_LOW_SPATIAL, ActorMatcher
 from video_analyzer.pass2.refined_matching import (
+    DEFAULT_SEARCH_WINDOW,
     FRAME_EVIDENCE_SCHEMA_VERSION,
+    MAX_BALL_SPEED,
     MIN_REFINED_SCORE,
-    REFINE_HALF_WINDOW_SEC,
-    REFINE_WIDE_HALF_WINDOW_SEC,
+    TEAM_BONUS_FULL_EVIDENCE,
     TIME_SOURCE_BALL_RELEASE,
     TIME_SOURCE_PASS1,
+    TRACKED_TEAM_BONUS,
     BoxSample,
     EventHint,
     FrameEvidence,
+    RefinedCandidate,
+    RefinedMatch,
+    TimeRefinement,
     TrackEvidence,
     refine_event_time,
     refine_match,
@@ -27,7 +32,7 @@ from video_analyzer.pass2.refined_matching import (
 from video_analyzer.pass2.team_classifier import TeamClass
 from video_analyzer.pass2.tracker import FrameDetection, Tracklet, TrackletObservation
 from video_analyzer.sport import water_polo_ids as wp
-from video_analyzer.sport.profile import WaterPoloProfile
+from video_analyzer.sport.profile import Pass2Window, WaterPoloProfile
 
 FRAME_W, FRAME_H = 400, 300
 EVENT_TIME = 20.0
@@ -63,10 +68,15 @@ def _ball_box(x: float, y: float) -> tuple[float, float, float, float]:
     return (x, y, x + BALL_SIZE, y + BALL_SIZE)
 
 
-def _ball_path(release_time: float = RELEASE_TIME) -> tuple[BoxSample, ...]:
+SHOT_WINDOW = Pass2Window(4.0, 1.5)
+
+
+def _ball_path(
+    release_time: float = RELEASE_TIME, start: float = EVENT_TIME - 2.5
+) -> tuple[BoxSample, ...]:
     """Ball held by the shooter, then flying right fast after ``release_time``."""
     samples = []
-    for time_sec in _times(EVENT_TIME - 2.5, EVENT_TIME + 2.5):
+    for time_sec in _times(start, EVENT_TIME + 2.5):
         flight = max(0.0, time_sec - release_time)
         samples.append(_sample(time_sec, _ball_box(HELD_BALL_X + flight * 400.0, HELD_BALL_Y)))
     return tuple(samples)
@@ -118,20 +128,47 @@ def test_refined_time_is_the_ball_release_onset() -> None:
 
     assert refinement.source == TIME_SOURCE_BALL_RELEASE
     assert refinement.refined_time_sec == pytest.approx(RELEASE_TIME)
-    assert refinement.search_half_window_sec == REFINE_HALF_WINDOW_SEC
+    assert refinement.pass1_time_sec == EVENT_TIME
+    assert refinement.shift_sec == pytest.approx(RELEASE_TIME - EVENT_TIME)
+    assert refinement.window == DEFAULT_SEARCH_WINDOW
 
 
-def test_low_pass1_confidence_widens_the_search_window() -> None:
+def test_role_window_finds_a_release_long_before_the_pass1_time() -> None:
+    # Pass 1 timed the shot at the impact, 3 s after the release: outside +-2.5 s.
+    early_release = EVENT_TIME - 3.0
+    ball = _ball_path(early_release, start=EVENT_TIME - 4.0)
+
+    symmetric = refine_event_time(_evidence(ball=ball))
+    role = refine_event_time(_evidence(hint=_hint(window=SHOT_WINDOW), ball=ball))
+
+    assert symmetric.source == TIME_SOURCE_PASS1
+    assert role.source == TIME_SOURCE_BALL_RELEASE
+    assert role.refined_time_sec == pytest.approx(early_release)
+    assert role.window == SHOT_WINDOW
+
+
+def test_role_window_does_not_search_past_its_end() -> None:
     late_release = EVENT_TIME + 2.0
-    narrow = refine_event_time(_evidence(ball=_ball_path(late_release)))
-    wide = refine_event_time(
+    ball = _ball_path(late_release)
+
+    symmetric = refine_event_time(_evidence(ball=ball))
+    role = refine_event_time(_evidence(hint=_hint(window=SHOT_WINDOW), ball=ball))
+
+    assert symmetric.source == TIME_SOURCE_BALL_RELEASE
+    assert symmetric.refined_time_sec == pytest.approx(late_release)
+    assert role.source == TIME_SOURCE_PASS1
+    assert role.refined_time_sec == EVENT_TIME
+
+
+def test_pass1_confidence_no_longer_narrows_the_search() -> None:
+    late_release = EVENT_TIME + 2.0
+    confident = refine_event_time(_evidence(ball=_ball_path(late_release)))
+    unsure = refine_event_time(
         _evidence(hint=_hint(pass1_confidence=0.3), ball=_ball_path(late_release))
     )
 
-    assert narrow.source == TIME_SOURCE_PASS1
-    assert wide.source == TIME_SOURCE_BALL_RELEASE
-    assert wide.refined_time_sec == pytest.approx(late_release)
-    assert wide.search_half_window_sec == REFINE_WIDE_HALF_WINDOW_SEC
+    assert confident == unsure
+    assert confident.source == TIME_SOURCE_BALL_RELEASE
 
 
 def test_too_few_ball_samples_keep_the_pass1_time() -> None:
@@ -213,6 +250,85 @@ def test_onset_is_measured_against_an_observed_segment_after_a_gap() -> None:
     assert refinement.refined_time_sec == pytest.approx(20.0)
 
 
+# The 400 x 300 test frame has a 500 px diagonal, so 1 diagonal per second is 500 px/s.
+DIAGONAL_PX = 500.0
+RESTING_BALL = (205.0, HELD_BALL_Y)
+"""A ball resting inside the neighbour's box."""
+SPIKE_BALL = (395.0, 250.0)
+"""A ball-like object far from every player."""
+
+
+def _ball_at(positions: dict[float, tuple[float, float]]) -> tuple[BoxSample, ...]:
+    return tuple(_sample(t, _ball_box(x, y)) for t, (x, y) in sorted(positions.items()))
+
+
+def _rebound_ball() -> tuple[BoxSample, ...]:
+    """Held by the shooter until 20.25 s, at rest by the neighbour from 20.5 s, then a spike.
+
+    The real release starts at 20.25 s. The spike at 21.25 s is the largest speed increase of
+    the window, but the ball cannot cover that distance in one sample.
+    """
+    positions = {t: (HELD_BALL_X, HELD_BALL_Y) for t in _times(19.0, 20.25)}
+    positions.update({t: RESTING_BALL for t in (20.5, 20.75, 21.0)})
+    positions[21.25] = SPIKE_BALL
+    return _ball_at(positions)
+
+
+def test_a_ball_jump_faster_than_any_flight_is_not_the_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ball = _rebound_ball()
+
+    refinement = refine_event_time(_evidence(ball=ball))
+
+    assert refinement.source == TIME_SOURCE_BALL_RELEASE
+    assert refinement.refined_time_sec == pytest.approx(20.25)
+    # Without the speed bound the spike is the largest speed increase and moves the release.
+    monkeypatch.setattr("video_analyzer.pass2.refined_matching.MAX_BALL_SPEED", 100.0)
+    assert refine_event_time(_evidence(ball=ball)).refined_time_sec == pytest.approx(21.0)
+
+
+def test_the_shooter_stays_the_carrier_when_a_spike_would_move_the_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    evidence = _evidence(ball=_rebound_ball())
+
+    assert refine_match(evidence).track_id == SHOOTER_ID
+    # A release moved onto the resting ball would hand the possession votes to the neighbour.
+    monkeypatch.setattr("video_analyzer.pass2.refined_matching.MAX_BALL_SPEED", 100.0)
+    assert refine_match(evidence).track_id == NEIGHBOUR_ID
+
+
+def test_a_ball_jump_cuts_the_link_so_the_segment_after_it_is_never_an_onset() -> None:
+    still = tuple(_sample(t, _ball_box(HELD_BALL_X, HELD_BALL_Y)) for t in _times(19.0, 19.75))
+    # 19.75 -> 20.0 s jumps 210 px (1.7 diagonals/s); the flight after it has no observed
+    # prior speed, so it cannot be an onset either.
+    after = tuple(
+        _sample(t, _ball_box(330.0 - (t - 20.0) * 200.0, HELD_BALL_Y)) for t in _times(20.0, 21.0)
+    )
+
+    refinement = refine_event_time(_evidence(ball=still + after))
+
+    assert refinement.source == TIME_SOURCE_PASS1
+    assert refinement.refined_time_sec == EVENT_TIME
+
+
+@pytest.mark.parametrize(
+    ("speed_px_per_sec", "source"),
+    [
+        (MAX_BALL_SPEED * DIAGONAL_PX, TIME_SOURCE_BALL_RELEASE),
+        (MAX_BALL_SPEED * DIAGONAL_PX + 4.0, TIME_SOURCE_PASS1),
+    ],
+)
+def test_ball_speed_bound_is_inclusive(speed_px_per_sec: float, source: str) -> None:
+    still = tuple(_sample(t, _ball_box(HELD_BALL_X, HELD_BALL_Y)) for t in _times(19.0, 19.75))
+    flight = _moving_ball(_times(20.0, 21.0), speed_px_per_sec)
+
+    refinement = refine_event_time(_evidence(ball=still + flight))
+
+    assert refinement.source == source
+
+
 # ------------------------------------------------------------- multi-frame and ball carrier
 
 
@@ -262,11 +378,9 @@ def test_goalkeeper_event_needs_goalkeeper_evidence() -> None:
 
 
 def test_identical_candidates_tie_on_the_lower_track_id() -> None:
-    tracks = (_track(7, SHOOTER_BOX), _track(3, SHOOTER_BOX))
+    tracks = (_track(7, NEIGHBOUR_BOX), _track(3, NEIGHBOUR_BOX))
 
-    refined = refine_match(
-        _evidence(hint=_hint(target_bbox_normalized=None), tracks=tracks, ball=())
-    )
+    refined = refine_match(_evidence(tracks=tracks, ball=()))
 
     assert refined.track_id == 3
     assert refined.is_tied is True
@@ -307,6 +421,157 @@ def test_refinement_is_deterministic() -> None:
     assert first == second
 
 
+# ------------------------------------------------------------------- evidence-based scoring
+
+FAR_BOX = (350.0, 100.0, 390.0, 180.0)
+"""150 px from the neighbour hint centre: no IoU and no proximity, so no spatial evidence."""
+NEAR_BOX = (260.0, 100.0, 300.0, 180.0)
+"""60 px from the hint centre without overlap: a weak but real spatial match (about 0.18)."""
+WEAK_BOX = (305.0, 100.0, 345.0, 180.0)
+"""105 px from the hint centre: spatial evidence below the full-team-bonus level."""
+OVERLAP_BOX = (210.0, 100.0, 250.0, 180.0)
+"""Overlaps the hint box: strong spatial evidence."""
+
+
+def _unknown_team_track(track_id: int, box: tuple[float, float, float, float]) -> TrackEvidence:
+    return _track(track_id, box, TeamClass.UNKNOWN)
+
+
+def _scores_by_track(refined: RefinedMatch) -> dict[int, RefinedCandidate]:
+    return {candidate.track_id: candidate for candidate in refined.candidates}
+
+
+def test_team_bonus_alone_never_wins_a_track_without_spatial_or_carrier_evidence() -> None:
+    tracks = (_track(1, FAR_BOX), _unknown_team_track(2, NEAR_BOX))
+
+    refined = refine_match(_evidence(tracks=tracks, ball=()))
+
+    by_track = _scores_by_track(refined)
+    assert by_track[1].spatial == 0.0
+    assert by_track[1].carrier == 0.0
+    assert by_track[1].team_bonus == 0.0
+    assert by_track[1].score == 0.0
+    assert refined.track_id == 2
+    assert refined.accepted is not None
+    assert refined.accepted.track_id == 2
+
+
+def test_a_field_without_any_evidence_abstains() -> None:
+    tracks = (_track(1, FAR_BOX), _track(2, FAR_BOX))
+
+    refined = refine_match(_evidence(tracks=tracks, ball=()))
+
+    assert [candidate.score for candidate in refined.candidates] == [0.0, 0.0]
+    assert refined.best is None
+    assert refined.accepted is None
+    assert refined.track_id is None
+    assert refined.is_tied is False
+
+
+def test_team_bonus_scales_with_the_evidence_behind_it() -> None:
+    tracks = (_track(1, WEAK_BOX), _track(2, OVERLAP_BOX))
+
+    by_track = _scores_by_track(refine_match(_evidence(tracks=tracks, ball=())))
+
+    weak, strong = by_track[1], by_track[2]
+    assert weak.spatial < TEAM_BONUS_FULL_EVIDENCE <= strong.spatial
+    for candidate in (weak, strong):
+        expected = TRACKED_TEAM_BONUS * min(1.0, candidate.spatial / TEAM_BONUS_FULL_EVIDENCE)
+        assert candidate.team_bonus == pytest.approx(expected)
+    assert strong.team_bonus == pytest.approx(TRACKED_TEAM_BONUS)
+    assert 0.0 < weak.team_bonus < TRACKED_TEAM_BONUS
+
+
+@pytest.mark.parametrize("is_shot", [True, False])
+@pytest.mark.parametrize("far_ball", [False, True])
+def test_without_a_ball_carrier_the_spatial_evidence_carries_the_whole_score(
+    is_shot: bool, far_ball: bool
+) -> None:
+    # The carrier weight is dropped, not left unused: shot and non-shot scores are alike.
+    ball = (
+        tuple(_sample(t, _ball_box(380.0, 280.0)) for t in _times(18.0, 22.0)) if far_ball else ()
+    )
+    hint = _hint(is_shot=is_shot, is_ball_action=not is_shot)
+
+    refined = refine_match(
+        _evidence(hint=hint, tracks=(_unknown_team_track(2, NEAR_BOX),), ball=ball)
+    )
+
+    best = refined.best
+    assert best is not None
+    assert best.carrier == 0.0
+    assert best.score == pytest.approx(best.spatial)
+    assert (refined.ball_frames > 0) is far_ball
+
+
+def test_low_spatial_score_is_a_soft_term_for_a_ball_carrier() -> None:
+    refined = refine_match(_evidence())
+
+    by_track = _scores_by_track(refined)
+    assert by_track[SHOOTER_ID].spatial < by_track[NEIGHBOUR_ID].spatial
+    assert by_track[SHOOTER_ID].spatial < 0.15
+    assert refined.track_id == SHOOTER_ID
+
+
+def _partial_shooter_track() -> TrackEvidence:
+    """The shooter is seen only until the release; the neighbour is seen the whole window."""
+    samples = tuple(_sample(t, SHOOTER_BOX) for t in _times(19.0, RELEASE_TIME))
+    return TrackEvidence(SHOOTER_ID, samples, TeamClass.TRACKED, 1.0)
+
+
+def test_hintless_event_ranks_by_carrier_evidence_not_by_coverage() -> None:
+    tracks = (_partial_shooter_track(), _track(NEIGHBOUR_ID, NEIGHBOUR_BOX))
+
+    refined = refine_match(_evidence(hint=_hint(target_bbox_normalized=None), tracks=tracks))
+
+    by_track = _scores_by_track(refined)
+    shooter = by_track[SHOOTER_ID]
+    assert by_track[NEIGHBOUR_ID].coverage > shooter.coverage
+    assert by_track[NEIGHBOUR_ID].score == 0.0
+    assert refined.track_id == SHOOTER_ID
+    assert refined.carrier_decisive is True
+    # Only the carrier channel exists, so it carries the whole score (no unused spatial weight).
+    assert shooter.score == pytest.approx(shooter.carrier + shooter.team_bonus)
+
+
+def test_hintless_event_without_a_ball_carrier_abstains_instead_of_ranking_by_coverage() -> None:
+    tracks = (_track(7, NEIGHBOUR_BOX), _track(3, SHOOTER_BOX))
+
+    refined = refine_match(
+        _evidence(hint=_hint(target_bbox_normalized=None), tracks=tracks, ball=())
+    )
+
+    assert all(candidate.coverage == 1.0 for candidate in refined.candidates)
+    assert refined.best is None
+    assert refined.accepted is None
+
+
+def _match_of(*scores: float) -> RefinedMatch:
+    candidates = tuple(
+        RefinedCandidate(index + 1, 0.0, 0.0, 0.0, 0.0, 0.0, score)
+        for index, score in enumerate(scores)
+    )
+    return RefinedMatch(TimeRefinement.at_pass1(_hint()), candidates)
+
+
+def test_accepted_pick_needs_the_minimum_score_inclusively() -> None:
+    at_minimum = _match_of(MIN_REFINED_SCORE, 0.0)
+    below_minimum = _match_of(MIN_REFINED_SCORE - 0.0001, 0.0)
+
+    assert at_minimum.accepted is not None
+    assert at_minimum.accepted.track_id == 1
+    assert below_minimum.best is not None
+    assert below_minimum.accepted is None
+
+
+def test_a_zero_score_is_never_a_pick() -> None:
+    match = _match_of(0.0, 0.0)
+
+    assert match.best is None
+    assert match.accepted is None
+    assert match.track_id is None
+
+
 # ------------------------------------------------------------------- persistence round trip
 
 
@@ -333,7 +598,8 @@ def test_frame_evidence_keeps_full_precision_through_json() -> None:
 
     restored = FrameEvidence.from_dict(json.loads(json.dumps(evidence.to_dict())))
 
-    assert restored == evidence
+    # The written block always carries scene evidence; everything refinement reads is exact.
+    assert replace(restored, scene=None) == evidence
     assert refine_event_time(restored) == refine_event_time(evidence)
     assert refine_event_time(evidence).source == TIME_SOURCE_PASS1
 
@@ -357,7 +623,7 @@ def test_missing_required_field_is_rejected(field: str) -> None:
 
 def test_bad_box_is_rejected() -> None:
     payload = _evidence().to_dict()
-    payload["ball"][0]["bbox"] = [1.0, 2.0]
+    payload["ballCandidates"][0]["bbox"] = [1.0, 2.0]
 
     with pytest.raises(ValueError, match="bbox"):
         FrameEvidence.from_dict(payload)
@@ -399,8 +665,10 @@ def _live_match(matcher: ActorMatcher, name: str = "Shot on Goal", **kwargs: obj
     )
 
 
-def test_refinement_flag_is_off_by_default() -> None:
-    assert Settings(_env_file=None).pass2_refined_actor_matching is False
+def test_refinement_flag_is_on_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PASS2_REFINED_ACTOR_MATCHING", raising=False)
+
+    assert Settings(_env_file=None).pass2_refined_actor_matching is True
 
 
 def test_flag_off_keeps_the_single_frame_pick_and_attaches_nothing() -> None:
@@ -438,7 +706,7 @@ def test_flag_on_keeps_the_single_frame_pick_when_refined_score_is_too_weak(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        "video_analyzer.pass2.actor_matcher.MIN_REFINED_SCORE", MIN_REFINED_SCORE + 10.0
+        "video_analyzer.pass2.refined_matching.MIN_REFINED_SCORE", MIN_REFINED_SCORE + 10.0
     )
 
     result = _live_match(ActorMatcher(refinement_enabled=True))
@@ -480,6 +748,81 @@ def test_flag_on_records_the_single_frame_pick_next_to_the_refined_one() -> None
     assert result.single_frame_track_id == NEIGHBOUR_ID
     assert result.matched is not None
     assert result.matched.tracklet.track_id == SHOOTER_ID
+
+
+def test_low_spatial_ball_carrier_is_gated_out_of_the_single_frame_pick_only() -> None:
+    result = _live_match(ActorMatcher(refinement_enabled=True))
+
+    shooter = next(b for b in result.breakdowns if b.track_id == SHOOTER_ID)
+    assert shooter.exclusion_reason == EXCLUDED_LOW_SPATIAL
+    assert result.single_frame_track_id == NEIGHBOUR_ID
+    assert result.matched is not None
+    assert result.matched.tracklet.track_id == SHOOTER_ID
+
+
+def test_low_spatial_ball_carrier_keeps_its_measured_ball_proximity() -> None:
+    result = _live_match(ActorMatcher(refinement_enabled=True))
+
+    shooter = next(b for b in result.breakdowns if b.track_id == SHOOTER_ID)
+    evidence = result.ball_evidence()
+    assert shooter.exclusion_reason == EXCLUDED_LOW_SPATIAL
+    assert shooter.ball_bonus > 0.0
+    assert evidence is not None
+    assert evidence.ball_bonus == shooter.ball_bonus
+
+
+def test_flag_on_keeps_the_single_frame_pick_of_a_hintless_event_without_ball_evidence() -> None:
+    context = make_context()
+    candidate = replace(
+        make_candidate(context, "Steal", time_sec=EVENT_TIME), actor_bbox_normalized=None
+    )
+
+    def run(matcher: ActorMatcher):
+        return matcher.match_detailed(
+            candidate,
+            _live_tracklets(),
+            context,
+            FRAME_W,
+            FRAME_H,
+            ball_detections=[],
+            collect_frame_evidence=True,
+        )
+
+    base, refined = run(ActorMatcher()), run(ActorMatcher(refinement_enabled=True))
+
+    assert refined.refined is not None
+    assert refined.refined.best is None
+    assert refined.matched is not None
+    assert refined.matched == base.matched
+
+
+def test_live_refined_pick_is_what_the_replay_of_its_persisted_evidence_decides() -> None:
+    live = _live_match(ActorMatcher(refinement_enabled=True))
+    assert live.frame_evidence is not None
+    assert live.matched is not None
+
+    persisted = FrameEvidence.from_dict(json.loads(json.dumps(live.frame_evidence.to_dict())))
+    replayed = refine_match(persisted)
+
+    assert replayed.accepted is not None
+    assert replayed.accepted.track_id == live.matched.tracklet.track_id
+    assert replayed.to_dict() == live.refined.to_dict()
+
+
+def test_live_and_replay_both_keep_the_single_frame_pick_below_the_minimum_score(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "video_analyzer.pass2.refined_matching.MIN_REFINED_SCORE", MIN_REFINED_SCORE + 10.0
+    )
+    live = _live_match(ActorMatcher(refinement_enabled=True))
+    assert live.frame_evidence is not None
+    assert live.matched is not None
+
+    replayed = refine_match(FrameEvidence.from_dict(live.frame_evidence.to_dict()))
+
+    assert live.matched.tracklet.track_id == live.single_frame_track_id == NEIGHBOUR_ID
+    assert replayed.accepted is None
 
 
 def test_ball_action_ids_are_profile_owned_and_exclude_goalkeeper_events() -> None:

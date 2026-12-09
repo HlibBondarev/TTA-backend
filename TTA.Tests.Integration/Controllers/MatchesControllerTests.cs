@@ -1,7 +1,11 @@
 ﻿using Dapper;
 using FluentAssertions;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.OpenApi.Models;
 using Npgsql;
+using NpgsqlTypes;
+using Swashbuckle.AspNetCore.Swagger;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -283,11 +287,11 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
         var startTime = DateTime.UtcNow.AddMinutes(-20);
         var endTime = startTime.AddMinutes(10);
         await conn.ExecuteAsync(@"
-            INSERT INTO public.timeanchors (id, matchid, periodnumber, type, timestamp) 
+            INSERT INTO public.timeanchors (id, matchid, teamid, periodnumber, type, timestamp) 
             VALUES 
-            (@id1, @mId, 1, 0, @startTs),
-            (@id2, @mId, 1, 1, @endTs);",
-            new { id1 = Guid.NewGuid(), id2 = Guid.NewGuid(), mId = matchId, startTs = startTime, endTs = endTime });
+            (@id1, @mId, @teamId, 1, 0, @startTs),
+            (@id2, @mId, @teamId, 1, 1, @endTs);",
+            new { id1 = Guid.NewGuid(), id2 = Guid.NewGuid(), mId = matchId, teamId = homeId, startTs = startTime, endTs = endTime });
 
         // 2. Seed Presence
         await conn.ExecuteAsync(
@@ -1663,8 +1667,8 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
 
         var anchorId1 = Guid.NewGuid();
         var anchorId2 = Guid.NewGuid();
-        var request1 = new CreateTimeAnchorRequest(anchorId1, 1, TimeAnchorType.PeriodStart, DateTime.UtcNow.AddMinutes(-10));
-        var request2 = new CreateTimeAnchorRequest(anchorId2, 1, TimeAnchorType.PeriodEnd, DateTime.UtcNow.AddMinutes(-2));
+        var request1 = new CreateTimeAnchorRequest(anchorId1, homeId, 1, TimeAnchorType.PeriodStart, DateTime.UtcNow.AddMinutes(-10));
+        var request2 = new CreateTimeAnchorRequest(anchorId2, homeId, 1, TimeAnchorType.PeriodEnd, DateTime.UtcNow.AddMinutes(-2));
 
         // Act
         var response = await Client.PostAsJsonAsync($"{BaseUrl}/{matchId}/anchors", new[] { request1, request2 });
@@ -1713,8 +1717,8 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
         var validAnchorId = Guid.NewGuid();
         var invalidAnchorId = Guid.NewGuid();
 
-        var validRequest = new CreateTimeAnchorRequest(validAnchorId, 1, TimeAnchorType.PeriodStart, DateTime.UtcNow.AddMinutes(-5));
-        var invalidRequest = new CreateTimeAnchorRequest(invalidAnchorId, 0, TimeAnchorType.PeriodEnd, DateTime.UtcNow); // Invalid PeriodNumber = 0
+        var validRequest = new CreateTimeAnchorRequest(validAnchorId, homeId, 1, TimeAnchorType.PeriodStart, DateTime.UtcNow.AddMinutes(-5));
+        var invalidRequest = new CreateTimeAnchorRequest(invalidAnchorId, homeId, 0, TimeAnchorType.PeriodEnd, DateTime.UtcNow); // Invalid PeriodNumber = 0
 
         // Act
         var response = await Client.PostAsJsonAsync($"{BaseUrl}/{matchId}/anchors", new[] { validRequest, invalidRequest });
@@ -1751,6 +1755,287 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
 
         // Assert
         response.StatusCode.Should().Be(HttpStatusCode.NoContent);
+    }
+
+    /// <summary>
+    /// Verifies that <c>GET /api/Matches/{matchId}/anchors</c> returns anchors of both teams without a filter
+    /// and only the requested team's anchors when the optional <c>teamId</c> query parameter is supplied.
+    /// </summary>
+    [Fact]
+    public async Task GetMatchAnchors_ShouldFilterByTeam_WhenTeamIdQueryIsProvided()
+    {
+        // Arrange
+        var scope = await SetupTeamScopedAnchorMatchAsync(TestUserId, "TA-F1");
+        var homeAnchorId = await SeedTimeAnchorAsync(scope.MatchId, 1, (int)TimeAnchorType.PeriodStart, scope.HomeTeamId);
+        var guestAnchorId = await SeedTimeAnchorAsync(scope.MatchId, 1, (int)TimeAnchorType.PeriodStart, scope.GuestTeamId);
+
+        // Act
+        var allResponse = await Client.GetAsync($"{BaseUrl}/{scope.MatchId}/anchors");
+        var guestResponse = await Client.GetAsync($"{BaseUrl}/{scope.MatchId}/anchors?teamId={scope.GuestTeamId}");
+
+        // Assert
+        allResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        guestResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+
+        var all = await ReadAnchorsAsync(allResponse);
+        all.Select(a => (a.Id, a.TeamId)).Should().BeEquivalentTo(
+            [(homeAnchorId, scope.HomeTeamId), (guestAnchorId, scope.GuestTeamId)]);
+
+        var guestOnly = await ReadAnchorsAsync(guestResponse);
+        guestOnly.Should().ContainSingle().Which.Id.Should().Be(guestAnchorId);
+    }
+
+    /// <summary>
+    /// Verifies that the tournament owner can record full period timelines for both teams independently,
+    /// at different wall-clock times, without sequence conflicts.
+    /// </summary>
+    [Fact]
+    public async Task RecordTimeAnchor_ShouldSucceedIndependently_ForBothTeams_WhenUserIsTournamentOwner()
+    {
+        // Arrange
+        var scope = await SetupTeamScopedAnchorMatchAsync(TestUserId, "TA-B1");
+        var homeStart = DateTime.UtcNow.AddHours(-4);
+        var guestStart = DateTime.UtcNow.AddHours(-2);
+
+        var homeRequests = new[]
+        {
+            new CreateTimeAnchorRequest(Guid.NewGuid(), scope.HomeTeamId, 1, TimeAnchorType.PeriodStart, homeStart),
+            new CreateTimeAnchorRequest(Guid.NewGuid(), scope.HomeTeamId, 1, TimeAnchorType.PeriodEnd, homeStart.AddMinutes(10))
+        };
+        var guestRequests = new[]
+        {
+            new CreateTimeAnchorRequest(Guid.NewGuid(), scope.GuestTeamId, 1, TimeAnchorType.PeriodStart, guestStart),
+            new CreateTimeAnchorRequest(Guid.NewGuid(), scope.GuestTeamId, 1, TimeAnchorType.PeriodEnd, guestStart.AddMinutes(12))
+        };
+
+        // Act
+        var homeResponse = await Client.PostAsJsonAsync($"{BaseUrl}/{scope.MatchId}/anchors", homeRequests);
+        var guestResponse = await Client.PostAsJsonAsync($"{BaseUrl}/{scope.MatchId}/anchors", guestRequests);
+
+        // Assert
+        homeResponse.StatusCode.Should().Be(HttpStatusCode.Created);
+        guestResponse.StatusCode.Should().Be(HttpStatusCode.Created, await guestResponse.Content.ReadAsStringAsync());
+
+        var guestOnly = await ReadAnchorsAsync(await Client.GetAsync($"{BaseUrl}/{scope.MatchId}/anchors?teamId={scope.GuestTeamId}"));
+        guestOnly.Select(a => a.Id).Should().BeEquivalentTo(guestRequests.Select(r => r.Id));
+    }
+
+    /// <summary>
+    /// Verifies that the tournament owner submitting an anchor for a team that does not participate in the match
+    /// passes authorization and is rejected by the handler with 409 Conflict.
+    /// </summary>
+    [Fact]
+    public async Task RecordTimeAnchor_ShouldReturnConflict_WhenOwnerSubmitsNonParticipatingTeam()
+    {
+        // Arrange
+        var scope = await SetupTeamScopedAnchorMatchAsync(TestUserId, "TA-C1");
+        var foreignTeamId = await SeedTeamAsync(scope.CityId, scope.SportId, "Foreign FC Anchor");
+        var request = new CreateTimeAnchorRequest(Guid.NewGuid(), foreignTeamId, 1, TimeAnchorType.PeriodStart, DateTime.UtcNow.AddMinutes(-5));
+
+        // Act
+        var response = await Client.PostAsJsonAsync($"{BaseUrl}/{scope.MatchId}/anchors", new[] { request });
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.Conflict);
+    }
+
+    /// <summary>
+    /// Verifies that a home team Editor (not the tournament owner) can record home anchors but receives
+    /// 403 Forbidden when recording anchors for the guest team.
+    /// </summary>
+    [Fact]
+    public async Task RecordTimeAnchor_ShouldReturnForbidden_WhenHomeEditorRecordsGuestAnchors()
+    {
+        // Arrange
+        var scope = await SetupTeamScopedAnchorMatchAsync($"auth0|anchor-owner-{Guid.NewGuid():N}", "TA-E1");
+        await GrantHomeTeamEditorAsync(scope.HomeTeamId);
+
+        var homeRequest = new CreateTimeAnchorRequest(Guid.NewGuid(), scope.HomeTeamId, 1, TimeAnchorType.PeriodStart, DateTime.UtcNow.AddMinutes(-30));
+        var guestRequest = new CreateTimeAnchorRequest(Guid.NewGuid(), scope.GuestTeamId, 1, TimeAnchorType.PeriodStart, DateTime.UtcNow.AddMinutes(-20));
+
+        // Act
+        var homeResponse = await Client.PostAsJsonAsync($"{BaseUrl}/{scope.MatchId}/anchors", new[] { homeRequest });
+        var guestResponse = await Client.PostAsJsonAsync($"{BaseUrl}/{scope.MatchId}/anchors", new[] { guestRequest });
+        var mixedResponse = await Client.PostAsJsonAsync(
+            $"{BaseUrl}/{scope.MatchId}/anchors",
+            new[] { guestRequest with { Id = Guid.NewGuid() }, homeRequest with { Id = Guid.NewGuid(), PeriodNumber = 2 } });
+
+        // Assert
+        homeResponse.StatusCode.Should().Be(HttpStatusCode.Created, await homeResponse.Content.ReadAsStringAsync());
+        guestResponse.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        mixedResponse.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+
+        var guestOnly = await ReadAnchorsAsync(await Client.GetAsync($"{BaseUrl}/{scope.MatchId}/anchors?teamId={scope.GuestTeamId}"));
+        guestOnly.Should().BeEmpty();
+    }
+
+    /// <summary>
+    /// Verifies that a home team Editor can sync home anchors but receives 403 Forbidden when the batch contains guest anchors.
+    /// </summary>
+    [Fact]
+    public async Task SyncBatch_ShouldReturnForbidden_WhenHomeEditorSyncsGuestAnchors()
+    {
+        // Arrange
+        var scope = await SetupTeamScopedAnchorMatchAsync($"auth0|anchor-owner-{Guid.NewGuid():N}", "TA-E2");
+        await GrantHomeTeamEditorAsync(scope.HomeTeamId);
+
+        var homeAnchor = new CreateTimeAnchorRequest(Guid.NewGuid(), scope.HomeTeamId, 1, TimeAnchorType.PeriodStart, DateTime.UtcNow.AddMinutes(-30));
+        var guestAnchor = new CreateTimeAnchorRequest(Guid.NewGuid(), scope.GuestTeamId, 1, TimeAnchorType.PeriodStart, DateTime.UtcNow.AddMinutes(-20));
+
+        // Act
+        var homeResponse = await Client.PostAsJsonAsync($"{BaseUrl}/{scope.MatchId}/sync-batch", new MatchSyncBatchRequest([], [homeAnchor], []));
+        var guestResponse = await Client.PostAsJsonAsync($"{BaseUrl}/{scope.MatchId}/sync-batch", new MatchSyncBatchRequest([], [guestAnchor], []));
+
+        // Assert
+        homeResponse.StatusCode.Should().Be(HttpStatusCode.OK, await homeResponse.Content.ReadAsStringAsync());
+        guestResponse.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+    }
+
+    /// <summary>
+    /// Verifies that the tournament owner can sync anchors of both teams in a single batch.
+    /// </summary>
+    [Fact]
+    public async Task SyncBatch_ShouldPersistAnchorsOfBothTeams_WhenUserIsTournamentOwner()
+    {
+        // Arrange
+        var scope = await SetupTeamScopedAnchorMatchAsync(TestUserId, "TA-O2");
+        var homeAnchor = new CreateTimeAnchorRequest(Guid.NewGuid(), scope.HomeTeamId, 1, TimeAnchorType.PeriodStart, DateTime.UtcNow.AddHours(-2));
+        var guestAnchor = new CreateTimeAnchorRequest(Guid.NewGuid(), scope.GuestTeamId, 1, TimeAnchorType.PeriodStart, DateTime.UtcNow.AddHours(-1));
+
+        // Act
+        var response = await Client.PostAsJsonAsync($"{BaseUrl}/{scope.MatchId}/sync-batch", new MatchSyncBatchRequest([], [homeAnchor, guestAnchor], []));
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+        var result = await response.Content.ReadFromJsonAsync<MatchSyncBatchResponse>();
+        result!.SyncedAnchorIds.Should().BeEquivalentTo([homeAnchor.Id, guestAnchor.Id]);
+    }
+
+    /// <summary>
+    /// Verifies that a home team Editor can delete a home anchor but receives 403 Forbidden when deleting a guest anchor,
+    /// and 404 Not Found for an anchor that does not exist.
+    /// </summary>
+    [Fact]
+    public async Task DeleteTimeAnchor_ShouldReturnForbidden_WhenHomeEditorDeletesGuestAnchor()
+    {
+        // Arrange
+        var scope = await SetupTeamScopedAnchorMatchAsync($"auth0|anchor-owner-{Guid.NewGuid():N}", "TA-E3");
+        await GrantHomeTeamEditorAsync(scope.HomeTeamId);
+        var homeAnchorId = await SeedTimeAnchorAsync(scope.MatchId, 1, (int)TimeAnchorType.PeriodStart, scope.HomeTeamId);
+        var guestAnchorId = await SeedTimeAnchorAsync(scope.MatchId, 1, (int)TimeAnchorType.PeriodStart, scope.GuestTeamId);
+
+        // Act
+        var guestResponse = await Client.DeleteAsync($"{BaseUrl}/{scope.MatchId}/anchors/{guestAnchorId}");
+        var homeResponse = await Client.DeleteAsync($"{BaseUrl}/{scope.MatchId}/anchors/{homeAnchorId}");
+        var missingResponse = await Client.DeleteAsync($"{BaseUrl}/{scope.MatchId}/anchors/{Guid.NewGuid()}");
+
+        // Assert
+        guestResponse.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        homeResponse.StatusCode.Should().Be(HttpStatusCode.NoContent);
+        missingResponse.StatusCode.Should().Be(HttpStatusCode.NotFound);
+
+        var remaining = await ReadAnchorsAsync(await Client.GetAsync($"{BaseUrl}/{scope.MatchId}/anchors"));
+        remaining.Should().ContainSingle().Which.Id.Should().Be(guestAnchorId);
+    }
+
+    /// <summary>
+    /// Verifies that a caller without any edit rights on the match receives 403 Forbidden on delete
+    /// without leaking whether the anchor exists.
+    /// </summary>
+    [Fact]
+    public async Task DeleteTimeAnchor_ShouldReturnForbidden_WhenUserHasNoMatchEditAccess()
+    {
+        // Arrange
+        var scope = await SetupTeamScopedAnchorMatchAsync($"auth0|anchor-owner-{Guid.NewGuid():N}", "TA-E4");
+        var anchorId = await SeedTimeAnchorAsync(scope.MatchId, 1, (int)TimeAnchorType.PeriodStart, scope.HomeTeamId);
+
+        // Act
+        var existingResponse = await Client.DeleteAsync($"{BaseUrl}/{scope.MatchId}/anchors/{anchorId}");
+        var missingResponse = await Client.DeleteAsync($"{BaseUrl}/{scope.MatchId}/anchors/{Guid.NewGuid()}");
+
+        // Assert
+        existingResponse.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        missingResponse.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+    }
+
+    /// <summary>
+    /// Verifies that the tournament owner can delete anchors of both teams.
+    /// </summary>
+    [Fact]
+    public async Task DeleteTimeAnchor_ShouldReturnNoContent_ForBothTeams_WhenUserIsTournamentOwner()
+    {
+        // Arrange
+        var scope = await SetupTeamScopedAnchorMatchAsync(TestUserId, "TA-O3");
+        var homeAnchorId = await SeedTimeAnchorAsync(scope.MatchId, 1, (int)TimeAnchorType.PeriodStart, scope.HomeTeamId);
+        var guestAnchorId = await SeedTimeAnchorAsync(scope.MatchId, 1, (int)TimeAnchorType.PeriodStart, scope.GuestTeamId);
+
+        // Act
+        var homeResponse = await Client.DeleteAsync($"{BaseUrl}/{scope.MatchId}/anchors/{homeAnchorId}");
+        var guestResponse = await Client.DeleteAsync($"{BaseUrl}/{scope.MatchId}/anchors/{guestAnchorId}");
+
+        // Assert
+        homeResponse.StatusCode.Should().Be(HttpStatusCode.NoContent);
+        guestResponse.StatusCode.Should().Be(HttpStatusCode.NoContent);
+    }
+
+    /// <summary>
+    /// Verifies that the <c>v1</c> OpenAPI document exposes <c>teamId</c> on <see cref="CreateTimeAnchorRequest"/> and
+    /// <see cref="TimeAnchorResponse"/>, and the optional <c>teamId</c> query parameter on <c>GET /api/Matches/{matchId}/anchors</c>.
+    /// </summary>
+    [Fact]
+    public void OpenApi_ShouldExposeTeamScopedTimeAnchorContract()
+    {
+        // Arrange
+        var swaggerProvider = Factory.Services.GetRequiredService<ISwaggerProvider>();
+
+        // Act
+        var swaggerDoc = swaggerProvider.GetSwagger("v1");
+
+        // Assert
+        swaggerDoc.Components.Schemas[nameof(CreateTimeAnchorRequest)].Properties.Should().ContainKey("teamId");
+        swaggerDoc.Components.Schemas[nameof(TimeAnchorResponse)].Properties.Should().ContainKey("teamId");
+
+        var getAnchors = swaggerDoc.Paths["/api/Matches/{matchId}/anchors"].Operations[OperationType.Get];
+        var teamIdParameter = getAnchors.Parameters.Should().ContainSingle(p => p.Name == "teamId").Subject;
+        teamIdParameter.In.Should().Be(ParameterLocation.Query);
+        teamIdParameter.Required.Should().BeFalse();
+        teamIdParameter.Schema.Format.Should().Be("uuid");
+    }
+
+    /// <summary>
+    /// Seeds a tournament owned by <paramref name="ownerId"/> and a match between two newly created teams.
+    /// </summary>
+    private async Task<(Guid MatchId, Guid HomeTeamId, Guid GuestTeamId, Guid CityId, Guid SportId)> SetupTeamScopedAnchorMatchAsync(
+        string ownerId,
+        string matchNumberPrefix)
+    {
+        var context = await SetupTournamentContextAsync(ownerId);
+        var homeId = await SeedTeamAsync(context.CityId, context.SportId, $"Home {matchNumberPrefix}");
+        var guestId = await SeedTeamAsync(context.CityId, context.SportId, $"Guest {matchNumberPrefix}");
+        var matchId = Guid.NewGuid();
+        await SeedMatchAsync(matchId, context.TournamentId, homeId, guestId, $"{matchNumberPrefix}-{Guid.NewGuid():N}"[..20]);
+
+        return (matchId, homeId, guestId, context.CityId, context.SportId);
+    }
+
+    /// <summary>
+    /// Grants the authenticated test user the Editor role for the given team.
+    /// </summary>
+    private async Task GrantHomeTeamEditorAsync(Guid teamId)
+    {
+        await SeedUserAsync(TestUserId, "test@example.com", "Test User");
+        await SeedAccessPolicyAsync(TestUserId, (int)TTA.Common.Enums.AppRole.Editor, (int)TTA.Common.Enums.TargetScope.Team, teamId);
+    }
+
+    /// <summary>
+    /// Deserializes a list of <see cref="TimeAnchorResponse"/> from an HTTP response.
+    /// </summary>
+    private static async Task<List<TimeAnchorResponse>> ReadAnchorsAsync(HttpResponseMessage response)
+    {
+        var jsonOptions = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+        jsonOptions.Converters.Add(new JsonStringEnumConverter());
+
+        return await response.Content.ReadFromJsonAsync<List<TimeAnchorResponse>>(jsonOptions) ?? [];
     }
 
     #endregion
@@ -2775,6 +3060,7 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
 
         var anchorDto = new CreateTimeAnchorRequest(
             Id: anchorId,
+            TeamId: homeId,
             PeriodNumber: 1,
             Type: TimeAnchorType.PeriodStart,
             Timestamp: DateTime.UtcNow
@@ -2831,6 +3117,7 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
         // Invalid period number = 0 triggers FluentValidation collapse
         var invalidAnchorDto = new CreateTimeAnchorRequest(
             Id: Guid.NewGuid(),
+            TeamId: homeId,
             PeriodNumber: 0,
             Type: TimeAnchorType.PeriodStart,
             Timestamp: DateTime.UtcNow
@@ -3006,15 +3293,16 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
 
         var baseTime = DateTime.UtcNow;
         await conn.ExecuteAsync(@"
-            INSERT INTO public.timeanchors (id, matchid, periodnumber, type, timestamp)
+            INSERT INTO public.timeanchors (id, matchid, teamid, periodnumber, type, timestamp)
             VALUES 
-            (@id1, @mid, 1, 0, @timeStart),
-            (@id2, @mid, 1, 1, @timeEnd)",
+            (@id1, @mid, @teamid, 1, 0, @timeStart),
+            (@id2, @mid, @teamid, 1, 1, @timeEnd)",
             new
             {
                 id1 = Guid.NewGuid(),
                 id2 = Guid.NewGuid(),
                 mid = matchId,
+                teamid = teamId,
                 timeStart = baseTime,
                 timeEnd = baseTime.AddSeconds(600)
             }, transaction: transaction);
@@ -3140,17 +3428,25 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
         return (matchId, lineupId1, lineupId2);
     }
 
-    private async Task<Guid> SeedTimeAnchorAsync(Guid matchId, int periodNumber, int type)
+    /// <summary>
+    /// Seeds a time anchor for a team perspective of a match; defaults to the match home team when <paramref name="teamId"/> is omitted.
+    /// </summary>
+    private async Task<Guid> SeedTimeAnchorAsync(Guid matchId, int periodNumber, int type, Guid? teamId = null)
     {
         using var conn = (NpgsqlConnection)Fixture.ConnectionFactory.CreateConnection();
         await conn.OpenAsync();
 
         var id = Guid.NewGuid();
-        const string sql = "INSERT INTO public.timeanchors (id, matchid, periodnumber, type, timestamp) VALUES (@id, @matchid, @period, @type, @ts)";
+        const string sql = @"
+            INSERT INTO public.timeanchors (id, matchid, teamid, periodnumber, type, timestamp)
+            SELECT @id, m.id, COALESCE(@teamid, m.hometeamid), @period, @type, @ts
+            FROM public.matches m
+            WHERE m.id = @matchid";
 
         using var cmd = new NpgsqlCommand(sql, conn);
         cmd.Parameters.AddWithValue("id", id);
         cmd.Parameters.AddWithValue("matchid", matchId);
+        cmd.Parameters.Add(new NpgsqlParameter("teamid", NpgsqlDbType.Uuid) { Value = (object?)teamId ?? DBNull.Value });
         cmd.Parameters.AddWithValue("period", periodNumber);
         cmd.Parameters.AddWithValue("type", type);
         cmd.Parameters.AddWithValue("ts", DateTime.UtcNow);

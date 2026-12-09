@@ -28,6 +28,7 @@ from video_analyzer.pass1.models import (
     Pass1EventCandidate,
 )
 from video_analyzer.pass1.stoppage_plausibility import (
+    StoppageEndJudgement,
     StoppageRules,
     close_orphaned_stoppage_starts,
 )
@@ -35,6 +36,7 @@ from video_analyzer.pass1.stoppage_pruning import prune_orphan_stoppage_ends
 from video_analyzer.pipeline.parallel import ordered_parallel_map
 from video_analyzer.schemas.draft import GeminiTokenUsage, TimeAnchorType
 from video_analyzer.sport.context import AnalysisContext
+from video_analyzer.sport.profile import StoppageClockRule
 from video_analyzer.usage import extract_usage_or_unknown
 from video_analyzer.verifier.apply import (
     RetimeBounds,
@@ -477,6 +479,10 @@ class GeminiClipVerifier(BaseEventVerifier):
         offset = item.time_sec - start
         duration = item.time_sec + item.post_sec - start
         if item.anchor is not None:
+            asks_reason = (
+                context.profile.stoppage_clock_rule is not None
+                and item.anchor.type == TimeAnchorType.STOPPAGE_START
+            )
             return ClipDescriptor(
                 item_id=item.item_id,
                 is_anchor=True,
@@ -489,13 +495,15 @@ class GeminiClipVerifier(BaseEventVerifier):
                     if item.retime_latest_sec is None
                     else round(item.retime_latest_sec - item.time_sec, _TIME_DECIMALS)
                 ),
+                asks_stoppage_reason=asks_reason,
+                claimed_stoppage_reason=item.anchor.stoppage_reason if asks_reason else None,
             )
         assert item.event is not None
         event = item.event
         alternatives = tuple(
             definition
             for definition in context.event_catalog
-            if context.profile.are_confusable(
+            if context.profile.can_relabel(
                 event.definition.event_definition_id, definition.event_definition_id
             )
         )
@@ -510,6 +518,7 @@ class GeminiClipVerifier(BaseEventVerifier):
             alternatives=alternatives,
             competing_labels=competing.get(id(event), ()),
             resolved_defended_side=event.orientation_defended_side,
+            asks_goal_cues=event.definition.event_definition_id in context.profile.goal_event_ids,
         )
 
     # ------------------------------------------------------------------ Gemini call
@@ -623,22 +632,26 @@ class GeminiClipVerifier(BaseEventVerifier):
                 GeminiClipVerifier._new_record(item, verdict, catalog, item.item_id in skipped_ids)
             )
             if item.anchor is not None:
-                kept_anchor = GeminiClipVerifier._settle_anchor(item, verdict, warnings)
+                kept_anchor = GeminiClipVerifier._settle_anchor(
+                    item, verdict, warnings, context.profile.stoppage_clock_rule
+                )
                 if kept_anchor is not None:
                     anchors.append(kept_anchor)
             elif item.event is not None:
                 kept_event = GeminiClipVerifier._settle_event(
-                    item.event, verdict, catalog, context, warnings
+                    item, verdict, catalog, context, warnings
                 )
                 if kept_event is not None:
                     events.append(kept_event)
 
         events, settle_warnings = settle_conflict_groups(events, conflict_groups)
         # A start whose end was dropped is kept with an inferred end unless it is contradicted.
+        dropped_ends = GeminiClipVerifier._dropped_stoppage_end_items(items, anchors)
         anchors, superseded_warnings = close_orphaned_stoppage_starts(
             anchors,
             StoppageRules.for_profile(context.profile),
-            GeminiClipVerifier._dropped_stoppage_ends(items, anchors),
+            [item.anchor for item in dropped_ends if item.anchor is not None],
+            GeminiClipVerifier._dropped_end_judgements(dropped_ends, verdicts),
         )
         anchors, orphan_warnings = prune_orphan_stoppage_ends(anchors)
         warnings.extend(settle_warnings)
@@ -652,17 +665,32 @@ class GeminiClipVerifier(BaseEventVerifier):
         )
 
     @staticmethod
-    def _dropped_stoppage_ends(
+    def _dropped_stoppage_end_items(
         items: Sequence[ClipItem], kept: Sequence[Pass1AnchorCandidate]
-    ) -> list[Pass1AnchorCandidate]:
-        """``StoppageEnd`` anchors the verifier removed."""
+    ) -> list[ClipItem]:
+        """Items of the ``StoppageEnd`` anchors the verifier removed."""
         kept_ids = {id(anchor) for anchor in kept}
         return [
-            item.anchor
+            item
             for item in items
             if item.anchor is not None
             and item.anchor.type == TimeAnchorType.STOPPAGE_END
             and id(item.anchor) not in kept_ids
+        ]
+
+    @staticmethod
+    def _dropped_end_judgements(
+        dropped_ends: Sequence[ClipItem], verdicts: dict[int, VerifierVerdict]
+    ) -> list[StoppageEndJudgement]:
+        """Live-play judgements of the dropped ``StoppageEnd`` items that got a verdict."""
+        return [
+            StoppageEndJudgement(
+                video_time_sec=item.time_sec,
+                is_live_play=verdict.is_live_play,
+                confidence=verdict.confidence,
+            )
+            for item in dropped_ends
+            if (verdict := verdicts.get(item.item_id)) is not None
         ]
 
     @staticmethod
@@ -699,6 +727,12 @@ class GeminiClipVerifier(BaseEventVerifier):
         record.actor_cap_color = verdict.actor_cap_color
         record.confidence = verdict.confidence
         record.rationale = verdict.reason
+        record.stoppage_reason = verdict.stoppage_reason
+        record.goal_cues = None if verdict.goal_cues is None else list(verdict.goal_cues)
+        record.actor_bbox_normalized = (
+            None if verdict.actor_bbox_normalized is None else list(verdict.actor_bbox_normalized)
+        )
+        record.actor_time_sec = verdict.actor_time_sec
         logger.info(
             "Verifier verdict for item %d (%s at %.3fs): %s, confidence %.2f.",
             item.item_id,
@@ -742,17 +776,25 @@ class GeminiClipVerifier(BaseEventVerifier):
 
     @staticmethod
     def _settle_event(
-        event: Pass1EventCandidate,
+        item: ClipItem,
         verdict: VerifierVerdict | None,
         catalog: dict[str, Any],
         context: AnalysisContext,
         warnings: list[str],
     ) -> Pass1EventCandidate | None:
+        event = item.event
+        assert event is not None
         if verdict is None:
             mark_event_unverified(event)
             return event
         kept, warning = apply_event_verdict(
-            event, verdict, catalog, context.profile, context.tracked_cap_color_hint
+            event,
+            verdict,
+            catalog,
+            context.profile,
+            context.tracked_cap_color_hint,
+            clip_start_sec=item.clip_start_sec,
+            clip_end_sec=item.clip_end_sec,
         )
         if warning:
             warnings.append(warning)
@@ -763,6 +805,7 @@ class GeminiClipVerifier(BaseEventVerifier):
         item: ClipItem,
         verdict: VerifierVerdict | None,
         warnings: list[str],
+        stoppage_clock_rule: StoppageClockRule | None = None,
     ) -> Pass1AnchorCandidate | None:
         anchor = item.anchor
         assert anchor is not None
@@ -770,7 +813,7 @@ class GeminiClipVerifier(BaseEventVerifier):
             mark_anchor_unverified(anchor)
             return anchor
         bounds = None if item.retime_latest_sec is None else RetimeBounds(item.retime_latest_sec)
-        kept, warning = apply_anchor_verdict(anchor, verdict, bounds)
+        kept, warning = apply_anchor_verdict(anchor, verdict, bounds, stoppage_clock_rule)
         if warning:
             warnings.append(warning)
         return kept

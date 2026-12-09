@@ -5,7 +5,9 @@ short: either the whole pair is fake (no real stoppage happened) or the end fire
 alone cannot tell a fake pair from a real start with a fake end, but the verifier can, so:
 
 * After verification, a ``StoppageStart`` whose end was dropped is kept and closed with an
-  inferred end (:func:`close_orphaned_stoppage_starts`) instead of being pruned.
+  inferred end (:func:`close_orphaned_stoppage_starts`) instead of being pruned, unless the
+  verifier saw live play at that dropped end with high confidence: then the whole stoppage was
+  fake and the start is dropped (``STOPPAGE_START_CONTRADICTED_BY_LIVE_PLAY``).
 * After period segmentation, pairs shorter than the sport's minimum are dropped and pairs below
   the suspect duration are flagged (:func:`enforce_stoppage_plausibility`).
 
@@ -27,6 +29,7 @@ from video_analyzer.sport.profile import SportProfile
 STOPPAGE_TOO_SHORT: str = "STOPPAGE_TOO_SHORT"
 STOPPAGE_END_POSSIBLY_EARLY: str = "STOPPAGE_END_POSSIBLY_EARLY"
 STOPPAGE_END_INFERRED: str = "STOPPAGE_END_INFERRED"
+STOPPAGE_START_CONTRADICTED_BY_LIVE_PLAY: str = "STOPPAGE_START_CONTRADICTED_BY_LIVE_PLAY"
 
 _INFERRED_END_CONFIDENCE: float = 0.5
 # An inferred end stays this far before the next anchor of its period.
@@ -48,11 +51,15 @@ class StoppageRules:
         min_stoppage_sec: Pairs shorter than this are dropped.
         suspect_stoppage_sec: Pairs shorter than this get a possibly-early end flag.
         inferred_stoppage_sec: Duration given to a stoppage whose end was dropped.
+        live_play_contradiction_confidence: Minimum verifier confidence of a live-play judgement
+            at a dropped ``StoppageEnd`` that removes its orphaned start instead of inferring
+            an end.
     """
 
     min_stoppage_sec: float = 0.0
     suspect_stoppage_sec: float = 0.0
     inferred_stoppage_sec: float = 0.0
+    live_play_contradiction_confidence: float = 0.0
 
     @classmethod
     def for_profile(cls, profile: SportProfile) -> StoppageRules:
@@ -61,7 +68,23 @@ class StoppageRules:
             min_stoppage_sec=profile.min_stoppage_sec,
             suspect_stoppage_sec=profile.suspect_stoppage_sec,
             inferred_stoppage_sec=profile.inferred_stoppage_sec,
+            live_play_contradiction_confidence=profile.live_play_contradiction_confidence,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class StoppageEndJudgement:
+    """The verifier's judgement of a ``StoppageEnd`` it dropped.
+
+    Attributes:
+        video_time_sec: Claimed time of the dropped end.
+        is_live_play: Whether the verifier saw live play there (``None`` when unknown).
+        confidence: Confidence of the verdict (``None`` when unknown).
+    """
+
+    video_time_sec: float
+    is_live_play: bool | None
+    confidence: float | None
 
 
 @dataclass(slots=True)
@@ -176,6 +199,7 @@ def close_orphaned_stoppage_starts(
     anchors: Sequence[Pass1AnchorCandidate],
     rules: StoppageRules,
     dropped_ends: Sequence[Pass1AnchorCandidate] = (),
+    end_judgements: Sequence[StoppageEndJudgement] = (),
 ) -> tuple[list[Pass1AnchorCandidate], list[str]]:
     """Keep a ``StoppageStart`` that lost its end, closing it with an inferred end.
 
@@ -186,7 +210,15 @@ def close_orphaned_stoppage_starts(
     sits ``inferred_stoppage_sec`` after the start, but always before the next anchor of the
     period and the next period boundary. A start is still removed when it is contradicted: no
     stoppage of at least ``min_stoppage_sec`` fits there (a superseded start is also removed
-    when inference is disabled, as before).
+    when inference is disabled, as before), or its own dropped end (see
+    :func:`live_play_contradiction`) was judged live play
+    (``STOPPAGE_START_CONTRADICTED_BY_LIVE_PLAY``).
+
+    Args:
+        anchors: Anchors that survived verification.
+        rules: Stoppage limits of the sport.
+        dropped_ends: ``StoppageEnd`` anchors removed by verification.
+        end_judgements: The verifier's judgements of the dropped ends.
 
     Returns:
         The anchors (input order, inferred ends appended) and one warning per decision.
@@ -199,22 +231,85 @@ def close_orphaned_stoppage_starts(
         # Without inference a trailing start stays open, as before (neutral profile).
         orphans += _trailing_starts_with_dropped_end(anchors, dropped_ends)
     for start in orphans:
-        end_sec = _inferred_end_sec(start, anchors, rules)
-        if end_sec is None:
+        inferred, warning = _settle_orphan(start, anchors, rules, end_judgements)
+        warnings.append(warning)
+        if inferred is None:
             contradicted.add(id(start))
-            warnings.append(
-                f"Removed unpaired StoppageStart at {start.video_time_sec}s (period "
-                f"{start.period_number}): its end was dropped and no plausible stoppage fits "
-                "before the next anchor."
-            )
-            continue
-        kept.append(_inferred_end(start, end_sec))
-        warnings.append(
-            f"{STOPPAGE_END_INFERRED}: kept StoppageStart at {start.video_time_sec}s (period "
-            f"{start.period_number}) whose end was dropped; inferred its end at {end_sec}s and "
-            "flagged both for review."
-        )
+        else:
+            kept.append(inferred)
     return [anchor for anchor in kept if id(anchor) not in contradicted], warnings
+
+
+def live_play_contradiction(
+    start: Pass1AnchorCandidate,
+    anchors: Sequence[Pass1AnchorCandidate],
+    rules: StoppageRules,
+    end_judgements: Sequence[StoppageEndJudgement],
+) -> StoppageEndJudgement | None:
+    """The judgement proving that the stoppage opened by ``start`` never happened, if any.
+
+    The start's own dropped end is the earliest judged end after it and before the next anchor
+    (of its period, or a period boundary). Period labels are not compared: they are not final
+    at verification time. It contradicts the start when it lies at most
+    ``inferred_stoppage_sec`` after the start, the verifier saw live play there and its
+    confidence reaches ``live_play_contradiction_confidence`` (a zero threshold disables it).
+    """
+    threshold = rules.live_play_contradiction_confidence
+    if threshold <= 0.0:
+        return None
+    latest = min(
+        start.video_time_sec + rules.inferred_stoppage_sec, _next_anchor_sec(start, anchors)
+    )
+    own_end = min(
+        (
+            judgement
+            for judgement in end_judgements
+            if start.video_time_sec < judgement.video_time_sec <= latest
+        ),
+        key=lambda judgement: judgement.video_time_sec,
+        default=None,
+    )
+    if own_end is None or own_end.is_live_play is not True:
+        return None
+    if own_end.confidence is None or own_end.confidence < threshold:
+        return None
+    return own_end
+
+
+def _settle_orphan(
+    start: Pass1AnchorCandidate,
+    anchors: Sequence[Pass1AnchorCandidate],
+    rules: StoppageRules,
+    end_judgements: Sequence[StoppageEndJudgement],
+) -> tuple[Pass1AnchorCandidate | None, str]:
+    """Inferred end for ``start`` (``None`` removes the start) and the warning explaining it."""
+    contradiction = live_play_contradiction(start, anchors, rules, end_judgements)
+    if contradiction is not None:
+        return None, live_play_contradiction_warning(start, contradiction)
+    end_sec = _inferred_end_sec(start, anchors, rules)
+    if end_sec is None:
+        return None, (
+            f"Removed unpaired StoppageStart at {start.video_time_sec}s (period "
+            f"{start.period_number}): its end was dropped and no plausible stoppage fits "
+            "before the next anchor."
+        )
+    return _inferred_end(start, end_sec), (
+        f"{STOPPAGE_END_INFERRED}: kept StoppageStart at {start.video_time_sec}s (period "
+        f"{start.period_number}) whose end was dropped; inferred its end at {end_sec}s and "
+        "flagged both for review."
+    )
+
+
+def live_play_contradiction_warning(
+    start: Pass1AnchorCandidate, contradiction: StoppageEndJudgement
+) -> str:
+    """Warning for a start removed because its dropped end was judged live play."""
+    return (
+        f"{STOPPAGE_START_CONTRADICTED_BY_LIVE_PLAY}: removed StoppageStart at "
+        f"{start.video_time_sec}s (period {start.period_number}): the verifier saw live play at "
+        f"its dropped StoppageEnd at {contradiction.video_time_sec}s (confidence "
+        f"{contradiction.confidence:.2f}), so no end was inferred."
+    )
 
 
 def _trailing_starts_with_dropped_end(
@@ -246,18 +341,23 @@ def _inferred_end_sec(
     period); ``None`` when no plausible stoppage fits."""
     if rules.inferred_stoppage_sec <= 0.0:
         return None
+    limit = _next_anchor_sec(start, anchors) - _INFERRED_END_GAP_SEC
+    end_sec = round(min(start.video_time_sec + rules.inferred_stoppage_sec, limit), _TIME_DECIMALS)
+    shortest = max(rules.min_stoppage_sec, 0.0)
+    if end_sec - start.video_time_sec < shortest or end_sec <= start.video_time_sec:
+        return None
+    return end_sec
+
+
+def _next_anchor_sec(start: Pass1AnchorCandidate, anchors: Sequence[Pass1AnchorCandidate]) -> float:
+    """Time of the next anchor of ``start``'s period or of any period boundary (or infinity)."""
     following = (
         anchor.video_time_sec
         for anchor in anchors
         if anchor.video_time_sec > start.video_time_sec
         and (anchor.period_number == start.period_number or anchor.type in _BOUNDARY_TYPES)
     )
-    limit = min(following, default=float("inf")) - _INFERRED_END_GAP_SEC
-    end_sec = round(min(start.video_time_sec + rules.inferred_stoppage_sec, limit), _TIME_DECIMALS)
-    shortest = max(rules.min_stoppage_sec, 0.0)
-    if end_sec - start.video_time_sec < shortest or end_sec <= start.video_time_sec:
-        return None
-    return end_sec
+    return min(following, default=float("inf"))
 
 
 def _inferred_end(start: Pass1AnchorCandidate, end_sec: float) -> Pass1AnchorCandidate:

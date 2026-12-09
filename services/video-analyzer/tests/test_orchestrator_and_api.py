@@ -188,6 +188,12 @@ class FieldPlayerPass1Analyzer(MockPass1Analyzer):
     second_event_code = CODE_TURNOVER
 
 
+class NonBallActionPass1Analyzer(MockPass1Analyzer):
+    """Both events go through Pass 2; neither needs ball evidence to auto-confirm (#207)."""
+
+    second_event_code = CODE_STEAL
+
+
 def _build_mock_orchestrator(work_dir: Path | None = None) -> VideoAnalysisOrchestrator:
     resolved_work_dir = str(work_dir) if work_dir is not None else tempfile.gettempdir()
     settings = Settings(
@@ -207,10 +213,10 @@ def _build_mock_orchestrator(work_dir: Path | None = None) -> VideoAnalysisOrche
     )
 
 
-def test_sample_snapshot_contains_all_34_seeded_waterpolo_definitions(
+def test_sample_snapshot_contains_all_26_seeded_waterpolo_definitions(
     sample_snapshot: MatchSnapshot,
 ) -> None:
-    assert len(sample_snapshot.event_definitions) == 34
+    assert len(sample_snapshot.event_definitions) == 26
     goals = [d for d in sample_snapshot.event_definitions if d.name == "Goal"]
     assert len(goals) == 2
     assert {g.short_name for g in goals} == {"G", "GC"}
@@ -759,12 +765,12 @@ def test_orchestrator_records_pass2_usage_once_on_recovered_parse_failure(
                         total_tokens=52_000,
                     ),
                 )
-            # The second event is a field-player Turnover; goalkeeper #1 may still commit one.
+            # The second event is a field-player Steal: a role-valid field cap resolves it (#210).
             return CapResolutionResult(
-                resolved_cap_number=1,
+                resolved_cap_number=7,
                 confidence=0.95,
-                candidate_scores={1: 0.95},
-                reasoning="Clear cap #1",
+                candidate_scores={7: 0.95},
+                reasoning="Clear cap #7",
                 token_usage=GeminiTokenUsage(
                     call_count=1,
                     prompt_tokens=60_000,
@@ -786,7 +792,7 @@ def test_orchestrator_records_pass2_usage_once_on_recovered_parse_failure(
     orchestrator = VideoAnalysisOrchestrator(
         settings=settings,
         ffmpeg_client=MockFFmpegClient(),  # type: ignore[arg-type]
-        pass1_analyzer=FieldPlayerPass1Analyzer(),
+        pass1_analyzer=NonBallActionPass1Analyzer(),
         detector=MockDetector(),
         cap_resolver=FailingParseCapResolver(),
     )
@@ -1469,12 +1475,12 @@ def test_model_metadata_reports_all_three_slots_and_verifier_unused_without_a_ve
     draft = _orchestrator_with(tmp_path).run(sample_job_request)
     metadata = draft.model_metadata
     assert metadata.pass1_vlm_model == "gemini-4-hydrogen"
-    assert metadata.pass2_cap_model == "gemini-3.5-flash-lite"
+    assert metadata.pass2_cap_model == "gemini-3.8-flash"
     assert metadata.verifier_model == "gemini-4-hydrogen"
     usage = draft.diagnostics.gemini_usage
     assert usage.verifier.model == "gemini-4-hydrogen"
     assert usage.verifier.usage.call_count == 0
-    assert usage.pass2.model == "gemini-3.5-flash-lite"
+    assert usage.pass2.model == "gemini-3.8-flash"
 
 
 def test_gemini_job_scope_budget_is_applied_per_job_through_worker_threads(

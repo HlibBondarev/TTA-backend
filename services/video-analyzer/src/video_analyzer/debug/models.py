@@ -20,6 +20,7 @@ from video_analyzer.pass1.anchor_decisions import AnchorDecisionKind
 from video_analyzer.pass1.goal_linker import GoalLinkOutcome
 from video_analyzer.pass1.models import ActingTeam, AttackDirection, GoalSide, Pass1ChunkResult
 from video_analyzer.schemas.draft import CamelCaseModel, GeminiTokenUsage, TimeAnchorType
+from video_analyzer.sport.profile import GoalCue, StoppageReason
 from video_analyzer.verifier.models import GoalCauseStatus, VerdictKind, VerdictStatus
 
 ARTIFACT_SCHEMA_VERSION: int = 1
@@ -160,6 +161,8 @@ class AnchorInputRecord(CamelCaseModel):
     type: TimeAnchorType
     confidence: float
     evidence: str | None = None
+    # Absent in artifacts written before #211.
+    stoppage_reason: StoppageReason | None = None
 
 
 class AnchorOutputRecord(CamelCaseModel):
@@ -173,6 +176,8 @@ class AnchorOutputRecord(CamelCaseModel):
     needs_review: bool
     evidence: str | None = None
     source_input_ids: list[int] = Field(default_factory=list)
+    # Absent in artifacts written before #211.
+    stoppage_reason: StoppageReason | None = None
 
 
 class AnchorDecisionRecord(CamelCaseModel):
@@ -222,6 +227,13 @@ class VerdictArtifactRecord(CamelCaseModel):
     actor_cap_color: str | None = None
     confidence: float | None = None
     rationale: str | None = None
+    # Stoppage reason the verifier reported (#211); absent in earlier artifacts.
+    stoppage_reason: StoppageReason | None = None
+    # Post-goal cues the verifier reported for a goal clip (#212); absent in earlier artifacts.
+    goal_cues: list[GoalCue] | None = None
+    # Actor box and clip-relative time the verifier reported (#213); absent in earlier artifacts.
+    actor_bbox_normalized: list[float] | None = None
+    actor_time_sec: float | None = None
     final_label: str | None = None
     final_event_definition_id: UUID | None = None
     final_video_time_sec: float | None = None
@@ -253,6 +265,10 @@ class GoalCauseArtifactRecord(CamelCaseModel):
     cause_video_time_sec: float | None = None
     confidence: float | None = None
     rationale: str | None = None
+    # Sanitized actor box of the cause and the absolute video time it was localized at (#213);
+    # absent in earlier artifacts.
+    actor_bbox_normalized: list[float] | None = None
+    actor_time_sec: float | None = None
 
 
 class GoalCausesArtifact(_Artifact):

@@ -114,10 +114,9 @@ def test_goalkeeper_fallback_ranking_depends_on_the_profile() -> None:
     goalkeeper_error = _unresolved_fallback("Goalkeeper Error", WaterPoloProfile())
     neutral = _unresolved_fallback("Save", DefaultProfile())
 
-    # Goalkeeper Error keeps the role heuristic: goalkeepers first, then the field players.
-    assert [c.cap_number for c in goalkeeper_error[:2]] == [1, 13]
-    assert goalkeeper_error[0].reason == "Goalkeeper role heuristic"
-    assert goalkeeper_error[2].reason == "Roster fallback"
+    # Goalkeeper Error keeps the role heuristic and lists the goalkeepers only (#210).
+    assert [c.cap_number for c in goalkeeper_error] == [1, 13]
+    assert {c.reason for c in goalkeeper_error} == {"Goalkeeper role heuristic"}
     assert {c.reason for c in neutral} == {"Team lineup candidate"}
 
 
@@ -136,7 +135,7 @@ def test_prompt_codes_are_unique_deterministic_and_bijective_with_ids() -> None:
 
     assert [d.prompt_code for d in first] == [d.prompt_code for d in second]
     codes = [d.prompt_code for d in first]
-    assert len(codes) == len(set(codes)) == 34
+    assert len(codes) == len(set(codes)) == 26
     assert {d.event_definition_id for d in first} == {d.id for d in definitions}
     assert [d.event_definition_id for d in first] == [d.id for d in definitions]
     assert all(c.startswith("EVT_") and c.endswith(("_POS", "_NEG")) for c in codes)

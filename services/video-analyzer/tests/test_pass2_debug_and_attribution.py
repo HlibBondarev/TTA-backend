@@ -24,6 +24,7 @@ from video_analyzer.pass2.failure_reasons import (
     REVIEW_OCR_CAP_COLOR_MISMATCH,
     Pass2FailureReason,
 )
+from video_analyzer.pass2.refined_matching import FRAME_EVIDENCE_SCHEMA_VERSION
 from video_analyzer.pass2.team_classifier import TeamClassifier
 from video_analyzer.pipeline.orchestrator import VideoAnalysisOrchestrator
 from video_analyzer.schemas.draft import PipelineDiagnostics
@@ -363,7 +364,6 @@ def _overlay_fixture(tmp_path: Path, sample_job_request: AnalyzeJobRequest):
         probe=None,  # type: ignore[arg-type]
         request=sample_job_request,
         analysis=build_analysis_context(sample_job_request.match_snapshot),
-        allowed_caps=[],
         cap_color_hint=None,
         cancel_event=None,
         debug_dir=tmp_path / "overlay",
@@ -421,19 +421,31 @@ def test_chosen_bbox_on_frame_picks_the_observation_of_the_requested_frame() -> 
 # ------------------------------------------------------------- per-frame evidence (#183)
 
 
-def test_debug_records_persist_per_frame_evidence_without_refinement_by_default(
+def test_debug_records_persist_per_frame_evidence_without_refinement_when_disabled(
     sample_job_request: AnalyzeJobRequest, tmp_path: Path
 ) -> None:
     plain_dir = tmp_path / "plain"
     plain_dir.mkdir()
-    draft, debug_dir = _run(sample_job_request, tmp_path, detector=_LabelDetector("White team"))
+    draft, debug_dir = _run(
+        sample_job_request,
+        tmp_path,
+        detector=_LabelDetector("White team"),
+        pass2_refined_actor_matching=False,
+    )
     plain, _ = _run(
-        sample_job_request, plain_dir, debug=False, detector=_LabelDetector("White team")
+        sample_job_request,
+        plain_dir,
+        debug=False,
+        detector=_LabelDetector("White team"),
+        pass2_refined_actor_matching=False,
     )
 
     payload = _event_json(debug_dir, 1)
     evidence = payload["frameEvidence"]
-    assert evidence["schemaVersion"] == 1
+    assert evidence["schemaVersion"] == FRAME_EVIDENCE_SCHEMA_VERSION
+    assert len(evidence["frameWarps"]) == len(evidence["tracks"][0]["observations"])
+    assert "ballCandidates" in evidence
+    assert "ball" not in evidence
     assert evidence["tracks"][0]["teamClass"] == "tracked"
     assert evidence["tracks"][0]["observations"]
     assert "refinedMatch" not in payload
@@ -472,24 +484,34 @@ class _TwoPlayerDetector(MockDetector):
 
 
 def _draft_bytes(request, tmp_path: Path, monkeypatch, *, debug: bool) -> tuple[bytes, int, int]:
-    """Deterministic draft bytes, team-classifier calls and paid cap-resolver calls of one run."""
+    """Deterministic draft bytes, classified tracklets and paid cap-resolver calls of one run."""
     counter = itertools.count(1)
-    monkeypatch.setattr(
-        "video_analyzer.pipeline.orchestrator.uuid4", lambda: UUID(int=next(counter))
-    )
-    classify_calls = []
-    original = TeamClassifier.classify
+    for target in (
+        "video_analyzer.pipeline.orchestrator.uuid4",
+        "video_analyzer.pass1.models.uuid4",
+    ):
+        monkeypatch.setattr(target, lambda: UUID(int=next(counter)))
+    classify_calls: list[int] = []
+    original = TeamClassifier.classify_tracklets
 
-    def spy(self, *args, **kwargs):
-        classify_calls.append(args[0].track_id)
-        return original(self, *args, **kwargs)
+    def spy(self, tracklets, *args, **kwargs):
+        ids = [tracklet.track_id for tracklet in tracklets]
+        # One full-window classification per tracklet, shared by matching and evidence (#205).
+        assert len(ids) == len(set(ids))
+        classify_calls.extend(ids)
+        return original(self, tracklets, *args, **kwargs)
 
-    monkeypatch.setattr(TeamClassifier, "classify", spy)
+    monkeypatch.setattr(TeamClassifier, "classify_tracklets", spy)
     resolver = _AlwaysSevenCapResolver()
     tmp_path.mkdir(exist_ok=True)
     request = request.model_copy(update={"video_start_utc": FIXED_START_UTC})
     draft, _ = _run(
-        request, tmp_path, debug=debug, detector=_TwoPlayerDetector(), cap_resolver=resolver
+        request,
+        tmp_path,
+        debug=debug,
+        detector=_TwoPlayerDetector(),
+        cap_resolver=resolver,
+        pass2_refined_actor_matching=False,
     )
     payload = draft.model_dump(mode="json", by_alias=True)
     payload["diagnostics"].pop("timingsSec")

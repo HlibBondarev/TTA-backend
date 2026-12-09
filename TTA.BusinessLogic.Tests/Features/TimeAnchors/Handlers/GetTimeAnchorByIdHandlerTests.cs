@@ -50,6 +50,7 @@ public class GetTimeAnchorByIdHandlerTests
         {
             Id = anchorId,
             MatchId = matchId,
+            TeamId = Guid.NewGuid(),
             PeriodNumber = 2,
             Type = TimeAnchorType.StoppageStart,
             Timestamp = DateTime.UtcNow
@@ -66,6 +67,7 @@ public class GetTimeAnchorByIdHandlerTests
         result.Should().NotBeNull();
         result.Id.Should().Be(anchorId);
         result.MatchId.Should().Be(existingAnchor.MatchId);
+        result.TeamId.Should().Be(existingAnchor.TeamId);
         result.PeriodNumber.Should().Be(existingAnchor.PeriodNumber);
         result.Type.Should().Be(existingAnchor.Type);
         result.Timestamp.Should().Be(existingAnchor.Timestamp);

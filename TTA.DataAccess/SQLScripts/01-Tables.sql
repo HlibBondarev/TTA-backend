@@ -306,12 +306,18 @@ CREATE INDEX ix_usereventpresets_userid ON usereventpresets (userid);
 CREATE TABLE timeanchors (
     id UUID PRIMARY KEY,
     matchid UUID NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+    -- Team perspective the anchor was recorded for (home or guest team of the match)
+    teamid UUID NOT NULL REFERENCES public.teams(id) ON DELETE CASCADE,
     periodnumber INT NOT NULL,
     type INT NOT NULL, -- Maps to TimeAnchorType Enum
     timestamp TIMESTAMPTZ NOT NULL,
     -- 0:PeriodStart, 1:PeriodEnd, 2:StoppageStart, 3:StoppageEnd
     CONSTRAINT chk_timeanchors_type CHECK (type BETWEEN 0 AND 3)
 );
+
+-- Composite index for team-scoped anchor timelines (per match, team and period, ordered by time)
+CREATE INDEX IF NOT EXISTS ix_timeanchors_match_team
+    ON public.timeanchors (matchid, teamid, periodnumber, timestamp);
 
 CREATE TABLE gameevents (
     id UUID PRIMARY KEY,

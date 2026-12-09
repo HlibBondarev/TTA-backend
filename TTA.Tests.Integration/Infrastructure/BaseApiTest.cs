@@ -103,6 +103,27 @@ public abstract class BaseApiTest : BaseIntegrationTest
     }
 
     /// <summary>
+    /// Executes a request with the test authentication handler disabled to simulate an anonymous caller,
+    /// restoring the previous authentication state afterwards.
+    /// </summary>
+    /// <typeparam name="T">The result type of the request.</typeparam>
+    /// <param name="request">The request to execute anonymously.</param>
+    /// <returns>The result of the request.</returns>
+    protected static async Task<T> ExecuteAnonymouslyAsync<T>(Func<Task<T>> request)
+    {
+        var previousAuthState = TestAuthHandler.IsEnabled;
+        try
+        {
+            TestAuthHandler.IsEnabled = false;
+            return await request();
+        }
+        finally
+        {
+            TestAuthHandler.IsEnabled = previousAuthState;
+        }
+    }
+
+    /// <summary>
     /// Disposes the HTTP client and test web application factory before resetting the database state.
     /// </summary>
     /// <returns>A task representing the asynchronous dispose operation.</returns>

@@ -1,4 +1,6 @@
-﻿using FluentAssertions;
+﻿using TTA.BusinessLogic.Features.Teams.DTOs;
+using TTA.BusinessLogic.Features.Clubs.DTOs;
+using FluentAssertions;
 using Npgsql;
 using System.Net;
 using System.Net.Http.Json;
@@ -234,6 +236,64 @@ public class ClubsControllerTests(DatabaseFixture fixture, ITestOutputHelper out
     }
 
     #endregion
+
+    #region Catalog Endpoints
+
+    private static readonly Guid TrainingClubId = Guid.Parse("11111111-1111-1111-1111-000000000001");
+    private static readonly Guid MariupolClubId = Guid.Parse("11111111-1111-1111-0238-000000000001");
+
+    /// <summary>
+    /// Verifies that the club catalog returns every seeded club.
+    /// </summary>
+    [Fact]
+    public async Task GetClubs_ShouldReturnAllSeededClubs()
+    {
+        // Arrange
+        await ApplySuperleagueSeedsAsync();
+
+        // Act
+        var response = await ExecuteAnonymouslyAsync(() => Client.GetAsync("/api/clubs"));
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        var result = await response.Content.ReadFromJsonAsync<List<ClubResponse>>(JsonOptions);
+        result.Should().HaveCount(7);
+        result.Should().Contain(c => c.Id == TrainingClubId && c.Name == "TTA Training Club");
+    }
+
+    /// <summary>
+    /// Verifies that the club teams endpoint returns the teams of a seeded club.
+    /// </summary>
+    [Fact]
+    public async Task GetClubTeams_ShouldReturnClubTeams_WhenClubExists()
+    {
+        // Arrange
+        await ApplySuperleagueSeedsAsync();
+
+        // Act
+        var response = await ExecuteAnonymouslyAsync(() => Client.GetAsync($"/api/clubs/{MariupolClubId}/teams"));
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        var result = await response.Content.ReadFromJsonAsync<List<TeamResponse>>(JsonOptions);
+        result.Should().ContainSingle().Which.ClubId.Should().Be(MariupolClubId);
+    }
+
+    /// <summary>
+    /// Verifies that the club teams endpoint returns 404 for an unknown club.
+    /// </summary>
+    [Fact]
+    public async Task GetClubTeams_ShouldReturnNotFound_WhenClubDoesNotExist()
+    {
+        // Act
+        var response = await ExecuteAnonymouslyAsync(() => Client.GetAsync($"/api/clubs/{Guid.NewGuid()}/teams"));
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.NotFound);
+    }
+
+    #endregion
+
 
     #region Helpers for Seeding
 

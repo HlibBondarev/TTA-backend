@@ -250,8 +250,9 @@ public class MatchRepository(IDbConnectionFactory connectionFactory)
         {
             id = a.Id,
             matchid = a.MatchId,
+            teamid = a.TeamId,
             periodnumber = a.PeriodNumber,
-            type = a.Type,
+            type = (int)a.Type,
             timestamp = a.Timestamp
         }));
 
@@ -265,10 +266,10 @@ public class MatchRepository(IDbConnectionFactory connectionFactory)
         }));
 
         var parameters = new DynamicParameters();
-        parameters.Add("p_match_id", matchId);
-        parameters.Add("p_events", eventsJson);
-        parameters.Add("p_anchors", anchorsJson);
-        parameters.Add("p_presences", presencesJson);
+        parameters.Add(SqlParameters.MatchId, matchId);
+        parameters.Add(SqlParameters.Events, eventsJson);
+        parameters.Add(SqlParameters.Anchors, anchorsJson);
+        parameters.Add(SqlParameters.Presences, presencesJson);
 
         using var connection = await OpenConnectionAsync(cancellationToken);
 

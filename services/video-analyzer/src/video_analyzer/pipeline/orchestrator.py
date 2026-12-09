@@ -9,7 +9,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -49,11 +49,30 @@ from video_analyzer.pass2.actor_matcher import (
     MIN_BALL_DETECTIONS,
     ActorMatcher,
     ActorMatchResult,
+    BallEvidence,
     MatchedTracklet,
 )
+from video_analyzer.pass2.assist_scorer_guard import (
+    ActorIdentity,
+    AssistScorerDecision,
+    RankedActor,
+    confident_cap,
+    decide_assist,
+    live_identity,
+    ranked_actors,
+    scorer_distinct_pairs,
+    scorer_identity,
+    tracklet_boxes,
+)
 from video_analyzer.pass2.auto_confirm_gates import verified_conflict_indices
+from video_analyzer.pass2.cap_color_retry import (
+    REVIEW_OCR_CAP_COLOR_RETRY,
+    CapColorRetry,
+    CapColorRetryStatus,
+    runner_up_actor,
+)
 from video_analyzer.pass2.cap_resolver import BaseCapResolver, CapResolutionResult
-from video_analyzer.pass2.color_constants import colors_match, normalize_color_name
+from video_analyzer.pass2.color_constants import cap_color_rejected
 from video_analyzer.pass2.crop_filters import CropSelectionContext
 from video_analyzer.pass2.crop_selector import CropSelector, SelectedCrops
 from video_analyzer.pass2.debug_artifacts import (
@@ -67,7 +86,9 @@ from video_analyzer.pass2.debug_artifacts import (
     write_summary_json,
 )
 from video_analyzer.pass2.failure_reasons import (
+    REVIEW_ASSIST_SAME_AS_SCORER,
     REVIEW_OCR_CAP_COLOR_MISMATCH,
+    REVIEW_SHOT_DIRECTION_INCONSISTENT,
     Pass2FailureReason,
     failure_reason_for_breaker,
 )
@@ -78,9 +99,19 @@ from video_analyzer.pass2.goalkeeper_attribution import (
     attribute_goalkeeper,
     collect_attributed_exclusions,
 )
-from video_analyzer.pass2.lineup_matcher import ActorEvidence, LineupMatcher, LineupMatchOutcome
+from video_analyzer.pass2.lineup_matcher import (
+    ActorEvidence,
+    LineupMatcher,
+    LineupMatchOutcome,
+    flag_for_review,
+)
+from video_analyzer.pass2.refined_matching import TimeRefinement, kept_ball_samples, scene_evidence
+from video_analyzer.pass2.roster_filter import role_allowed_caps
+from video_analyzer.pass2.scene_filter import SceneFilter
+from video_analyzer.pass2.shot_direction import ShotDirectionCheck, candidate_shot_direction
 from video_analyzer.pass2.team_classifier import TeamClass
-from video_analyzer.pass2.tracker import BoTSortTracker, TrackingResult
+from video_analyzer.pass2.time_anchoring import anchor_event_time, event_hint
+from video_analyzer.pass2.tracker import BoTSortTracker, TrackingResult, Tracklet
 from video_analyzer.pipeline.anchor_refinement import refine_segmented_anchors
 from video_analyzer.pipeline.budget_scaling import ScaledJobLimits, scale_job_limits
 from video_analyzer.pipeline.orientation_stage import OrientationResolution, OrientationStage
@@ -95,6 +126,7 @@ from video_analyzer.schemas.draft import (
     DraftEvent,
     DraftTimeAnchor,
     GeminiTokenUsage,
+    GeminiUsageDiagnostics,
     ModelMetadata,
     PipelineDiagnostics,
     VideoAnalysisDraft,
@@ -102,6 +134,7 @@ from video_analyzer.schemas.draft import (
 )
 from video_analyzer.schemas.request import AnalyzeJobRequest
 from video_analyzer.sport.context import AnalysisContext, build_analysis_context
+from video_analyzer.sport.profile import Pass2Window
 from video_analyzer.usage import build_gemini_usage_diagnostics
 from video_analyzer.verifier.base import BaseEventVerifier
 from video_analyzer.verifier.models import VerificationResult
@@ -163,6 +196,22 @@ class _PreparedEvent:
     match_result: ActorMatchResult | None = None
     matched_summary: dict[str, object] | None = None
     crop_report: list[dict[str, object]] = field(default_factory=list)
+    # Role window the frames were extracted for and the anchored event time (#205).
+    pass2_window: Pass2Window | None = None
+    time_anchor: TimeRefinement | None = None
+    # Guardrail evidence (#207): ball evidence of the pick and the shot-direction check.
+    actor_ball_evidence: BallEvidence | None = None
+    shot_direction: ShotDirectionCheck | None = None
+    # Runner-up crops for the single cap color retry (#208); released after Phase B.
+    retry_actor: RankedActor | None = None
+    retry_crops: SelectedCrops | None = None
+
+    @property
+    def matching_time_sec(self) -> float:
+        """Time matching, crops and the overlay centre on: the anchored, else the Pass 1 time."""
+        if self.time_anchor is not None:
+            return self.time_anchor.refined_time_sec
+        return self.candidate.video_time_sec
 
 
 @dataclass(slots=True)
@@ -176,6 +225,8 @@ class _CapOutcome:
     used_fallback: bool = False
     blocked_by_breaker: bool = False
     warnings: list[str] = field(default_factory=list)
+    retry: CapColorRetry | None = None
+    """The single cap OCR retry after a cap color mismatch (#208); ``None`` when none ran."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,7 +237,6 @@ class _Pass2Context:
     probe: VideoProbeResult
     request: AnalyzeJobRequest
     analysis: AnalysisContext
-    allowed_caps: list[int]
     cap_color_hint: str | None
     cancel_event: threading.Event | None
     debug_dir: Path | None
@@ -194,8 +244,22 @@ class _Pass2Context:
     lead_to_goal_indices: frozenset[int] = frozenset()
     # 1-based indices of verified Pass 2 events with another verified event within 1.0 s.
     conflict_indices: frozenset[int] = frozenset()
+    # 0-based (cause, goal) positions of the linked assists the scorer guard checks (#207).
+    scorer_pairs: tuple[tuple[int, int], ...] = ()
     # Verified stoppage intervals per period: goalkeeper exclusions are timed in active play.
     stoppage_intervals: Mapping[int, Sequence[Interval]] = field(default_factory=dict)
+    # Replay only (#206): never call a cap resolver; actors and frame evidence are still produced.
+    skip_ocr: bool = False
+
+    def needs_scorer_evidence(self, event_index: int) -> bool:
+        """The event is a goal linked to an assist: keep its per-frame evidence (#207)."""
+        return any(goal + 1 == event_index for _, goal in self.scorer_pairs)
+
+    def allowed_caps_for(self, candidate: Pass1EventCandidate) -> list[int]:
+        """Cap numbers a reading for ``candidate`` may resolve to: the role-valid roster (#210)."""
+        return role_allowed_caps(
+            self.analysis.lineup, candidate.definition.event_definition_id, self.analysis.profile
+        )
 
     def is_goalkeeper_role(self, candidate: Pass1EventCandidate) -> bool:
         """True for strict goalkeeper events, attributed from the lineup role (#180)."""
@@ -275,6 +339,32 @@ class _ProgressTracker:
             self._done += units
             pct = self._base + int((self._done / self._total) * self._span)
             self._callback(stage or self._stage, pct)
+
+
+@dataclass(frozen=True, slots=True)
+class Pass2ReplayJob:
+    """Inputs of :meth:`VideoAnalysisOrchestrator.replay_pass2` rebuilt from saved artifacts."""
+
+    video_path: Path
+    request: AnalyzeJobRequest
+    candidates: Sequence[Pass1EventCandidate]
+    video_start_utc: datetime
+    debug_dir: Path
+    lead_to_goal_causes: frozenset[int] = frozenset()
+    stoppage_intervals: Mapping[int, Sequence[Interval]] = field(default_factory=dict)
+    skip_ocr: bool = False
+    progress_callback: Callable[[str, int], None] | None = None
+
+
+@dataclass(slots=True)
+class Pass2ReplayOutcome:
+    """What a Pass 2 replay contributes: events plus usage diagnostics."""
+
+    events: list[DraftEvent]
+    windows_processed: int
+    warnings: list[str]
+    timings: dict[str, float]
+    gemini_usage: GeminiUsageDiagnostics
 
 
 class VideoAnalysisOrchestrator:
@@ -430,6 +520,7 @@ class VideoAnalysisOrchestrator:
                 chunk_results=chunk_results,
                 total_duration_sec=probe.duration_sec,
                 period_rules=period_rules,
+                stoppage_clock_rule=analysis.profile.stoppage_clock_rule,
             )
             anchor_cands = reconciliation.anchors
             warnings.extend(reconciliation.warnings)
@@ -577,6 +668,58 @@ class VideoAnalysisOrchestrator:
                     orientation=oriented.diagnostics,
                 ),
             )
+
+    def replay_pass2(self, replay: Pass2ReplayJob) -> Pass2ReplayOutcome:
+        """Run only the Pass 2 stage on rebuilt candidates (no Pass 1, verifier or video upload).
+
+        Used by ``replay-pass2`` (#206): the candidates, goal causes and stoppages come from the
+        saved artifacts of an earlier run. Gemini cap OCR is skipped when ``replay.skip_ocr``.
+
+        Raises:
+            JobCancelledError: When ffmpeg is cancelled.
+        """
+        scope = GeminiJobScope(
+            max_calls=self._settings.gemini_max_calls_per_job,
+            max_cost_usd=self._settings.gemini_max_estimated_cost_usd,
+        )
+        warnings: list[str] = []
+        with job_scope(scope):
+            probe = self._ffmpeg.probe(replay.video_path)
+            self._apply_duration_scaled_limits(scope, probe)
+            result = self._run_pass2(
+                video_path=replay.video_path,
+                probe=probe,
+                request=replay.request,
+                analysis=build_analysis_context(
+                    replay.request.match_snapshot, replay.request.runtime_hints
+                ),
+                candidates=list(replay.candidates),
+                video_start_utc=replay.video_start_utc,
+                cancel_event=None,
+                progress_callback=replay.progress_callback,
+                debug_dir=replay.debug_dir,
+                warnings=warnings,
+                lead_to_goal_causes=replay.lead_to_goal_causes,
+                stoppage_intervals=replay.stoppage_intervals,
+                skip_ocr=replay.skip_ocr,
+            )
+            warnings.extend(self._breaker_warnings(scope))
+        usage = build_gemini_usage_diagnostics(
+            pass1_model=self._settings.gemini_pass1_model,
+            pass1_usages=[],
+            pass2_model=self._settings.gemini_pass2_model,
+            pass2_usages=result.usages,
+            pricing_table=self._settings.resolved_gemini_model_pricing,
+            verifier_model=self._settings.gemini_verifier_model,
+            verifier_usages=[],
+        )
+        return Pass2ReplayOutcome(
+            events=result.events,
+            windows_processed=result.windows_processed,
+            warnings=warnings,
+            timings=result.timings,
+            gemini_usage=usage,
+        )
 
     def _replay_recorder(
         self,
@@ -784,8 +927,12 @@ class VideoAnalysisOrchestrator:
         warnings: list[str],
         lead_to_goal_causes: frozenset[int] = frozenset(),
         stoppage_intervals: Mapping[int, Sequence[Interval]] | None = None,
+        skip_ocr: bool = False,
     ) -> _Pass2Result:
         """Resolve actors and build draft events; ``lead_to_goal_causes`` are 0-based indices.
+
+        ``skip_ocr`` skips every cap resolver call (tracking, time anchoring and crop selection
+        still run), so caps stay unresolved.
 
         ``stoppage_intervals`` are the verified stoppages per period, as the goal linker uses
         them; the goalkeeper attribution measures exclusions in active play time with them.
@@ -795,7 +942,6 @@ class VideoAnalysisOrchestrator:
             probe=probe,
             request=request,
             analysis=analysis,
-            allowed_caps=sorted({entry.number for entry in analysis.lineup}),
             cap_color_hint=analysis.tracked_cap_color_hint,
             cancel_event=cancel_event,
             debug_dir=debug_dir,
@@ -804,6 +950,10 @@ class VideoAnalysisOrchestrator:
                 index + 1 for index in verified_conflict_indices(candidates)
             ),
             stoppage_intervals=dict(stoppage_intervals or {}),
+            skip_ocr=skip_ocr,
+            scorer_pairs=tuple(
+                scorer_distinct_pairs(candidates, lead_to_goal_causes, analysis.profile)
+            ),
         )
         result = _Pass2Result()
         if request.analysis_options.skip_pass2:
@@ -821,6 +971,8 @@ class VideoAnalysisOrchestrator:
             warnings.extend(outcome.warnings)
             if outcome.token_usage is not None:
                 result.usages.append(outcome.token_usage)
+            if outcome.retry is not None and outcome.retry.token_usage is not None:
+                result.usages.append(outcome.retry.token_usage)
         result.events = self._finish_events(prepared, outcomes, ctx, video_start_utc, counters)
         warnings.extend(self._attribution_summary(counters, debug_dir))
         warnings.extend(self._fallback_summary(outcomes, result.events))
@@ -842,11 +994,14 @@ class VideoAnalysisOrchestrator:
         """
         finished: dict[int, DraftEvent] = {}
         goalkeeper_positions: list[int] = []
+        assist_decisions = self._assist_scorer_decisions(prepared, outcomes, ctx)
         for position, (item, outcome) in enumerate(zip(prepared, outcomes, strict=True)):
             if ctx.is_goalkeeper_role(item.candidate):
                 goalkeeper_positions.append(position)
                 continue
-            finished[position] = self._finish_event(item, outcome, ctx, video_start_utc, counters)
+            finished[position] = self._finish_event(
+                item, outcome, ctx, video_start_utc, counters, assist_decisions.get(position)
+            )
         if goalkeeper_positions:
             goalkeeper_ctx = self._goalkeeper_context(prepared, finished, ctx)
             for position in goalkeeper_positions:
@@ -854,6 +1009,45 @@ class VideoAnalysisOrchestrator:
                     prepared[position], goalkeeper_ctx, ctx, video_start_utc, counters
                 )
         return [finished[position] for position in range(len(prepared))]
+
+    @classmethod
+    def _assist_scorer_decisions(
+        cls,
+        prepared: list[_PreparedEvent],
+        outcomes: list[_CapOutcome],
+        ctx: _Pass2Context,
+    ) -> dict[int, AssistScorerDecision]:
+        """``ASSIST_SAME_AS_SCORER`` verdict of every linked assist, keyed by 0-based position.
+
+        Runs once every event has its pick and cap reading, because an assist and its goal may
+        be resolved in different Pass 2 batches. An event with an accepted cap color retry
+        (#208) is identified by the runner-up it was resolved to, not by its rejected pick.
+        """
+        profile = ctx.analysis.profile
+        min_confidence = ctx.request.analysis_options.min_cap_confidence
+        decisions: dict[int, AssistScorerDecision] = {}
+        for cause, goal in ctx.scorer_pairs:
+            assist = prepared[cause]
+            tracklets = assist.tracking.tracklets if assist.tracking is not None else []
+            assist_identity = _retry_identity(assist, outcomes[cause], min_confidence)
+            if assist_identity is None:
+                assist_cap = cls._color_checked_cap(assist.candidate, outcomes[cause], ctx)
+                assist_identity = live_identity(assist.match_result, assist_cap, min_confidence)
+            goal_identity = _retry_identity(prepared[goal], outcomes[goal], min_confidence)
+            if goal_identity is None:
+                goal_cap = cls._color_checked_cap(prepared[goal].candidate, outcomes[goal], ctx)
+                goal_identity = scorer_identity(
+                    prepared[goal].match_result, goal_cap, min_confidence
+                )
+            decisions[cause] = decide_assist(
+                assist_identity,
+                goal_identity,
+                ranked_actors(assist.match_result),
+                {tracklet.track_id: tracklet_boxes(tracklet) for tracklet in tracklets},
+                prepared[goal].event_index,
+                profile.pass2_guardrails,
+            )
+        return decisions
 
     @staticmethod
     def _goalkeeper_context(
@@ -888,6 +1082,8 @@ class VideoAnalysisOrchestrator:
         """Attribute a strict goalkeeper event from the lineup role (no tracking, crops or OCR)."""
         attribution = attribute_goalkeeper(item.candidate, goalkeeper_ctx)
         lineup = self._goalkeeper_lineup_outcome(attribution)
+        if ctx.skip_ocr:
+            lineup = replace(lineup, match_lineup_id=None, resolved_cap_number=None)
         counters.record_event(None, False, MIN_BALL_DETECTIONS)
         if ctx.debug_dir is not None:
             self._write_event_json(
@@ -1014,6 +1210,7 @@ class VideoAnalysisOrchestrator:
             ) or Pass2FailureReason.NO_PLAYER_TRACKLET_MATCHED
         else:
             self._select_crops(prepared, matched, frames, ctx)
+            self._select_retry_crops(prepared, frames, ctx)
         self._write_detection_overlay(prepared, frames, matched, ctx)
         return prepared
 
@@ -1025,7 +1222,7 @@ class VideoAnalysisOrchestrator:
         ctx: _Pass2Context,
     ) -> None:
         """Write the all-detections overlay, also for unmatched and no-crop events."""
-        frame = nearest_frame(frames, prepared.candidate.video_time_sec)
+        frame = nearest_frame(frames, prepared.matching_time_sec)
         if ctx.debug_dir is None or frame is None or prepared.tracking is None:
             return
         write_detection_overlay(
@@ -1039,13 +1236,19 @@ class VideoAnalysisOrchestrator:
 
     def _extract_frames(self, prepared: _PreparedEvent, ctx: _Pass2Context) -> list[ExtractedFrame]:
         opts = ctx.request.analysis_options
+        default = Pass2Window.symmetric(opts.pass2_window_half_sec)
+        window = ctx.analysis.profile.pass2_window(
+            prepared.candidate.definition.event_definition_id, default
+        )
+        prepared.pass2_window = window
         with self._extraction_slot(ctx.cancel_event):
             # Timed inside the slot so queueing behind other windows is not counted as decoding.
             started = time.monotonic()
             frames = self._ffmpeg.extract_window_frames(
                 video_path=ctx.video_path,
-                center_sec=prepared.candidate.video_time_sec,
-                half_window_sec=opts.pass2_window_half_sec,
+                # An asymmetric role window is the symmetric window around its own centre.
+                center_sec=prepared.candidate.video_time_sec + window.center_offset_sec,
+                half_window_sec=window.span_sec / 2.0,
                 total_duration_sec=ctx.probe.duration_sec,
                 sample_fps=opts.pass2_sample_fps,
                 frame_width=ctx.probe.width,
@@ -1055,6 +1258,8 @@ class VideoAnalysisOrchestrator:
                 cancel_event=ctx.cancel_event,
             )
             prepared.timings.extraction_sec = time.monotonic() - started
+        if window != default:
+            _log_role_window(prepared, window, default, len(frames), opts.pass2_sample_fps)
         return frames
 
     def _track_and_match(
@@ -1070,11 +1275,20 @@ class VideoAnalysisOrchestrator:
             timed_detector,
             ctx.analysis.profile.cap_zone_geometry,
             ctx.analysis.profile.max_balls_per_frame,
+            self._scene_filter(ctx),
         )
         elapsed = time.monotonic() - started
         prepared.tracking = tracking
         prepared.timings.detection_sec = timed_detector.elapsed_sec
         prepared.timings.tracking_sec = max(0.0, elapsed - timed_detector.elapsed_sec)
+        prepared.time_anchor = self._anchor_time(prepared, tracking, frames[0], ctx)
+        prepared.shot_direction = candidate_shot_direction(
+            prepared.candidate,
+            ctx.analysis.profile,
+            kept_ball_samples(tracking.ball_detections),
+            prepared.time_anchor,
+            (frames[0].native_width, frames[0].native_height),
+        )
 
         match_result = self._actor_matcher.match_detailed(
             candidate=prepared.candidate,
@@ -1084,9 +1298,14 @@ class VideoAnalysisOrchestrator:
             frame_height=frames[0].native_height,
             frames=frames,
             ball_detections=tracking.ball_detections,
-            collect_frame_evidence=ctx.debug_dir is not None,
+            collect_frame_evidence=(
+                ctx.debug_dir is not None or ctx.needs_scorer_evidence(prepared.event_index)
+            ),
+            scene=scene_evidence(tracking),
+            time_anchor=prepared.time_anchor,
         )
         prepared.match_result = match_result
+        prepared.actor_ball_evidence = match_result.ball_evidence()
         matched = match_result.matched
         if matched is not None:
             prepared.has_spatial_hint = matched.has_spatial_hint
@@ -1100,8 +1319,50 @@ class VideoAnalysisOrchestrator:
                 "teamClass": str(matched.team_class),
                 "isTied": matched.is_tied,
                 "runnerUpMargin": matched.runner_up_margin,
+                "teamDiagnostics": list(
+                    matched.team_evidence.diagnostics if matched.team_evidence else ()
+                ),
+                "ballEvidence": (
+                    prepared.actor_ball_evidence.to_debug_dict()
+                    if prepared.actor_ball_evidence is not None
+                    else None
+                ),
             }
         return matched
+
+    def _anchor_time(
+        self,
+        prepared: _PreparedEvent,
+        tracking: TrackingResult,
+        frame: ExtractedFrame,
+        ctx: _Pass2Context,
+    ) -> TimeRefinement:
+        """Time anchoring stage (#205): the ball release in the role window, before matching.
+
+        Runs on the kept ball detections and the Pass 1 hint only, whatever
+        ``PASS2_REFINED_ACTOR_MATCHING`` says. With ``PASS2_TIME_ANCHORING=false`` or without a
+        detectable release, the Pass 1 time is kept.
+        """
+        hint = event_hint(prepared.candidate, ctx.analysis.profile, prepared.pass2_window)
+        return anchor_event_time(
+            hint,
+            tracking.ball_detections,
+            frame.native_width,
+            frame.native_height,
+            enabled=self._settings.pass2_time_anchoring,
+        )
+
+    def _scene_filter(self, ctx: _Pass2Context) -> SceneFilter | None:
+        """#204 water and world-static suppression of this job, or ``None`` when disabled."""
+        if not self._settings.pass2_scene_filter:
+            return None
+        profile = ctx.analysis.profile
+        pool_roi = ctx.request.runtime_hints.pool_roi
+        return SceneFilter(
+            ball=profile.ball_filter_spec,
+            water=profile.water_mask_spec,
+            pool_roi=tuple(pool_roi) if pool_roi else None,
+        )
 
     def _select_crops(
         self,
@@ -1115,7 +1376,7 @@ class VideoAnalysisOrchestrator:
             tracklet=matched.tracklet,
             frames=frames,
             max_crops=ctx.request.analysis_options.pass2_max_crops_per_track,
-            selection_context=self._crop_selection_context(prepared, matched, ctx),
+            selection_context=self._crop_selection_context(prepared, matched.tracklet, ctx),
             observation_report=prepared.crop_report,
         )
         prepared.timings.crop_selection_sec = time.monotonic() - started
@@ -1133,18 +1394,48 @@ class VideoAnalysisOrchestrator:
                 obs=matched.nearest_observation,
             )
 
+    def _select_retry_crops(
+        self,
+        prepared: _PreparedEvent,
+        frames: list[ExtractedFrame],
+        ctx: _Pass2Context,
+    ) -> None:
+        """Select the runner-up's crops for the single cap color retry (#208).
+
+        Runs while the window frames are still decoded, so Phase B can retry without decoding
+        again. Skipped with ``--skip-ocr``, when the retry is disabled, without crops of the
+        pick, and without an eligible runner-up.
+        """
+        if ctx.skip_ocr or not self._settings.pass2_cap_color_retry:
+            return
+        if prepared.selected_crops is None or prepared.tracking is None:
+            return
+        actor = runner_up_actor(prepared.match_result)
+        tracklet = _tracklet_by_id(prepared.tracking.tracklets, actor)
+        if actor is None or tracklet is None:
+            return
+        started = time.monotonic()
+        prepared.retry_crops = self._crop_selector.select_and_build_sheet(
+            tracklet=tracklet,
+            frames=frames,
+            max_crops=ctx.request.analysis_options.pass2_max_crops_per_track,
+            selection_context=self._crop_selection_context(prepared, tracklet, ctx),
+        )
+        prepared.timings.crop_selection_sec += time.monotonic() - started
+        prepared.retry_actor = actor if prepared.retry_crops is not None else None
+
     @staticmethod
     def _crop_selection_context(
         prepared: _PreparedEvent,
-        matched: MatchedTracklet,
+        tracklet: Tracklet,
         ctx: _Pass2Context,
     ) -> CropSelectionContext:
-        """Collect the event evidence used to filter and rank crops of the matched tracklet."""
+        """Collect the event evidence used to filter and rank crops of ``tracklet``."""
         analysis = ctx.analysis
         profile = analysis.profile
         tracklets = prepared.tracking.tracklets if prepared.tracking else []
         return CropSelectionContext(
-            event_time_sec=prepared.candidate.video_time_sec,
+            event_time_sec=prepared.matching_time_sec,
             geometry=profile.cap_zone_geometry,
             expected_color=profile.expected_actor_cap_color(
                 prepared.candidate.definition.event_definition_id, analysis.tracked_cap_color_hint
@@ -1152,7 +1443,7 @@ class VideoAnalysisOrchestrator:
             opponent_color=analysis.hints.opponent_cap_color_hint,
             tracked_color=analysis.tracked_cap_color_hint,
             goalkeeper_color=profile.goalkeeper_cap_color,
-            other_tracklets=tuple(t for t in tracklets if t.track_id != matched.tracklet.track_id),
+            other_tracklets=tuple(t for t in tracklets if t.track_id != tracklet.track_id),
         )
 
     # -------------------------------------------------------- Pass 2 / Phase B
@@ -1175,10 +1466,13 @@ class VideoAnalysisOrchestrator:
         def resolve(item: _PreparedEvent) -> _CapOutcome:
             try:
                 outcome = self._resolve_cap(item, ctx, state)
+                outcome = self._retry_cap_color(item, outcome, ctx, state)
             finally:
-                # Release the crop bundle as soon as its outcome is recorded; later stages only
-                # need the outcome, so memory does not accumulate across a long match.
+                # Release the crop bundles as soon as the outcome is recorded; later stages only
+                # need the outcome, so memory does not accumulate across a long match. Releasing
+                # the runner-up bundle also makes a second retry of the event impossible.
                 item.selected_crops = None
+                item.retry_crops = None
             progress.advance("pass2_cap_resolution", _PHASE_B_PROGRESS_UNITS)
             return outcome
 
@@ -1195,12 +1489,12 @@ class VideoAnalysisOrchestrator:
         ctx: _Pass2Context,
         state: _CapBreakerState,
     ) -> _CapOutcome:
-        if item.selected_crops is None:
+        if item.selected_crops is None or ctx.skip_ocr:
             return _CapOutcome(failure_reason=item.failure_reason)
 
         started = time.monotonic()
         try:
-            result, used_fallback = self._invoke_cap_resolver(item, ctx, state)
+            result, used_fallback = self._invoke_cap_resolver(item, item.selected_crops, ctx, state)
             outcome = _CapOutcome(
                 cap_result=result,
                 token_usage=result.token_usage,
@@ -1223,40 +1517,108 @@ class VideoAnalysisOrchestrator:
         outcome.elapsed_sec = time.monotonic() - started
         return outcome
 
+    def _retry_cap_color(
+        self,
+        item: _PreparedEvent,
+        outcome: _CapOutcome,
+        ctx: _Pass2Context,
+        state: _CapBreakerState,
+    ) -> _CapOutcome:
+        """Read the runner-up's cap once when the pick's reading failed the color guard (#208).
+
+        At most one extra resolver call per event: this method is the only caller for the
+        runner-up bundle, Phase B calls it once per event, and the bundle is released right
+        after. ``--skip-ocr`` never reaches a resolver.
+        """
+        crops, actor = item.retry_crops, item.retry_actor
+        if ctx.skip_ocr or crops is None or actor is None:
+            return outcome
+        if outcome.cap_result is None or not self._reading_rejected(
+            item.candidate, outcome.cap_result, ctx
+        ):
+            return outcome
+        started = time.monotonic()
+        outcome.retry = self._run_cap_color_retry(item, crops, actor, ctx, state)
+        outcome.elapsed_sec += time.monotonic() - started
+        logger.info(
+            "Pass 2 event #%d: cap color mismatch on the pick; retry on runner-up track %d: %s.",
+            item.event_index,
+            actor.track_id,
+            outcome.retry.status,
+        )
+        return outcome
+
+    def _run_cap_color_retry(
+        self,
+        item: _PreparedEvent,
+        crops: SelectedCrops,
+        actor: RankedActor,
+        ctx: _Pass2Context,
+        state: _CapBreakerState,
+    ) -> CapColorRetry:
+        """One resolver call on the runner-up's crops; a failure keeps the first outcome."""
+        try:
+            result, _ = self._invoke_cap_resolver(
+                item, crops, ctx, state, fallback_after_attempt=False
+            )
+        except GeminiCallBlockedError as exc:
+            state.block(exc.reason, exc.detail)
+            return CapColorRetry(actor, CapColorRetryStatus.FAILED, error=str(exc.reason))
+        except Exception as exc:
+            logger.warning("Cap color retry failed for event #%d: %s", item.event_index, exc)
+            usage = getattr(exc, "token_usage", None)
+            return CapColorRetry(
+                actor,
+                CapColorRetryStatus.FAILED,
+                error=str(exc),
+                token_usage=usage if isinstance(usage, GeminiTokenUsage) else None,
+            )
+        rejected = self._reading_rejected(item.candidate, result, ctx)
+        status = CapColorRetryStatus.REJECTED if rejected else CapColorRetryStatus.ACCEPTED
+        return CapColorRetry(actor, status, result, token_usage=result.token_usage)
+
     def _invoke_cap_resolver(
         self,
         item: _PreparedEvent,
+        crops: SelectedCrops | None,
         ctx: _Pass2Context,
         state: _CapBreakerState,
+        *,
+        fallback_after_attempt: bool = True,
     ) -> tuple[CapResolutionResult, bool]:
-        """Call the primary resolver, or the local fallback once the Gemini breaker is open."""
+        """Call the primary resolver, or the local fallback once the Gemini breaker is open.
+
+        With ``fallback_after_attempt=False`` a failed primary call is re-raised instead of
+        falling back, so the call makes at most one resolver call (the #208 retry bound).
+        """
+        assert crops is not None
         if state.reason is None:
             try:
-                return self._call_resolver(self._cap_resolver, item, ctx), False
+                return self._call_resolver(self._cap_resolver, item, crops, ctx), False
             except GeminiCallBlockedError as exc:
                 state.block(exc.reason, exc.detail)
-                if self._fallback_cap_resolver is None:
+                if self._fallback_cap_resolver is None or not fallback_after_attempt:
                     raise
         if self._fallback_cap_resolver is None:
             assert state.reason is not None
             raise GeminiCallBlockedError("pass2", state.reason, state.detail)
         with state.fallback_lock:
-            return self._call_resolver(self._fallback_cap_resolver, item, ctx), True
+            return self._call_resolver(self._fallback_cap_resolver, item, crops, ctx), True
 
     @staticmethod
     def _call_resolver(
         resolver: BaseCapResolver,
         item: _PreparedEvent,
+        crops: SelectedCrops,
         ctx: _Pass2Context,
     ) -> CapResolutionResult:
-        assert item.selected_crops is not None
         profile = ctx.analysis.profile
         expected_color = profile.expected_actor_cap_color(
             item.candidate.definition.event_definition_id, ctx.cap_color_hint
         )
         return resolver.resolve(
-            selected_crops=item.selected_crops,
-            allowed_cap_numbers=ctx.allowed_caps,
+            selected_crops=crops,
+            allowed_cap_numbers=ctx.allowed_caps_for(item.candidate),
             cap_color_hint=expected_color or item.candidate.cap_color_hint,
             crop_subject=profile.pass2_crop_subject,
             occlusion_hint=profile.pass2_occlusion_hint,
@@ -1300,6 +1662,7 @@ class VideoAnalysisOrchestrator:
         ctx: _Pass2Context,
         video_start_utc: datetime,
         counters: Pass2Counters,
+        assist_decision: AssistScorerDecision | None = None,
     ) -> DraftEvent:
         """Resolve the lineup, build the draft event, and record debug data and counters."""
         analysis = ctx.analysis
@@ -1308,15 +1671,57 @@ class VideoAnalysisOrchestrator:
             cand.definition.event_definition_id, analysis.tracked_cap_color_hint
         )
         lineup = self._resolve_lineup(item, outcome, ctx, expected_color)
+        lineup = self._apply_guardrails(lineup, item, ctx, assist_decision)
+        # A retry only runs after the first reading failed the cap color guard.
+        color_rejected = lineup.gate_outcomes.get(REVIEW_OCR_CAP_COLOR_MISMATCH, False)
         counters.record_event(
             item.match_result,
-            lineup.gate_outcomes.get(REVIEW_OCR_CAP_COLOR_MISMATCH, False),
+            color_rejected or outcome.retry is not None,
             MIN_BALL_DETECTIONS,
         )
+        counters.record_retry(outcome.retry)
         if ctx.debug_dir is not None:
-            self._write_event_json(item, outcome, lineup, expected_color, ctx)
+            guardrails = self._guardrail_debug(item, assist_decision)
+            self._write_event_json(
+                item, outcome, lineup, expected_color, ctx, guardrails=guardrails
+            )
         is_lead_to_goal = item.event_index in ctx.lead_to_goal_indices
         return self._build_draft_event(cand, lineup, video_start_utc, is_lead_to_goal)
+
+    def _apply_guardrails(
+        self,
+        lineup: LineupMatchOutcome,
+        item: _PreparedEvent,
+        ctx: _Pass2Context,
+        assist_decision: AssistScorerDecision | None,
+    ) -> LineupMatchOutcome:
+        """Apply the review-only guardrails of #207 that need more than the event's own pick.
+
+        A shot flying away from its target goal and an assist that resolved to its scorer both
+        go to review. The flagged assist's candidates are the team lineup without the scorer:
+        its cap reading came from the scorer's crops.
+        """
+        shot = item.shot_direction
+        if shot is not None and shot.inconsistent:
+            lineup = flag_for_review(lineup, REVIEW_SHOT_DIRECTION_INCONSISTENT)
+        if assist_decision is None or not assist_decision.flagged:
+            return lineup
+        candidates = self._lineup_matcher.lineup_candidates(
+            item.candidate, ctx.analysis, assist_decision.scorer_caps
+        )
+        return flag_for_review(lineup, REVIEW_ASSIST_SAME_AS_SCORER, candidates)
+
+    @staticmethod
+    def _guardrail_debug(
+        item: _PreparedEvent, assist_decision: AssistScorerDecision | None
+    ) -> dict[str, object] | None:
+        """The #207 guardrail decisions for the debug record; ``None`` when none applied."""
+        guardrails: dict[str, object] = {}
+        if item.shot_direction is not None:
+            guardrails["shotDirection"] = item.shot_direction.to_debug_dict()
+        if assist_decision is not None:
+            guardrails["assistScorer"] = assist_decision.to_debug_dict()
+        return guardrails or None
 
     def _resolve_lineup(
         self,
@@ -1325,30 +1730,70 @@ class VideoAnalysisOrchestrator:
         ctx: _Pass2Context,
         expected_color: str | None,
     ) -> LineupMatchOutcome:
-        cand = item.candidate
+        retry = outcome.retry
+        if retry is not None and retry.accepted:
+            return self._retry_lineup(item, retry, ctx, expected_color)
         failure = item.failure_reason or outcome.failure_reason
+        ball = item.actor_ball_evidence
+        has_ball_evidence = ball.present if ball is not None else None
         evidence = (
             ActorEvidence(
                 item.actor_match_score,
                 item.actor_team_class or TeamClass.UNKNOWN,
                 item.actor_runner_up_margin,
+                has_ball_evidence,
             )
             if item.actor_match_score is not None
             else None
         )
+        return self._lineup_from_reading(
+            item,
+            outcome.cap_result,
+            evidence,
+            ctx,
+            expected_color,
+            failure=str(failure) if failure is not None else None,
+        )
+
+    def _retry_lineup(
+        self,
+        item: _PreparedEvent,
+        retry: CapColorRetry,
+        ctx: _Pass2Context,
+        expected_color: str | None,
+    ) -> LineupMatchOutcome:
+        """Lineup candidates from the accepted retry reading, always sent to review (#208).
+
+        The event already showed one wrong pick, so the runner-up's reading only ranks the
+        candidates; the lineup entry stays unresolved under ``OCR_CAP_COLOR_RETRY``.
+        """
+        evidence = ActorEvidence(retry.actor.score, retry.actor.team_class)
+        lineup = self._lineup_from_reading(item, retry.cap_result, evidence, ctx, expected_color)
+        return flag_for_review(lineup, REVIEW_OCR_CAP_COLOR_RETRY)
+
+    def _lineup_from_reading(
+        self,
+        item: _PreparedEvent,
+        cap_result: CapResolutionResult | None,
+        evidence: ActorEvidence | None,
+        ctx: _Pass2Context,
+        expected_color: str | None,
+        failure: str | None = None,
+    ) -> LineupMatchOutcome:
+        """Resolve the lineup from one cap reading, then apply the cap color guard."""
+        cand = item.candidate
         lineup = self._lineup_matcher.resolve(
             candidate=cand,
-            cap_result=outcome.cap_result,
+            cap_result=cap_result,
             context=ctx.analysis,
             min_cap_confidence=ctx.request.analysis_options.min_cap_confidence,
             has_spatial_hint=item.has_spatial_hint,
             actor_match_tied=item.actor_match_tied,
             cap_ambiguous=item.cap_ambiguous,
-            pass2_failure_reason=str(failure) if failure is not None else None,
+            pass2_failure_reason=failure,
             actor_evidence=evidence,
             conflicting_event_nearby=item.event_index in ctx.conflict_indices,
         )
-        cap_result = outcome.cap_result
         return self._apply_cap_color_guard(
             lineup,
             cand,
@@ -1366,6 +1811,7 @@ class VideoAnalysisOrchestrator:
         expected_color: str | None,
         ctx: _Pass2Context,
         goalkeeper_attribution: dict[str, object] | None = None,
+        guardrails: dict[str, object] | None = None,
     ) -> None:
         failure = item.failure_reason or outcome.failure_reason
         record = Pass2DebugRecord(
@@ -1382,6 +1828,8 @@ class VideoAnalysisOrchestrator:
             gate_outcomes=lineup.gate_outcomes,
             review_reasons=lineup.review_reasons,
             goalkeeper_attribution=goalkeeper_attribution,
+            guardrails=guardrails,
+            cap_color_retry=outcome.retry.to_debug_dict() if outcome.retry else None,
         )
         if ctx.debug_dir is not None:
             write_event_json(ctx.debug_dir, item.event_index, build_event_payload(record))
@@ -1402,7 +1850,7 @@ class VideoAnalysisOrchestrator:
         is_lead_to_goal: bool = False,
     ) -> DraftEvent:
         return DraftEvent(
-            id=uuid4(),
+            id=cand.event_id,
             event_definition_id=cand.definition.event_definition_id,
             prompt_code=cand.definition.prompt_code,
             event_name=cand.definition.name,
@@ -1445,9 +1893,9 @@ class VideoAnalysisOrchestrator:
         hint_mismatch = cls._has_cap_color_hint_mismatch(
             candidate.cap_color_hint, tracked_team_hint
         )
-        observed_mismatch = cls._has_observed_color_mismatch(
-            observed_cap_color, tracked_team_hint
-        ) or cls._tiles_show_opponent_color(observed_cap_color, tile_cap_colors, opponent_cap_color)
+        observed_mismatch = cap_color_rejected(
+            observed_cap_color, tile_cap_colors, tracked_team_hint, opponent_cap_color
+        )
         if not (hint_mismatch or observed_mismatch):
             return outcome
         reasons = list(outcome.review_reasons)
@@ -1467,32 +1915,35 @@ class VideoAnalysisOrchestrator:
             gate_outcomes=gates,
         )
 
-    @staticmethod
-    def _has_observed_color_mismatch(observed: str | None, expected: str | None) -> bool:
-        """Return True when OCR saw a cap color that differs from the expected one."""
-        if not normalize_color_name(observed) or not normalize_color_name(expected):
-            return False
-        return not colors_match(observed, expected)
+    @classmethod
+    def _color_checked_cap(
+        cls, candidate: Pass1EventCandidate, outcome: _CapOutcome, ctx: _Pass2Context
+    ) -> CapResolutionResult | None:
+        """The cap reading, or ``None`` when the cap color guard rejects it (#207).
 
-    @staticmethod
-    def _tiles_show_opponent_color(
-        observed: str | None,
-        tile_cap_colors: tuple[str | None, ...],
-        opponent: str | None,
-    ) -> bool:
-        """Return True when per-tile OCR colors point at the opponent's cap.
-
-        Fires when at least half of the reported tile colors match the opponent color, or when
-        the model reported no overall color and any tile shows the opponent color. A clean sheet
-        (overall color reported) with only a small minority of noisy tiles does not fire.
+        A rejected reading is not the actor's cap, so the assist-scorer comparison falls back to
+        the boxes instead of matching on it.
         """
-        reported = [color for color in tile_cap_colors if normalize_color_name(color)]
-        if not reported or not normalize_color_name(opponent):
-            return False
-        opponent_tiles = sum(colors_match(color, opponent) for color in reported)
-        if not normalize_color_name(observed) and opponent_tiles > 0:
-            return True
-        return opponent_tiles * 2 >= len(reported)
+        cap = outcome.cap_result
+        if cap is None or cls._reading_rejected(candidate, cap, ctx):
+            return None
+        return cap
+
+    @staticmethod
+    def _reading_rejected(
+        candidate: Pass1EventCandidate, cap: CapResolutionResult, ctx: _Pass2Context
+    ) -> bool:
+        """The cap reading's colors contradict the expected actor (``OCR_CAP_COLOR_MISMATCH``)."""
+        analysis = ctx.analysis
+        expected = analysis.profile.expected_actor_cap_color(
+            candidate.definition.event_definition_id, analysis.tracked_cap_color_hint
+        )
+        return cap_color_rejected(
+            cap.observed_cap_color,
+            cap.tile_cap_colors,
+            expected,
+            analysis.hints.opponent_cap_color_hint,
+        )
 
     @staticmethod
     def _normalize_cap_color_hint(value: str | None) -> str:
@@ -1521,6 +1972,51 @@ class VideoAnalysisOrchestrator:
     ) -> None:
         if callback is not None:
             callback(stage, progress)
+
+
+def _log_role_window(
+    prepared: _PreparedEvent,
+    window: Pass2Window,
+    default: Pass2Window,
+    frame_count: int,
+    sample_fps: float,
+) -> None:
+    """Log the frames a role window extracted and its delta to the default window (#205)."""
+    delta = round((window.span_sec - default.span_sec) * sample_fps)
+    candidate = prepared.candidate
+    logger.info(
+        "Pass 2 event #%d (%s at %.1fs): role window [-%.1fs, +%.1fs] extracted %d frame(s), "
+        "%+d vs. the +-%.1fs default window.",
+        prepared.event_index,
+        candidate.definition.short_name,
+        candidate.video_time_sec,
+        window.before_sec,
+        window.after_sec,
+        frame_count,
+        delta,
+        default.before_sec,
+    )
+
+
+def _tracklet_by_id(tracklets: Sequence[Tracklet], actor: RankedActor | None) -> Tracklet | None:
+    """The tracklet of ``actor``; ``None`` without an actor or when it is not in the window."""
+    if actor is None:
+        return None
+    return next((t for t in tracklets if t.track_id == actor.track_id), None)
+
+
+def _retry_identity(
+    item: _PreparedEvent, outcome: _CapOutcome, min_confidence: float
+) -> ActorIdentity | None:
+    """The accepted cap color retry's tracklet and reading (#208); ``None`` without one."""
+    retry = outcome.retry
+    if retry is None or not retry.accepted or item.tracking is None:
+        return None
+    tracklet = _tracklet_by_id(item.tracking.tracklets, retry.actor)
+    if tracklet is None:
+        return None
+    cap = confident_cap(retry.cap_result, min_confidence)
+    return ActorIdentity(tracklet.track_id, tracklet_boxes(tracklet), cap)
 
 
 def _append_reason(reasons: list[str], reason: str) -> None:

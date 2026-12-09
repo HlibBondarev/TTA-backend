@@ -212,9 +212,39 @@
       "penaltyDurationSeconds": null
     },
     {
+      "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f54",
+      "name": "Shot on Goal",
+      "shortName": "SOG",
+      "isPositive": true,
+      "isShot": true,
+      "score": 0,
+      "foulImpact": 0,
+      "penaltyDurationSeconds": null
+    },
+    {
       "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f51",
       "name": "Steal",
       "shortName": "ST",
+      "isPositive": true,
+      "isShot": false,
+      "score": 0,
+      "foulImpact": 0,
+      "penaltyDurationSeconds": null
+    },
+    {
+      "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f58",
+      "name": "Assist",
+      "shortName": "A",
+      "isPositive": true,
+      "isShot": false,
+      "score": 0,
+      "foulImpact": 0,
+      "penaltyDurationSeconds": null
+    },
+    {
+      "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f60",
+      "name": "Exclusion Earned",
+      "shortName": "EE",
       "isPositive": true,
       "isShot": false,
       "score": 0,
@@ -227,26 +257,6 @@
       "shortName": "SP",
       "isPositive": true,
       "isShot": false,
-      "score": 0,
-      "foulImpact": 0,
-      "penaltyDurationSeconds": null
-    },
-    {
-      "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f53",
-      "name": "Dribble Advance",
-      "shortName": "DA",
-      "isPositive": true,
-      "isShot": false,
-      "score": 0,
-      "foulImpact": 0,
-      "penaltyDurationSeconds": null
-    },
-    {
-      "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f54",
-      "name": "Shot on Goal",
-      "shortName": "SOG",
-      "isPositive": true,
-      "isShot": true,
       "score": 0,
       "foulImpact": 0,
       "penaltyDurationSeconds": null
@@ -265,46 +275,6 @@
       "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f56",
       "name": "Field Block",
       "shortName": "FB",
-      "isPositive": true,
-      "isShot": false,
-      "score": 0,
-      "foulImpact": 0,
-      "penaltyDurationSeconds": null
-    },
-    {
-      "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f58",
-      "name": "Assist",
-      "shortName": "A",
-      "isPositive": true,
-      "isShot": false,
-      "score": 0,
-      "foulImpact": 0,
-      "penaltyDurationSeconds": null
-    },
-    {
-      "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f59",
-      "name": "Fast Transition",
-      "shortName": "FT",
-      "isPositive": true,
-      "isShot": false,
-      "score": 0,
-      "foulImpact": 0,
-      "penaltyDurationSeconds": null
-    },
-    {
-      "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f60",
-      "name": "Exclusion Earned",
-      "shortName": "EE",
-      "isPositive": true,
-      "isShot": false,
-      "score": 0,
-      "foulImpact": 0,
-      "penaltyDurationSeconds": null
-    },
-    {
-      "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f61",
-      "name": "Counter-Attack Stopped",
-      "shortName": "CAS",
       "isPositive": true,
       "isShot": false,
       "score": 0,
@@ -342,6 +312,16 @@
       "penaltyDurationSeconds": null
     },
     {
+      "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f70",
+      "name": "Missed Shot",
+      "shortName": "MS",
+      "isPositive": false,
+      "isShot": true,
+      "score": 0,
+      "foulImpact": 0,
+      "penaltyDurationSeconds": null
+    },
+    {
       "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f64",
       "name": "Turnover",
       "shortName": "TO",
@@ -352,29 +332,19 @@
       "penaltyDurationSeconds": null
     },
     {
+      "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f73",
+      "name": "Exclusion",
+      "shortName": "E",
+      "isPositive": false,
+      "isShot": false,
+      "score": 0,
+      "foulImpact": 1,
+      "penaltyDurationSeconds": 18
+    },
+    {
       "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f65",
       "name": "Bad Pass",
       "shortName": "BP",
-      "isPositive": false,
-      "isShot": false,
-      "score": 0,
-      "foulImpact": 0,
-      "penaltyDurationSeconds": null
-    },
-    {
-      "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f66",
-      "name": "Positional Error in Offense",
-      "shortName": "PEO",
-      "isPositive": false,
-      "isShot": false,
-      "score": 0,
-      "foulImpact": 0,
-      "penaltyDurationSeconds": null
-    },
-    {
-      "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f67",
-      "name": "Positional Error in Defense",
-      "shortName": "PED",
       "isPositive": false,
       "isShot": false,
       "score": 0,
@@ -402,16 +372,6 @@
       "penaltyDurationSeconds": null
     },
     {
-      "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f70",
-      "name": "Missed Shot",
-      "shortName": "MS",
-      "isPositive": false,
-      "isShot": true,
-      "score": 0,
-      "foulImpact": 0,
-      "penaltyDurationSeconds": null
-    },
-    {
       "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f71",
       "name": "Shot Blocked",
       "shortName": "SB",
@@ -425,46 +385,6 @@
       "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f81",
       "name": "Goalkeeper Error",
       "shortName": "GKE",
-      "isPositive": false,
-      "isShot": false,
-      "score": 0,
-      "foulImpact": 0,
-      "penaltyDurationSeconds": null
-    },
-    {
-      "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f73",
-      "name": "Exclusion",
-      "shortName": "E",
-      "isPositive": false,
-      "isShot": false,
-      "score": 0,
-      "foulImpact": 1,
-      "penaltyDurationSeconds": 18
-    },
-    {
-      "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f74",
-      "name": "Slow Transition Offense",
-      "shortName": "STO",
-      "isPositive": false,
-      "isShot": false,
-      "score": 0,
-      "foulImpact": 0,
-      "penaltyDurationSeconds": null
-    },
-    {
-      "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f75",
-      "name": "Slow Transition Defense",
-      "shortName": "STD",
-      "isPositive": false,
-      "isShot": false,
-      "score": 0,
-      "foulImpact": 0,
-      "penaltyDurationSeconds": null
-    },
-    {
-      "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f76",
-      "name": "Counter-Attack Conceded",
-      "shortName": "CAC",
       "isPositive": false,
       "isShot": false,
       "score": 0,

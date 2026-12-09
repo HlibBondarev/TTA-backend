@@ -5,21 +5,32 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+from video_analyzer.pass1.bbox import clip_time_to_video_time, normalize_bbox
 from video_analyzer.pass1.models import (
     ACTING_TEAM_OPPONENT,
+    ACTING_TEAM_TRACKED,
     ACTING_TEAM_UNKNOWN,
+    ActingTeam,
     LabelConflictGroup,
     Pass1AnchorCandidate,
     Pass1EventCandidate,
 )
+from video_analyzer.schemas.draft import TimeAnchorType
 from video_analyzer.sport.events import EventDefinition
-from video_analyzer.sport.profile import SportProfile
+from video_analyzer.sport.profile import (
+    STOPPAGE_REASON_NOT_CLOCK_STOPPING,
+    SportProfile,
+    StoppageClockRule,
+    goal_cues_confirm_goal,
+)
 from video_analyzer.verifier.models import (
+    GOAL_CONFIRMATION_CUES_MISSING,
     LOW_VERIFIER_CONFIDENCE_REASON,
     LOW_VERIFIER_CONFIDENCE_THRESHOLD,
     RELABEL_REJECTED_REASON,
     RETIME_REJECTED_REASON,
     UNVERIFIED_REASON,
+    GoalCauseVerdict,
     VerdictKind,
     VerifierVerdict,
 )
@@ -58,7 +69,7 @@ def prefer_relabel_over_drop(
     if verdict.verdict != VerdictKind.DROP:
         return verdict
     target = catalog.get(verdict.relabel_prompt_code or "")
-    if target is None or not profile.are_confusable(
+    if target is None or not profile.can_relabel(
         candidate.definition.event_definition_id, target.event_definition_id
     ):
         return verdict
@@ -71,17 +82,80 @@ def _resolve_relabel(
     catalog: Mapping[str, EventDefinition],
     profile: SportProfile,
 ) -> EventDefinition:
-    """Return the relabel target when it is an allowed confusable alternative, else the label."""
+    """Return the relabel target when it is an allowed relabel of the label, else the label."""
     current = candidate.definition
     if verdict.verdict != VerdictKind.RELABEL:
         return current
     target = catalog.get(verdict.relabel_prompt_code or "")
-    if target is None or not profile.are_confusable(
+    if target is None or not profile.can_relabel(
         current.event_definition_id, target.event_definition_id
     ):
         _add_reason(candidate, RELABEL_REJECTED_REASON)
         return current
     return target
+
+
+def _non_goal_relabel_target(
+    candidate: Pass1EventCandidate,
+    verdict: VerifierVerdict,
+    catalog: Mapping[str, EventDefinition],
+    profile: SportProfile,
+) -> EventDefinition | None:
+    """The verdict's relabel target when it is an allowed, non-goal relabel of the candidate."""
+    target = catalog.get(verdict.relabel_prompt_code or "")
+    if target is None or target.event_definition_id in profile.goal_event_ids:
+        return None
+    if not profile.can_relabel(
+        candidate.definition.event_definition_id, target.event_definition_id
+    ):
+        return None
+    return target
+
+
+def _apply_goal_cue_rule(
+    candidate: Pass1EventCandidate,
+    verdict: VerifierVerdict,
+    definition: EventDefinition,
+    catalog: Mapping[str, EventDefinition],
+    profile: SportProfile,
+) -> EventDefinition:
+    """Confirm a goal from the verifier's post-goal cues (#212).
+
+    Applies only when ``definition`` (the label after any relabel) is a goal and the verdict
+    reported ``goal_cues``; a verdict without cues fails open. Cues that do not confirm the goal
+    apply the verdict's non-goal relabel target, even under a ``keep`` verdict; without such a
+    target the goal is kept and flagged ``GOAL_CONFIRMATION_CUES_MISSING``.
+    """
+    if verdict.goal_cues is None or definition.event_definition_id not in profile.goal_event_ids:
+        return definition
+    if goal_cues_confirm_goal(verdict.goal_cues):
+        return definition
+    target = _non_goal_relabel_target(candidate, verdict, catalog, profile)
+    if target is not None:
+        return target
+    _add_reason(candidate, GOAL_CONFIRMATION_CUES_MISSING)
+    return definition
+
+
+def _effective_acting_team(
+    candidate: Pass1EventCandidate,
+    verdict: VerifierVerdict,
+    definition: EventDefinition,
+    profile: SportProfile,
+) -> ActingTeam:
+    """The acting team of the final label.
+
+    A ``keep`` of a conceded event legitimately names the opponent (the scorer). When the goal
+    cue rule turned it into a non-conceded relabel target (a tracked goalkeeper's ``Save``), the
+    final label belongs to the tracked team. Every other verdict keeps its own acting team.
+    """
+    cue_relabel_of_conceded = (
+        verdict.verdict == VerdictKind.KEEP
+        and verdict.acting_team == ACTING_TEAM_OPPONENT
+        and profile.is_conceded_event(candidate.definition.event_definition_id)
+        and not profile.is_conceded_event(definition.event_definition_id)
+    )
+    return ACTING_TEAM_TRACKED if cue_relabel_of_conceded else verdict.acting_team
 
 
 def _derive_cap_color_hint(
@@ -109,19 +183,73 @@ def _derive_cap_color_hint(
     return candidate.cap_color_hint
 
 
+def verifier_actor_hint(
+    verdict: VerifierVerdict | GoalCauseVerdict,
+    clip_start_sec: float | None,
+    clip_end_sec: float | None,
+) -> tuple[list[float] | None, float | None]:
+    """The verdict's sanitized actor box and the absolute video time it was localized at (#213).
+
+    A malformed box is discarded (``None``). The time is ``None`` without a valid box, without
+    clip bounds, or when ``actor_time_sec`` lies outside ``[0, clip duration]``.
+    """
+    box = normalize_bbox(verdict.actor_bbox_normalized)
+    if box is None or clip_start_sec is None or clip_end_sec is None:
+        return box, None
+    return box, clip_time_to_video_time(verdict.actor_time_sec, clip_start_sec, clip_end_sec)
+
+
+def _apply_actor_hint(
+    candidate: Pass1EventCandidate,
+    verdict: VerifierVerdict,
+    clip_bounds: tuple[float | None, float | None],
+    *,
+    actor_changed: bool,
+) -> None:
+    """Set the candidate's Pass 2 spatial hint from the verifier's actor box (#213).
+
+    After an actor-changing relabel the old box points at a different player, so it is always
+    replaced: by the verifier's box, or by ``None`` when that box is missing or invalid. A
+    same-actor verdict only fills a missing box and never overrides a Pass 1 box.
+    """
+    box, time_sec = verifier_actor_hint(verdict, *clip_bounds)
+    if actor_changed or (candidate.actor_bbox_normalized is None and box is not None):
+        candidate.actor_bbox_normalized = box
+        candidate.actor_time_sec = time_sec
+
+
 def apply_event_verdict(
     candidate: Pass1EventCandidate,
     verdict: VerifierVerdict,
     catalog: Mapping[str, EventDefinition],
     profile: SportProfile,
     tracked_cap_color_hint: str | None = None,
+    *,
+    clip_start_sec: float | None = None,
+    clip_end_sec: float | None = None,
 ) -> tuple[Pass1EventCandidate | None, str | None]:
     """Apply one verdict to an event candidate.
 
     A relabel that changes the expected actor (goalkeeper status or conceded/goal polarity, see
-    :meth:`SportProfile.relabel_changes_actor`) clears ``actor_bbox_normalized`` because the old
-    box points at a different player. Same-actor relabels keep the box so Pass 2 can still track
-    the player. ``cap_color_hint`` is always re-derived for the final definition.
+    :meth:`SportProfile.relabel_changes_actor`) replaces ``actor_bbox_normalized`` because the
+    old box points at a different player: it takes the verifier's ``actor_bbox_normalized``
+    (#213), or ``None`` when the verifier gave no valid box. Same-actor relabels keep the box so
+    Pass 2 can still track the player; a candidate without a box takes the verifier's. A
+    rejected relabel (``RELABEL_REJECTED``) applies no verifier box, since it was drawn for the
+    rejected target.
+    ``cap_color_hint`` is always re-derived for the final definition. A goal is finally checked
+    against the verifier's post-goal ``goal_cues`` (see :func:`_apply_goal_cue_rule`, #212).
+
+    Args:
+        candidate: The verified Pass 1 candidate (mutated in place).
+        verdict: The verifier's verdict for the candidate's clip.
+        catalog: Event definitions by prompt code.
+        profile: The sport profile (relabel and actor rules).
+        tracked_cap_color_hint: The tracked team's cap color hint.
+        clip_start_sec: Absolute video time of the clip start; with ``clip_end_sec`` it turns
+            the verdict's clip-relative ``actor_time_sec`` into video time. ``None`` keeps the
+            box at the candidate's own time.
+        clip_end_sec: Absolute video time of the clip end.
 
     Returns:
         The updated candidate (mutated in place) or ``None`` when it must be dropped, plus a
@@ -137,7 +265,11 @@ def apply_event_verdict(
         return None, f"Verifier dropped event {label}: {verdict.reason or 'not confirmed'}."
 
     definition = _resolve_relabel(candidate, verdict, catalog, profile)
-    if verdict.acting_team == ACTING_TEAM_OPPONENT and not profile.is_conceded_event(
+    # A rejected relabel keeps the label; a box drawn for the rejected target is never applied.
+    relabel_rejected = verdict.verdict == VerdictKind.RELABEL and definition is candidate.definition
+    definition = _apply_goal_cue_rule(candidate, verdict, definition, catalog, profile)
+    acting_team = _effective_acting_team(candidate, verdict, definition, profile)
+    if acting_team == ACTING_TEAM_OPPONENT and not profile.is_conceded_event(
         definition.event_definition_id
     ):
         return None, f"Verifier dropped opponent-team event {label}."
@@ -148,10 +280,12 @@ def apply_event_verdict(
         candidate.definition.event_definition_id, definition.event_definition_id
     )
     candidate.definition = definition
-    if verdict.acting_team != ACTING_TEAM_UNKNOWN:
-        candidate.acting_team = verdict.acting_team
-    if actor_changed:
-        candidate.actor_bbox_normalized = None
+    if acting_team != ACTING_TEAM_UNKNOWN:
+        candidate.acting_team = acting_team
+    if not relabel_rejected:
+        _apply_actor_hint(
+            candidate, verdict, (clip_start_sec, clip_end_sec), actor_changed=actor_changed
+        )
     candidate.cap_color_hint = _derive_cap_color_hint(
         candidate, verdict, profile, tracked_cap_color_hint, actor_changed=actor_changed
     )
@@ -175,6 +309,7 @@ def apply_anchor_verdict(
     anchor: Pass1AnchorCandidate,
     verdict: VerifierVerdict,
     retime_bounds: RetimeBounds | None = None,
+    stoppage_clock_rule: StoppageClockRule | None = None,
 ) -> tuple[Pass1AnchorCandidate | None, str | None]:
     """Apply one verdict to an anchor (``keep``, ``drop`` or a bounded forward ``retime``).
 
@@ -183,11 +318,22 @@ def apply_anchor_verdict(
     re-timed) and the new time lies strictly after the claimed moment and at or before
     ``retime_bounds.latest_sec``; a rejected retime keeps the anchor at its time, unverified and
     flagged for review. Any other verdict (``RELABEL``) keeps the anchor unverified and flagged.
+
+    With a ``stoppage_clock_rule`` (#211), a ``StoppageStart`` whose verified
+    ``stoppage_reason`` never stops the clock is dropped whatever the verdict
+    (``STOPPAGE_REASON_NOT_CLOCK_STOPPING``); a kept one takes the verified clock-stopping
+    reason. A missing reason fails open and changes nothing.
     """
     if verdict.verdict == VerdictKind.DROP:
         return None, (
             f"Verifier dropped anchor {anchor.type.value} at {anchor.video_time_sec}s: "
             f"{verdict.reason or 'not confirmed'}."
+        )
+    if _stops_no_clock(anchor, verdict, stoppage_clock_rule):
+        return None, (
+            f"{STOPPAGE_REASON_NOT_CLOCK_STOPPING}: dropped {anchor.type.value} at "
+            f"{anchor.video_time_sec}s; the verifier heard a "
+            f"'{verdict.stoppage_reason}' whistle, which never stops the clock."
         )
     if verdict.verdict == VerdictKind.RETIME:
         return _apply_retime(anchor, verdict, retime_bounds)
@@ -195,7 +341,23 @@ def apply_anchor_verdict(
         mark_anchor_unverified(anchor)
         return anchor, None
     _confirm_anchor(anchor, verdict)
+    if stoppage_clock_rule is not None and _is_stoppage_start_with_reason(anchor, verdict):
+        anchor.stoppage_reason = verdict.stoppage_reason
     return anchor, None
+
+
+def _is_stoppage_start_with_reason(anchor: Pass1AnchorCandidate, verdict: VerifierVerdict) -> bool:
+    return anchor.type == TimeAnchorType.STOPPAGE_START and verdict.stoppage_reason is not None
+
+
+def _stops_no_clock(
+    anchor: Pass1AnchorCandidate, verdict: VerifierVerdict, rule: StoppageClockRule | None
+) -> bool:
+    """True when the verifier classified a ``StoppageStart`` whistle as non-clock-stopping."""
+    if rule is None or not _is_stoppage_start_with_reason(anchor, verdict):
+        return False
+    assert verdict.stoppage_reason is not None
+    return not rule.stops_clock(verdict.stoppage_reason)
 
 
 def _confirm_anchor(anchor: Pass1AnchorCandidate, verdict: VerifierVerdict) -> None:

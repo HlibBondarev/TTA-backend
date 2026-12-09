@@ -12,10 +12,34 @@ from video_analyzer.pass1.anchor_decisions import (
     AnchorInput,
     AnchorReconciliationResult,
     classify_anchor_decisions,
+    non_clock_stopping_reason,
 )
-from video_analyzer.pass1.models import Pass1AnchorCandidate, Pass1ChunkResult
+from video_analyzer.pass1.models import Pass1AnchorCandidate, Pass1ChunkResult, Pass1RawAnchor
 from video_analyzer.pass1.period_segmenter import PeriodRules, provisional_period_numbers
 from video_analyzer.schemas.draft import TimeAnchorType
+from video_analyzer.sport.profile import StoppageClockRule
+
+
+def _inherit_stoppage_reason(
+    survivor: Pass1AnchorCandidate, absorbed: Pass1AnchorCandidate
+) -> None:
+    """Keep a known stoppage reason when ``absorbed`` merges into a survivor without one."""
+    if survivor.stoppage_reason is None and absorbed.stoppage_reason is not None:
+        survivor.stoppage_reason = absorbed.stoppage_reason
+
+
+def _is_non_clock_stopping(raw: Pass1RawAnchor, rule: StoppageClockRule | None) -> bool:
+    """True for a ``StoppageStart`` whose reported reason never stops the clock (#211).
+
+    Fails open: without a rule, for other anchor types and for an unknown reason (pre-#211
+    results) the anchor is kept.
+    """
+    return (
+        rule is not None
+        and TimeAnchorType(raw.type) == TimeAnchorType.STOPPAGE_START
+        and raw.stoppage_reason is not None
+        and not rule.stops_clock(raw.stoppage_reason)
+    )
 
 
 @dataclass(slots=True)
@@ -57,10 +81,11 @@ class AnchorReconciler:
         total_duration_sec: float,
         min_confidence: float = 0.5,
         period_rules: PeriodRules | None = None,
+        stoppage_clock_rule: StoppageClockRule | None = None,
     ) -> tuple[list[Pass1AnchorCandidate], list[str]]:
         """Deduplicate, enforce 1 PeriodStart + 1 PeriodEnd per period, and pair stoppages."""
         result = self.reconcile_detailed(
-            chunk_results, total_duration_sec, min_confidence, period_rules
+            chunk_results, total_duration_sec, min_confidence, period_rules, stoppage_clock_rule
         )
         return result.anchors, result.warnings
 
@@ -70,6 +95,7 @@ class AnchorReconciler:
         total_duration_sec: float,
         min_confidence: float = 0.5,
         period_rules: PeriodRules | None = None,
+        stoppage_clock_rule: StoppageClockRule | None = None,
     ) -> AnchorReconciliationResult:
         """Like :meth:`reconcile`, additionally returning every input and its decision.
 
@@ -82,12 +108,17 @@ class AnchorReconciler:
             total_duration_sec: Video duration used to clamp absolute anchor times.
             min_confidence: Anchors below this confidence are ignored.
             period_rules: Period constraints of the match (defaults to 4 x 8-minute periods).
+            stoppage_clock_rule: The sport's stoppage clock rule (#211). A ``StoppageStart``
+                whose reported reason never stops the clock is ignored before pairing with
+                ``STOPPAGE_REASON_NOT_CLOCK_STOPPING``; ``None`` disables the filter.
 
         Returns:
             The reconciled anchors, warnings, inputs and one decision per input.
         """
         warnings: list[str] = []
-        inputs = self._collect_inputs(chunk_results, total_duration_sec, min_confidence, warnings)
+        inputs = self._collect_inputs(
+            chunk_results, total_duration_sec, min_confidence, warnings, stoppage_clock_rule
+        )
         chunk_bounds = {chunk.index: (chunk.start_sec, chunk.end_sec) for chunk, _ in chunk_results}
         by_period = self._group_chronologically(inputs, period_rules or PeriodRules())
 
@@ -140,11 +171,12 @@ class AnchorReconciler:
         total_duration_sec: float,
         min_confidence: float,
         warnings: list[str],
+        stoppage_clock_rule: StoppageClockRule | None = None,
     ) -> list[AnchorInput]:
-        """Convert raw anchors to absolute time; out-of-range and low-confidence ones are marked."""
+        """Convert raw anchors to absolute time; out-of-range, low-confidence and
+        non-clock-stopping ones are marked as ignored."""
         inputs: list[AnchorInput] = []
         for chunk, result in chunk_results:
-            chunk_duration = max(0.0, chunk.end_sec - chunk.start_sec)
             for anchor_index, raw in enumerate(result.time_anchors):
                 abs_time = round(
                     max(0.0, min(total_duration_sec, chunk.start_sec + raw.time_sec)), 3
@@ -159,17 +191,13 @@ class AnchorReconciler:
                     type=TimeAnchorType(raw.type),
                     confidence=raw.confidence,
                     evidence=raw.evidence,
+                    stoppage_reason=raw.stoppage_reason,
                 )
                 inputs.append(item)
-                if raw.time_sec < 0.0 or raw.time_sec > chunk_duration + 1e-6:
-                    warnings.append(
-                        f"Ignored out-of-range Pass 1 anchor offset {raw.time_sec:.3f}s "
-                        f"in chunk {chunk.index} (valid range: 0.000s..{chunk_duration:.3f}s)."
-                    )
-                    item.ignored = AnchorDecisionKind.IGNORED_OUT_OF_RANGE
-                    continue
-                if raw.confidence < min_confidence:
-                    item.ignored = AnchorDecisionKind.IGNORED_LOW_CONFIDENCE
+                item.ignored = AnchorReconciler._ignore_kind(
+                    chunk, raw, item, min_confidence, stoppage_clock_rule, warnings
+                )
+                if item.ignored is not None:
                     continue
                 item.candidate = Pass1AnchorCandidate(
                     video_time_sec=abs_time,
@@ -178,8 +206,36 @@ class AnchorReconciler:
                     confidence=raw.confidence,
                     needs_review=raw.confidence < 0.80,
                     evidence=raw.evidence,
+                    stoppage_reason=raw.stoppage_reason,
                 )
         return inputs
+
+    @staticmethod
+    def _ignore_kind(
+        chunk: VideoChunk,
+        raw: Pass1RawAnchor,
+        item: AnchorInput,
+        min_confidence: float,
+        stoppage_clock_rule: StoppageClockRule | None,
+        warnings: list[str],
+    ) -> AnchorDecisionKind | None:
+        """Why a raw anchor is ignored before reconciliation, or ``None`` when it is used."""
+        chunk_duration = max(0.0, chunk.end_sec - chunk.start_sec)
+        if raw.time_sec < 0.0 or raw.time_sec > chunk_duration + 1e-6:
+            warnings.append(
+                f"Ignored out-of-range Pass 1 anchor offset {raw.time_sec:.3f}s "
+                f"in chunk {chunk.index} (valid range: 0.000s..{chunk_duration:.3f}s)."
+            )
+            return AnchorDecisionKind.IGNORED_OUT_OF_RANGE
+        if raw.confidence < min_confidence:
+            return AnchorDecisionKind.IGNORED_LOW_CONFIDENCE
+        if _is_non_clock_stopping(raw, stoppage_clock_rule):
+            warnings.append(
+                f"Ignored Pass 1 StoppageStart at {item.video_time_sec}s in chunk {chunk.index}: "
+                f"{non_clock_stopping_reason(raw.stoppage_reason)}."
+            )
+            return AnchorDecisionKind.IGNORED_NON_CLOCK_STOPPING
+        return None
 
     def _reconcile_period(
         self,
@@ -267,7 +323,10 @@ class AnchorReconciler:
             target.min_time_sec = min(target.min_time_sec, item.anchor.video_time_sec)
             target.max_time_sec = max(target.max_time_sec, item.anchor.video_time_sec)
             if item.anchor.confidence > target.anchor.confidence:
+                _inherit_stoppage_reason(item.anchor, target.anchor)
                 target.anchor = item.anchor
+            else:
+                _inherit_stoppage_reason(target.anchor, item.anchor)
 
         return [entry.anchor for entry in merged]
 
@@ -534,10 +593,12 @@ class AnchorReconciler:
                 continue
             match_target.source_chunks.update(iv.source_chunks)
             if iv.combined_confidence > match_target.combined_confidence:
+                _inherit_stoppage_reason(iv.start, match_target.start)
                 match_target.absorbed.extend((match_target.start, match_target.end))
                 match_target.start = iv.start
                 match_target.end = iv.end
             else:
+                _inherit_stoppage_reason(match_target.start, iv.start)
                 match_target.absorbed.extend((iv.start, iv.end))
             match_target.absorbed.extend(iv.absorbed)
 
@@ -639,8 +700,11 @@ class AnchorReconciler:
             )
             if match is None:
                 remaining.append(item)
-            elif absorbed_into is not None:
-                absorbed_into[id(item.anchor)] = match.start if is_start else match.end
+                continue
+            survivor = match.start if is_start else match.end
+            _inherit_stoppage_reason(survivor, item.anchor)
+            if absorbed_into is not None:
+                absorbed_into[id(item.anchor)] = survivor
         return remaining
 
     def _matching_interval(

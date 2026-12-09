@@ -5,9 +5,10 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from math import hypot, isfinite
+from math import hypot
 
 from video_analyzer.media.ffmpeg_client import VideoChunk
+from video_analyzer.pass1.bbox import normalize_bbox
 from video_analyzer.pass1.models import (
     ACTING_TEAM_OPPONENT,
     ATTACK_DIRECTION_UNKNOWN,
@@ -390,6 +391,7 @@ class EventDeduplicator:
     ) -> Pass1EventCandidate:
         if winner.video_time_sec == loser.video_time_sec and winner.actor_bbox_normalized is None:
             winner.actor_bbox_normalized = loser.actor_bbox_normalized
+            winner.actor_time_sec = loser.actor_time_sec
         if winner.pool_zone_hint is None:
             winner.pool_zone_hint = loser.pool_zone_hint
         if winner.cap_color_hint is None:
@@ -423,15 +425,7 @@ class EventDeduplicator:
 
     @staticmethod
     def _normalize_bbox(bbox: list[float] | None) -> list[float] | None:
-        if bbox is None or len(bbox) != 4:
-            return None
-        vals = [float(v) for v in bbox]
-        if not all(isfinite(v) for v in vals):
-            return None
-        x1, y1, x2, y2 = (round(max(0.0, min(1.0, v)), 4) for v in vals)
-        if x2 <= x1 or y2 <= y1:
-            return None
-        return [x1, y1, x2, y2]
+        return normalize_bbox(bbox)
 
 
 def _provenance(entry: _MergedEntry, raw_keys: dict[int, RawEventKey]) -> MergeProvenance:

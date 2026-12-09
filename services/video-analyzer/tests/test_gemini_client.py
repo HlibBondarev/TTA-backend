@@ -565,7 +565,7 @@ def test_factories_wire_per_slot_models_thinking_levels_and_resilience() -> None
     )
     resolver = CapResolverFactory.create(settings)
     assert isinstance(resolver, GeminiCropGridCapResolver)
-    assert resolver._model_name == "gemini-3.5-flash-lite"
+    assert resolver._model_name == "gemini-3.8-flash"
     assert resolver._thinking_level is None
     assert resolver._resilience.slot == "pass2"
 

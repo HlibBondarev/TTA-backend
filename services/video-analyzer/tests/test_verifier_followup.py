@@ -289,5 +289,7 @@ def test_default_profile_has_no_verifier_rules_and_water_polo_defines_them() -> 
     assert DefaultProfile().verifier_rules == ()
     assert [block.title for block in WaterPoloProfile().verifier_rules] == [
         "Goal Polarity Check",
+        "Goal Confirmation Cues",
+        "Shot Outcome And Timing",
         "Sprint Swim-Off Check",
     ]

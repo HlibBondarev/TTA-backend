@@ -7,6 +7,7 @@ import re
 import threading
 from abc import ABC, abstractmethod
 from collections import defaultdict
+from collections.abc import Callable, Collection, Mapping
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -132,6 +133,10 @@ class _GeminiCapGridResponse(BaseModel):
     reasoning: str = ""
 
 
+CapPromptBuilder = Callable[..., str]
+"""Builds the contact-sheet prompt; accepts the keyword arguments of ``build_cap_grid_prompt``."""
+
+
 class BaseCapResolver(ABC):
     """Interface for resolving a player's cap number from selected native-4K crops."""
 
@@ -173,6 +178,7 @@ class GeminiCropGridCapResolver(BaseCapResolver):
         client: Any = None,
         thinking_level: str | None = None,
         resilience: GeminiResilience | None = None,
+        prompt_builder: CapPromptBuilder | None = None,
     ) -> None:
         self._api_key = api_key.strip()
         self._model_name = model_name
@@ -180,6 +186,8 @@ class GeminiCropGridCapResolver(BaseCapResolver):
         self._client = client
         self._thinking_level = thinking_level
         self._resilience = resilience or GeminiResilience("pass2", model_name)
+        # ``None`` keeps the production prompt; the offline benchmark injects alternatives.
+        self._prompt_builder: CapPromptBuilder = prompt_builder or build_cap_grid_prompt
 
     def resolve(
         self,
@@ -199,7 +207,7 @@ class GeminiCropGridCapResolver(BaseCapResolver):
         from google.genai import types
 
         client = self._get_client()
-        prompt = build_cap_grid_prompt(
+        prompt = self._prompt_builder(
             allowed_cap_numbers=allowed_cap_numbers,
             expected_cap_color=cap_color_hint,
             opponent_cap_color=opponent_cap_color,
@@ -280,6 +288,22 @@ class GeminiCropGridCapResolver(BaseCapResolver):
         )
 
 
+def cap_result_from_raw_response(
+    raw_response: Mapping[str, Any],
+    allowed_cap_numbers: Collection[int],
+) -> CapResolutionResult:
+    """Re-derive a cap reading from a persisted ``ocr.rawResponse`` for a given roster.
+
+    Shared by the offline roster replay (#210): the same parsing and consensus rules as a live
+    Gemini response run against ``allowed_cap_numbers``, without any API call.
+
+    Raises:
+        pydantic.ValidationError: When ``raw_response`` is not a cap-grid response.
+    """
+    parsed = _GeminiCapGridResponse.model_validate(raw_response)
+    return GeminiCropGridCapResolver._to_result(parsed, set(allowed_cap_numbers))
+
+
 def _clean_color(value: str | None) -> str | None:
     """Strip a model-reported color; blank values become ``None``."""
     cleaned = (value or "").strip()
@@ -331,6 +355,54 @@ def build_cap_grid_prompt(
         "6. If the observed cap color does NOT match the expected cap color, set "
         "`consensus_cap_number` to null."
     )
+
+
+_STRICT_RULES = (
+    "7. STRICT ABSTENTION: prefer null over guessing. If a digit is blurred, partial, cut "
+    "off, or seen at a steep angle, set `consensus_cap_number` to null instead of "
+    "guessing it.\n"
+    "8. Report a digit only when every digit shows clear multi-pixel stroke evidence in at "
+    "least one tile; do not infer digits from the roster list or from the overall shape.\n"
+    "9. Do NOT confuse similar numbers: check 11 vs 12, 14 vs 4, 6 vs 8 vs 9, and 2 vs 3 "
+    "stroke by stroke before answering, and abstain when the strokes are not distinct.\n"
+    "10. Lower `confidence` (below 0.5) whenever any digit is uncertain; reserve high "
+    "confidence for numbers that are unambiguous in several tiles."
+)
+
+
+def build_strict_cap_grid_prompt(
+    allowed_cap_numbers: list[int],
+    expected_cap_color: str | None = None,
+    opponent_cap_color: str | None = None,
+    crop_subject: str | None = None,
+    occlusion_hint: str | None = None,
+    goalkeeper_cap_color: str | None = None,
+) -> str:
+    """Build the strict null-abstention variant of the contact-sheet prompt.
+
+    It is the default prompt plus extra rules that push the model to abstain rather than
+    misread blurred, partial or angled digits. Used only by the offline benchmark.
+
+    Args:
+        allowed_cap_numbers: Roster cap numbers the model may return.
+        expected_cap_color: Cap color the actor is expected to wear.
+        opponent_cap_color: Cap color of the opposing team.
+        crop_subject: Sport-specific description of the cropped subject.
+        occlusion_hint: Sport-specific description of what hides cap numbers.
+        goalkeeper_cap_color: Sport goalkeeper cap color.
+
+    Returns:
+        The full prompt text.
+    """
+    base = build_cap_grid_prompt(
+        allowed_cap_numbers=allowed_cap_numbers,
+        expected_cap_color=expected_cap_color,
+        opponent_cap_color=opponent_cap_color,
+        crop_subject=crop_subject,
+        occlusion_hint=occlusion_hint,
+        goalkeeper_cap_color=goalkeeper_cap_color,
+    )
+    return f"{base}\n{_STRICT_RULES}"
 
 
 def _goalkeeper_cap_lines(
@@ -506,6 +578,13 @@ class CapResolverFactory:
     """Factory creating the configured CapResolver strategy."""
 
     @staticmethod
+    def prompt_builder_for(settings: Settings) -> CapPromptBuilder:
+        """Prompt builder selected by ``PASS2_CAP_OCR_PROMPT_MODE`` (#210)."""
+        if settings.pass2_cap_ocr_prompt_mode == "default":
+            return build_cap_grid_prompt
+        return build_strict_cap_grid_prompt
+
+    @staticmethod
     def create(
         settings: Settings,
         resilience: GeminiResilience | None = None,
@@ -518,6 +597,7 @@ class CapResolverFactory:
                 timeout_sec=settings.gemini_request_timeout_sec,
                 thinking_level=settings.gemini_pass2_thinking_level,
                 resilience=resilience or GeminiResilience.from_settings(settings, "pass2"),
+                prompt_builder=CapResolverFactory.prompt_builder_for(settings),
             )
         if provider == "local_ocr":
             return LocalOcrCapResolver(languages=settings.ocr_languages)

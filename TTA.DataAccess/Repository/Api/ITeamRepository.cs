@@ -32,4 +32,20 @@ public interface ITeamRepository : IEntityRepositoryBase<Guid, Team>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>The <see cref="Team"/> with a specific id if found; otherwise, null.</returns>
     Task<Team?> GetByIdAsync(Guid id, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Retrieves all teams ordered by name, optionally filtered by sport.
+    /// </summary>
+    /// <param name="sportId">An optional sport identifier to filter by; <c>null</c> returns teams of every sport.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>A collection of matching <see cref="Team"/> entities.</returns>
+    Task<IEnumerable<Team>> GetAllAsync(Guid? sportId = null, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Retrieves the distinct teams registered in the player rosters of a tournament, ordered by name.
+    /// </summary>
+    /// <param name="tournamentId">The unique identifier of the tournament.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>A collection of <see cref="Team"/> entities registered in the tournament.</returns>
+    Task<IEnumerable<Team>> GetByTournamentIdAsync(Guid tournamentId, CancellationToken cancellationToken = default);
 }

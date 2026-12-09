@@ -15,11 +15,21 @@ Calibration notes (Clip 1, dim poolside broadcast footage, 3840x2160):
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 # --- Team classification thresholds -------------------------------------------------------
-TEAM_WINDOW_HALF_SEC: float = 1.0
-"""Half-width of the window around the event time used for team-evidence voting."""
+TEAM_VOTE_MIXED_MIN_SHARE: float = 0.30
+"""Lowest tracked-team vote share that still counts as a mixed (two-team) vote (#205)."""
+
+TEAM_VOTE_MIXED_MAX_SHARE: float = 0.70
+"""Highest tracked-team vote share that still counts as a mixed (two-team) vote (#205)."""
+
+MIN_MIXED_VOTE_OBSERVATIONS: int = 2
+"""Observations a tracklet needs before a mixed vote hints at a tracker ID switch.
+
+One observation can only show a label/cap-color disagreement, never two different players.
+"""
 
 OPPONENT_EXCLUSION_SHARE: float = 0.60
 """Opponent vote share at or above which a tracklet is hard-excluded."""
@@ -158,3 +168,43 @@ def colors_match(first: str | None, second: str | None) -> bool:
     if not left or not right:
         return False
     return (canonical_color(left) or left) == (canonical_color(right) or right)
+
+
+def observed_color_mismatch(observed: str | None, expected: str | None) -> bool:
+    """Return True when OCR saw a cap color that differs from the expected one."""
+    if not normalize_color_name(observed) or not normalize_color_name(expected):
+        return False
+    return not colors_match(observed, expected)
+
+
+def tiles_show_opponent_color(
+    observed: str | None, tile_cap_colors: Sequence[str | None], opponent: str | None
+) -> bool:
+    """Return True when per-tile OCR colors point at the opponent's cap.
+
+    Fires when at least half of the reported tile colors match the opponent color, or when
+    the model reported no overall color and any tile shows the opponent color. A clean sheet
+    (overall color reported) with only a small minority of noisy tiles does not fire.
+    """
+    reported = [color for color in tile_cap_colors if normalize_color_name(color)]
+    if not reported or not normalize_color_name(opponent):
+        return False
+    opponent_tiles = sum(colors_match(color, opponent) for color in reported)
+    if not normalize_color_name(observed) and opponent_tiles > 0:
+        return True
+    return opponent_tiles * 2 >= len(reported)
+
+
+def cap_color_rejected(
+    observed: str | None,
+    tile_cap_colors: Sequence[str | None],
+    expected: str | None,
+    opponent: str | None,
+) -> bool:
+    """The OCR cap reading's colors contradict the expected actor (the Pass 2 cap color guard).
+
+    Shared by the live guard and the offline replays so both reject the same readings.
+    """
+    return observed_color_mismatch(observed, expected) or tiles_show_opponent_color(
+        observed, tile_cap_colors, opponent
+    )

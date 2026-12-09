@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import importlib.util
+from collections.abc import Sequence
 
 from video_analyzer.config import Settings
+from video_analyzer.detectors.base import BaseObjectDetector
+from video_analyzer.detectors.counting import CountingDetector
 from video_analyzer.detectors.factory import DetectorFactory
 from video_analyzer.gemini.resilience import GeminiResilience
 from video_analyzer.media.ffmpeg_client import FFmpegClient
-from video_analyzer.pass1.gemini_client import GeminiPass1Analyzer
+from video_analyzer.pass1.gemini_client import BasePass1Analyzer, GeminiPass1Analyzer
 from video_analyzer.pass2.cap_resolver import (
     BaseCapResolver,
+    CapResolutionResult,
     CapResolverFactory,
     LocalOcrCapResolver,
 )
@@ -79,3 +83,77 @@ def build_default_orchestrator(settings: Settings) -> VideoAnalysisOrchestrator:
         fallback_cap_resolver=build_fallback_cap_resolver(settings),
         verifier=build_verifier(settings, ffmpeg_client),
     )
+
+
+class _ReplayForbiddenPass1Analyzer(BasePass1Analyzer):
+    """Pass 2 replays make no Pass 1 video calls; reaching this analyzer is a bug."""
+
+    def analyze_chunk(self, context, chunk):  # type: ignore[no-untyped-def]
+        raise RuntimeError("replay-pass2 must never call Pass 1.")
+
+
+class ForbiddenCapResolver(BaseCapResolver):
+    """Cap resolver of ``--skip-ocr`` replays: any call is a bug and fails loudly."""
+
+    def resolve(  # type: ignore[override]
+        self, selected_crops, allowed_cap_numbers, *args, **kwargs
+    ) -> CapResolutionResult:
+        raise RuntimeError("--skip-ocr forbids every cap resolver call.")
+
+
+def build_replay_orchestrator(
+    settings: Settings, *, skip_ocr: bool
+) -> tuple[VideoAnalysisOrchestrator, CountingDetector]:
+    """Wire an orchestrator for ``replay-pass2``: detector and (unless skipped) cap OCR only.
+
+    No Pass 1 analyzer and no verifier are wired. With ``skip_ocr`` the cap resolver is a stub
+    that raises, so no Gemini key is needed and an accidental OCR call can never go unnoticed.
+
+    Returns:
+        The orchestrator and the counting detector that tallies its inference calls.
+    """
+    ffmpeg_client = FFmpegClient(
+        ffmpeg_bin=settings.ffmpeg_bin,
+        ffprobe_bin=settings.ffprobe_bin,
+        hwaccel=settings.ffmpeg_hwaccel,
+        video_encoder=settings.ffmpeg_video_encoder,
+        extraction_threads=settings.ffmpeg_extraction_threads,
+        extraction_hwaccel=settings.ffmpeg_extraction_hwaccel,
+    )
+    return assemble_replay_orchestrator(
+        settings,
+        ffmpeg_client,
+        DetectorFactory.create(settings),
+        None if skip_ocr else _real_cap_resolvers(settings),
+    )
+
+
+def _real_cap_resolvers(
+    settings: Settings,
+) -> Sequence[BaseCapResolver | None]:
+    primary = CapResolverFactory.create(
+        settings, resilience=GeminiResilience.from_settings(settings, "pass2")
+    )
+    return (primary, build_fallback_cap_resolver(settings))
+
+
+def assemble_replay_orchestrator(
+    settings: Settings,
+    ffmpeg_client: FFmpegClient,
+    detector: BaseObjectDetector,
+    resolvers: Sequence[BaseCapResolver | None] | None,
+) -> tuple[VideoAnalysisOrchestrator, CountingDetector]:
+    """Build the replay orchestrator from parts; ``resolvers=None`` forbids all cap OCR."""
+    counting = CountingDetector(detector)
+    primary, fallback = (ForbiddenCapResolver(), None) if resolvers is None else resolvers
+    assert primary is not None
+    orchestrator = VideoAnalysisOrchestrator(
+        settings=settings,
+        ffmpeg_client=ffmpeg_client,
+        pass1_analyzer=_ReplayForbiddenPass1Analyzer(),
+        detector=counting,
+        cap_resolver=primary,
+        fallback_cap_resolver=fallback,
+        verifier=None,
+    )
+    return orchestrator, counting

@@ -1,9 +1,10 @@
 """Up-front estimate of the verifier's clip seconds, tokens and cost for one job (#181, #182).
 
-The per-role clip windows (#181) make goal, possession, ``PeriodStart`` and ``StoppageEnd`` clips
-longer, and the goal back-tracking clips (#182) add one clip per goal. Before the verifier runs,
-the pipeline estimates the clip seconds and the cost, logs them, and warns when they would not
-fit the job's Gemini budget (#171 breakers).
+The per-role clip windows (#181) make goal, possession, ``PeriodStart``, ``StoppageStart`` (#211)
+and ``StoppageEnd`` clips longer, and the goal back-tracking clips (#182) add one clip per goal.
+Before the verifier runs, the pipeline estimates the clip seconds and the cost, logs them (with
+the per-anchor-type window deltas), and warns when they would not fit the job's Gemini budget
+(#171 breakers).
 
 Token rates are calibrated on the v3 full-match run (``gemini-4-hydrogen``, 4 fps clips): 27
 verifier calls for 108 clips of 5 s cost 220,604 prompt tokens and 39,257 output (answer plus
@@ -18,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from video_analyzer.pass1.models import Pass1AnchorCandidate, Pass1EventCandidate
-from video_analyzer.schemas.draft import GeminiTokenUsage
+from video_analyzer.schemas.draft import GeminiTokenUsage, TimeAnchorType
 from video_analyzer.sport.profile import (
     DEFAULT_ANCHOR_CLIP_WINDOW,
     DEFAULT_EVENT_CLIP_WINDOW,
@@ -26,7 +27,7 @@ from video_analyzer.sport.profile import (
     SportProfile,
 )
 from video_analyzer.usage import estimate_stage_cost
-from video_analyzer.verifier.clip_items import build_items, select_items
+from video_analyzer.verifier.clip_items import ClipItem, build_items, select_items
 from video_analyzer.verifier.goal_backtrack import count_backtrack_goals
 
 PROMPT_TOKENS_PER_CLIP_SEC: int = 350
@@ -89,6 +90,31 @@ class BacktrackBudgetEstimate:
 
 
 @dataclass(frozen=True, slots=True)
+class AnchorWindowDelta:
+    """Extra clip seconds of one anchor type against the generic anchor window.
+
+    Attributes:
+        anchor_type: The anchor type.
+        clip_count: Clips of that type sent to the verifier.
+        extra_sec_per_clip: Seconds each clip adds to the generic window.
+    """
+
+    anchor_type: TimeAnchorType
+    clip_count: int
+    extra_sec_per_clip: float
+
+    @property
+    def extra_clip_sec(self) -> float:
+        return round(self.clip_count * self.extra_sec_per_clip, 3)
+
+    def describe(self) -> str:
+        return (
+            f"{self.anchor_type.value} {self.clip_count} x {self.extra_sec_per_clip:+.1f}s = "
+            f"{self.extra_clip_sec:+.1f}s"
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ClipBudgetEstimate:
     """Estimated verifier load of one job.
 
@@ -103,6 +129,8 @@ class ClipBudgetEstimate:
         cost_usd: Estimated cost, or ``None`` when the model has no configured pricing.
         backtrack: Goal back-tracking clips on top (``None``: none expected); an upper bound,
             since verification may still drop goals.
+        anchor_deltas: Per anchor type with a non-generic window, the clip seconds it adds
+            (for example the longer ``StoppageStart`` clips of #211).
     """
 
     anchor_count: int
@@ -114,6 +142,11 @@ class ClipBudgetEstimate:
     output_tokens: int
     cost_usd: float | None
     backtrack: BacktrackBudgetEstimate | None = None
+    anchor_deltas: tuple[AnchorWindowDelta, ...] = ()
+
+    def anchor_delta(self, anchor_type: TimeAnchorType) -> AnchorWindowDelta | None:
+        """The delta of ``anchor_type``, or ``None`` when it uses the generic window."""
+        return next((item for item in self.anchor_deltas if item.anchor_type == anchor_type), None)
 
     @property
     def extra_clip_sec(self) -> float:
@@ -134,13 +167,20 @@ class ClipBudgetEstimate:
 
     def describe(self, remaining_budget_usd: float | None) -> str:
         backtrack = "" if self.backtrack is None else f" Plus {self.backtrack.summary()}."
+        deltas = (
+            " Anchor window deltas: "
+            + "; ".join(item.describe() for item in self.anchor_deltas)
+            + "."
+            if self.anchor_deltas
+            else ""
+        )
         return (
             f"Verifier clip budget: {self.anchor_count} anchor(s) + {self.event_count} event(s) "
             f"in {self.call_count} call(s), {self.clip_sec:.1f} clip seconds "
             f"({self.extra_clip_sec:+.1f}s vs {self.baseline_clip_sec:.1f}s with generic "
             f"windows), ~{self.prompt_tokens} prompt + ~{self.output_tokens} output tokens, "
             f"estimated {_format_cost(self.cost_usd)} of a remaining "
-            f"{_format_budget(remaining_budget_usd)} budget.{backtrack}"
+            f"{_format_budget(remaining_budget_usd)} budget.{deltas}{backtrack}"
         )
 
 
@@ -234,7 +274,25 @@ def estimate_clip_budget(
             model_name=model_name,
             pricing_table=pricing_table,
         ),
+        anchor_deltas=_anchor_deltas(anchor_items),
     )
+
+
+def _anchor_deltas(anchor_items: Sequence[ClipItem]) -> tuple[AnchorWindowDelta, ...]:
+    """Per anchor type (in enum order), the clips whose window differs from the generic one."""
+    generic = _length(DEFAULT_ANCHOR_CLIP_WINDOW)
+    deltas: list[AnchorWindowDelta] = []
+    for anchor_type in TimeAnchorType:
+        lengths = [
+            _length(item.window)
+            for item in anchor_items
+            if item.anchor is not None and item.anchor.type == anchor_type
+        ]
+        if lengths and not math.isclose(lengths[0], generic):
+            deltas.append(
+                AnchorWindowDelta(anchor_type, len(lengths), round(lengths[0] - generic, 3))
+            )
+    return tuple(deltas)
 
 
 def _length(window: ClipWindow) -> float:

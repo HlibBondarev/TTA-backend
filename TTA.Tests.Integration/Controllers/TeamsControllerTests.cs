@@ -297,6 +297,33 @@ public class TeamsControllerTests(DatabaseFixture fixture, ITestOutputHelper out
 
     #endregion
 
+    #region Catalog Endpoints
+
+    private static readonly Guid WaterpoloSportId = Guid.Parse("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f5f");
+
+    /// <summary>
+    /// Verifies that the team catalog returns all teams, and honours the sport filter.
+    /// </summary>
+    [Fact]
+    public async Task GetTeams_ShouldReturnTeams_AndHonourSportFilter()
+    {
+        // Arrange
+        await ApplySuperleagueSeedsAsync();
+
+        // Act
+        var all = await ExecuteAnonymouslyAsync(() => Client.GetFromJsonAsync<List<TeamResponse>>("/api/teams", JsonOptions));
+        var waterpolo = await ExecuteAnonymouslyAsync(() => Client.GetFromJsonAsync<List<TeamResponse>>($"/api/teams?sportId={WaterpoloSportId}", JsonOptions));
+        var unknown = await ExecuteAnonymouslyAsync(() => Client.GetFromJsonAsync<List<TeamResponse>>($"/api/teams?sportId={Guid.NewGuid()}", JsonOptions));
+
+        // Assert
+        all.Should().HaveCount(8);
+        waterpolo.Should().HaveCount(8);
+        unknown.Should().BeEmpty();
+    }
+
+    #endregion
+
+
     #region Seeding Helpers
 
     /// <summary>

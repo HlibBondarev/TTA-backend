@@ -10,6 +10,9 @@ readme = "README.md"
 requires-python = ">=3.12,<3.14"
 dependencies = [
     "fastapi>=0.115.0",
+    # FastAPI's native telemetry calls opentelemetry._logs.get_logger() positionally; the
+    # opentelemetry-api 1.46.0 deprecation shim rejects that and fails every request.
+    "opentelemetry-api<1.46",
     "uvicorn[standard]>=0.32.0",
     "pydantic>=2.9.0",
     "pydantic-settings>=2.6.0",
