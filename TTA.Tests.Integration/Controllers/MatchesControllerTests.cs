@@ -1316,7 +1316,7 @@ public class MatchesControllerTests(DatabaseFixture fixture, ITestOutputHelper o
 
     /// <summary>
     /// Verifies that <see cref="MatchesController.RecordMatchEventByTeam"/> correctly accepts, persists,
-    /// and retrieves spatial coordinates (LocationX, LocationY) in the database when executed by an authorized team editor.
+    /// and retrieves spatial coordinates (LocationX, LocationY) in the database when executed by the tournament owner.
     /// </summary>
     [Fact]
     public async Task RecordMatchEventByTeam_ShouldReturnCreatedAndPersistCoordinates_WhenCoordinatesAreValid()

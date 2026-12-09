@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using Npgsql;
 using TTA.BusinessLogic.Features.PlayerPresences.Commands;
 using TTA.Common.Exceptions;
+using TTA.DataAccess.Models;
 using TTA.DataAccess.Repository.Api;
 
 namespace TTA.BusinessLogic.Features.PlayerPresences.Handlers;
@@ -11,7 +12,9 @@ namespace TTA.BusinessLogic.Features.PlayerPresences.Handlers;
 /// Handles the execution of a player substitution.
 /// Updates the outgoing player's TimeOut and creates a TimeIn record for the incoming player using client-provided timestamps and IDs.
 /// Supports idempotent retries for offline synchronization pipelines.
-/// Both lineup entries must belong to the target match and to the same team.
+/// Both lineup entries of a new substitution must belong to the target match and to the same team; an identical replay
+/// of an already committed substitution of the same match is resolved before those checks, so it stays idempotent even if
+/// a lineup entry was removed afterwards.
 /// </summary>
 /// <param name="playerPresenceRepository">The repository for player presence data operations.</param>
 /// <param name="matchRepository">The repository for validating match existence.</param>
@@ -52,29 +55,20 @@ public class SubstitutePlayerHandler(
             throw new NotFoundException($"Match with ID {request.MatchId} was not found.");
         }
 
-        // 1a. Both players must belong to this match protocol and to the same team (no cross-match lineup injection)
-        await EnsureLineupsBelongToMatchAsync(request, cancellationToken);
+        // 2. Retrieve all match presences to evaluate idempotency and active status (scoped to request.MatchId)
+        var allPresences = (await _playerPresenceRepository.GetMatchPresenceAsync(request.MatchId, cancellationToken)).ToList();
 
-        // 2. Retrieve all match presences to evaluate idempotency and active status
-        var allPresences = await _playerPresenceRepository.GetMatchPresenceAsync(request.MatchId, cancellationToken);
-
-        // 3. Idempotency Check: Verify if an incoming presence with the same IncomingPresenceId already exists
+        // 3. Idempotency Check: an identical replay of a committed substitution of this match returns the existing presence ID.
+        // It runs before the lineup checks, so a replay stays idempotent even if a lineup entry was deleted afterwards.
         var existingPresence = allPresences.FirstOrDefault(p => p.Id == request.IncomingPresenceId);
         if (existingPresence != null)
         {
-            var isIdenticalReplay = existingPresence.MatchLineupId == request.PlayerInLineupId &&
-                                    existingPresence.PeriodNumber == request.PeriodNumber &&
-                                    Math.Abs((existingPresence.TimeIn - request.SubstitutionTime).TotalMilliseconds) < 500;
-
-            if (isIdenticalReplay)
-            {
-                _logger.LogInformation("Idempotent replay detected for presence ID {IncomingPresenceId}. Returning existing presence ID.", request.IncomingPresenceId);
-                return existingPresence.Id;
-            }
-
-            _logger.LogWarning("Mismatched reuse of IncomingPresenceId {IncomingPresenceId} detected.", request.IncomingPresenceId);
-            throw new ConflictException($"IncomingPresenceId '{request.IncomingPresenceId}' has already been used with different substitution parameters.");
+            return ResolveReplay(existingPresence, request);
         }
+
+        // 3a. A new substitution: both players must belong to this match protocol and to the same team
+        // (no cross-match lineup injection)
+        await EnsureLineupsBelongToMatchAsync(request, cancellationToken);
 
         // 4. Find the active presence record for the outgoing player
         var activeOutgoingPresence = allPresences.FirstOrDefault(p =>
@@ -115,6 +109,30 @@ public class SubstitutePlayerHandler(
             _logger.LogWarning(ex, "Substitution failed due to database business rule: {Message}", ex.MessageText);
             throw new ConflictException(ex.MessageText, ex);
         }
+    }
+
+    /// <summary>
+    /// Resolves a request whose <c>IncomingPresenceId</c> already exists in the match: an identical replay returns the existing
+    /// presence ID, while a reuse with different substitution parameters is rejected.
+    /// </summary>
+    /// <param name="existingPresence">The already persisted presence of the same match with the requested ID.</param>
+    /// <param name="request">The substitution command.</param>
+    /// <returns>The identifier of the existing presence record.</returns>
+    /// <exception cref="ConflictException">Thrown when the presence ID was used with different substitution parameters.</exception>
+    private Guid ResolveReplay(PlayerPresence existingPresence, SubstitutePlayerCommand request)
+    {
+        var isIdenticalReplay = existingPresence.MatchLineupId == request.PlayerInLineupId &&
+                                existingPresence.PeriodNumber == request.PeriodNumber &&
+                                Math.Abs((existingPresence.TimeIn - request.SubstitutionTime).TotalMilliseconds) < 500;
+
+        if (!isIdenticalReplay)
+        {
+            _logger.LogWarning("Mismatched reuse of IncomingPresenceId {IncomingPresenceId} detected.", request.IncomingPresenceId);
+            throw new ConflictException($"IncomingPresenceId '{request.IncomingPresenceId}' has already been used with different substitution parameters.");
+        }
+
+        _logger.LogInformation("Idempotent replay detected for presence ID {IncomingPresenceId}. Returning existing presence ID.", request.IncomingPresenceId);
+        return existingPresence.Id;
     }
 
     /// <summary>

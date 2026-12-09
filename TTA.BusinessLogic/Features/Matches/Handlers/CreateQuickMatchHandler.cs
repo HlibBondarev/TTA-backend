@@ -17,7 +17,7 @@ namespace TTA.BusinessLogic.Features.Matches.Handlers;
 /// No team access policies are granted: the sandbox teams are shared by every Quick Match, so write access
 /// is scoped to the match creator (see <see cref="TTA.BusinessLogic.Services.Api.IMatchAccessService"/>).
 /// </summary>
-/// <param name="userRepository">The user repository for JIT user provisioning and rollbacks.</param>
+/// <param name="userRepository">The user repository for JIT user provisioning.</param>
 /// <param name="matchRepository">The match repository for database operations and JIT provisioning.</param>
 /// <param name="sportConfigurationRepository">The sport configuration repository for retrieving sport configuration rules.</param>
 /// <param name="rosterRepository">The roster repository for fetching tournament rosters.</param>
@@ -50,7 +50,10 @@ public class CreateQuickMatchHandler(
     /// <summary>
     /// Creates the quick match on the seeded sandbox (owned by the requesting user as its creator)
     /// and copies starter roster entries into the match lineup for both Home and Guest teams.
-    /// Performs compensating cleanup if post-creation provisioning fails.
+    /// Performs compensating cleanup of the created match if post-creation provisioning fails.
+    /// A JIT-provisioned user record is intentionally retained: a concurrent Quick Match request of the same user may
+    /// already reference it as <c>matches.createdbyuserid</c>, and deleting it (<c>ON DELETE SET NULL</c>) would lock
+    /// that user out of their own match.
     /// </summary>
     /// <param name="command">The command containing quick match setup parameters and authenticated user details.</param>
     /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
@@ -66,12 +69,11 @@ public class CreateQuickMatchHandler(
         _logger.LogDebug("Initiating quick match creation for MatchId {MatchId} and SportId {SportId} by User {UserId}.",
             command.Request.Id, command.Request.SportId, command.UserId);
 
-        var isNewUser = false;
         Match? quickMatch = null;
 
         try
         {
-            isNewUser = await ProvisionJitUserAsync(command, cancellationToken);
+            await ProvisionJitUserAsync(command, cancellationToken);
             quickMatch = await CreateQuickMatchEntityAsync(command, cancellationToken);
 
             await PopulateStartingLineupsAsync(quickMatch, command, cancellationToken);
@@ -82,18 +84,18 @@ public class CreateQuickMatchHandler(
         }
         catch
         {
-            await RollbackOnFailureAsync(quickMatch?.Id, isNewUser ? command.UserId : null);
+            await RollbackOnFailureAsync(quickMatch?.Id);
             throw;
         }
     }
 
     /// <summary>
-    /// Attempts to provision a JIT user record using atomic upsert, returning true only if a new row was inserted.
+    /// Provisions a JIT user record using an atomic upsert. The record is never rolled back (see <see cref="Handle"/>).
     /// </summary>
     /// <param name="command">The command containing user claim details.</param>
     /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
-    /// <returns><c>true</c> if a new user record was newly provisioned by this request; otherwise, <c>false</c>.</returns>
-    private async Task<bool> ProvisionJitUserAsync(CreateQuickMatchCommand command, CancellationToken cancellationToken)
+    /// <returns>A task that completes when the user record exists.</returns>
+    private async Task ProvisionJitUserAsync(CreateQuickMatchCommand command, CancellationToken cancellationToken)
     {
         var userEntity = new User
         {
@@ -109,8 +111,6 @@ public class CreateQuickMatchHandler(
         {
             _logger.LogInformation("Provisioned new JIT record for user {UserId}.", command.UserId);
         }
-
-        return isInserted;
     }
 
     /// <summary>
@@ -211,34 +211,24 @@ public class CreateQuickMatchHandler(
     }
 
     /// <summary>
-    /// Executes isolated compensating cleanup steps to delete the created match and user entities if provisioning fails.
+    /// Executes an isolated compensating cleanup step that deletes the created match if provisioning fails.
+    /// The JIT-provisioned user record is intentionally retained (it may already be the creator of a concurrent Quick Match).
     /// </summary>
     /// <param name="matchId">The optional match identifier to delete.</param>
-    /// <param name="newUserId">The optional user identifier to delete if provisioned during this request.</param>
-    private async Task RollbackOnFailureAsync(Guid? matchId, string? newUserId)
+    private async Task RollbackOnFailureAsync(Guid? matchId)
     {
-        if (matchId.HasValue)
+        if (!matchId.HasValue)
         {
-            try
-            {
-                await _matchRepository.DeleteAsync(matchId.Value, CancellationToken.None);
-            }
-            catch
-            {
-                // Suppress rollback exception to preserve the original business exception
-            }
+            return;
         }
 
-        if (!string.IsNullOrEmpty(newUserId))
+        try
         {
-            try
-            {
-                await _userRepository.DeleteAsync(newUserId, CancellationToken.None);
-            }
-            catch
-            {
-                // Suppress rollback exception
-            }
+            await _matchRepository.DeleteAsync(matchId.Value, CancellationToken.None);
+        }
+        catch
+        {
+            // Suppress rollback exception to preserve the original business exception
         }
     }
 

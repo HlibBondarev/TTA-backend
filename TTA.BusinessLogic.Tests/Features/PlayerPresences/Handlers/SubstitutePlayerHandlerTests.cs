@@ -288,6 +288,45 @@ public class SubstitutePlayerHandlerTests
     }
 
     /// <summary>
+    /// Verifies that an identical replay of an already committed substitution stays idempotent even after the outgoing
+    /// lineup entry was removed from the match: the replay is resolved from the match-scoped presences before
+    /// the lineup ownership checks, so it returns the existing presence ID instead of a 404.
+    /// </summary>
+    [Fact]
+    public async Task Handle_Should_ReturnExistingPresenceId_When_IdenticalReplayArrivesAfterOutgoingLineupWasRemoved()
+    {
+        // Arrange
+        var command = CreateCommand();
+        ArrangeMatch(command.MatchId);
+
+        // The outgoing lineup entry was deleted after the substitution was committed; only the incoming entry remains
+        ArrangeMatchLineups(command.MatchId, (command.PlayerInLineupId, Guid.NewGuid()));
+
+        var committedIncomingPresence = new PlayerPresence
+        {
+            Id = command.IncomingPresenceId,
+            MatchLineupId = command.PlayerInLineupId,
+            PeriodNumber = command.PeriodNumber,
+            TimeIn = command.SubstitutionTime,
+            TimeOut = null
+        };
+
+        _playerPresenceRepositoryMock
+            .Setup(r => r.GetMatchPresenceAsync(command.MatchId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<PlayerPresence> { committedIncomingPresence });
+
+        // Act
+        var result = await _handler.Handle(command, CancellationToken.None);
+
+        // Assert
+        result.Should().Be(command.IncomingPresenceId);
+        _matchLineupRepositoryMock.Verify(
+            r => r.GetMatchLineupsAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+        VerifySubstitutionNeverRecorded();
+    }
+
+    /// <summary>
     /// Verifies that a <see cref="ConflictException"/> is thrown when <see cref="SubstitutePlayerCommand.IncomingPresenceId"/>
     /// is reused with different substitution parameters.
     /// </summary>

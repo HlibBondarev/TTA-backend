@@ -553,6 +553,104 @@ public class GameEventRepositoryTests : BaseIntegrationTest
 
     #endregion
 
+    #region Team Scope Guard Tests
+
+    /// <summary>
+    /// Verifies that a team-scoped upsert persists and updates events whose lineup entries belong to the scoped team.
+    /// </summary>
+    [Fact]
+    public async Task UpsertAsync_ShouldPersistAndUpdate_WhenLineupBelongsToScopedTeam()
+    {
+        // Arrange
+        var context = await SeedEventEnvironmentAsync();
+        await SeedGuestTeamLineupAsync(context.MatchId);
+        var homeTeamId = await GetHomeTeamIdAsync(context.MatchId);
+        var gameEvent = CreateEventModel(context.LineupId, context.DefinitionId);
+        await _repository.UpsertAsync(context.MatchId, [gameEvent], homeTeamId);
+        gameEvent.PeriodNumber = 2;
+
+        // Act
+        var result = await _repository.UpsertAsync(context.MatchId, [gameEvent], homeTeamId);
+
+        // Assert
+        result.Should().ContainSingle().Which.PeriodNumber.Should().Be(2);
+        (await _repository.GetByIdAsync(gameEvent.Id))!.PeriodNumber.Should().Be(2);
+    }
+
+    /// <summary>
+    /// Verifies that a team-scoped upsert rejects a lineup entry of the other team of the same match and persists nothing.
+    /// </summary>
+    [Fact]
+    public async Task UpsertAsync_ShouldRaiseP0001_WhenLineupBelongsToOtherTeamOfScope()
+    {
+        // Arrange
+        var context = await SeedEventEnvironmentAsync();
+        var guest = await SeedGuestTeamLineupAsync(context.MatchId);
+        var homeTeamId = await GetHomeTeamIdAsync(context.MatchId);
+        var gameEvent = CreateEventModel(guest.LineupId, context.DefinitionId);
+
+        // Act
+        var act = async () => await _repository.UpsertAsync(context.MatchId, [gameEvent], homeTeamId);
+
+        // Assert
+        await act.Should().ThrowAsync<PostgresException>().Where(e => e.SqlState == "P0001");
+        (await _repository.GetByIdAsync(gameEvent.Id)).Should().BeNull();
+    }
+
+    /// <summary>
+    /// Verifies that a team-scoped upsert cannot take over an existing event of the other team by reusing its ID
+    /// with a lineup entry of the scoped team: the batch is rejected atomically and the original event stays untouched.
+    /// </summary>
+    [Fact]
+    public async Task UpsertAsync_ShouldRaiseP0001AndKeepOriginal_WhenEventIdBelongsToOtherTeamOfScope()
+    {
+        // Arrange
+        var context = await SeedEventEnvironmentAsync();
+        var guest = await SeedGuestTeamLineupAsync(context.MatchId);
+        var homeTeamId = await GetHomeTeamIdAsync(context.MatchId);
+        var guestEvent = CreateEventModel(guest.LineupId, context.DefinitionId);
+        await _repository.UpsertAsync(context.MatchId, [guestEvent], guest.TeamId);
+
+        var validEvent = CreateEventModel(context.LineupId, context.DefinitionId);
+        var hijack = CreateEventModel(context.LineupId, context.DefinitionId);
+        hijack.Id = guestEvent.Id;
+        hijack.PeriodNumber = 2;
+
+        // Act
+        var act = async () => await _repository.UpsertAsync(context.MatchId, [validEvent, hijack], homeTeamId);
+
+        // Assert
+        await act.Should().ThrowAsync<PostgresException>().Where(e => e.SqlState == "P0001");
+        (await _repository.GetByIdAsync(validEvent.Id)).Should().BeNull();
+
+        var persisted = await _repository.GetByIdAsync(guestEvent.Id);
+        persisted!.MatchLineupId.Should().Be(guest.LineupId);
+        persisted.PeriodNumber.Should().Be(guestEvent.PeriodNumber);
+    }
+
+    /// <summary>
+    /// Verifies that a match-wide upsert (no team scope) can still move an event between teams of the same match,
+    /// which match managers are allowed to do.
+    /// </summary>
+    [Fact]
+    public async Task UpsertAsync_ShouldAllowCrossTeamUpdate_WhenTeamScopeIsNotProvided()
+    {
+        // Arrange
+        var context = await SeedEventEnvironmentAsync();
+        var guest = await SeedGuestTeamLineupAsync(context.MatchId);
+        var gameEvent = CreateEventModel(guest.LineupId, context.DefinitionId);
+        await _repository.UpsertAsync(context.MatchId, [gameEvent]);
+        gameEvent.MatchLineupId = context.LineupId;
+
+        // Act
+        var result = await _repository.UpsertAsync(context.MatchId, [gameEvent]);
+
+        // Assert
+        result.Should().ContainSingle().Which.MatchLineupId.Should().Be(context.LineupId);
+    }
+
+    #endregion
+
     #region FoulImpact Tests
 
     /// <summary>

@@ -246,7 +246,8 @@ public class MatchAuthorizationMatrixTests(DatabaseFixture fixture, ITestOutputH
 
         // Assert
         var tracked = await trackedResponse.Content.ReadFromJsonAsync<List<MatchWithDetailsResponse>>(JsonOptions);
-        tracked.Should().ContainSingle(m => m.Id == scenario.MatchId);
+        tracked.Should().ContainSingle(m => m.Id == scenario.MatchId)
+            .Which.TrackedTeamId.Should().Be(scenario.HomeTeamId);
 
         AssertAllForbidden(results);
         await AssertNoMatchDataPersistedAsync(scenario.MatchId);
@@ -319,7 +320,8 @@ public class MatchAuthorizationMatrixTests(DatabaseFixture fixture, ITestOutputH
     #region Cross-Match Hijacking
 
     /// <summary>
-    /// Verifies that a match manager cannot record events in their match against a lineup entry of another match.
+    /// Verifies that a match manager cannot record events in their match against a lineup entry of another match:
+    /// both the match-wide and the team-scoped route consistently return 409 Conflict.
     /// </summary>
     [Fact]
     public async Task RecordMatchEvent_ShouldReturnConflict_WhenLineupBelongsToAnotherMatch()
@@ -336,8 +338,50 @@ public class MatchAuthorizationMatrixTests(DatabaseFixture fixture, ITestOutputH
 
         // Assert
         adminRouteResponse.StatusCode.Should().Be(HttpStatusCode.Conflict);
-        teamRouteResponse.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        teamRouteResponse.StatusCode.Should().Be(HttpStatusCode.Conflict);
         (await CountMatchEventsAsync(foreign.MatchId)).Should().Be(0);
+        (await CountMatchEventsAsync(target.MatchId)).Should().Be(0);
+    }
+
+    /// <summary>
+    /// Verifies that the team-scoped route rejects a lineup entry of the other team of the same match with 403 Forbidden.
+    /// </summary>
+    [Fact]
+    public async Task RecordMatchEventByTeam_ShouldReturnForbidden_WhenLineupBelongsToOtherTeamOfSameMatch()
+    {
+        // Arrange
+        var scenario = await SeedOfficialMatchAsync(TestUserId);
+        var request = CreateEvent(scenario.GuestLineupId, scenario.DefinitionId, DateTime.UtcNow.AddMinutes(-5));
+
+        // Act
+        var response = await Client.PostAsJsonAsync(
+            $"{MatchesUrl}/{scenario.MatchId}/teams/{scenario.HomeTeamId}/events", new[] { request });
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await CountMatchEventsAsync(scenario.MatchId)).Should().Be(0);
+    }
+
+    /// <summary>
+    /// Verifies that the team-scoped route cannot overwrite an existing event of the other team by reusing its ID
+    /// with a lineup entry of the route team: the SQL team guard rejects it atomically (409) and the event is untouched.
+    /// </summary>
+    [Fact]
+    public async Task RecordMatchEventByTeam_ShouldReturnConflictAndKeepOriginal_WhenEventIdBelongsToOtherTeam()
+    {
+        // Arrange
+        var scenario = await SeedOfficialMatchAsync(TestUserId);
+        var guestEvent = await RecordEventAsync(scenario, scenario.GuestLineupId);
+        var hijack = CreateEvent(scenario.HomeLineupId, scenario.DefinitionId, DateTime.UtcNow.AddMinutes(-2)) with { Id = guestEvent.Id };
+
+        // Act
+        var response = await Client.PostAsJsonAsync(
+            $"{MatchesUrl}/{scenario.MatchId}/teams/{scenario.HomeTeamId}/events", new[] { hijack });
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.Conflict, await response.Content.ReadAsStringAsync());
+        (await GetEventLineupIdAsync(guestEvent.Id)).Should().Be(scenario.GuestLineupId);
+        (await CountMatchEventsAsync(scenario.MatchId)).Should().Be(1);
     }
 
     /// <summary>

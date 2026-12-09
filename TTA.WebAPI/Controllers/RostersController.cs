@@ -6,6 +6,7 @@ using TTA.BusinessLogic.Features.Rosters.Commands;
 using TTA.BusinessLogic.Features.Rosters.DTOs;
 using TTA.BusinessLogic.Features.Rosters.Queries;
 using TTA.BusinessLogic.Services.Api;
+using TTA.DataAccess.Models;
 using TTA.WebAPI.Authorization;
 using TTA.WebAPI.Extensions;
 
@@ -152,7 +153,7 @@ public class RostersController(
     /// </summary>
     /// <param name="tournamentId">The unique identifier of the tournament.</param>
     /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
-    /// <returns>A task that completes when access is granted.</returns>
-    private Task EnsureCanManageTournamentAsync(Guid tournamentId, CancellationToken cancellationToken)
+    /// <returns>The authorized tournament.</returns>
+    private Task<Tournament> EnsureCanManageTournamentAsync(Guid tournamentId, CancellationToken cancellationToken)
         => _matchAccessService.EnsureCanManageTournamentAsync(this.GetUserId(_auth0Settings), tournamentId, cancellationToken);
 }

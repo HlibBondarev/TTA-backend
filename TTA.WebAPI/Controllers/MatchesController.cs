@@ -17,11 +17,11 @@ using TTA.BusinessLogic.Features.PlayerPresences.Queries;
 using TTA.BusinessLogic.Features.TimeAnchors.Commands;
 using TTA.BusinessLogic.Features.TimeAnchors.DTOs;
 using TTA.BusinessLogic.Features.TimeAnchors.Queries;
-using TTA.BusinessLogic.Features.Tournaments.Queries;
 using TTA.BusinessLogic.Services.Api;
 using TTA.Common.Exceptions;
 using TTA.WebAPI.Authorization;
 using TTA.WebAPI.Extensions;
+using Match = TTA.DataAccess.Models.Match;
 
 namespace TTA.WebAPI.Controllers;
 
@@ -30,9 +30,11 @@ namespace TTA.WebAPI.Controllers;
 /// </summary>
 /// <remarks>
 /// Initializes a new instance of the <see cref="MatchesController"/> class.
-/// Every mutation of a match (lineups, results, events, anchors, presences, tracking) requires match management rights:
-/// the tournament owner for official tournaments, the match creator for JIT Quick Matches, or a Global Admin.
-/// Team-scoped policies (such as <c>TeamEditor</c>) do not grant match write access.
+/// Every match mutation (lineups, results, events, anchors, presences, normalization, sync) and <c>CatchMatch</c>
+/// require match management rights: the tournament owner for official tournaments, the match creator for JIT Quick Matches,
+/// or a Global Admin. Team-scoped policies (such as <c>TeamEditor</c>) do not grant match write access.
+/// <c>UncatchMatch</c> and <c>AddUserToTrackedMatch</c> (Share) keep their tracking-based rules: a user may only remove
+/// their own tracking link, and only a user already tracking the match/team may share it.
 /// </remarks>
 /// <param name="mediator">The mediator instance for dispatching commands and queries.</param>
 /// <param name="matchAccessService">Service enforcing match management permissions.</param>
@@ -218,10 +220,10 @@ public class MatchesController(
             request.PlayerRosterIds.Count(), teamId, matchId);
 
         // Authorization: the current user must be allowed to modify the match
-        await EnsureCanManageMatchAsync(matchId, cancellationToken);
+        var match = await EnsureCanManageMatchAsync(matchId, cancellationToken);
 
-        // Verify that the team is actually a participant in this specific match
-        var participationError = await ValidateTeamParticipation(matchId, teamId, cancellationToken);
+        // Verify that the team is actually a participant in this specific match (reuses the authorized match)
+        var participationError = ValidateTeamParticipation(match, teamId);
         if (participationError != null) return participationError;
 
         // Map the request DTO to the business logic command
@@ -262,10 +264,10 @@ public class MatchesController(
             request.PlayerRosterIds.Count(), teamId, matchId);
 
         // Authorization: the current user must be allowed to modify the match
-        await EnsureCanManageMatchAsync(matchId, cancellationToken);
+        var match = await EnsureCanManageMatchAsync(matchId, cancellationToken);
 
-        // Verify that the team is actually a participant in this specific match
-        var participationError = await ValidateTeamParticipation(matchId, teamId, cancellationToken);
+        // Verify that the team is actually a participant in this specific match (reuses the authorized match)
+        var participationError = ValidateTeamParticipation(match, teamId);
         if (participationError != null) return participationError;
 
         // Map the request DTO to the business logic command
@@ -638,10 +640,13 @@ public class MatchesController(
     /// <response code="401">If the user is not authenticated.</response>
     /// <response code="403">
     /// If the user may not modify the match (only the tournament owner, the Quick Match creator or a Global Admin may),
-    /// or a lineup entry belongs to another match or team.
+    /// or a lineup entry of this match belongs to another team.
     /// </response>
     /// <response code="404">If the match, team, or lineup is not found.</response>
-    /// <response code="409">If there is a conflict with the current state of the resource (for example, a reused event ID of another match).</response>
+    /// <response code="409">
+    /// If a lineup entry belongs to another match, or there is a conflict with the current state of the resource
+    /// (for example, a reused event ID of another match or team).
+    /// </response>
     [HttpPost("{matchId:guid}/teams/{teamId:guid}/events")]
     [ProducesResponseType(typeof(IEnumerable<Guid>), StatusCodes.Status201Created)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
@@ -678,16 +683,26 @@ public class MatchesController(
         // 2. Authorization: the current user must be allowed to modify the match
         await EnsureCanManageMatchAsync(matchId, cancellationToken);
 
-        // 3. Verify lineup belonging to match and team (GetMatchLineupByIdQuery throws NotFoundException when missing)
+        // 3. Verify lineup belonging to match (409, consistent with the match-wide route) and to the team (403).
+        // GetMatchLineupByIdQuery throws NotFoundException when the lineup is missing.
         foreach (var lineupId in requestList.Select(req => req.MatchLineupId).Distinct())
         {
             var lineup = await _mediator.Send(new GetMatchLineupByIdQuery(lineupId), cancellationToken);
-            if (lineup.MatchId != matchId || lineup.TeamId != teamId)
+            if (lineup.MatchId != matchId)
+            {
+                _logger.LogWarning("Lineup {LineupId} does not belong to Match {MatchId}.", lineupId, matchId);
+                return Conflict("The specified player is not registered in this match's protocol.");
+            }
+
+            if (lineup.TeamId != teamId)
+            {
+                _logger.LogWarning("Lineup {LineupId} does not belong to Team {TeamId} in Match {MatchId}.", lineupId, teamId, matchId);
                 return Forbid();
+            }
         }
 
-        // 4. Map to command and execute
-        var command = requestList.ToCommand(matchId);
+        // 4. Map to command (team-scoped: the database also enforces the team scope atomically) and execute
+        var command = requestList.ToCommand(matchId, teamId);
         var result = await _mediator.Send(command, cancellationToken);
 
         return StatusCode(StatusCodes.Status201Created, result);
@@ -963,14 +978,11 @@ public class MatchesController(
             return BadRequest(validationResult.Errors);
         }
 
-        // 2. Authorization: the current user must be allowed to modify the match
-        await EnsureCanManageMatchAsync(matchId, cancellationToken);
+        // 2. Authorization: the current user must be allowed to modify the match (NotFoundException if it is missing)
+        var match = await EnsureCanManageMatchAsync(matchId, cancellationToken);
 
-        // 3. Access Control Invariant: Verify that the team actually participates in this specific match protocol.
-        // GetMatchByIdWithDetailsQuery automatically triggers a NotFoundException via middleware if the match is missing.
-        var match = await _mediator.Send(new GetMatchByIdWithDetailsQuery(matchId), cancellationToken);
-
-        if (match.HomeTeamId != teamId && match.GuestTeamId != teamId)
+        // 3. Access Control Invariant: Verify that the team actually participates in this specific match protocol
+        if (!IsTeamParticipant(match, teamId))
         {
             _logger.LogWarning("Authorization breach: Team {TeamId} is not a participant in Match {MatchId}.", teamId, matchId);
             return Forbid();
@@ -1399,20 +1411,17 @@ public class MatchesController(
             return BadRequest(validationResult.Errors);
         }
 
-        // 2. Authorization: the current user must be allowed to modify the match
-        await EnsureCanManageMatchAsync(matchId, cancellationToken);
+        // 2. Authorization: the current user must be allowed to modify the match (NotFoundException if it is missing)
+        var match = await EnsureCanManageMatchAsync(matchId, cancellationToken);
 
-        // 3. Dispatch query to validate tenancy and boundaries (Throws NotFoundException internally if missing)
-        var match = await _mediator.Send(new GetMatchByIdWithDetailsQuery(matchId), cancellationToken);
-
-        // 4. Enforce boundary rules: teamId must belong to either Home or Guest team of the match context
-        if (teamId != match.HomeTeamId && teamId != match.GuestTeamId)
+        // 3. Enforce boundary rules: teamId must belong to either Home or Guest team of the authorized match
+        if (!IsTeamParticipant(match, teamId))
         {
             _logger.LogWarning("Access denied: Team {TeamId} does not belong to Match {MatchId} context boundaries.", teamId, matchId);
             return Forbid();
         }
 
-        // 5. Dispatch the core performance analytics query pipeline
+        // 4. Dispatch the core performance analytics query pipeline
         var analyticsResult = await _mediator.Send(new GetPlayersTimeInMatchQuery(matchId, teamId), cancellationToken);
 
         return Ok(analyticsResult);
@@ -1474,25 +1483,36 @@ public class MatchesController(
     /// </summary>
     /// <param name="matchId">The unique identifier of the match.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>A task that completes when access is granted.</returns>
+    /// <returns>The authorized match, so callers can reuse it without another database round-trip.</returns>
     /// <exception cref="NotFoundException">Thrown when the match or its tournament does not exist (404 via middleware).</exception>
     /// <exception cref="ForbiddenException">Thrown when the user may not modify the match (403 via middleware).</exception>
-    private Task EnsureCanManageMatchAsync(Guid matchId, CancellationToken cancellationToken)
+    private Task<Match> EnsureCanManageMatchAsync(Guid matchId, CancellationToken cancellationToken)
         => _matchAccessService.EnsureCanManageMatchAsync(this.GetUserId(_auth0Settings), matchId, cancellationToken);
 
     /// <summary>
-    /// Validates whether the specified team is a participant in the match.
+    /// Determines whether the team is the home or guest team of the match.
     /// </summary>
-    private async Task<IActionResult?> ValidateTeamParticipation(Guid matchId, Guid teamId, CancellationToken cancellationToken = default)
+    /// <param name="match">The match.</param>
+    /// <param name="teamId">The unique identifier of the team.</param>
+    /// <returns><c>true</c> if the team participates in the match; otherwise, <c>false</c>.</returns>
+    private static bool IsTeamParticipant(Match match, Guid teamId)
+        => teamId == match.HomeTeamId || teamId == match.GuestTeamId;
+
+    /// <summary>
+    /// Validates whether the specified team is a participant in the already loaded match.
+    /// </summary>
+    /// <param name="match">The authorized match.</param>
+    /// <param name="teamId">The unique identifier of the team.</param>
+    /// <returns>A 400 Bad Request result when the team does not participate in the match; otherwise, <c>null</c>.</returns>
+    private BadRequestObjectResult? ValidateTeamParticipation(Match match, Guid teamId)
     {
-        var match = await _mediator.Send(new GetMatchByIdWithDetailsQuery(matchId), cancellationToken);
-        if (match.HomeTeamId != teamId && match.GuestTeamId != teamId)
+        if (IsTeamParticipant(match, teamId))
         {
-            _logger.LogWarning("Access denied: Team {TeamId} is not part of Match {MatchId}.", teamId, matchId);
-            return BadRequest("The specified team is not a participant in this match.");
+            return null;
         }
 
-        return null;
+        _logger.LogWarning("Access denied: Team {TeamId} is not part of Match {MatchId}.", teamId, match.Id);
+        return BadRequest("The specified team is not a participant in this match.");
     }
 
     #endregion

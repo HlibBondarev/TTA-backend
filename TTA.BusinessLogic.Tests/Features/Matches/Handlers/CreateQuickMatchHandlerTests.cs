@@ -342,10 +342,10 @@ public class CreateQuickMatchHandlerTests
 
     /// <summary>
     /// Verifies that PostgreSQL error P0005 (configuration not found or owned by another sport) is mapped to
-    /// <see cref="NotFoundException"/> and that the JIT user provisioned by the request is rolled back.
+    /// <see cref="NotFoundException"/> and that the JIT user provisioned by the request is retained.
     /// </summary>
     [Fact]
-    public async Task Handle_ShouldThrowNotFoundExceptionAndDeleteNewUser_WhenSqlStateIsP0005()
+    public async Task Handle_ShouldThrowNotFoundExceptionAndRetainNewUser_WhenSqlStateIsP0005()
     {
         // Arrange
         var command = CreateCommand(out var userId);
@@ -353,15 +353,15 @@ public class CreateQuickMatchHandlerTests
 
         // Act & Assert
         await Assert.ThrowsAsync<NotFoundException>(() => _handler.Handle(command, CancellationToken.None));
-        VerifyNewUserRolledBack(userId);
+        VerifyNoCleanupPerformed();
     }
 
     /// <summary>
     /// Verifies that PostgreSQL error P0006 (quick match sandbox not provisioned) is mapped to
-    /// <see cref="ConflictException"/>, logged at Error level, and that the JIT user provisioned by the request is rolled back.
+    /// <see cref="ConflictException"/>, logged at Error level, and that the JIT user provisioned by the request is retained.
     /// </summary>
     [Fact]
-    public async Task Handle_ShouldThrowConflictExceptionAndDeleteNewUser_WhenSqlStateIsP0006()
+    public async Task Handle_ShouldThrowConflictExceptionAndRetainNewUser_WhenSqlStateIsP0006()
     {
         // Arrange
         var command = CreateCommand(out var userId);
@@ -369,7 +369,7 @@ public class CreateQuickMatchHandlerTests
 
         // Act & Assert
         await Assert.ThrowsAsync<ConflictException>(() => _handler.Handle(command, CancellationToken.None));
-        VerifyNewUserRolledBack(userId);
+        VerifyNoCleanupPerformed();
 
         _loggerMock.Verify(
             l => l.Log(
@@ -383,10 +383,10 @@ public class CreateQuickMatchHandlerTests
 
     /// <summary>
     /// Verifies that PostgreSQL error 22004 (required identifier missing) is mapped to
-    /// <see cref="BadRequestException"/> and that the JIT user provisioned by the request is rolled back.
+    /// <see cref="BadRequestException"/> and that the JIT user provisioned by the request is retained.
     /// </summary>
     [Fact]
-    public async Task Handle_ShouldThrowBadRequestExceptionAndDeleteNewUser_WhenSqlStateIs22004()
+    public async Task Handle_ShouldThrowBadRequestExceptionAndRetainNewUser_WhenSqlStateIs22004()
     {
         // Arrange
         var command = CreateCommand(out var userId);
@@ -394,14 +394,14 @@ public class CreateQuickMatchHandlerTests
 
         // Act & Assert
         await Assert.ThrowsAsync<BadRequestException>(() => _handler.Handle(command, CancellationToken.None));
-        VerifyNewUserRolledBack(userId);
+        VerifyNoCleanupPerformed();
     }
 
     /// <summary>
-    /// Verifies that an unmapped PostgreSQL error is propagated unchanged while the JIT user is still rolled back.
+    /// Verifies that an unmapped PostgreSQL error is propagated unchanged and the JIT user is retained.
     /// </summary>
     [Fact]
-    public async Task Handle_ShouldRethrowPostgresExceptionAndDeleteNewUser_WhenSqlStateIsNotMapped()
+    public async Task Handle_ShouldRethrowPostgresExceptionAndRetainNewUser_WhenSqlStateIsNotMapped()
     {
         // Arrange
         var command = CreateCommand(out var userId);
@@ -410,14 +410,14 @@ public class CreateQuickMatchHandlerTests
         // Act & Assert
         var exception = await Assert.ThrowsAsync<PostgresException>(() => _handler.Handle(command, CancellationToken.None));
         Assert.Equal("P0001", exception.SqlState);
-        VerifyNewUserRolledBack(userId);
+        VerifyNoCleanupPerformed();
     }
 
     /// <summary>
-    /// Verifies that a newly provisioned JIT user is deleted when quick match creation returns null.
+    /// Verifies that a newly provisioned JIT user is retained when quick match creation returns null.
     /// </summary>
     [Fact]
-    public async Task Handle_ShouldThrowKeyNotFoundExceptionAndDeleteNewUser_WhenMatchCreationReturnsNull()
+    public async Task Handle_ShouldThrowKeyNotFoundExceptionAndRetainNewUser_WhenMatchCreationReturnsNull()
     {
         // Arrange
         var command = CreateCommand(out var userId);
@@ -433,7 +433,46 @@ public class CreateQuickMatchHandlerTests
 
         // Act & Assert
         await Assert.ThrowsAsync<KeyNotFoundException>(() => _handler.Handle(command, CancellationToken.None));
-        VerifyNewUserRolledBack(userId);
+        VerifyNoCleanupPerformed();
+    }
+
+    /// <summary>
+    /// Verifies that when lineup population fails after the match was created, the compensating rollback deletes
+    /// the created match but retains the newly provisioned JIT user (it may be the creator of a concurrent Quick Match).
+    /// </summary>
+    [Fact]
+    public async Task Handle_ShouldDeleteCreatedMatchAndRetainNewUser_WhenLineupPopulationFails()
+    {
+        // Arrange
+        var command = CreateCommand(out var userId);
+        var createdMatch = new Match
+        {
+            Id = command.Request.Id,
+            TournamentId = Guid.NewGuid(),
+            HomeTeamId = Guid.NewGuid(),
+            GuestTeamId = Guid.NewGuid(),
+            ScheduledAt = DateTime.UtcNow,
+            CreatedAt = DateTime.UtcNow
+        };
+
+        _userRepositoryMock
+            .Setup(u => u.UpsertAsync(It.IsAny<User>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((User user, CancellationToken _) => (user, true));
+
+        _matchRepositoryMock
+            .Setup(r => r.CreateQuickMatchAsync(
+                command.Request.Id, command.Request.SportId, userId, command.Request.ConfigurationId, false, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(createdMatch);
+
+        _sportConfigurationRepositoryMock
+            .Setup(c => c.GetByIdAsync(command.Request.ConfigurationId, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("Configuration lookup failed."));
+
+        // Act & Assert
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _handler.Handle(command, CancellationToken.None));
+
+        _matchRepositoryMock.Verify(m => m.DeleteAsync(createdMatch.Id, It.IsAny<CancellationToken>()), Times.Once);
+        _userRepositoryMock.Verify(u => u.DeleteAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     /// <summary>
@@ -464,11 +503,12 @@ public class CreateQuickMatchHandlerTests
     }
 
     /// <summary>
-    /// Verifies that only the newly provisioned user was deleted and no match cleanup was attempted.
+    /// Verifies that no compensating cleanup was performed: no match was created, so none is deleted,
+    /// and the newly provisioned user is retained.
     /// </summary>
-    private void VerifyNewUserRolledBack(string userId)
+    private void VerifyNoCleanupPerformed()
     {
-        _userRepositoryMock.Verify(u => u.DeleteAsync(userId, It.IsAny<CancellationToken>()), Times.Once);
+        _userRepositoryMock.Verify(u => u.DeleteAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
         _matchRepositoryMock.Verify(m => m.DeleteAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 }

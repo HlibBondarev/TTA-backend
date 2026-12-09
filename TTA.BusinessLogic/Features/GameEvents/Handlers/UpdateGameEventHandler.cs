@@ -147,7 +147,7 @@ public class UpdateGameEventHandler(
     {
         try
         {
-            var updated = (await _gameEventRepository.UpsertAsync(request.MatchId, [model], cancellationToken)).FirstOrDefault()
+            var updated = (await _gameEventRepository.UpsertAsync(request.MatchId, [model], request.TeamId, cancellationToken)).FirstOrDefault()
                 ?? throw new NotFoundException($"Game event with ID {request.Id} was not found.");
 
             _logger.LogInformation("Game event {Id} successfully updated for Match {MatchId}.", updated.Id, request.MatchId);

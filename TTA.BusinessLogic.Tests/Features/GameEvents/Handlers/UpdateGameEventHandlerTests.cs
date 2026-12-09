@@ -63,6 +63,7 @@ public class UpdateGameEventHandlerTests
                 events.Single().Id == command.Id &&
                 events.Single().MatchLineupId == command.MatchLineupId &&
                 events.Single().EventDefinitionId == command.EventDefinitionId),
+            It.IsAny<Guid?>(),
             It.IsAny<CancellationToken>()), Times.Once);
     }
 
@@ -162,7 +163,8 @@ public class UpdateGameEventHandlerTests
     }
 
     /// <summary>
-    /// Verifies that a team-scoped update succeeds when both the original and the new lineup entry belong to the team.
+    /// Verifies that a team-scoped update succeeds when both the original and the new lineup entry belong to the team,
+    /// and that the team scope is forwarded to the repository so the SQL guard enforces it atomically.
     /// </summary>
     [Fact]
     public async Task Handle_Should_UpdateEvent_When_TeamScopeMatchesBothLineups()
@@ -180,6 +182,11 @@ public class UpdateGameEventHandlerTests
 
         // Assert
         result.Should().Be(command.Id);
+        _gameEventRepositoryMock.Verify(r => r.UpsertAsync(
+            command.MatchId,
+            It.IsAny<IEnumerable<GameEvent>>(),
+            teamId,
+            It.IsAny<CancellationToken>()), Times.Once);
     }
 
     /// <summary>
@@ -277,7 +284,7 @@ public class UpdateGameEventHandlerTests
         ArrangeMatchLineups(command.MatchId, (command.MatchLineupId, Guid.NewGuid()));
 
         _gameEventRepositoryMock
-            .Setup(r => r.UpsertAsync(command.MatchId, It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<CancellationToken>()))
+            .Setup(r => r.UpsertAsync(command.MatchId, It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<Guid?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync([]);
 
         // Act
@@ -309,6 +316,7 @@ public class UpdateGameEventHandlerTests
             It.Is<IEnumerable<GameEvent>>(events =>
                 events.Single().LocationX == 10.00m &&
                 events.Single().LocationY == 20.00m),
+            It.IsAny<Guid?>(),
             It.IsAny<CancellationToken>()),
             Times.Once);
     }
@@ -369,7 +377,7 @@ public class UpdateGameEventHandlerTests
     private void ArrangeUpsertReturns(Guid matchId, GameEvent updatedEvent)
     {
         _gameEventRepositoryMock
-            .Setup(r => r.UpsertAsync(matchId, It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<CancellationToken>()))
+            .Setup(r => r.UpsertAsync(matchId, It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<Guid?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync([updatedEvent]);
     }
 
@@ -380,7 +388,7 @@ public class UpdateGameEventHandlerTests
     private void ArrangeUpsertThrows(PostgresException exception)
     {
         _gameEventRepositoryMock
-            .Setup(r => r.UpsertAsync(It.IsAny<Guid>(), It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<CancellationToken>()))
+            .Setup(r => r.UpsertAsync(It.IsAny<Guid>(), It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<Guid?>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(exception);
     }
 
@@ -389,6 +397,6 @@ public class UpdateGameEventHandlerTests
     /// </summary>
     private void VerifyUpsertNeverCalled()
         => _gameEventRepositoryMock.Verify(
-            r => r.UpsertAsync(It.IsAny<Guid>(), It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<CancellationToken>()),
+            r => r.UpsertAsync(It.IsAny<Guid>(), It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<Guid?>(), It.IsAny<CancellationToken>()),
             Times.Never);
 }

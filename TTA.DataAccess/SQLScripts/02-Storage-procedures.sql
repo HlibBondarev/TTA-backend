@@ -2285,14 +2285,19 @@ $$ LANGUAGE plpgsql;
  * Ingests a JSONB array of game events of a single match and performs set-based upsert operations.
  * Maps shotlocationx and shotlocationy properties alongside field coordinates.
  * Every event must reference a lineup of p_match_id, and an existing event can only be
- * updated while its current lineup belongs to p_match_id (no cross-match ID hijacking);
- * any rejected row aborts the whole statement with ERRCODE P0001.
- * The signature gained p_match_id, so the previous (JSONB) overload is dropped first.
+ * updated while its current lineup belongs to p_match_id (no cross-match ID hijacking).
+ * When p_team_id is provided (team-scoped routes), both the incoming lineups and the current
+ * lineup of an existing event must additionally belong to that team (no cross-team ID hijacking).
+ * A lineup's team is resolved through its roster entry (matchlineups.playerrosterid -> playerrosters.teamid).
+ * Any rejected row aborts the whole statement with ERRCODE P0001.
+ * The signature gained p_match_id and p_team_id, so the previous overloads are dropped first.
  **********************************************************************************/
 DROP FUNCTION IF EXISTS public.upsert_game_event(JSONB);
+DROP FUNCTION IF EXISTS public.upsert_game_event(UUID, JSONB);
 CREATE OR REPLACE FUNCTION public.upsert_game_event(
     p_match_id UUID,
-    p_events JSONB
+    p_events JSONB,
+    p_team_id UUID DEFAULT NULL
 )
 RETURNS SETOF public.gameevents AS $$
 DECLARE
@@ -2314,19 +2319,21 @@ BEGIN
         RAISE EXCEPTION 'Batch payload contains duplicate game event identifiers.' USING ERRCODE = 'P0001';
     END IF;
 
-    -- 2. Validate that every event references a lineup entry of the target match
+    -- 2. Validate that every event references a lineup entry of the target match (and of the target team, if scoped)
     IF EXISTS (
         SELECT 1
         FROM jsonb_to_recordset(p_events) AS x(matchlineupid UUID)
-        LEFT JOIN public.matchlineups ml
+        LEFT JOIN (public.matchlineups ml
+                   JOIN public.playerrosters pr ON pr.id = ml.playerrosterid)
                ON ml.id = x.matchlineupid
               AND ml.matchid = p_match_id
+              AND (p_team_id IS NULL OR pr.teamid = p_team_id)
         WHERE ml.id IS NULL
     ) THEN
-        RAISE EXCEPTION 'Game events reference lineups outside match %.', p_match_id USING ERRCODE = 'P0001';
+        RAISE EXCEPTION 'Game events reference lineups outside match % (team scope %).', p_match_id, p_team_id USING ERRCODE = 'P0001';
     END IF;
 
-    -- 3. Execute set-based upsert operation (existing events must already belong to the target match)
+    -- 3. Execute set-based upsert operation (existing events must already belong to the target match and team scope)
     RETURN QUERY
     INSERT INTO public.gameevents (
         id, 
@@ -2382,12 +2389,16 @@ BEGIN
         shotlocationx = EXCLUDED.shotlocationx,
         shotlocationy = EXCLUDED.shotlocationy
     WHERE EXISTS (
-        SELECT 1 FROM public.matchlineups ml
-        WHERE ml.id = public.gameevents.matchlineupid AND ml.matchid = p_match_id
+        SELECT 1
+        FROM public.matchlineups ml
+        JOIN public.playerrosters pr ON pr.id = ml.playerrosterid
+        WHERE ml.id = public.gameevents.matchlineupid
+          AND ml.matchid = p_match_id
+          AND (p_team_id IS NULL OR pr.teamid = p_team_id)
     )
     RETURNING *;
 
-    -- 4. Reject cross-match ID hijacking (skipped conflict rows) atomically
+    -- 4. Reject cross-match / cross-team ID hijacking (skipped conflict rows) atomically
     GET DIAGNOSTICS v_affected_count = ROW_COUNT;
     IF v_affected_count <> v_events_count THEN
         RAISE EXCEPTION 'Game event upsert count mismatch for match %: expected %, affected %.', p_match_id, v_events_count, v_affected_count

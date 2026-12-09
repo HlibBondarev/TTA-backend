@@ -57,7 +57,7 @@ public class CreateGameEventsHandler(
 
         try
         {
-            var results = await _gameEventRepository.UpsertAsync(request.MatchId, models, cancellationToken);
+            var results = await _gameEventRepository.UpsertAsync(request.MatchId, models, request.TeamId, cancellationToken);
             var resultIds = results.Select(r => r.Id).ToList();
 
             _logger.LogInformation("Batch of {Count} game events successfully created for Match {MatchId}.", resultIds.Count, request.MatchId);

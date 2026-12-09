@@ -130,6 +130,7 @@ public class TournamentsController(
     /// <param name="id">The unique identifier of the tournament to update.</param>
     /// <param name="request">The tournament update request data.</param>
     /// <param name="validator">The validator for the update request.</param>
+    /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
     /// <returns>The updated tournament entity.</returns>
     /// <response code="200">Returns the updated tournament.</response>
     /// <response code="400">If the request data is invalid or validation fails.</response>
@@ -147,12 +148,13 @@ public class TournamentsController(
     public async Task<IActionResult> Update(
         [FromRoute] Guid id,
         [FromBody] UpdateTournamentRequest request,
-        [FromServices] IValidator<UpdateTournamentRequest> validator)
+        [FromServices] IValidator<UpdateTournamentRequest> validator,
+        CancellationToken cancellationToken)
     {
         _logger.LogInformation("Executing Update action for tournament {Id}: {Name}.", id, request.Name);
 
         // 1) Validate the incoming request
-        var validationResult = await validator.ValidateAsync(request);
+        var validationResult = await validator.ValidateAsync(request, cancellationToken);
 
         if (!validationResult.IsValid)
         {
@@ -165,7 +167,7 @@ public class TournamentsController(
 
         // 3) Map the request to a command and send it to the mediator
         var command = request.ToCommand(id, userId);
-        var result = await _mediator.Send(command);
+        var result = await _mediator.Send(command, cancellationToken);
 
         return Ok(result);
     }
