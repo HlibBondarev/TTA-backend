@@ -530,10 +530,12 @@ public static class SqlStatements
     public static class ForGameEvents
     {
         /// <summary>
-        /// Invokes the JSONB storage function to batch create or update game events.
+        /// Invokes the JSONB storage function to batch create or update game events of a single match,
+        /// optionally scoped to one team (<c>@p_team_id</c> may be NULL).
+        /// The function rejects lineups or existing events outside the match (or the team scope) with ERRCODE P0001.
         /// </summary>
         public const string UpsertEvent =
-            "SELECT * FROM public.upsert_game_event(@p_events::jsonb);";
+            "SELECT * FROM public.upsert_game_event(@p_match_id, @p_events::jsonb, @p_team_id);";
 
         /// <summary>
         /// Invokes the storage function to retrieve a raw game event record by its unique identifier.
@@ -631,9 +633,10 @@ public static class SqlStatements
 
         /// <summary>
         /// Invokes the storage function to bulk insert explicit client presence IDs and lineup IDs for period start.
+        /// The function rejects lineup IDs outside the match with ERRCODE P0001.
         /// </summary>
         public const string InitializePeriodPresence =
-            "SELECT public.init_period_presence(@p_period_number, @p_time_in, @p_ids, @p_lineup_ids);";
+            "SELECT public.init_period_presence(@p_match_id, @p_period_number, @p_time_in, @p_ids, @p_lineup_ids);";
 
         /// <summary>
         /// Invokes the storage function to automatically set the timeout for active players when a period finishes.

@@ -75,6 +75,27 @@ public class MatchRepositoryTests : BaseIntegrationTest
         fromDb!.HomeScore.Should().Be(3);
     }
 
+    /// <summary>
+    /// Verifies that matches created through <c>upsert_match</c> (official scheduling) have no Quick Match creator,
+    /// even when the model carries one.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test operation.</returns>
+    [Fact]
+    public async Task UpsertMatchAsync_ShouldNotRecordCreator_ForScheduledMatch()
+    {
+        // Arrange
+        var context = await SeedMatchEnvironmentAsync();
+        var match = CreateMatchModel(context.TournamentId, context.HomeTeamId, context.GuestTeamId);
+        match.CreatedByUserId = "auth0|spoofed-creator";
+
+        // Act
+        await _repository.UpsertMatchAsync(match, CancellationToken.None);
+
+        // Assert
+        var fromDb = await _repository.GetByIdAsync(match.Id, CancellationToken.None);
+        fromDb!.CreatedByUserId.Should().BeNull();
+    }
+
     #endregion
 
     #region Retrieval Tests
@@ -175,6 +196,36 @@ public class MatchRepositoryTests : BaseIntegrationTest
 
         var isTracked = await _repository.IsMatchCatchedByUserAsync(matchId, result.HomeTeamId, userId, CancellationToken.None);
         isTracked.Should().BeTrue("quick match creation should automatically track the home team for the user when isGuestTeam is false");
+    }
+
+    /// <summary>
+    /// Verifies that <c>create_quick_match</c> records the requesting user as the match creator and that
+    /// recording a result through <c>upsert_match</c> never overwrites or clears it.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test operation.</returns>
+    [Fact]
+    public async Task CreateQuickMatchAsync_ShouldRecordCreator_AndUpsertMatchShouldPreserveIt()
+    {
+        // Arrange
+        var userId = $"auth0|quickmatch-{Guid.NewGuid():N}";
+        var matchId = Guid.NewGuid();
+        var (sportId, configId, _) = await SeedQuickMatchContextAsync(userId);
+
+        // Act
+        var created = await _repository.CreateQuickMatchAsync(matchId, sportId, userId, configId, isGuestTeam: false, CancellationToken.None);
+
+        var withResult = await _repository.GetByIdAsync(matchId, CancellationToken.None);
+        withResult!.HomeScore = 4;
+        withResult.GuestScore = 2;
+        withResult.CreatedByUserId = "auth0|attacker";
+        await _repository.UpsertMatchAsync(withResult, CancellationToken.None);
+
+        // Assert
+        created!.CreatedByUserId.Should().Be(userId);
+
+        var fromDb = await _repository.GetByIdAsync(matchId, CancellationToken.None);
+        fromDb!.HomeScore.Should().Be(4);
+        fromDb.CreatedByUserId.Should().Be(userId, "the Quick Match creator is immutable");
     }
 
     /// <summary>

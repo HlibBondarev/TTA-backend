@@ -1,4 +1,4 @@
-using FluentAssertions;
+﻿using FluentAssertions;
 using FluentValidation;
 using FluentValidation.Results;
 using MediatR;
@@ -26,7 +26,7 @@ public class MatchesControllerAnalysisSnapshotTests
     {
         _controller = new MatchesController(
             _mediatorMock.Object,
-            Mock.Of<IAccessService>(),
+            Mock.Of<IMatchAccessService>(),
             Mock.Of<ILogger<MatchesController>>(),
             new Auth0Settings("https://test.auth0.com/", "test-client", "test-api", "https://tta-api.com/"));
     }

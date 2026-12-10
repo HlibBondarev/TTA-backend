@@ -172,8 +172,14 @@ CREATE TABLE matches (
     temperature FLOAT NULL,
     homescore INT NULL,
     guestscore INT NULL,
-    createdat TIMESTAMPTZ NOT NULL
+    createdat TIMESTAMPTZ NOT NULL,
+    -- Creator of a JIT Quick Match (NULL for scheduled matches). Grants write access to that Quick Match only;
+    -- reset to NULL when the user is deleted, which leaves the match manageable by Global Admins only (fail closed).
+    createdbyuserid VARCHAR(64) NULL REFERENCES public.users(id) ON DELETE SET NULL
 );
+
+-- Supports creator-scoped Quick Match lookups and the users(id) foreign key
+CREATE INDEX IF NOT EXISTS ix_matches_createdbyuserid ON public.matches (createdbyuserid);
 
 -- ==========================================
 -- USER TRACKED MATCHES (QUICK MATCH CATCHING)

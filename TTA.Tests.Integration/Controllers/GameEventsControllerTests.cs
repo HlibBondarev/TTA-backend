@@ -180,6 +180,43 @@ public class GameEventsControllerTests(DatabaseFixture fixture, ITestOutputHelpe
     }
 
     /// <summary>
+    /// Verifies that a Global Admin can delete a game event of a tournament owned by another user.
+    /// </summary>
+    [Fact]
+    public async Task Delete_ShouldReturnNoContent_WhenUserIsGlobalAdmin()
+    {
+        // Arrange
+        var context = await SetupGameEventContextAsync("auth0|different-owner-id");
+        await GrantGlobalAdminAsync(TestUserId);
+
+        // Act
+        var response = await Client.DeleteAsync($"{BaseUrl}/{context.EventId}");
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.NoContent);
+        (await CheckIfEventExists(context.EventId)).Should().BeFalse();
+    }
+
+    /// <summary>
+    /// Verifies that a team-level Editor of the event's team (not the tournament owner) is forbidden from deleting it
+    /// and the event is preserved.
+    /// </summary>
+    [Fact]
+    public async Task Delete_ShouldReturnForbidden_WhenUserIsOnlyTeamEditor()
+    {
+        // Arrange
+        var context = await SetupGameEventContextAsync("auth0|different-owner-id");
+        await GrantTeamEditorAsync(TestUserId, await GetHomeTeamIdAsync(context.MatchId));
+
+        // Act
+        var response = await Client.DeleteAsync($"{BaseUrl}/{context.EventId}");
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await CheckIfEventExists(context.EventId)).Should().BeTrue();
+    }
+
+    /// <summary>
     /// Verifies that deleting a non-existent event returns 404 Not Found.
     /// </summary>
     [Fact]
@@ -207,6 +244,15 @@ public class GameEventsControllerTests(DatabaseFixture fixture, ITestOutputHelpe
             "SELECT COUNT(*) FROM public.gameevents WHERE id = @id",
             new { id = eventId });
         return count > 0;
+    }
+
+    /// <summary>
+    /// Retrieves the home team identifier of a match.
+    /// </summary>
+    private async Task<Guid> GetHomeTeamIdAsync(Guid matchId)
+    {
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        return await conn.QuerySingleAsync<Guid>("SELECT hometeamid FROM public.matches WHERE id = @matchId", new { matchId });
     }
 
     /// <summary>

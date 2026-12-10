@@ -118,6 +118,62 @@ public class MatchLineupsControllerTests(DatabaseFixture fixture, ITestOutputHel
         isDeleted.Should().BeTrue();
     }
 
+    /// <summary>
+    /// Verifies that a Global Admin can update a lineup entry of a tournament owned by another user.
+    /// </summary>
+    [Fact]
+    public async Task Update_ShouldReturnOk_WhenUserIsGlobalAdmin()
+    {
+        // Arrange
+        var context = await SetupMatchContextAsync("auth0|someone-else");
+        var entryId = await SeedMatchLineupEntryAsync(context.MatchId, context.RosterId, context.PositionId);
+        await GrantGlobalAdminAsync(TestUserId);
+
+        // Act
+        var response = await Client.PutAsJsonAsync($"{BaseUrl}/{entryId}", new UpdatePlayerInMatchLineupRequest(42, context.PositionId));
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await response.Content.ReadFromJsonAsync<Guid>()).Should().Be(entryId);
+    }
+
+    /// <summary>
+    /// Verifies that a Global Admin can remove a lineup entry of a tournament owned by another user.
+    /// </summary>
+    [Fact]
+    public async Task Delete_ShouldReturnOk_WhenUserIsGlobalAdmin()
+    {
+        // Arrange
+        var context = await SetupMatchContextAsync("auth0|someone-else");
+        var entryId = await SeedMatchLineupEntryAsync(context.MatchId, context.RosterId, context.PositionId);
+        await GrantGlobalAdminAsync(TestUserId);
+
+        // Act
+        var response = await Client.DeleteAsync($"{BaseUrl}/{entryId}");
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await response.Content.ReadFromJsonAsync<bool>()).Should().BeTrue();
+    }
+
+    /// <summary>
+    /// Verifies that a user who does not own the tournament cannot remove lineup entries and the entry is preserved.
+    /// </summary>
+    [Fact]
+    public async Task Delete_ShouldReturnForbidden_WhenUserIsNotOwner()
+    {
+        // Arrange
+        var context = await SetupMatchContextAsync("auth0|someone-else");
+        var entryId = await SeedMatchLineupEntryAsync(context.MatchId, context.RosterId, context.PositionId);
+
+        // Act
+        var response = await Client.DeleteAsync($"{BaseUrl}/{entryId}");
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await Client.GetAsync($"{BaseUrl}/{entryId}")).StatusCode.Should().Be(HttpStatusCode.OK);
+    }
+
     #endregion
 
     #region Helpers

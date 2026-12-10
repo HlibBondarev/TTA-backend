@@ -1,4 +1,5 @@
 ﻿using Dapper;
+using System.Data;
 using System.Text.Json;
 using TTA.DataAccess.Models;
 using TTA.DataAccess.Repository.Api;
@@ -15,7 +16,11 @@ public class GameEventRepository(IDbConnectionFactory connectionFactory)
     : EntityRepositoryBase<Guid, GameEvent>(connectionFactory), IGameEventRepository
 {
     /// <inheritdoc />
-    public async Task<IEnumerable<GameEvent>> UpsertAsync(IEnumerable<GameEvent> entities, CancellationToken cancellationToken = default)
+    public async Task<IEnumerable<GameEvent>> UpsertAsync(
+        Guid matchId,
+        IEnumerable<GameEvent> entities,
+        Guid? teamId = null,
+        CancellationToken cancellationToken = default)
     {
         var list = entities.ToList();
         if (list.Count == 0) return [];
@@ -37,7 +42,9 @@ public class GameEventRepository(IDbConnectionFactory connectionFactory)
         }));
 
         var parameters = new DynamicParameters();
-        parameters.Add("p_events", jsonPayload);
+        parameters.Add(SqlParameters.MatchId, matchId);
+        parameters.Add(SqlParameters.Events, jsonPayload);
+        parameters.Add(SqlParameters.TeamId, teamId, DbType.Guid);
 
         using var connection = await OpenConnectionAsync(cancellationToken);
 

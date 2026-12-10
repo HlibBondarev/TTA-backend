@@ -927,6 +927,7 @@ BEGIN
         temperature = EXCLUDED.temperature,
         homescore = EXCLUDED.homescore,
         guestscore = EXCLUDED.guestscore
+        -- createdbyuserid is intentionally never updated: the Quick Match creator is immutable
     RETURNING *;
 END;
 $$ LANGUAGE plpgsql;
@@ -1138,14 +1139,16 @@ BEGIN
             USING ERRCODE = 'P0006';
     END IF;
 
-    -- Insert Match entity directly using supplied match ID
+    -- Insert Match entity directly using supplied match ID; the requesting user becomes its creator,
+    -- which is the only non-admin identity allowed to modify this Quick Match
     INSERT INTO public.matches (
         id,
         tournamentid,
         hometeamid,
         guestteamid,
         scheduledat,
-        createdat
+        createdat,
+        createdbyuserid
     )
     VALUES (
         v_match_id,
@@ -1153,7 +1156,8 @@ BEGIN
         v_home_team_id,
         v_guest_team_id,
         v_now,
-        v_now
+        v_now,
+        p_user_id
     );
 
     -- Automatically track match for the user based on p_is_guest_team
@@ -2278,14 +2282,34 @@ $$ LANGUAGE plpgsql;
 -- GAME EVENTS STORED FUNCTIONS
 -- =============================================================
 /**********************************************************************************
- * Ingests a JSONB array of game events and performs set-based upsert operations.
+ * Ingests a JSONB array of game events of a single match and performs set-based upsert operations.
  * Maps shotlocationx and shotlocationy properties alongside field coordinates.
+ * Every event must reference a lineup of p_match_id, and an existing event can only be
+ * updated while its current lineup belongs to p_match_id (no cross-match ID hijacking).
+ * When p_team_id is provided (team-scoped routes), both the incoming lineups and the current
+ * lineup of an existing event must additionally belong to that team (no cross-team ID hijacking).
+ * A lineup's team is resolved through its roster entry (matchlineups.playerrosterid -> playerrosters.teamid).
+ * Any rejected row aborts the whole statement with ERRCODE P0001.
+ * The signature gained p_match_id and p_team_id, so the previous overloads are dropped first.
  **********************************************************************************/
+DROP FUNCTION IF EXISTS public.upsert_game_event(JSONB);
+DROP FUNCTION IF EXISTS public.upsert_game_event(UUID, JSONB);
 CREATE OR REPLACE FUNCTION public.upsert_game_event(
-    p_events JSONB
+    p_match_id UUID,
+    p_events JSONB,
+    p_team_id UUID DEFAULT NULL
 )
 RETURNS SETOF public.gameevents AS $$
+DECLARE
+    v_events_count INT := COALESCE(jsonb_array_length(p_events), 0);
+    v_affected_count INT := 0;
 BEGIN
+    -- 0. Nothing to persist for an empty payload
+    IF v_events_count = 0 THEN
+        RETURN;
+    END IF;
+
+    -- 1. Validate that the payload does not contain duplicate game event IDs
     IF EXISTS (
         SELECT 1
         FROM jsonb_to_recordset(p_events) AS x(id UUID)
@@ -2295,6 +2319,21 @@ BEGIN
         RAISE EXCEPTION 'Batch payload contains duplicate game event identifiers.' USING ERRCODE = 'P0001';
     END IF;
 
+    -- 2. Validate that every event references a lineup entry of the target match (and of the target team, if scoped)
+    IF EXISTS (
+        SELECT 1
+        FROM jsonb_to_recordset(p_events) AS x(matchlineupid UUID)
+        LEFT JOIN (public.matchlineups ml
+                   JOIN public.playerrosters pr ON pr.id = ml.playerrosterid)
+               ON ml.id = x.matchlineupid
+              AND ml.matchid = p_match_id
+              AND (p_team_id IS NULL OR pr.teamid = p_team_id)
+        WHERE ml.id IS NULL
+    ) THEN
+        RAISE EXCEPTION 'Game events reference lineups outside match % (team scope %).', p_match_id, p_team_id USING ERRCODE = 'P0001';
+    END IF;
+
+    -- 3. Execute set-based upsert operation (existing events must already belong to the target match and team scope)
     RETURN QUERY
     INSERT INTO public.gameevents (
         id, 
@@ -2349,7 +2388,22 @@ BEGIN
         locationy = EXCLUDED.locationy,
         shotlocationx = EXCLUDED.shotlocationx,
         shotlocationy = EXCLUDED.shotlocationy
+    WHERE EXISTS (
+        SELECT 1
+        FROM public.matchlineups ml
+        JOIN public.playerrosters pr ON pr.id = ml.playerrosterid
+        WHERE ml.id = public.gameevents.matchlineupid
+          AND ml.matchid = p_match_id
+          AND (p_team_id IS NULL OR pr.teamid = p_team_id)
+    )
     RETURNING *;
+
+    -- 4. Reject cross-match / cross-team ID hijacking (skipped conflict rows) atomically
+    GET DIAGNOSTICS v_affected_count = ROW_COUNT;
+    IF v_affected_count <> v_events_count THEN
+        RAISE EXCEPTION 'Game event upsert count mismatch for match %: expected %, affected %.', p_match_id, v_events_count, v_affected_count
+            USING ERRCODE = 'P0001';
+    END IF;
 END;$$ LANGUAGE plpgsql;
 
 /**********************************************************************************
@@ -2835,6 +2889,8 @@ END;$$ LANGUAGE plpgsql;
 -- =============================================================
 /**********************************************************************************
  * Inserts a new player presence record or updates an existing one (e.g., setting timeout).
+ * An existing presence can only be updated through its own lineup entry: reusing a presence ID
+ * of another lineup (and therefore of another match) is rejected with ERRCODE P0001.
  **********************************************************************************/
 CREATE OR REPLACE FUNCTION public.record_player_presence(
     p_id UUID,
@@ -2844,13 +2900,22 @@ CREATE OR REPLACE FUNCTION public.record_player_presence(
     p_time_out TIMESTAMPTZ DEFAULT NULL
 )
 RETURNS SETOF public.playerpresences AS $$
+DECLARE
+    v_affected_count INT := 0;
 BEGIN
     RETURN QUERY
     INSERT INTO public.playerpresences (id, matchlineupid, periodnumber, timein, timeout)
     VALUES (p_id, p_match_lineup_id, p_period_number, p_time_in, p_time_out)
-    ON CONFLICT (id) DO UPDATE 
+    ON CONFLICT (id) DO UPDATE
     SET timeout = EXCLUDED.timeout
+    WHERE public.playerpresences.matchlineupid = EXCLUDED.matchlineupid
     RETURNING *;
+
+    -- Reject cross-lineup / cross-match presence ID hijacking (skipped conflict row)
+    GET DIAGNOSTICS v_affected_count = ROW_COUNT;
+    IF v_affected_count <> 1 THEN
+        RAISE EXCEPTION 'Player presence % belongs to another lineup entry.', p_id USING ERRCODE = 'P0001';
+    END IF;
 END;$$ LANGUAGE plpgsql;
 
 /**********************************************************************************
@@ -2873,8 +2938,12 @@ END;$$ LANGUAGE plpgsql;
  * Bulk inserts presence records with client-generated IDs and TimeIn timestamp.
  * Deduplicates the input array by lineup ID to prevent duplicate active records.
  * Handles idempotency via ON CONFLICT (id) DO NOTHING.
+ * Every lineup ID must belong to p_match_id; otherwise ERRCODE P0001 is raised and nothing is inserted.
+ * The signature gained p_match_id, so the previous overload is dropped first.
  **********************************************************************************/
+DROP FUNCTION IF EXISTS public.init_period_presence(INT, TIMESTAMPTZ, UUID[], UUID[]);
 CREATE OR REPLACE FUNCTION public.init_period_presence(
+    p_match_id UUID,
     p_period_number INT,
     p_time_in TIMESTAMPTZ,
     p_ids UUID[],
@@ -2882,6 +2951,19 @@ CREATE OR REPLACE FUNCTION public.init_period_presence(
 )
 RETURNS VOID AS $$
 BEGIN
+    -- 1. Validate that every lineup entry belongs to the target match (no cross-match lineup injection)
+    IF EXISTS (
+        SELECT 1
+        FROM unnest(p_lineup_ids) AS t(lineup_id)
+        LEFT JOIN public.matchlineups ml
+               ON ml.id = t.lineup_id
+              AND ml.matchid = p_match_id
+        WHERE ml.id IS NULL
+    ) THEN
+        RAISE EXCEPTION 'Presence initialization references lineups outside match %.', p_match_id USING ERRCODE = 'P0001';
+    END IF;
+
+    -- 2. Bulk insert the starting presences
     INSERT INTO public.playerpresences (id, matchlineupid, periodnumber, timein)
     SELECT item.id, item.lineup_id, p_period_number, p_time_in
     FROM (

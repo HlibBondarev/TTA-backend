@@ -4,6 +4,9 @@ using Moq;
 using Npgsql;
 using TTA.BusinessLogic.Features.Tournaments.Commands;
 using TTA.BusinessLogic.Features.Tournaments.Handlers;
+using TTA.BusinessLogic.Services;
+using TTA.BusinessLogic.Services.Api;
+using TTA.Common.Enums;
 using TTA.Common.Exceptions;
 using TTA.DataAccess.Models;
 using TTA.DataAccess.Repository.Api;
@@ -12,10 +15,15 @@ namespace TTA.BusinessLogic.Tests.Features.Tournaments.Handlers;
 
 /// <summary>
 /// Contains unit tests for the <see cref="UpdateTournamentHandler"/> class.
+/// The real <see cref="MatchAccessService"/> is used so that the owner / Global Admin rules are exercised end to end;
+/// only the stored access policies (<see cref="IAccessService"/>) are mocked.
 /// </summary>
 public class UpdateTournamentHandlerTests
 {
+    private const string GlobalAdminId = "auth0|global-admin";
+
     private readonly Mock<ITournamentRepository> _repositoryMock;
+    private readonly Mock<IAccessService> _accessServiceMock;
     private readonly Mock<ILogger<UpdateTournamentHandler>> _loggerMock;
     private readonly UpdateTournamentHandler _handler;
 
@@ -25,8 +33,20 @@ public class UpdateTournamentHandlerTests
     public UpdateTournamentHandlerTests()
     {
         _repositoryMock = new Mock<ITournamentRepository>();
+        _accessServiceMock = new Mock<IAccessService>();
         _loggerMock = new Mock<ILogger<UpdateTournamentHandler>>();
-        _handler = new UpdateTournamentHandler(_repositoryMock.Object, _loggerMock.Object);
+
+        _accessServiceMock
+            .Setup(a => a.HasAccessAsync(GlobalAdminId, AppRole.FullControl, TargetScope.Global, null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+
+        var matchAccessService = new MatchAccessService(
+            _accessServiceMock.Object,
+            Mock.Of<IMatchRepository>(),
+            _repositoryMock.Object,
+            Mock.Of<ILogger<MatchAccessService>>());
+
+        _handler = new UpdateTournamentHandler(_repositoryMock.Object, matchAccessService, _loggerMock.Object);
     }
 
     /// <summary>
@@ -54,7 +74,37 @@ public class UpdateTournamentHandlerTests
         // Assert
         result.Should().NotBeNull();
         result.Id.Should().Be(tournamentId);
-        _repositoryMock.Verify(r => r.CreateOrUpdate(It.IsAny<Tournament>(), It.IsAny<CancellationToken>()), Times.Once);
+        _repositoryMock.Verify(r => r.CreateOrUpdate(It.Is<Tournament>(t => t.OwnerId == ownerId), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    /// <summary>
+    /// Verifies that a Global Admin can update another user's tournament and that the original owner is preserved
+    /// (the admin never becomes the owner).
+    /// </summary>
+    [Fact]
+    public async Task Handle_Should_PreserveOriginalOwner_When_GlobalAdminUpdatesForeignTournament()
+    {
+        // Arrange
+        var tournamentId = Guid.NewGuid();
+        const string originalOwnerId = "auth0|original-owner";
+        var command = CreateValidCommand(tournamentId, GlobalAdminId);
+
+        _repositoryMock
+            .Setup(r => r.GetByIdAsync(tournamentId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Tournament { Id = tournamentId, OwnerId = originalOwnerId });
+
+        _repositoryMock
+            .Setup(r => r.CreateOrUpdate(It.IsAny<Tournament>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((Tournament t, CancellationToken _) => t);
+
+        // Act
+        var result = await _handler.Handle(command, CancellationToken.None);
+
+        // Assert
+        result.OwnerId.Should().Be(originalOwnerId);
+        _repositoryMock.Verify(r => r.CreateOrUpdate(
+            It.Is<Tournament>(t => t.Id == tournamentId && t.OwnerId == originalOwnerId && t.Name == command.Name),
+            It.IsAny<CancellationToken>()), Times.Once);
     }
 
     /// <summary>
@@ -98,7 +148,7 @@ public class UpdateTournamentHandlerTests
     }
 
     /// <summary>
-    /// Verifies that <see cref="ForbiddenException"/> is thrown when the requester is not the owner.
+    /// Verifies that <see cref="ForbiddenException"/> is thrown when the requester is neither the owner nor a Global Admin.
     /// </summary>
     [Fact]
     public async Task Handle_Should_Throw_Forbidden_When_User_IsNot_Owner()
@@ -118,6 +168,7 @@ public class UpdateTournamentHandlerTests
         // FIX: Changed from UnauthorizedAccessException to ForbiddenException to match Handler logic
         await act.Should().ThrowAsync<ForbiddenException>()
             .WithMessage("You do not have permission to update this tournament.");
+        _repositoryMock.Verify(r => r.CreateOrUpdate(It.IsAny<Tournament>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     /// <summary>

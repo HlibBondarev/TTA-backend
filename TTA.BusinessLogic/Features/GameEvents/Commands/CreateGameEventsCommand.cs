@@ -9,9 +9,14 @@ namespace TTA.BusinessLogic.Features.GameEvents.Commands;
 /// </summary>
 /// <param name="MatchId">The unique identifier of the match context.</param>
 /// <param name="Events">Collection of event requests originating from the client.</param>
+/// <param name="TeamId">
+/// The optional team scope of a team-scoped route. When provided, the database atomically rejects lineups and existing
+/// events of other teams; <c>null</c> for match-wide (match manager) requests.
+/// </param>
 public record CreateGameEventsCommand(
     Guid MatchId,
-    IEnumerable<CreateGameEventRequest> Events) : IRequest<IEnumerable<Guid>>;
+    IEnumerable<CreateGameEventRequest> Events,
+    Guid? TeamId = null) : IRequest<IEnumerable<Guid>>;
 
 /// <summary>
 /// Extensions for mapping game event requests directly to domain entities.
