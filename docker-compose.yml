@@ -1,6 +1,6 @@
 services:
   tta-db:
-    image: postgres:16
+    image: postgres:18
     container_name: tta-postgres-db
     environment:
       - POSTGRES_USER=${POSTGRES_USER}
@@ -9,7 +9,7 @@ services:
     ports:
       - "5432:5432"
     volumes:
-      - tta_postgres_new_data:/var/lib/postgresql/data
+      - tta_postgres_18_data:/var/lib/postgresql
 
 volumes:
-  tta_postgres_new_data:
+  tta_postgres_18_data:
