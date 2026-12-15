@@ -20,7 +20,7 @@ public class DatabaseFixture : IAsyncLifetime
     }
 
     // Pass the image name directly into the constructor
-    private readonly PostgreSqlContainer _dbContainer = new PostgreSqlBuilder("postgres:16-alpine")
+    private readonly PostgreSqlContainer _dbContainer = new PostgreSqlBuilder("postgres:18-alpine")
         .WithDatabase("tta_test_db")
         .WithUsername("test_user")
         .WithPassword("test_password")
