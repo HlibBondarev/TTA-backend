@@ -9,7 +9,7 @@ namespace TTA.BusinessLogic.Features.GameEvents.DTOs;
 /// Coordinates use the canonical landscape contract regardless of the client display orientation:
 /// <c>LocationX</c>/<c>LocationY</c> are field percentages (X along the field length toward the opponent goal, Y along the field width),
 /// and <c>ShotLocationX</c>/<c>ShotLocationY</c> are shot map SVG canvas percentages (Y measured bottom-up).
-/// <c>NormalizedMatchTime</c> is not supplied by the client; it is recalculated by the server and is scoped to <c>PeriodNumber</c>.
+/// <c>NormalizedMatchTime</c> is not supplied by the client and is scoped to <c>PeriodNumber</c>. Updates retain the previously stored value until match time normalization runs again.
 /// </remarks>
 /// <param name="MatchLineupId">The updated match lineup identifier (nullable for team events).</param>
 /// <param name="EventDefinitionId">The updated event definition identifier.</param>
