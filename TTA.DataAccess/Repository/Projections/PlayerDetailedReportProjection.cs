@@ -12,12 +12,12 @@
 /// <param name="IsPositive">Indicates whether the event is positive or negative, if present.</param>
 /// <param name="PeriodNumber">The match period number, if present.</param>
 /// <param name="EventTimestamp">The absolute UTC timestamp of the event, if present.</param>
-/// <param name="NormalizedMatchTime">The relative normalized time within the match, if present.</param>
+/// <param name="NormalizedMatchTime">The last stored period-scoped normalized clean time, elapsed from the start of the event's <paramref name="PeriodNumber"/> (not match-scoped): 00:00:00 up to the configured period duration. It is updated when match time normalization runs; null when the row has no event.</param>
 /// <param name="IsLeadToGoal">Flag indicating if the event led to a goal, if present.</param>
-/// <param name="LocationX">The X-coordinate of the event location, if present.</param>
-/// <param name="LocationY">The Y-coordinate of the event location, if present.</param>
-/// <param name="ShotLocationX">The X-coordinate on goal shot map, if present.</param>
-/// <param name="ShotLocationY">The Y-coordinate on goal shot map, if present.</param>
+/// <param name="LocationX">The optional position along the field length on a 0.00 to 100.00 percentage scale (0 = own goal line, 100 = opponent goal line, i.e. the direction of attack).</param>
+/// <param name="LocationY">The optional position along the field width on a 0.00 to 100.00 percentage scale (0 = left sideline, 100 = right sideline, facing the direction of attack).</param>
+/// <param name="ShotLocationX">The optional horizontal position across the full shot map SVG canvas on a 0.00 to 100.00 percentage scale, left (0) to right (100).</param>
+/// <param name="ShotLocationY">The optional vertical position across the full shot map SVG canvas on a 0.00 to 100.00 percentage scale, measured bottom-up (0 = bottom baseline such as the water surface, 100 = top edge above the crossbar).</param>
 public record PlayerDetailedReportProjection(
     Guid MatchLineupId,
     string FirstName,

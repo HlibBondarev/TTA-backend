@@ -5,14 +5,20 @@ namespace TTA.BusinessLogic.Features.GameEvents.DTOs;
 /// <summary>
 /// Data transfer object for updating an existing game event.
 /// </summary>
+/// <remarks>
+/// Coordinates use the canonical landscape contract regardless of the client display orientation:
+/// <c>LocationX</c>/<c>LocationY</c> are field percentages (X along the field length toward the opponent goal, Y along the field width),
+/// and <c>ShotLocationX</c>/<c>ShotLocationY</c> are shot map SVG canvas percentages (Y measured bottom-up).
+/// <c>NormalizedMatchTime</c> is not supplied by the client and is scoped to <c>PeriodNumber</c>. Updates retain the previously stored value until match time normalization runs again.
+/// </remarks>
 /// <param name="MatchLineupId">The updated match lineup identifier (nullable for team events).</param>
 /// <param name="EventDefinitionId">The updated event definition identifier.</param>
 /// <param name="PeriodNumber">The updated period number.</param>
 /// <param name="IsLeadToGoal">The updated goal lead status.</param>
-/// <param name="LocationX">The updated optional X coordinate on the field (0.00 to 100.00 percentage scale).</param>
-/// <param name="LocationY">The updated optional Y coordinate on the field (0.00 to 100.00 percentage scale).</param>
-/// <param name="ShotLocationX">The updated optional X coordinate on the goal shot map (0.00 to 100.00 percentage scale).</param>
-/// <param name="ShotLocationY">The updated optional Y coordinate on the goal shot map (0.00 to 100.00 percentage scale).</param>
+/// <param name="LocationX">The updated optional position along the field length on a 0.00 to 100.00 percentage scale (0 = own goal line, 100 = opponent goal line, i.e. the direction of attack).</param>
+/// <param name="LocationY">The updated optional position along the field width on a 0.00 to 100.00 percentage scale (0 = left sideline, 100 = right sideline, facing the direction of attack).</param>
+/// <param name="ShotLocationX">The updated optional horizontal position across the full shot map SVG canvas on a 0.00 to 100.00 percentage scale, left (0) to right (100).</param>
+/// <param name="ShotLocationY">The updated optional vertical position across the full shot map SVG canvas on a 0.00 to 100.00 percentage scale, measured bottom-up (0 = bottom baseline such as the water surface, 100 = top edge above the crossbar).</param>
 public record UpdateGameEventRequest(
     Guid MatchLineupId,
     Guid EventDefinitionId,

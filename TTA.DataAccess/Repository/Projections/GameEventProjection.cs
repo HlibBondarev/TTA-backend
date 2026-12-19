@@ -16,12 +16,12 @@ namespace TTA.DataAccess.Repository.Projections;
 /// <param name="PenaltyDurationSeconds">The team penalty duration in seconds, or null when not time-limited.</param>
 /// <param name="PeriodNumber">The match period during which the event occurred (e.g., 1 or 2).</param>
 /// <param name="EventTimestamp">The absolute UTC timestamp of when the event was recorded.</param>
-/// <param name="NormalizedMatchTime">The relative time from the start of the match (e.g., 00:15:00 for the 15th minute).</param>
+/// <param name="NormalizedMatchTime">The elapsed clean time from the start of the event's <paramref name="PeriodNumber"/> (period-scoped, not match-scoped): 00:00:00 up to the configured period duration, computed server-side from the team's period time anchors.</param>
 /// <param name="IsLeadToGoal">Flag indicating if this event directly resulted in a goal.</param>
-/// <param name="LocationX">Optional X coordinate on field percentage scale (0.00 to 100.00).</param>
-/// <param name="LocationY">Optional Y coordinate on field percentage scale (0.00 to 100.00).</param>
-/// <param name="ShotLocationX">Optional X coordinate on goal shot map (0.00 to 100.00 percentage scale).</param>
-/// <param name="ShotLocationY">Optional Y coordinate on goal shot map (0.00 to 100.00 percentage scale).</param>
+/// <param name="LocationX">The optional position along the field length on a 0.00 to 100.00 percentage scale (0 = own goal line, 100 = opponent goal line, i.e. the direction of attack).</param>
+/// <param name="LocationY">The optional position along the field width on a 0.00 to 100.00 percentage scale (0 = left sideline, 100 = right sideline, facing the direction of attack).</param>
+/// <param name="ShotLocationX">The optional horizontal position across the full shot map SVG canvas on a 0.00 to 100.00 percentage scale, left (0) to right (100).</param>
+/// <param name="ShotLocationY">The optional vertical position across the full shot map SVG canvas on a 0.00 to 100.00 percentage scale, measured bottom-up (0 = bottom baseline such as the water surface, 100 = top edge above the crossbar).</param>
 /// <param name="PlayerName">The name of the player associated with the event, if applicable.</param>
 /// <param name="PlayerNumber">The jersey number of the player, if applicable.</param>
 /// <param name="TeamId">The unique identifier of the team the player belongs to.</param>
