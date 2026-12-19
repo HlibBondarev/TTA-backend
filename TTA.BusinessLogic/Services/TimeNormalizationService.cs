@@ -72,7 +72,7 @@ public class TimeNormalizationService(ITimeAnchorRepository timeAnchorRepository
     /// </summary>
     /// <param name="orderedAnchors">The anchors of a single team and period, ordered chronologically.</param>
     /// <returns>The total active (stoppage-excluded) real seconds of the period.</returns>
-    private static double SumActiveSegmentSeconds(IReadOnlyList<TimeAnchor> orderedAnchors)
+    private static double SumActiveSegmentSeconds(List<TimeAnchor> orderedAnchors)
     {
         double totalSeconds = 0;
 

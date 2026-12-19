@@ -835,8 +835,9 @@ public class PlayerPresenceRepositoryTests : BaseIntegrationTest
         }
     }
 
-    private Task RecordClosedPresenceAsync(Guid lineupId, int periodNumber, DateTime timeIn, DateTime timeOut)
-        => _repository.RecordPresenceAsync(new PlayerPresence
+    private async Task RecordClosedPresenceAsync(Guid lineupId, int periodNumber, DateTime timeIn, DateTime timeOut)
+    {
+        await _repository.RecordPresenceAsync(new PlayerPresence
         {
             Id = Guid.NewGuid(),
             MatchLineupId = lineupId,
@@ -844,9 +845,11 @@ public class PlayerPresenceRepositoryTests : BaseIntegrationTest
             TimeIn = timeIn,
             TimeOut = timeOut
         });
+    }
 
-    private Task RecordOpenPresenceAsync(Guid lineupId, int periodNumber, DateTime timeIn)
-        => _repository.RecordPresenceAsync(new PlayerPresence
+    private async Task RecordOpenPresenceAsync(Guid lineupId, int periodNumber, DateTime timeIn)
+    {
+        await _repository.RecordPresenceAsync(new PlayerPresence
         {
             Id = Guid.NewGuid(),
             MatchLineupId = lineupId,
@@ -854,6 +857,7 @@ public class PlayerPresenceRepositoryTests : BaseIntegrationTest
             TimeIn = timeIn,
             TimeOut = null
         });
+    }
 
     #endregion
 

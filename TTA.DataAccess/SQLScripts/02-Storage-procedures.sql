@@ -2622,7 +2622,9 @@ $$ LANGUAGE sql STABLE;
  *   normalizedmatchtime = SUM(active seconds before the event) * K,
  *   K = (nominal period seconds) / (total active seconds of the period).
  * Raises P0001 when a period containing target team events has no target team
- * anchors or no valid active segment.
+ * anchors or no valid active segment. The segments are materialized once into the
+ * transaction-scoped temp table temp_normalization_segments (ON COMMIT DROP) so that
+ * the validation and the update use the same snapshot.
  **********************************************************************************/
 CREATE OR REPLACE FUNCTION public.normalize_match_events_time(
     p_match_id UUID,
@@ -2668,7 +2670,14 @@ BEGIN
             USING ERRCODE = 'P0001';
     END IF;
 
-    -- 3. Ensure every period containing target team events has at least one valid active segment
+    -- 3. Materialize the target team's active segments once so that validation and update
+    --    read the same snapshot (a concurrent anchor change cannot slip in between them).
+    --    DROP keeps the function safe when it is invoked twice within the same transaction.
+    DROP TABLE IF EXISTS temp_normalization_segments;
+    CREATE TEMP TABLE temp_normalization_segments ON COMMIT DROP AS
+    SELECT * FROM public.get_team_period_active_segments(p_match_id, p_team_id);
+
+    -- 4. Ensure every period containing target team events has at least one valid active segment
     SELECT ge.periodnumber INTO v_inactive_period
     FROM public.gameevents ge
     INNER JOIN public.matchlineups ml ON ge.matchlineupid = ml.id
@@ -2677,7 +2686,7 @@ BEGIN
       AND pr.teamid = p_team_id
       AND NOT EXISTS (
           SELECT 1
-          FROM public.get_team_period_active_segments(p_match_id, p_team_id) seg
+          FROM temp_normalization_segments seg
           WHERE seg.periodnumber = ge.periodnumber
       )
     ORDER BY ge.periodnumber ASC
@@ -2689,7 +2698,7 @@ BEGIN
             USING ERRCODE = 'P0001';
     END IF;
 
-    -- 4. Set-based update: scale the active seconds elapsed before each event by its period coefficient
+    -- 5. Set-based update: scale the active seconds elapsed before each event by its period coefficient
     WITH segments AS (
         SELECT
             seg.periodnumber AS period_number,
@@ -2697,7 +2706,7 @@ BEGIN
             seg.segmentend,
             SUM(EXTRACT(EPOCH FROM (seg.segmentend - seg.segmentstart)))
                 OVER (PARTITION BY seg.periodnumber)::DOUBLE PRECISION AS period_active_seconds
-        FROM public.get_team_period_active_segments(p_match_id, p_team_id) seg
+        FROM temp_normalization_segments seg
     ),
     event_clean_seconds AS (
         SELECT
@@ -3016,6 +3025,8 @@ END;$$ LANGUAGE plpgsql;
  * The effective timeout of an open presence (timeout IS NULL) is the period's
  * PeriodEnd anchor of the target team when it exists, otherwise CURRENT_TIMESTAMP.
  * Returns the exact seconds as DOUBLE PRECISION for clean .NET TimeSpan mapping.
+ * Declared STABLE (read-only) so that, when called from another query, it reads the
+ * same MVCC snapshot as the calling query.
  **********************************************************************************/
 CREATE OR REPLACE FUNCTION public.calculate_players_dirty_time_by_period(
     p_match_id UUID,
@@ -3068,7 +3079,7 @@ BEGIN
            ON seg.periodnumber = tp.period_number
     GROUP BY tp.lineup_id, tp.period_number;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql STABLE;
 
 -- =============================================================
 -- TTA MATCH & PLAYER REPORTS STORED FUNCTIONS
@@ -3085,6 +3096,8 @@ $$ LANGUAGE plpgsql;
  *              (stoppages excluded, open presences capped at PeriodEnd) and nominal_seconds
  *              from public.get_match_period_duration_minutes. Returns 0 when the
  *              denominator is not positive (no played period or no configuration).
+ *              Declared STABLE (read-only) so that period_active and the nested
+ *              calculate_players_dirty_time_by_period call read one MVCC snapshot.
  **********************************************************************************/
 DROP FUNCTION IF EXISTS public.get_match_team_summary_report(UUID, UUID);
 CREATE OR REPLACE FUNCTION public.get_match_team_summary_report(
@@ -3168,7 +3181,7 @@ BEGIN
     GROUP BY ml.id, p.firstname, p.lastname, ml.number, pc.clean_seconds, nt.total_seconds
     ORDER BY ml.number ASC;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql STABLE;
 
 /**********************************************************************************
  * Function: public.get_match_player_detailed_report

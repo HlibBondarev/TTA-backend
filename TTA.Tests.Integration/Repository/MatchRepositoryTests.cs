@@ -1006,10 +1006,12 @@ public class MatchRepositoryTests : BaseIntegrationTest
     /// <summary>
     /// Inserts a player presence for a lineup entry and period.
     /// </summary>
-    private static Task InsertPresenceAsync(DbConnection conn, Guid lineupId, int periodNumber, DateTime timeIn, DateTime? timeOut)
-        => conn.ExecuteAsync(
+    private static async Task InsertPresenceAsync(DbConnection conn, Guid lineupId, int periodNumber, DateTime timeIn, DateTime? timeOut)
+    {
+        await conn.ExecuteAsync(
             "INSERT INTO public.playerpresences (id, matchlineupid, periodnumber, timein, timeout) VALUES (@id, @lineupId, @periodNumber, @timeIn, @timeOut)",
             new { id = Guid.NewGuid(), lineupId, periodNumber, timeIn, timeOut });
+    }
 
     /// <summary>
     /// Seeds a match lineup entry for the first rostered player of a team together with a single period 1 presence.
