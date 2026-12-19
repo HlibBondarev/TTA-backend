@@ -104,7 +104,7 @@ public class GetMatchEventsTimelineHandlerTests
 
     /// <summary>
     /// Verifies that the handler returns events in chronological order,
-    /// sorted primarily by NormalizedMatchTime and secondarily by EventTimestamp,
+    /// sorted by PeriodNumber, then NormalizedMatchTime, then EventTimestamp,
     /// while preserving per-event disciplinary metadata.
     /// </summary>
     [Fact]
@@ -151,6 +151,91 @@ public class GetMatchEventsTimelineHandlerTests
         var mappedEvent2 = result.Single(e => e.Id == event2.Id);
         mappedEvent2.FoulImpact.Should().Be(FoulImpact.PersonalFoul);
         mappedEvent2.PenaltyDurationSeconds.Should().Be(18);
+    }
+
+    /// <summary>
+    /// Verifies that events are ordered by PeriodNumber first, so a later-period event with a smaller
+    /// period-scoped NormalizedMatchTime never precedes an earlier-period event.
+    /// </summary>
+    [Fact]
+    public async Task Handle_ShouldOrderByPeriodNumberFirst_WhenNormalizedMatchTimeIsPeriodScoped()
+    {
+        // Arrange
+        var matchId = Guid.NewGuid();
+        var query = new GetMatchEventsTimelineQuery(matchId);
+        var baseTimestamp = DateTime.UtcNow;
+
+        var period1Late = CreateRawEvent(Guid.NewGuid(), "Period 1 at 07:00", 1, baseTimestamp, TimeSpan.FromMinutes(7));
+        var period2Early = CreateRawEvent(Guid.NewGuid(), "Period 2 at 00:30", 2, baseTimestamp.AddMinutes(-30), TimeSpan.FromSeconds(30));
+        var period3Early = CreateRawEvent(Guid.NewGuid(), "Period 3 at 00:10", 3, baseTimestamp.AddMinutes(-60), TimeSpan.FromSeconds(10));
+
+        _gameEventRepositoryMock
+            .Setup(r => r.GetMatchEventsAsync(matchId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([period3Early, period2Early, period1Late]);
+
+        // Act
+        var result = (await _handler.Handle(query, CancellationToken.None)).ToList();
+
+        // Assert
+        result.Select(e => e.EventName).Should().Equal("Period 1 at 07:00", "Period 2 at 00:30", "Period 3 at 00:10");
+    }
+
+    /// <summary>
+    /// Verifies that within each period events are sorted by NormalizedMatchTime with null values last,
+    /// and that a null-time event of an earlier period still precedes timed events of a later period.
+    /// </summary>
+    [Fact]
+    public async Task Handle_ShouldPlaceNullNormalizedMatchTimeLastWithinPeriod_WhenMultiplePeriodsExist()
+    {
+        // Arrange
+        var matchId = Guid.NewGuid();
+        var query = new GetMatchEventsTimelineQuery(matchId);
+        var baseTimestamp = DateTime.UtcNow;
+
+        var period1Timed = CreateRawEvent(Guid.NewGuid(), "P1 Timed", 1, baseTimestamp.AddSeconds(10), TimeSpan.FromMinutes(5));
+        var period1Null = CreateRawEvent(Guid.NewGuid(), "P1 Null", 1, baseTimestamp) with { NormalizedMatchTime = null };
+        var period2Timed = CreateRawEvent(Guid.NewGuid(), "P2 Timed", 2, baseTimestamp.AddSeconds(20), TimeSpan.FromSeconds(15));
+        var period2Null = CreateRawEvent(Guid.NewGuid(), "P2 Null", 2, baseTimestamp.AddSeconds(5)) with { NormalizedMatchTime = null };
+
+        _gameEventRepositoryMock
+            .Setup(r => r.GetMatchEventsAsync(matchId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([period2Null, period2Timed, period1Null, period1Timed]);
+
+        // Act
+        var result = (await _handler.Handle(query, CancellationToken.None)).ToList();
+
+        // Assert
+        result.Select(e => e.EventName).Should().Equal("P1 Timed", "P1 Null", "P2 Timed", "P2 Null");
+    }
+
+    /// <summary>
+    /// Verifies that EventTimestamp breaks ties only among events sharing both PeriodNumber and NormalizedMatchTime,
+    /// and never overrides the period ordering.
+    /// </summary>
+    [Fact]
+    public async Task Handle_ShouldTieBreakByEventTimestampWithinPeriod_WhenNormalizedMatchTimeIsEqualAcrossPeriods()
+    {
+        // Arrange
+        var matchId = Guid.NewGuid();
+        var query = new GetMatchEventsTimelineQuery(matchId);
+        var sharedTime = TimeSpan.FromMinutes(3);
+        var baseTimestamp = DateTime.UtcNow;
+
+        // Period 2 events have EARLIER timestamps than period 1 events to prove period ordering wins.
+        var period1Second = CreateRawEvent(Guid.NewGuid(), "P1 Second", 1, baseTimestamp.AddSeconds(30), sharedTime);
+        var period1First = CreateRawEvent(Guid.NewGuid(), "P1 First", 1, baseTimestamp.AddSeconds(10), sharedTime);
+        var period2Second = CreateRawEvent(Guid.NewGuid(), "P2 Second", 2, baseTimestamp.AddSeconds(-10), sharedTime);
+        var period2First = CreateRawEvent(Guid.NewGuid(), "P2 First", 2, baseTimestamp.AddSeconds(-20), sharedTime);
+
+        _gameEventRepositoryMock
+            .Setup(r => r.GetMatchEventsAsync(matchId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([period2Second, period1Second, period2First, period1First]);
+
+        // Act
+        var result = (await _handler.Handle(query, CancellationToken.None)).ToList();
+
+        // Assert
+        result.Select(e => e.EventName).Should().Equal("P1 First", "P1 Second", "P2 First", "P2 Second");
     }
 
     /// <summary>

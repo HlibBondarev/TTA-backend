@@ -20,7 +20,8 @@ public class GetMatchEventsTimelineHandler(
     private readonly ILogger<GetMatchEventsTimelineHandler> _logger = logger;
 
     /// <summary>
-    /// Fetches raw event data from the repository and maps it to a chronological list of response DTOs.
+    /// Fetches raw event data from the repository and maps it to a chronological list of response DTOs,
+    /// ordered by period number, then period-scoped normalized match time (nulls last), then event timestamp.
     /// </summary>
     /// <param name="request">The query containing the target match identifier.</param>
     /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
@@ -31,11 +32,13 @@ public class GetMatchEventsTimelineHandler(
 
         var rawEvents = await _gameEventRepository.GetMatchEventsAsync(request.MatchId, cancellationToken);
 
-        // Sorting logic: 
-        // 1. NormalizedMatchTime ASC (nulls last using TimeSpan.MaxValue as sentinel)
-        // 2. EventTimestamp ASC as a tie-breaker
+        // Sorting logic (NormalizedMatchTime is period-scoped, so PeriodNumber must come first):
+        // 1. PeriodNumber ASC
+        // 2. NormalizedMatchTime ASC within the period (nulls last using TimeSpan.MaxValue as sentinel)
+        // 3. EventTimestamp ASC as a tie-breaker
         var response = rawEvents
-            .OrderBy(e => e.NormalizedMatchTime ?? TimeSpan.MaxValue)
+            .OrderBy(e => e.PeriodNumber)
+            .ThenBy(e => e.NormalizedMatchTime ?? TimeSpan.MaxValue)
             .ThenBy(e => e.EventTimestamp)
             .Select(e => new GameEventResponse(
                 Id: e.Id,
