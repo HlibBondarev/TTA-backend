@@ -37,7 +37,7 @@
 
 ### 5. TTA Engine (Technical & Tactical Actions)
 *   **EventDefinition:** `Id`, `SportId`, `Name`, `ShortName`, `IsPositive` (bool), `CreatedAt`.
-*   **GameEvent:** `Id`, `MatchLineupId`, `EventDefinitionId`, `PeriodNumber`, `EventTimestamp` (Real Time), `NormalizedMatchTime` (Interval), `IsLeadToGoal` (bool), `CreatedAt`.
+*   **GameEvent:** `Id`, `MatchLineupId`, `EventDefinitionId`, `PeriodNumber`, `EventTimestamp` (Real Time), `NormalizedMatchTime` (Interval, period-scoped; see Section 8), `IsLeadToGoal` (bool), `LocationX`/`LocationY`/`ShotLocationX`/`ShotLocationY` (nullable percentages; see Section 8.1), `CreatedAt`.
 *   **PlayerPresence:** `Id`, `MatchLineupId`, `PeriodNumber`, `TimeIn`, `TimeOut`.
 *   **TimeAnchor:** `Id`, `MatchId`, `PeriodNumber`, `Type` (Enum: 0:PeriodStart, 1:PeriodEnd, 2:StoppageStart, 3:StoppageEnd), `Timestamp`.
 
@@ -66,10 +66,22 @@ The system calculates "Clean Time" by processing segments between TimeAnchors:
 *   **Calculate Effective Real Duration:** Sum of all active segments' real-world durations.
 *   **Coefficient Per Period:** $SportConfiguration.PeriodDurationMinutes / TotalEffectiveRealDuration$.
 *   **Normalized Time Formula:** $NormalizedTime = AccumulatedCleanTimeFromPriorSegments + (CurrentEventTimestamp - CurrentSegmentStart) * PeriodCoefficient$.
+*   **Period-Scoped `NormalizedMatchTime`:** `GameEvent.NormalizedMatchTime` is the elapsed clean play time from the start of the event's own `PeriodNumber` (`00:00:00` up to `SportConfiguration.PeriodDurationMinutes`), **not** from the start of the match. `public.normalize_match_events_time` resets the accumulator in every period and computes it piecewise-linearly from that team's period `TimeAnchor` segments; clients never send it. Consumers display it per period (e.g., `00:00` to `08:00` for water polo) and must combine it with `PeriodNumber` to order events across a match.
 *   **Player Presence:** Playing time is scaled using the same coefficient, automatically excluding "Dead Time" (Stoppages).
 *   **Single Segment Contract:** `public.get_team_period_active_segments` (SQL) and `TimeNormalizationService` (.NET) share one team-scoped definition of an active segment: opening anchor in {PeriodStart, StoppageEnd}, closing anchor in {StoppageStart, PeriodEnd}, positive duration; anchors sharing a timestamp are ordered closing types first.
 *   **Presence Time (`presence/calculate`):** `dirtyTimeInMatch` is the overlap between presence intervals and active segments (stoppages excluded); `cleanTimeInMatch` scales it by each period's coefficient, so a full presence equals the nominal duration. An open presence (no time-out) is capped at the period's PeriodEnd anchor, or at the current time while the period is open. Periods without active segments fall back to raw elapsed time.
 *   **Play Percentage (`reports/summary`):** $\sum(ActiveOverlap_p \times K_p) / (PlayedPeriods \times NominalPeriodSeconds) \times 100$, so unequal stoppages across periods do not distort it.
+
+#### 8.1 Canonical Field & Shot-Map Coordinate Contract
+All coordinates are nullable `0.00` to `100.00` percentages persisted and returned in a single canonical landscape system, independent of the client display orientation.
+*   **Field coordinates (`LocationX`, `LocationY`):**
+    *   `LocationX`: position along `SportConfiguration.FieldLength`; `0` = own goal line, `100` = opponent goal line (the direction of attack).
+    *   `LocationY`: position along `SportConfiguration.FieldWidth`; `0` = left sideline, `100` = right sideline when facing the direction of attack.
+    *   Portrait UIs (e.g., the mobile `TTA-frontend` playground views) rotate the displayed axes by 90° on capture and render, while persisting and reading this canonical contract.
+*   **Shot map coordinates (`ShotLocationX`, `ShotLocationY`):** percentages of the full `SportConfiguration.ShotMap` SVG canvas.
+    *   `ShotLocationX`: left (`0`) to right (`100`).
+    *   `ShotLocationY`: measured **bottom-up**; `0` = bottom baseline (the water surface in water polo), `100` = top edge above the crossbar.
+    *   **`viewBox` dependency:** the goal mouth bounds depend on the `ShotMap` SVG `viewBox` proportions. For the default water polo `viewBox="0 0 615 247.5"`, the goal opening spans `X` in `[25.61%, 74.39%]` and `Y` in `[0.00%, 36.36%]`.
 
 ### 9. User Initial Application Workflow (TTA-Board)
 *   **Step-1: Sport Discipline Selection:** Select a sport discipline from the full list of available sports in the `sports` table (`GET /api/sports`).
