@@ -2,8 +2,10 @@
 using FluentAssertions;
 using Npgsql;
 using System.Data.Common;
+using TTA.DataAccess.Enums;
 using TTA.DataAccess.Models;
 using TTA.DataAccess.Repository;
+using TTA.DataAccess.Repository.Projections;
 using TTA.Tests.Integration.Infrastructure;
 
 namespace TTA.Tests.Integration.Repository;
@@ -566,46 +568,292 @@ public class PlayerPresenceRepositoryTests : BaseIntegrationTest
     }
 
     /// <summary>
-    /// Verifies that <see cref="PlayerPresenceRepository.GetPlayersDirtyTimeByPeriodAsync"/> handles active presence tracking
-    /// records (where TimeOut is NULL) gracefully by returning 0.0 seconds, leveraging the database COALESCE protection loop.
+    /// Verifies that <see cref="PlayerPresenceRepository.GetPlayersDirtyTimeByPeriodAsync"/> bounds an open presence
+    /// (TimeOut is NULL) by the current database time while the period is still open and has no anchors yet,
+    /// instead of silently ignoring it.
     /// </summary>
     [Fact]
-    public async Task GetPlayersDirtyTimeByPeriodAsync_ShouldReturnZeroDirtySeconds_WhenPresenceRecordIsOpen()
+    public async Task GetPlayersDirtyTimeByPeriodAsync_ShouldBoundOpenPresenceByCurrentTimestamp_WhenPeriodIsOpenWithoutAnchors()
     {
         // Arrange
         var context = await SeedPresenceEnvironmentAsync();
+        var teamId = await GetHomeTeamIdAsync(context.MatchId);
+        var timeIn = DateTime.UtcNow.AddMinutes(-5);
 
-        using var conn = Fixture.ConnectionFactory.CreateConnection();
-        var teamId = await conn.QuerySingleAsync<Guid>(
-            "SELECT hometeamid FROM public.matches WHERE id = @MatchId",
-            new { context.MatchId });
-
-        var baseTime = DateTime.UtcNow;
-
-        // Record an active player presence with an unset TimeOut (NULL boundary state)
-        var activePresence = new PlayerPresence
+        await _repository.RecordPresenceAsync(new PlayerPresence
         {
             Id = Guid.NewGuid(),
             MatchLineupId = context.LineupId1,
             PeriodNumber = 1,
-            TimeIn = baseTime,
+            TimeIn = timeIn,
             TimeOut = null
-        };
-        await _repository.RecordPresenceAsync(activePresence);
+        });
+
+        // Act
+        var lowerBound = await GetDatabaseSecondsSinceAsync(timeIn);
+        var result = (await _repository.GetPlayersDirtyTimeByPeriodAsync(context.MatchId, teamId)).ToList();
+        var upperBound = await GetDatabaseSecondsSinceAsync(timeIn);
+
+        // Assert
+        var record = result.Should().ContainSingle().Subject;
+        record.MatchLineupId.Should().Be(context.LineupId1);
+        record.PeriodNumber.Should().Be(1);
+        record.DirtySeconds.Should().BeInRange(lowerBound - Precision, upperBound + Precision);
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="PlayerPresenceRepository.GetPlayersDirtyTimeByPeriodAsync"/> excludes the team's stoppage
+    /// intervals (StoppageStart..StoppageEnd) from the presence time, including a very long (video review) stoppage,
+    /// and counts only the overlap between the presence interval and the active segments.
+    /// </summary>
+    [Fact]
+    public async Task GetPlayersDirtyTimeByPeriodAsync_ShouldExcludeStoppages_WhenPeriodsHaveUnequalStoppages()
+    {
+        // Arrange
+        var context = await SeedPresenceEnvironmentAsync();
+        var teamId = await GetHomeTeamIdAsync(context.MatchId);
+        var start = new DateTime(2026, 8, 8, 14, 0, 0, DateTimeKind.Utc);
+        var secondStart = start.AddMinutes(30);
+
+        // Period 1: 3 + 5 = 8 active minutes (7-minute stoppage)
+        await InsertAnchorsAsync(context.MatchId, teamId, 1,
+            (TimeAnchorType.PeriodStart, start),
+            (TimeAnchorType.StoppageStart, start.AddMinutes(3)),
+            (TimeAnchorType.StoppageEnd, start.AddMinutes(10)),
+            (TimeAnchorType.PeriodEnd, start.AddMinutes(15)));
+
+        // Period 2: 2 + 6 = 8 active minutes (60-minute stoppage)
+        await InsertAnchorsAsync(context.MatchId, teamId, 2,
+            (TimeAnchorType.PeriodStart, secondStart),
+            (TimeAnchorType.StoppageStart, secondStart.AddMinutes(2)),
+            (TimeAnchorType.StoppageEnd, secondStart.AddMinutes(62)),
+            (TimeAnchorType.PeriodEnd, secondStart.AddMinutes(68)));
+
+        // Player 1 is on the field for both whole periods
+        await RecordClosedPresenceAsync(context.LineupId1, 1, start, start.AddMinutes(15));
+        await RecordClosedPresenceAsync(context.LineupId1, 2, secondStart, secondStart.AddMinutes(68));
+
+        // Player 2: 14:02-14:12 (60 s + 120 s active) and 14:31-14:40 (60 s active, the rest is stoppage)
+        await RecordClosedPresenceAsync(context.LineupId2, 1, start.AddMinutes(2), start.AddMinutes(12));
+        await RecordClosedPresenceAsync(context.LineupId2, 2, secondStart.AddMinutes(1), secondStart.AddMinutes(10));
 
         // Act
         var result = (await _repository.GetPlayersDirtyTimeByPeriodAsync(context.MatchId, teamId)).ToList();
 
         // Assert
-        result.Should().HaveCount(1);
-
-        var record = result.First();
-        record.MatchLineupId.Should().Be(context.LineupId1);
-        record.PeriodNumber.Should().Be(1);
-
-        // COALESCE statement in storage function converts SUM(NULL) directly to 0.0, avoiding Dapper mapping exceptions
-        record.DirtySeconds.Should().Be(0.0);
+        result.Should().HaveCount(4);
+        DirtySecondsOf(result, context.LineupId1, 1).Should().BeApproximately(480.0, Precision);
+        DirtySecondsOf(result, context.LineupId1, 2).Should().BeApproximately(480.0, Precision);
+        DirtySecondsOf(result, context.LineupId2, 1).Should().BeApproximately(180.0, Precision);
+        DirtySecondsOf(result, context.LineupId2, 2).Should().BeApproximately(60.0, Precision);
     }
+
+    /// <summary>
+    /// Verifies that <see cref="PlayerPresenceRepository.GetPlayersDirtyTimeByPeriodAsync"/> caps an open presence
+    /// (TimeOut is NULL) at the PeriodEnd anchor of a finished period instead of growing against the current time,
+    /// both for a period with active segments and for the raw-time fallback of a period without active segments.
+    /// </summary>
+    [Fact]
+    public async Task GetPlayersDirtyTimeByPeriodAsync_ShouldCapOpenPresenceAtPeriodEnd_WhenPeriodIsFinished()
+    {
+        // Arrange
+        var context = await SeedPresenceEnvironmentAsync();
+        var teamId = await GetHomeTeamIdAsync(context.MatchId);
+        var start = new DateTime(2026, 8, 8, 14, 0, 0, DateTimeKind.Utc);
+        var secondStart = start.AddMinutes(30);
+
+        // Period 1: 2 + 6 = 8 active minutes
+        await InsertAnchorsAsync(context.MatchId, teamId, 1,
+            (TimeAnchorType.PeriodStart, start),
+            (TimeAnchorType.StoppageStart, start.AddMinutes(2)),
+            (TimeAnchorType.StoppageEnd, start.AddMinutes(5)),
+            (TimeAnchorType.PeriodEnd, start.AddMinutes(11)));
+
+        // Period 2: only a PeriodEnd anchor (no active segment) -> raw-time fallback bounded by PeriodEnd
+        await InsertAnchorsAsync(context.MatchId, teamId, 2,
+            (TimeAnchorType.PeriodEnd, secondStart.AddMinutes(10)));
+
+        await RecordOpenPresenceAsync(context.LineupId1, 1, start);
+        await RecordOpenPresenceAsync(context.LineupId2, 2, secondStart);
+
+        // Act
+        var result = (await _repository.GetPlayersDirtyTimeByPeriodAsync(context.MatchId, teamId)).ToList();
+
+        // Assert
+        result.Should().HaveCount(2);
+        DirtySecondsOf(result, context.LineupId1, 1).Should().BeApproximately(480.0, Precision);
+        DirtySecondsOf(result, context.LineupId2, 2).Should().BeApproximately(600.0, Precision);
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="PlayerPresenceRepository.GetPlayersDirtyTimeByPeriodAsync"/> counts only the closed active
+    /// segments of a still-open period (no PeriodEnd anchor, currently in a stoppage) for an open presence, even though
+    /// the presence itself is bounded by the current time.
+    /// </summary>
+    [Fact]
+    public async Task GetPlayersDirtyTimeByPeriodAsync_ShouldCountClosedActiveSegmentsOnly_WhenOpenPresenceIsInOpenPeriod()
+    {
+        // Arrange
+        var context = await SeedPresenceEnvironmentAsync();
+        var teamId = await GetHomeTeamIdAsync(context.MatchId);
+        var start = new DateTime(2026, 8, 8, 14, 0, 0, DateTimeKind.Utc);
+
+        await InsertAnchorsAsync(context.MatchId, teamId, 1,
+            (TimeAnchorType.PeriodStart, start),
+            (TimeAnchorType.StoppageStart, start.AddMinutes(4)));
+
+        await RecordOpenPresenceAsync(context.LineupId1, 1, start);
+
+        // Act
+        var result = (await _repository.GetPlayersDirtyTimeByPeriodAsync(context.MatchId, teamId)).ToList();
+
+        // Assert
+        DirtySecondsOf(result, context.LineupId1, 1).Should().BeApproximately(240.0, Precision);
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="PlayerPresenceRepository.GetPlayersDirtyTimeByPeriodAsync"/> uses only the target team's
+    /// anchors: the opponent's stoppages (recorded on its own timeline) do not affect the target team's presence time.
+    /// </summary>
+    [Fact]
+    public async Task GetPlayersDirtyTimeByPeriodAsync_ShouldUseOnlyTargetTeamAnchors_WhenOpponentHasDifferentTimeline()
+    {
+        // Arrange
+        var context = await SeedPresenceEnvironmentAsync();
+        var teamId = await GetHomeTeamIdAsync(context.MatchId);
+        var opponentTeamId = await SeedOpponentTeamAsync(context.MatchId);
+        var start = new DateTime(2026, 8, 8, 14, 0, 0, DateTimeKind.Utc);
+
+        await InsertAnchorsAsync(context.MatchId, teamId, 1,
+            (TimeAnchorType.PeriodStart, start),
+            (TimeAnchorType.PeriodEnd, start.AddMinutes(8)));
+
+        // Opponent: 1 + 1 = 2 active minutes (6-minute stoppage) over the same wall-clock interval
+        await InsertAnchorsAsync(context.MatchId, opponentTeamId, 1,
+            (TimeAnchorType.PeriodStart, start),
+            (TimeAnchorType.StoppageStart, start.AddMinutes(1)),
+            (TimeAnchorType.StoppageEnd, start.AddMinutes(7)),
+            (TimeAnchorType.PeriodEnd, start.AddMinutes(8)));
+
+        await RecordClosedPresenceAsync(context.LineupId1, 1, start, start.AddMinutes(8));
+
+        // Act
+        var result = (await _repository.GetPlayersDirtyTimeByPeriodAsync(context.MatchId, teamId)).ToList();
+
+        // Assert
+        DirtySecondsOf(result, context.LineupId1, 1).Should().BeApproximately(480.0, Precision);
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="PlayerPresenceRepository.GetPlayersDirtyTimeByPeriodAsync"/> ignores malformed anchor pairs:
+    /// PeriodStart -> StoppageEnd does not close properly and StoppageStart -> PeriodEnd does not open properly, so only
+    /// StoppageEnd -> StoppageStart (3 minutes) is an active segment.
+    /// </summary>
+    [Fact]
+    public async Task GetPlayersDirtyTimeByPeriodAsync_ShouldIgnoreInvalidAnchorPairs_WhenTimelineIsMalformed()
+    {
+        // Arrange
+        var context = await SeedPresenceEnvironmentAsync();
+        var teamId = await GetHomeTeamIdAsync(context.MatchId);
+        var start = new DateTime(2026, 8, 8, 14, 0, 0, DateTimeKind.Utc);
+
+        await InsertAnchorsAsync(context.MatchId, teamId, 1,
+            (TimeAnchorType.PeriodStart, start),
+            (TimeAnchorType.StoppageEnd, start.AddMinutes(2)),
+            (TimeAnchorType.StoppageStart, start.AddMinutes(5)),
+            (TimeAnchorType.PeriodEnd, start.AddMinutes(10)));
+
+        await RecordClosedPresenceAsync(context.LineupId1, 1, start, start.AddMinutes(10));
+
+        // Act
+        var result = (await _repository.GetPlayersDirtyTimeByPeriodAsync(context.MatchId, teamId)).ToList();
+
+        // Assert
+        DirtySecondsOf(result, context.LineupId1, 1).Should().BeApproximately(180.0, Precision);
+    }
+
+    #endregion
+
+    #region Time Calculation Helpers
+
+    private const double Precision = 0.001;
+
+    private static double DirtySecondsOf(IEnumerable<PlayersDirtyTimeByPeriodProjection> rows, Guid lineupId, int periodNumber)
+        => rows.Single(r => r.MatchLineupId == lineupId && r.PeriodNumber == periodNumber).DirtySeconds;
+
+    /// <summary>
+    /// Retrieves the home team identifier of a match.
+    /// </summary>
+    private async Task<Guid> GetHomeTeamIdAsync(Guid matchId)
+    {
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        return await conn.QuerySingleAsync<Guid>("SELECT hometeamid FROM public.matches WHERE id = @matchId", new { matchId });
+    }
+
+    /// <summary>
+    /// Measures, with the database clock, the seconds elapsed since the given timestamp.
+    /// </summary>
+    private async Task<double> GetDatabaseSecondsSinceAsync(DateTime timestamp)
+    {
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        return await conn.QuerySingleAsync<double>(
+            "SELECT EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - @timestamp))::DOUBLE PRECISION",
+            new { timestamp });
+    }
+
+    /// <summary>
+    /// Adds a distinct opponent (guest) team to a match whose home and guest team are initially the same.
+    /// </summary>
+    private async Task<Guid> SeedOpponentTeamAsync(Guid matchId)
+    {
+        var opponentTeamId = Guid.NewGuid();
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        await conn.ExecuteAsync(@"
+            INSERT INTO public.teams (id, clubid, sportid, name, gender, createdat)
+            SELECT @opponentTeamId, t.clubid, t.sportid, @name, 0, NOW()
+            FROM public.teams t JOIN public.matches m ON m.hometeamid = t.id
+            WHERE m.id = @matchId;
+
+            UPDATE public.matches SET guestteamid = @opponentTeamId WHERE id = @matchId;",
+            new { opponentTeamId, matchId, name = $"WP_Opponent_{Guid.NewGuid():N}" });
+        return opponentTeamId;
+    }
+
+    /// <summary>
+    /// Inserts time anchors of the given period for a team perspective of a match.
+    /// </summary>
+    private async Task InsertAnchorsAsync(
+        Guid matchId, Guid teamId, int periodNumber, params (TimeAnchorType Type, DateTime Timestamp)[] anchors)
+    {
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        foreach (var (type, timestamp) in anchors)
+        {
+            await conn.ExecuteAsync(@"
+                INSERT INTO public.timeanchors (id, matchid, teamid, periodnumber, type, timestamp)
+                VALUES (@id, @matchId, @teamId, @periodNumber, @type, @timestamp);",
+                new { id = Guid.NewGuid(), matchId, teamId, periodNumber, type = (int)type, timestamp });
+        }
+    }
+
+    private Task RecordClosedPresenceAsync(Guid lineupId, int periodNumber, DateTime timeIn, DateTime timeOut)
+        => _repository.RecordPresenceAsync(new PlayerPresence
+        {
+            Id = Guid.NewGuid(),
+            MatchLineupId = lineupId,
+            PeriodNumber = periodNumber,
+            TimeIn = timeIn,
+            TimeOut = timeOut
+        });
+
+    private Task RecordOpenPresenceAsync(Guid lineupId, int periodNumber, DateTime timeIn)
+        => _repository.RecordPresenceAsync(new PlayerPresence
+        {
+            Id = Guid.NewGuid(),
+            MatchLineupId = lineupId,
+            PeriodNumber = periodNumber,
+            TimeIn = timeIn,
+            TimeOut = null
+        });
 
     #endregion
 

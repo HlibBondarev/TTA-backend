@@ -67,6 +67,9 @@ The system calculates "Clean Time" by processing segments between TimeAnchors:
 *   **Coefficient Per Period:** $SportConfiguration.PeriodDurationMinutes / TotalEffectiveRealDuration$.
 *   **Normalized Time Formula:** $NormalizedTime = AccumulatedCleanTimeFromPriorSegments + (CurrentEventTimestamp - CurrentSegmentStart) * PeriodCoefficient$.
 *   **Player Presence:** Playing time is scaled using the same coefficient, automatically excluding "Dead Time" (Stoppages).
+*   **Single Segment Contract:** `public.get_team_period_active_segments` (SQL) and `TimeNormalizationService` (.NET) share one team-scoped definition of an active segment: opening anchor in {PeriodStart, StoppageEnd}, closing anchor in {StoppageStart, PeriodEnd}, positive duration; anchors sharing a timestamp are ordered closing types first.
+*   **Presence Time (`presence/calculate`):** `dirtyTimeInMatch` is the overlap between presence intervals and active segments (stoppages excluded); `cleanTimeInMatch` scales it by each period's coefficient, so a full presence equals the nominal duration. An open presence (no time-out) is capped at the period's PeriodEnd anchor, or at the current time while the period is open. Periods without active segments fall back to raw elapsed time.
+*   **Play Percentage (`reports/summary`):** $\sum(ActiveOverlap_p \times K_p) / (PlayedPeriods \times NominalPeriodSeconds) \times 100$, so unequal stoppages across periods do not distort it.
 
 ### 9. User Initial Application Workflow (TTA-Board)
 *   **Step-1: Sport Discipline Selection:** Select a sport discipline from the full list of available sports in the `sports` table (`GET /api/sports`).

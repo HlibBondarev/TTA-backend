@@ -229,6 +229,108 @@ public class TimeNormalizationServiceTests
     }
 
     /// <summary>
+    /// Verifies that a segment opened by a valid anchor but closed by a non-closing anchor is ignored (parity with
+    /// <c>public.get_team_period_active_segments</c>, which validates both ends of a segment).
+    /// Timeline: PeriodStart (0m) -> StoppageEnd (2m) -> StoppageStart (6m) -> PeriodEnd (10m).
+    /// Only StoppageEnd -> StoppageStart (4 minutes) is active: PeriodStart -> StoppageEnd does not close properly and
+    /// StoppageStart -> PeriodEnd does not open properly. K = 8 / 4 = 2.0.
+    /// </summary>
+    [Fact]
+    public async Task GetNormalizedTimeCoefficientAsync_ShouldIgnoreSegment_WhenClosingAnchorIsNotAnEndType()
+    {
+        // Arrange
+        var matchId = Guid.NewGuid();
+        const int periodNumber = 1;
+        var baseTime = new DateTime(2026, 8, 8, 14, 0, 0, DateTimeKind.Utc);
+
+        _timeAnchorRepositoryMock
+            .Setup(r => r.GetMatchPeriodDurationMinutesAsync(matchId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(8);
+
+        _timeAnchorRepositoryMock
+            .Setup(r => r.GetMatchAnchorsAsync(matchId, TeamId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(
+            [
+                new() { MatchId = matchId, TeamId = TeamId, PeriodNumber = periodNumber, Type = TimeAnchorType.PeriodStart, Timestamp = baseTime },
+                new() { MatchId = matchId, TeamId = TeamId, PeriodNumber = periodNumber, Type = TimeAnchorType.StoppageEnd, Timestamp = baseTime.AddMinutes(2) },
+                new() { MatchId = matchId, TeamId = TeamId, PeriodNumber = periodNumber, Type = TimeAnchorType.StoppageStart, Timestamp = baseTime.AddMinutes(6) },
+                new() { MatchId = matchId, TeamId = TeamId, PeriodNumber = periodNumber, Type = TimeAnchorType.PeriodEnd, Timestamp = baseTime.AddMinutes(10) }
+            ]);
+
+        // Act
+        var result = await _service.GetNormalizedTimeCoefficientAsync(matchId, TeamId, periodNumber);
+
+        // Assert
+        result.Should().Be(2.0);
+    }
+
+    /// <summary>
+    /// Verifies that an unpaired timeline without any valid closing anchor (PeriodStart -> StoppageEnd) has no active
+    /// segment and is rejected instead of counting the PeriodStart -> StoppageEnd interval as active play.
+    /// </summary>
+    [Fact]
+    public async Task GetNormalizedTimeCoefficientAsync_ShouldThrowException_WhenNoValidActiveSegmentExists()
+    {
+        // Arrange
+        var matchId = Guid.NewGuid();
+        const int periodNumber = 1;
+        var baseTime = new DateTime(2026, 8, 8, 14, 0, 0, DateTimeKind.Utc);
+
+        _timeAnchorRepositoryMock
+            .Setup(r => r.GetMatchPeriodDurationMinutesAsync(matchId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(8);
+
+        _timeAnchorRepositoryMock
+            .Setup(r => r.GetMatchAnchorsAsync(matchId, TeamId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(
+            [
+                new() { MatchId = matchId, TeamId = TeamId, PeriodNumber = periodNumber, Type = TimeAnchorType.PeriodStart, Timestamp = baseTime },
+                new() { MatchId = matchId, TeamId = TeamId, PeriodNumber = periodNumber, Type = TimeAnchorType.StoppageEnd, Timestamp = baseTime.AddMinutes(5) }
+            ]);
+
+        // Act
+        var act = async () => await _service.GetNormalizedTimeCoefficientAsync(matchId, TeamId, periodNumber);
+
+        // Assert
+        await act.Should().ThrowAsync<InvalidOperationException>()
+            .WithMessage("*evaluated to zero*");
+    }
+
+    /// <summary>
+    /// Verifies that anchors sharing a timestamp are ordered closing types first, whatever order the repository returns
+    /// them in, so that a simultaneous StoppageEnd / StoppageStart pair is a zero-length stoppage.
+    /// Timeline: PeriodStart (0m) -> StoppageEnd (5m) + StoppageStart (5m) -> PeriodEnd (10m) => 10 active minutes, K = 0.8.
+    /// </summary>
+    [Fact]
+    public async Task GetNormalizedTimeCoefficientAsync_ShouldOrderClosingAnchorsFirst_WhenAnchorsShareTimestamp()
+    {
+        // Arrange
+        var matchId = Guid.NewGuid();
+        const int periodNumber = 1;
+        var baseTime = new DateTime(2026, 8, 8, 14, 0, 0, DateTimeKind.Utc);
+
+        _timeAnchorRepositoryMock
+            .Setup(r => r.GetMatchPeriodDurationMinutesAsync(matchId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(8);
+
+        _timeAnchorRepositoryMock
+            .Setup(r => r.GetMatchAnchorsAsync(matchId, TeamId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(
+            [
+                new() { MatchId = matchId, TeamId = TeamId, PeriodNumber = periodNumber, Type = TimeAnchorType.PeriodStart, Timestamp = baseTime },
+                new() { MatchId = matchId, TeamId = TeamId, PeriodNumber = periodNumber, Type = TimeAnchorType.StoppageEnd, Timestamp = baseTime.AddMinutes(5) },
+                new() { MatchId = matchId, TeamId = TeamId, PeriodNumber = periodNumber, Type = TimeAnchorType.StoppageStart, Timestamp = baseTime.AddMinutes(5) },
+                new() { MatchId = matchId, TeamId = TeamId, PeriodNumber = periodNumber, Type = TimeAnchorType.PeriodEnd, Timestamp = baseTime.AddMinutes(10) }
+            ]);
+
+        // Act
+        var result = await _service.GetNormalizedTimeCoefficientAsync(matchId, TeamId, periodNumber);
+
+        // Assert
+        result.Should().Be(0.8);
+    }
+
+    /// <summary>
     /// Verifies that the coefficient is computed independently per team perspective: the home team (14:00 timeline,
     /// no stoppages) and the guest team (16:00 timeline, 4-minute stoppage) of the same match produce different K values.
     /// Home: 8 / 10 = 0.8. Guest: 8 / (12 - 4) = 1.0 (a 4-minute stoppage is excluded).

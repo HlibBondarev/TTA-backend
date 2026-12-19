@@ -110,6 +110,42 @@ public class GetTeamSummaryReportHandlerTests
     }
 
     /// <summary>
+    /// Verifies that the stoppage-excluded, normalized play percentage computed by the database is passed through
+    /// unchanged (no recomputation in the handler), including 0 for a team without played periods, and that the
+    /// cancellation token is forwarded to the repository.
+    /// </summary>
+    /// <param name="playPercentage">The play percentage returned by the repository projection.</param>
+    [Theory]
+    [InlineData(0.0)]
+    [InlineData(37.5)]
+    [InlineData(100.0)]
+    public async Task Handle_Should_PassThroughDatabasePlayPercentage_When_ProjectionIsReturned(double playPercentage)
+    {
+        // Arrange
+        var matchId = Guid.NewGuid();
+        var teamId = Guid.NewGuid();
+        using var cts = new CancellationTokenSource();
+
+        _matchRepositoryMock
+            .Setup(r => r.GetByIdAsync(matchId, cts.Token))
+            .ReturnsAsync(new Match { Id = matchId, HomeScore = 1, GuestScore = 1 });
+
+        _matchRepositoryMock
+            .Setup(r => r.GetTeamSummaryReportAsync(matchId, teamId, cts.Token))
+            .ReturnsAsync(
+            [
+                new TeamMatchSummaryReportProjection(Guid.NewGuid(), "Goal", "Keeper", 1, 0, 0, 0, 0, 0, playPercentage)
+            ]);
+
+        // Act
+        var result = (await _handler.Handle(new GetTeamSummaryReportQuery(matchId, teamId), cts.Token)).Single();
+
+        // Assert
+        result.PlayPercentage.Should().Be(playPercentage);
+        _matchRepositoryMock.Verify(r => r.GetTeamSummaryReportAsync(matchId, teamId, cts.Token), Times.Once);
+    }
+
+    /// <summary>
     /// Verifies that a <see cref="NotFoundException"/> is thrown when the match does not exist.
     /// </summary>
     [Fact]

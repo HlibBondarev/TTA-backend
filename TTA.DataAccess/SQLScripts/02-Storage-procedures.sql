@@ -2570,9 +2570,59 @@ END;
 $$ LANGUAGE plpgsql;
 
 /**********************************************************************************
- * Iterates through all match periods, computes the piecewise-linear time 
- * normalization coefficient (K), and batch updates the normalized match time 
- * for all game events belonging to a specific team.
+ * Returns the active (match clock running) segments of every period recorded from
+ * the perspective of a single team (p_match_id, p_team_id).
+ * A segment is a chronologically adjacent anchor pair (a_i, a_i+1) of the same period where:
+ *   - a_i.type   IN (0 = PeriodStart, 3 = StoppageEnd),
+ *   - a_i+1.type IN (1 = PeriodEnd, 2 = StoppageStart),
+ *   - a_i+1.timestamp > a_i.timestamp.
+ * Stoppage intervals (StoppageStart..StoppageEnd) and malformed or unpaired anchors
+ * never form a segment. Anchors sharing a timestamp are ordered closing types first
+ * (PeriodEnd / StoppageStart before PeriodStart / StoppageEnd) so that the result is
+ * deterministic. This contract mirrors TimeNormalizationService (TTA.BusinessLogic).
+ * Declared as a STABLE SQL function so the planner can inline it into callers.
+ **********************************************************************************/
+CREATE OR REPLACE FUNCTION public.get_team_period_active_segments(
+    p_match_id UUID,
+    p_team_id UUID
+)
+RETURNS TABLE (
+    periodnumber INT,
+    segmentstart TIMESTAMPTZ,
+    segmentend TIMESTAMPTZ
+) AS $$
+    SELECT
+        ordered.periodnumber,
+        ordered.anchortimestamp,
+        ordered.nexttimestamp
+    FROM (
+        SELECT
+            ta.periodnumber,
+            ta.type AS anchortype,
+            ta.timestamp AS anchortimestamp,
+            LEAD(ta.type) OVER anchor_window AS nexttype,
+            LEAD(ta.timestamp) OVER anchor_window AS nexttimestamp
+        FROM public.timeanchors ta
+        WHERE ta.matchid = p_match_id
+          AND ta.teamid = p_team_id
+        WINDOW anchor_window AS (
+            PARTITION BY ta.periodnumber
+            ORDER BY ta.timestamp ASC, CASE WHEN ta.type IN (1, 2) THEN 0 ELSE 1 END ASC
+        )
+    ) ordered
+    WHERE ordered.anchortype IN (0, 3)
+      AND ordered.nexttype IN (1, 2)
+      AND ordered.nexttimestamp > ordered.anchortimestamp;
+$$ LANGUAGE sql STABLE;
+
+/**********************************************************************************
+ * Computes the piecewise-linear time normalization coefficient (K) of every period
+ * from the target team's active segments (public.get_team_period_active_segments)
+ * and batch updates the normalized match time of all game events of that team:
+ *   normalizedmatchtime = SUM(active seconds before the event) * K,
+ *   K = (nominal period seconds) / (total active seconds of the period).
+ * Raises P0001 when a period containing target team events has no target team
+ * anchors or no valid active segment.
  **********************************************************************************/
 CREATE OR REPLACE FUNCTION public.normalize_match_events_time(
     p_match_id UUID,
@@ -2581,17 +2631,8 @@ CREATE OR REPLACE FUNCTION public.normalize_match_events_time(
 RETURNS VOID AS $$
 DECLARE
     v_nominal_minutes INT;
-    v_period RECORD;
-    v_anchor RECORD;
-    v_next_anchor RECORD;
-    v_event RECORD;
-    v_total_active_seconds DOUBLE PRECISION;
-    v_k DOUBLE PRECISION;
-    v_accumulated_seconds DOUBLE PRECISION;
-    v_segment_end TIMESTAMPTZ;
-    v_count INT;
-    v_i INT;
     v_missing_period INT;
+    v_inactive_period INT;
 BEGIN
     -- 1. Retrieve the nominal period duration from sport configuration
     SELECT sc.perioddurationminutes INTO v_nominal_minutes
@@ -2604,7 +2645,7 @@ BEGIN
         RAISE EXCEPTION 'Invalid sport configuration or nominal period duration for match %', p_match_id;
     END IF;
 
-    -- Check that every period containing target team events has anchors for the target team
+    -- 2. Check that every period containing target team events has anchors for the target team
     SELECT ge.periodnumber INTO v_missing_period
     FROM public.gameevents ge
     INNER JOIN public.matchlineups ml ON ge.matchlineupid = ml.id
@@ -2627,105 +2668,56 @@ BEGIN
             USING ERRCODE = 'P0001';
     END IF;
 
-    -- 2. Loop through each period scope represented in the target team's anchors
-    FOR v_period IN 
-        SELECT DISTINCT periodnumber 
-        FROM public.timeanchors 
-        WHERE matchid = p_match_id
-          AND teamid = p_team_id
-    LOOP
-        v_total_active_seconds := 0;
-        
-        -- Create an isolated tracking session table for the current period anchors
-        DROP TABLE IF EXISTS temp_period_anchors;
-        CREATE TEMP TABLE temp_period_anchors AS
-        SELECT type, timestamp, row_number() OVER (ORDER BY timestamp ASC) as row_num
-        FROM public.timeanchors
-        WHERE matchid = p_match_id
-          AND teamid = p_team_id
-          AND periodnumber = v_period.periodnumber;
-        
-        SELECT COUNT(*) INTO v_count FROM temp_period_anchors;
-        
-        -- Calculate total active real-world play duration for the period coefficient
-        IF v_count >= 2 THEN
-            FOR v_i IN 1..(v_count - 1) LOOP
-                SELECT type, timestamp INTO v_anchor FROM temp_period_anchors WHERE row_num = v_i;
-                SELECT type, timestamp INTO v_next_anchor FROM temp_period_anchors WHERE row_num = v_i + 1;
-                
-                -- Segment is active if it opens with PeriodStart (0) or StoppageEnd (3)
-                IF v_anchor.type = 0 OR v_anchor.type = 3 THEN
-                    v_total_active_seconds := v_total_active_seconds + EXTRACT(EPOCH FROM (v_next_anchor.timestamp - v_anchor.timestamp));
-                END IF;
-            END LOOP;
-        END IF;
+    -- 3. Ensure every period containing target team events has at least one valid active segment
+    SELECT ge.periodnumber INTO v_inactive_period
+    FROM public.gameevents ge
+    INNER JOIN public.matchlineups ml ON ge.matchlineupid = ml.id
+    INNER JOIN public.playerrosters pr ON ml.playerrosterid = pr.id
+    WHERE ml.matchid = p_match_id
+      AND pr.teamid = p_team_id
+      AND NOT EXISTS (
+          SELECT 1
+          FROM public.get_team_period_active_segments(p_match_id, p_team_id) seg
+          WHERE seg.periodnumber = ge.periodnumber
+      )
+    ORDER BY ge.periodnumber ASC
+    LIMIT 1;
 
-        -- Ensure active play time exists if there are target team events to prevent data corruption
-        IF v_total_active_seconds <= 0 THEN
-            IF EXISTS (
-                SELECT 1 
-                FROM public.gameevents ge
-                INNER JOIN public.matchlineups ml ON ge.matchlineupid = ml.id
-                INNER JOIN public.playerrosters pr ON ml.playerrosterid = pr.id
-                WHERE ml.matchid = p_match_id 
-                  AND ge.periodnumber = v_period.periodnumber
-                  AND pr.teamid = p_team_id
-            ) THEN
-                RAISE EXCEPTION 'Cannot normalize match %, period % without active play time while target team events exist',
-                    p_match_id, v_period.periodnumber
-                    USING ERRCODE = 'P0001';
-            END IF;
-        END IF;
+    IF v_inactive_period IS NOT NULL THEN
+        RAISE EXCEPTION 'Cannot normalize match %, period % without active play time while target team events exist',
+            p_match_id, v_inactive_period
+            USING ERRCODE = 'P0001';
+    END IF;
 
-        -- Run calculations only if active play time is available and events exist
-        IF v_total_active_seconds > 0 THEN
-            v_k := (v_nominal_minutes * 60.0) / v_total_active_seconds;
-            
-            -- Iterate through all game events for the specified team and period scope
-            FOR v_event IN
-                SELECT ge.id, ge.eventtimestamp
-                FROM public.gameevents ge
-                INNER JOIN public.matchlineups ml ON ge.matchlineupid = ml.id
-                INNER JOIN public.playerrosters pr ON ml.playerrosterid = pr.id
-                WHERE ml.matchid = p_match_id 
-                  AND ge.periodnumber = v_period.periodnumber
-                  AND pr.teamid = p_team_id
-            LOOP
-                v_accumulated_seconds := 0;
-                
-                -- Accumulate scaled clean time up to this specific event's timestamp
-                FOR v_i IN 1..(v_count - 1) LOOP
-                    SELECT type, timestamp INTO v_anchor FROM temp_period_anchors WHERE row_num = v_i;
-                    SELECT type, timestamp INTO v_next_anchor FROM temp_period_anchors WHERE row_num = v_i + 1;
-                    
-                    -- Stop processing anchors if they start after the event took place
-                    IF v_anchor.timestamp > v_event.eventtimestamp THEN
-                        EXIT;
-                    END IF;
-                    
-                    IF v_anchor.type = 0 OR v_anchor.type = 3 THEN
-                        -- Cap the segment boundary at the event timestamp if it occurred mid-segment
-                        IF v_next_anchor.timestamp < v_event.eventtimestamp THEN
-                            v_segment_end := v_next_anchor.timestamp;
-                        ELSE
-                            v_segment_end := v_event.eventtimestamp;
-                        END IF;
-                        
-                        IF v_segment_end > v_anchor.timestamp THEN
-                            v_accumulated_seconds := v_accumulated_seconds + (EXTRACT(EPOCH FROM (v_segment_end - v_anchor.timestamp)) * v_k);
-                        END IF;
-                    END IF;
-                END LOOP;
-                
-                -- Apply the final calculated interval to the target event row
-                UPDATE public.gameevents
-                SET normalizedmatchtime = v_accumulated_seconds * INTERVAL '1 second'
-                WHERE id = v_event.id;
-            END LOOP;
-        END IF;
-    END LOOP;
-    
-    DROP TABLE IF EXISTS temp_period_anchors;
+    -- 4. Set-based update: scale the active seconds elapsed before each event by its period coefficient
+    WITH segments AS (
+        SELECT
+            seg.periodnumber AS period_number,
+            seg.segmentstart,
+            seg.segmentend,
+            SUM(EXTRACT(EPOCH FROM (seg.segmentend - seg.segmentstart)))
+                OVER (PARTITION BY seg.periodnumber)::DOUBLE PRECISION AS period_active_seconds
+        FROM public.get_team_period_active_segments(p_match_id, p_team_id) seg
+    ),
+    event_clean_seconds AS (
+        SELECT
+            ge.id AS event_id,
+            SUM(
+                GREATEST(0, EXTRACT(EPOCH FROM (LEAST(ge.eventtimestamp, sg.segmentend) - sg.segmentstart)))::DOUBLE PRECISION
+                * (v_nominal_minutes * 60.0) / sg.period_active_seconds
+            ) AS clean_seconds
+        FROM public.gameevents ge
+        INNER JOIN public.matchlineups ml ON ge.matchlineupid = ml.id
+        INNER JOIN public.playerrosters pr ON ml.playerrosterid = pr.id
+        INNER JOIN segments sg ON sg.period_number = ge.periodnumber
+        WHERE ml.matchid = p_match_id
+          AND pr.teamid = p_team_id
+        GROUP BY ge.id
+    )
+    UPDATE public.gameevents target
+    SET normalizedmatchtime = ecs.clean_seconds * INTERVAL '1 second'
+    FROM event_clean_seconds ecs
+    WHERE target.id = ecs.event_id;
 END;$$ LANGUAGE plpgsql;
 
 -- =============================================================
@@ -3014,8 +3006,15 @@ BEGIN
 END;$$ LANGUAGE plpgsql;
 
 /**********************************************************************************
- * Calculates the total elapsed linear seconds ("dirty" time) spent by each player 
+ * Calculates the real ("dirty") active seconds spent on the field by each player
  * of a specific team in a selected match, grouped by period.
+ * - Periods with active segments (public.get_team_period_active_segments): the sum of
+ *   overlaps between [timein, effective timeout] and the period's active segments, so
+ *   StoppageStart..StoppageEnd intervals are excluded.
+ * - Periods without any active segment yet (open / unanchored): falls back to the raw
+ *   elapsed time (effective timeout - timein).
+ * The effective timeout of an open presence (timeout IS NULL) is the period's
+ * PeriodEnd anchor of the target team when it exists, otherwise CURRENT_TIMESTAMP.
  * Returns the exact seconds as DOUBLE PRECISION for clean .NET TimeSpan mapping.
  **********************************************************************************/
 CREATE OR REPLACE FUNCTION public.calculate_players_dirty_time_by_period(
@@ -3029,16 +3028,45 @@ RETURNS TABLE (
 ) AS $$
 BEGIN
     RETURN QUERY
-    SELECT 
-        ml.id AS matchlineupid,
-        pp.periodnumber,
-        COALESCE(SUM(EXTRACT(EPOCH FROM (pp.timeout - pp.timein))), 0)::DOUBLE PRECISION AS dirtyseconds
-    FROM public.playerpresences pp
-    JOIN public.matchlineups ml ON pp.matchlineupid = ml.id
-    INNER JOIN public.playerrosters pr ON ml.playerrosterid = pr.id
-    WHERE ml.matchid = p_match_id
-      AND pr.teamid = p_team_id
-    GROUP BY ml.id, pp.periodnumber;
+    WITH team_presences AS (
+        SELECT
+            ml.id AS lineup_id,
+            pp.periodnumber AS period_number,
+            pp.timein,
+            COALESCE(pp.timeout, period_end.end_timestamp, CURRENT_TIMESTAMP) AS effective_timeout
+        FROM public.playerpresences pp
+        INNER JOIN public.matchlineups ml ON pp.matchlineupid = ml.id
+        INNER JOIN public.playerrosters pr ON ml.playerrosterid = pr.id
+        LEFT JOIN LATERAL (
+            SELECT MAX(ta.timestamp) AS end_timestamp
+            FROM public.timeanchors ta
+            WHERE ta.matchid = p_match_id
+              AND ta.teamid = p_team_id
+              AND ta.periodnumber = pp.periodnumber
+              AND ta.type = 1 -- PeriodEnd
+        ) period_end ON TRUE
+        WHERE ml.matchid = p_match_id
+          AND pr.teamid = p_team_id
+    )
+    SELECT
+        tp.lineup_id AS matchlineupid,
+        tp.period_number AS periodnumber,
+        COALESCE(SUM(
+            CASE
+                -- Fallback for periods without active segments: raw elapsed time
+                WHEN seg.periodnumber IS NULL THEN
+                    GREATEST(0, EXTRACT(EPOCH FROM (tp.effective_timeout - tp.timein)))
+                -- Overlap between the presence interval and the active segment
+                ELSE
+                    GREATEST(0, EXTRACT(EPOCH FROM (
+                        LEAST(tp.effective_timeout, seg.segmentend) - GREATEST(tp.timein, seg.segmentstart)
+                    )))
+            END
+        ), 0)::DOUBLE PRECISION AS dirtyseconds
+    FROM team_presences tp
+    LEFT JOIN public.get_team_period_active_segments(p_match_id, p_team_id) seg
+           ON seg.periodnumber = tp.period_number
+    GROUP BY tp.lineup_id, tp.period_number;
 END;
 $$ LANGUAGE plpgsql;
 
@@ -3047,8 +3075,16 @@ $$ LANGUAGE plpgsql;
 -- =============================================================
 /**********************************************************************************
  * Function: public.get_match_team_summary_report
- * Description: Generates a generalized summary report for all players of a specific 
+ * Description: Generates a generalized summary report for all players of a specific
  *              team in a match (Type 1 report) with calculated play percentage.
+ *              playpercentage is computed on the normalized clean-time basis of the
+ *              target team's played periods (periods with active segments):
+ *                clean_p   = active_seconds_p * (nominal_seconds / period_active_seconds_p)
+ *                playpct   = SUM(clean_p) / (played_periods * nominal_seconds) * 100
+ *              where active_seconds_p comes from public.calculate_players_dirty_time_by_period
+ *              (stoppages excluded, open presences capped at PeriodEnd) and nominal_seconds
+ *              from public.get_match_period_duration_minutes. Returns 0 when the
+ *              denominator is not positive (no played period or no configuration).
  **********************************************************************************/
 DROP FUNCTION IF EXISTS public.get_match_team_summary_report(UUID, UUID);
 CREATE OR REPLACE FUNCTION public.get_match_team_summary_report(
@@ -3068,25 +3104,36 @@ RETURNS TABLE (
     playpercentage DOUBLE PRECISION
 ) AS $$
 DECLARE
-    v_total_match_seconds DOUBLE PRECISION;
+    v_nominal_period_seconds DOUBLE PRECISION;
 BEGIN
-    -- 1. Calculate total match duration in seconds based on the target team's
-    --    PeriodStart (0) and PeriodEnd (1) anchors (team-scoped to avoid a cross-team Cartesian product)
-    SELECT COALESCE(SUM(EXTRACT(EPOCH FROM (end_anch.timestamp - start_anch.timestamp))), 0)
-    INTO v_total_match_seconds
-    FROM public.timeanchors start_anch
-    JOIN public.timeanchors end_anch
-      ON start_anch.matchid = end_anch.matchid
-     AND start_anch.teamid = end_anch.teamid
-     AND start_anch.periodnumber = end_anch.periodnumber
-    WHERE start_anch.matchid = p_match_id
-      AND start_anch.teamid = p_team_id
-      AND start_anch.type = 0 -- PeriodStart
-      AND end_anch.type = 1;  -- PeriodEnd
+    -- 1. Resolve the nominal period duration (0 when the sport configuration is unavailable)
+    v_nominal_period_seconds := public.get_match_period_duration_minutes(p_match_id) * 60.0;
 
     -- 2. Return aggregated query results
     RETURN QUERY
-    SELECT 
+    WITH period_active AS (
+        -- Total active (stoppage-excluded) real seconds of each played period of the target team
+        SELECT
+            seg.periodnumber AS period_number,
+            SUM(EXTRACT(EPOCH FROM (seg.segmentend - seg.segmentstart)))::DOUBLE PRECISION AS active_seconds
+        FROM public.get_team_period_active_segments(p_match_id, p_team_id) seg
+        GROUP BY seg.periodnumber
+    ),
+    nominal_total AS (
+        -- Nominal duration of all played periods (denominator of the play percentage)
+        SELECT COUNT(*) * v_nominal_period_seconds AS total_seconds
+        FROM period_active
+    ),
+    player_clean AS (
+        -- Normalized clean seconds of each player across the played periods
+        SELECT
+            dt.matchlineupid AS lineup_id,
+            SUM(dt.dirtyseconds * v_nominal_period_seconds / pa.active_seconds) AS clean_seconds
+        FROM public.calculate_players_dirty_time_by_period(p_match_id, p_team_id) dt
+        INNER JOIN period_active pa ON pa.period_number = dt.periodnumber
+        GROUP BY dt.matchlineupid
+    )
+    SELECT
         ml.id AS matchlineupid,
         p.firstname,
         p.lastname,
@@ -3101,11 +3148,11 @@ BEGIN
         COALESCE(SUM(CASE WHEN ed.ispositive = TRUE THEN 1 ELSE 0 END), 0)::INT AS totalpositiveactions,
         -- Total negative actions
         COALESCE(SUM(CASE WHEN ed.ispositive = FALSE THEN 1 ELSE 0 END), 0)::INT AS totalnegativeactions,
-        -- Play percentage calculation: return percentage if valid positive duration, else 0
+        -- Play percentage on the normalized clean-time basis: 0 when the nominal denominator is not positive
         CASE
-            WHEN v_total_match_seconds > 0 THEN
+            WHEN nt.total_seconds > 0 THEN
                 ROUND(
-                    ((COALESCE(tp.total_seconds, 0) / v_total_match_seconds) * 100.0)::NUMERIC,
+                    ((COALESCE(pc.clean_seconds, 0) / nt.total_seconds) * 100.0)::NUMERIC,
                     2
                 )::DOUBLE PRECISION
             ELSE 0
@@ -3113,19 +3160,12 @@ BEGIN
     FROM public.matchlineups ml
     INNER JOIN public.playerrosters pr ON ml.playerrosterid = pr.id
     INNER JOIN public.players p ON pr.playerid = p.id
+    CROSS JOIN nominal_total nt
     LEFT JOIN public.gameevents ge ON ml.id = ge.matchlineupid
     LEFT JOIN public.eventdefinitions ed ON ge.eventdefinitionid = ed.id
-    LEFT JOIN (
-        SELECT 
-            pp.matchlineupid,
-            SUM(EXTRACT(EPOCH FROM (COALESCE(pp.timeout, CURRENT_TIMESTAMP) - pp.timein))) AS total_seconds
-        FROM public.playerpresences pp
-        JOIN public.matchlineups mline ON pp.matchlineupid = mline.id
-        WHERE mline.matchid = p_match_id
-        GROUP BY pp.matchlineupid
-    ) tp ON ml.id = tp.matchlineupid
+    LEFT JOIN player_clean pc ON ml.id = pc.lineup_id
     WHERE ml.matchid = p_match_id AND pr.teamid = p_team_id
-    GROUP BY ml.id, p.firstname, p.lastname, ml.number, tp.total_seconds
+    GROUP BY ml.id, p.firstname, p.lastname, ml.number, pc.clean_seconds, nt.total_seconds
     ORDER BY ml.number ASC;
 END;
 $$ LANGUAGE plpgsql;
