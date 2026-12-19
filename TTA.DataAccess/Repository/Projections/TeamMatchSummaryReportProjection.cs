@@ -12,7 +12,10 @@
 /// <param name="NegativeGoalLeadingActions">Total negative actions that led to a goal against.</param>
 /// <param name="TotalPositiveActions">Total positive actions registered.</param>
 /// <param name="TotalNegativeActions">Total negative actions registered.</param>
-/// <param name="PlayPercentage">The percentage of time the player spent on the field relative to total match duration.</param>
+/// <param name="PlayPercentage">
+/// The percentage of the nominal duration of the team's played periods that the player spent on the field,
+/// computed from stoppage-excluded, normalized clean time (see <c>public.get_match_team_summary_report</c>).
+/// </param>
 public record TeamMatchSummaryReportProjection(
     Guid MatchLineupId,
     string FirstName,

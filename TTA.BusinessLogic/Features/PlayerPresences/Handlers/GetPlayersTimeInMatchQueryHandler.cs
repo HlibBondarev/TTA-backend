@@ -24,7 +24,8 @@ public class GetPlayersTimeInMatchQueryHandler(
     private readonly ILogger<GetPlayersTimeInMatchQueryHandler> _logger = logger;
 
     /// <summary>
-    /// Processes the player analytics query by extracting dirty time projections, fetching scaling coefficients, and aggregating final times.
+    /// Processes the player analytics query by extracting stoppage-excluded dirty time projections, fetching scaling coefficients,
+    /// and aggregating final times (dirty = real active seconds on the field, clean = sum of active seconds * period K).
     /// </summary>
     /// <param name="request">The incoming query payload containing match and team identifiers.</param>
     /// <param name="cancellationToken">A token to monitor for cancellation requests during processing.</param>
@@ -33,7 +34,8 @@ public class GetPlayersTimeInMatchQueryHandler(
     {
         _logger.LogInformation("Starting player time-in-match analytical pipeline for Match {MatchId} and Team {TeamId}.", request.MatchId, request.TeamId);
 
-        // 1. Fetch strictly-typed projection rows via repository layer
+        // 1. Fetch strictly-typed projection rows via repository layer.
+        // DirtySeconds already excludes the team's stoppages (active-segment overlap) and bounds open presences.
         var dirtyTimeProjections = await _playerPresenceRepository.GetPlayersDirtyTimeByPeriodAsync(request.MatchId, request.TeamId, cancellationToken);
 
         var projectionsList = dirtyTimeProjections.ToList();
@@ -60,7 +62,8 @@ public class GetPlayersTimeInMatchQueryHandler(
             {
                 totalDirtySeconds += row.DirtySeconds;
 
-                // 4. Apply clean time calculation: CleanSeconds = DirtySeconds * K
+                // 4. Apply clean time calculation: CleanSeconds = ActiveDirtySeconds * K.
+                // A full presence over a period yields exactly the nominal period duration.
                 if (periodCoefficients.TryGetValue(row.PeriodNumber, out double coefficientK))
                 {
                     totalCleanSeconds += row.DirtySeconds * coefficientK;

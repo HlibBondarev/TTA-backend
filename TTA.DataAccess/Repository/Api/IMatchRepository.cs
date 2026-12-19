@@ -86,7 +86,12 @@ public interface IMatchRepository : IEntityRepositoryBase<Guid, Match>
 
     /// <summary>
     /// Retrieves the team summary report projection for a specific team in a match.
+    /// The play percentage is computed from stoppage-excluded, normalized clean time over the team's played periods.
     /// </summary>
+    /// <param name="matchId">The unique identifier of the match.</param>
+    /// <param name="teamId">The unique identifier of the team whose players and time anchors are used.</param>
+    /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
+    /// <returns>The summary report rows of the team's lineup entries, ordered by jersey number.</returns>
     Task<IEnumerable<TeamMatchSummaryReportProjection>> GetTeamSummaryReportAsync(Guid matchId, Guid teamId, CancellationToken cancellationToken = default);
 
     /// <summary>

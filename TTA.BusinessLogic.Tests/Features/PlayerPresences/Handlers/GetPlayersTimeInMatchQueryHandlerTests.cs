@@ -123,6 +123,47 @@ public class GetPlayersTimeInMatchQueryHandlerTests
     }
 
     /// <summary>
+    /// Verifies the clean-time contract for a player present for the whole of all 4 periods of an 8-minute-period match
+    /// with arbitrary (unequal) stoppages: the repository returns the stoppage-excluded active seconds of each period,
+    /// each period coefficient is K = 8 / active minutes, so the clean time is exactly 00:32:00 while the dirty time is the
+    /// total active real time.
+    /// </summary>
+    [Fact]
+    public async Task Handle_ShouldReturnNominalMatchDurationAsCleanTime_WhenPlayerIsPresentForAllActiveSegments()
+    {
+        // Arrange
+        const int nominalPeriodMinutes = 8;
+        var query = new GetPlayersTimeInMatchQuery(Guid.NewGuid(), Guid.NewGuid());
+        var playerLineupId = Guid.NewGuid();
+        var activeSecondsByPeriod = new Dictionary<int, double>
+        {
+            [1] = 613.25,
+            [2] = 540.0,
+            [3] = 702.5,
+            [4] = 480.0
+        };
+
+        _playerPresenceRepositoryMock
+            .Setup(r => r.GetPlayersDirtyTimeByPeriodAsync(query.MatchId, query.TeamId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(activeSecondsByPeriod.Select(p => new PlayersDirtyTimeByPeriodProjection(playerLineupId, p.Key, p.Value)).ToList());
+
+        foreach (var (periodNumber, activeSeconds) in activeSecondsByPeriod)
+        {
+            _timeNormalizationServiceMock
+                .Setup(s => s.GetNormalizedTimeCoefficientAsync(query.MatchId, query.TeamId, periodNumber, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(nominalPeriodMinutes / (activeSeconds / 60.0));
+        }
+
+        // Act
+        var result = (await _handler.Handle(query, CancellationToken.None)).Single();
+
+        // Assert
+        result.MatchLineupId.Should().Be(playerLineupId);
+        result.CleanTimeInMatch.Should().BeCloseTo(TimeSpan.FromMinutes(32), TimeSpan.FromMilliseconds(1));
+        result.DirtyTimeInMatch.Should().BeCloseTo(TimeSpan.FromSeconds(activeSecondsByPeriod.Values.Sum()), TimeSpan.FromMilliseconds(1));
+    }
+
+    /// <summary>
     /// Verifies that the handler gracefully degrades and falls back to raw linear time for a specific period
     /// if the <see cref="ITimeNormalizationService"/> throws an exception during coefficient pre-fetching loops.
     /// </summary>

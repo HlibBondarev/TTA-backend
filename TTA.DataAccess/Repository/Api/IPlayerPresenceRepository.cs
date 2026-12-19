@@ -54,7 +54,10 @@ public interface IPlayerPresenceRepository : IEntityRepositoryBase<Guid, PlayerP
         CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Retrieves the raw linear ("dirty") time spent in the water per player lineup row, grouped by match periods.
+    /// Retrieves the real ("dirty") active time spent on the field per player lineup row of the team, grouped by match periods.
+    /// Time inside the team's stoppages (StoppageStart..StoppageEnd) is excluded; periods without active segments yet
+    /// fall back to the raw elapsed presence time. Open presences are bounded by the period's PeriodEnd anchor, or by
+    /// the current time while the period is still open.
     /// </summary>
     /// <param name="matchId">The unique database reference key for the target match.</param>
     /// <param name="teamId">The unique reference key for the target team.</param>

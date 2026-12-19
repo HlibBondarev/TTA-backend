@@ -880,6 +880,140 @@ public class MatchRepositoryTests : BaseIntegrationTest
     }
 
     /// <summary>
+    /// Verifies that <see cref="MatchRepository.GetTeamSummaryReportAsync"/> computes the play percentage on the normalized
+    /// clean-time basis, unaffected by unequal stoppages across periods: period 1 has 10 active minutes without stoppage,
+    /// period 2 has 10 active minutes around a 30-minute stoppage. The player plays the whole of period 1 and the first
+    /// half (5 active minutes) of period 2: (45 + 22.5) / (2 * 45) = 75% (the wall-clock ratio would be 900 / 3000 = 30%).
+    /// </summary>
+    /// <returns>A task representing the asynchronous test operation.</returns>
+    [Fact]
+    public async Task GetTeamSummaryReportAsync_ShouldComputePlayPercentageOnCleanTimeBasis_WhenStoppagesAreUnequalAcrossPeriods()
+    {
+        // Arrange
+        var context = await SeedMatchEnvironmentAsync();
+        var match = CreateMatchModel(context.TournamentId, context.HomeTeamId, context.GuestTeamId);
+        await _repository.UpsertMatchAsync(match, CancellationToken.None);
+
+        using var conn = (DbConnection)Fixture.ConnectionFactory.CreateConnection();
+        await conn.OpenAsync();
+
+        var start = new DateTime(2026, 8, 8, 14, 0, 0, DateTimeKind.Utc);
+        var secondStart = start.AddMinutes(20);
+
+        await InsertSummaryAnchorsAsync(conn, match.Id, context.HomeTeamId, 1,
+            (TTA.DataAccess.Enums.TimeAnchorType.PeriodStart, start),
+            (TTA.DataAccess.Enums.TimeAnchorType.PeriodEnd, start.AddMinutes(10)));
+        await InsertSummaryAnchorsAsync(conn, match.Id, context.HomeTeamId, 2,
+            (TTA.DataAccess.Enums.TimeAnchorType.PeriodStart, secondStart),
+            (TTA.DataAccess.Enums.TimeAnchorType.StoppageStart, secondStart.AddMinutes(5)),
+            (TTA.DataAccess.Enums.TimeAnchorType.StoppageEnd, secondStart.AddMinutes(35)),
+            (TTA.DataAccess.Enums.TimeAnchorType.PeriodEnd, secondStart.AddMinutes(40)));
+
+        var lineupId = await SeedLineupWithPresenceAsync(conn, context.TournamentId, match.Id, context.HomeTeamId, start, start.AddMinutes(10));
+        await InsertPresenceAsync(conn, lineupId, 2, secondStart, secondStart.AddMinutes(5));
+
+        // Act
+        var report = (await _repository.GetTeamSummaryReportAsync(match.Id, context.HomeTeamId, CancellationToken.None)).ToList();
+
+        // Assert
+        report.Single(r => r.MatchLineupId == lineupId).PlayPercentage.Should().Be(75.0);
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="MatchRepository.GetTeamSummaryReportAsync"/> caps an unclosed presence (timeout IS NULL)
+    /// of a finished period at the PeriodEnd anchor, so the play percentage stays at 100% instead of growing against the
+    /// current time, and that the period's stoppage is excluded.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test operation.</returns>
+    [Fact]
+    public async Task GetTeamSummaryReportAsync_ShouldCapOpenPresenceAtPeriodEnd_WhenPeriodIsFinished()
+    {
+        // Arrange
+        var context = await SeedMatchEnvironmentAsync();
+        var match = CreateMatchModel(context.TournamentId, context.HomeTeamId, context.GuestTeamId);
+        await _repository.UpsertMatchAsync(match, CancellationToken.None);
+
+        using var conn = (DbConnection)Fixture.ConnectionFactory.CreateConnection();
+        await conn.OpenAsync();
+
+        var start = new DateTime(2026, 8, 8, 14, 0, 0, DateTimeKind.Utc);
+
+        // 3 + 5 = 8 active minutes around a 17-minute stoppage
+        await InsertSummaryAnchorsAsync(conn, match.Id, context.HomeTeamId, 1,
+            (TTA.DataAccess.Enums.TimeAnchorType.PeriodStart, start),
+            (TTA.DataAccess.Enums.TimeAnchorType.StoppageStart, start.AddMinutes(3)),
+            (TTA.DataAccess.Enums.TimeAnchorType.StoppageEnd, start.AddMinutes(20)),
+            (TTA.DataAccess.Enums.TimeAnchorType.PeriodEnd, start.AddMinutes(25)));
+
+        var lineupId = await SeedLineupWithPresenceAsync(conn, context.TournamentId, match.Id, context.HomeTeamId, start, null);
+
+        // Act
+        var report = (await _repository.GetTeamSummaryReportAsync(match.Id, context.HomeTeamId, CancellationToken.None)).ToList();
+
+        // Assert
+        report.Single(r => r.MatchLineupId == lineupId).PlayPercentage.Should().Be(100.0);
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="MatchRepository.GetTeamSummaryReportAsync"/> returns a 0 play percentage (no division by
+    /// zero) when the team's anchors contain no valid active segment (an unpaired PeriodStart -> StoppageEnd timeline).
+    /// </summary>
+    /// <returns>A task representing the asynchronous test operation.</returns>
+    [Fact]
+    public async Task GetTeamSummaryReportAsync_ShouldReturnZeroPlayPercentage_WhenTeamHasNoValidActiveSegment()
+    {
+        // Arrange
+        var context = await SeedMatchEnvironmentAsync();
+        var match = CreateMatchModel(context.TournamentId, context.HomeTeamId, context.GuestTeamId);
+        await _repository.UpsertMatchAsync(match, CancellationToken.None);
+
+        using var conn = (DbConnection)Fixture.ConnectionFactory.CreateConnection();
+        await conn.OpenAsync();
+
+        var start = new DateTime(2026, 8, 8, 14, 0, 0, DateTimeKind.Utc);
+
+        await InsertSummaryAnchorsAsync(conn, match.Id, context.HomeTeamId, 1,
+            (TTA.DataAccess.Enums.TimeAnchorType.PeriodStart, start),
+            (TTA.DataAccess.Enums.TimeAnchorType.StoppageEnd, start.AddMinutes(5)));
+
+        var lineupId = await SeedLineupWithPresenceAsync(conn, context.TournamentId, match.Id, context.HomeTeamId, start, start.AddMinutes(5));
+
+        // Act
+        var report = (await _repository.GetTeamSummaryReportAsync(match.Id, context.HomeTeamId, CancellationToken.None)).ToList();
+
+        // Assert
+        report.Single(r => r.MatchLineupId == lineupId).PlayPercentage.Should().Be(0.0);
+    }
+
+    /// <summary>
+    /// Inserts time anchors of the given period for a team perspective of a match.
+    /// </summary>
+    private static async Task InsertSummaryAnchorsAsync(
+        DbConnection conn,
+        Guid matchId,
+        Guid teamId,
+        int periodNumber,
+        params (TTA.DataAccess.Enums.TimeAnchorType Type, DateTime Timestamp)[] anchors)
+    {
+        foreach (var (type, timestamp) in anchors)
+        {
+            await conn.ExecuteAsync(
+                "INSERT INTO public.timeanchors (id, matchid, teamid, periodnumber, type, timestamp) VALUES (@id, @matchId, @teamId, @periodNumber, @type, @timestamp)",
+                new { id = Guid.NewGuid(), matchId, teamId, periodNumber, type = (int)type, timestamp });
+        }
+    }
+
+    /// <summary>
+    /// Inserts a player presence for a lineup entry and period.
+    /// </summary>
+    private static async Task InsertPresenceAsync(DbConnection conn, Guid lineupId, int periodNumber, DateTime timeIn, DateTime? timeOut)
+    {
+        await conn.ExecuteAsync(
+            "INSERT INTO public.playerpresences (id, matchlineupid, periodnumber, timein, timeout) VALUES (@id, @lineupId, @periodNumber, @timeIn, @timeOut)",
+            new { id = Guid.NewGuid(), lineupId, periodNumber, timeIn, timeOut });
+    }
+
+    /// <summary>
     /// Seeds a match lineup entry for the first rostered player of a team together with a single period 1 presence.
     /// </summary>
     /// <returns>The created match lineup identifier.</returns>
@@ -889,7 +1023,7 @@ public class MatchRepositoryTests : BaseIntegrationTest
         Guid matchId,
         Guid teamId,
         DateTime timeIn,
-        DateTime timeOut)
+        DateTime? timeOut)
     {
         var rosterData = await conn.QueryFirstAsync<(Guid id, Guid positionid)>(
             "SELECT id, positionid FROM public.playerrosters WHERE tournamentid = @tId AND teamid = @teamId LIMIT 1",
@@ -900,9 +1034,7 @@ public class MatchRepositoryTests : BaseIntegrationTest
             "INSERT INTO public.matchlineups (id, matchid, playerrosterid, number, positionid) VALUES (@id, @mId, @rId, 10, @posId)",
             new { id = lineupId, mId = matchId, rId = rosterData.id, posId = rosterData.positionid });
 
-        await conn.ExecuteAsync(
-            "INSERT INTO public.playerpresences (id, matchlineupid, periodnumber, timein, timeout) VALUES (@id, @lineupId, 1, @in, @out)",
-            new { id = Guid.NewGuid(), lineupId, @in = timeIn, @out = timeOut });
+        await InsertPresenceAsync(conn, lineupId, 1, timeIn, timeOut);
 
         return lineupId;
     }
