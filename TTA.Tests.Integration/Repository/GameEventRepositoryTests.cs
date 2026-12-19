@@ -279,6 +279,106 @@ public class GameEventRepositoryTests : BaseIntegrationTest
     }
 
     /// <summary>
+    /// Verifies that <see cref="GameEventRepository.NormalizeMatchEventsTimeAsync"/> validates both ends of a segment
+    /// (parity with <c>TimeNormalizationService</c>): for PeriodStart (0m) -> StoppageEnd (2m) -> StoppageStart (6m) ->
+    /// PeriodEnd (10m) only StoppageEnd -> StoppageStart (4 active minutes) counts, so K = 8 / 4 = 2.0.
+    /// An event at 4m gets 120 s * 2 = 240 s; an event at 8m (outside any active segment) gets 240 s * 2 = 480 s.
+    /// </summary>
+    [Fact]
+    public async Task NormalizeMatchEventsTimeAsync_ShouldIgnoreSegment_WhenClosingAnchorIsNotAnEndType()
+    {
+        // Arrange
+        var context = await SeedEventEnvironmentAsync();
+        var homeTeamId = await GetHomeTeamIdAsync(context.MatchId);
+        await SetNominalPeriodMinutesAsync(context.MatchId, 8);
+        var start = new DateTime(2026, 8, 8, 14, 0, 0, DateTimeKind.Utc);
+
+        await InsertAnchorsAsync(context.MatchId, homeTeamId,
+            (TimeAnchorType.PeriodStart, start),
+            (TimeAnchorType.StoppageEnd, start.AddMinutes(2)),
+            (TimeAnchorType.StoppageStart, start.AddMinutes(6)),
+            (TimeAnchorType.PeriodEnd, start.AddMinutes(10)));
+
+        var activeEvent = CreateEventModel(context.LineupId, context.DefinitionId);
+        activeEvent.EventTimestamp = start.AddMinutes(4);
+        var stoppageEvent = CreateEventModel(context.LineupId, context.DefinitionId);
+        stoppageEvent.EventTimestamp = start.AddMinutes(8);
+        await _repository.UpsertAsync(context.MatchId, [activeEvent, stoppageEvent]);
+
+        // Act
+        await _repository.NormalizeMatchEventsTimeAsync(context.MatchId, homeTeamId);
+
+        // Assert
+        (await _repository.GetByIdAsync(activeEvent.Id))!.NormalizedMatchTime!.Value
+            .Should().BeCloseTo(TimeSpan.FromSeconds(240), TimeSpan.FromMilliseconds(1));
+        (await _repository.GetByIdAsync(stoppageEvent.Id))!.NormalizedMatchTime!.Value
+            .Should().BeCloseTo(TimeSpan.FromSeconds(480), TimeSpan.FromMilliseconds(1));
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="GameEventRepository.NormalizeMatchEventsTimeAsync"/> raises P0001 and leaves events untouched
+    /// when the target team's period has anchors but no valid active segment (an unpaired PeriodStart -> StoppageEnd timeline),
+    /// instead of treating the PeriodStart -> StoppageEnd interval as active play.
+    /// </summary>
+    [Fact]
+    public async Task NormalizeMatchEventsTimeAsync_ShouldRaiseP0001_WhenPeriodHasNoValidActiveSegment()
+    {
+        // Arrange
+        var context = await SeedEventEnvironmentAsync();
+        var homeTeamId = await GetHomeTeamIdAsync(context.MatchId);
+        var start = new DateTime(2026, 8, 8, 14, 0, 0, DateTimeKind.Utc);
+
+        await InsertAnchorsAsync(context.MatchId, homeTeamId,
+            (TimeAnchorType.PeriodStart, start),
+            (TimeAnchorType.StoppageEnd, start.AddMinutes(5)));
+
+        var gameEvent = CreateEventModel(context.LineupId, context.DefinitionId);
+        gameEvent.EventTimestamp = start.AddMinutes(3);
+        await _repository.UpsertAsync(context.MatchId, [gameEvent]);
+
+        // Act
+        var act = async () => await _repository.NormalizeMatchEventsTimeAsync(context.MatchId, homeTeamId);
+
+        // Assert
+        (await act.Should().ThrowAsync<PostgresException>()).Which.SqlState.Should().Be("P0001");
+        (await _repository.GetByIdAsync(gameEvent.Id))!.NormalizedMatchTime
+            .Should().Be(gameEvent.NormalizedMatchTime);
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="GameEventRepository.NormalizeMatchEventsTimeAsync"/> orders anchors sharing a timestamp
+    /// closing types first (parity with <c>TimeNormalizationService</c>): a StoppageEnd inserted before a StoppageStart at the
+    /// same instant is a zero-length stoppage, so the period has 10 active minutes, K = 8 / 10 = 0.8 and an event at 7m
+    /// gets 420 s * 0.8 = 336 s.
+    /// </summary>
+    [Fact]
+    public async Task NormalizeMatchEventsTimeAsync_ShouldOrderClosingAnchorsFirst_WhenAnchorsShareTimestamp()
+    {
+        // Arrange
+        var context = await SeedEventEnvironmentAsync();
+        var homeTeamId = await GetHomeTeamIdAsync(context.MatchId);
+        await SetNominalPeriodMinutesAsync(context.MatchId, 8);
+        var start = new DateTime(2026, 8, 8, 14, 0, 0, DateTimeKind.Utc);
+
+        await InsertAnchorsAsync(context.MatchId, homeTeamId,
+            (TimeAnchorType.PeriodStart, start),
+            (TimeAnchorType.StoppageEnd, start.AddMinutes(5)),
+            (TimeAnchorType.StoppageStart, start.AddMinutes(5)),
+            (TimeAnchorType.PeriodEnd, start.AddMinutes(10)));
+
+        var gameEvent = CreateEventModel(context.LineupId, context.DefinitionId);
+        gameEvent.EventTimestamp = start.AddMinutes(7);
+        await _repository.UpsertAsync(context.MatchId, [gameEvent]);
+
+        // Act
+        await _repository.NormalizeMatchEventsTimeAsync(context.MatchId, homeTeamId);
+
+        // Assert
+        (await _repository.GetByIdAsync(gameEvent.Id))!.NormalizedMatchTime!.Value
+            .Should().BeCloseTo(TimeSpan.FromSeconds(336), TimeSpan.FromMilliseconds(1));
+    }
+
+    /// <summary>
     /// Verifies that <see cref="GameEventRepository.NormalizeMatchEventsTimeAsync"/> does not borrow the other team's anchors:
     /// normalizing a team with events but without its own anchors raises P0001 even when the opponent has anchors.
     /// </summary>

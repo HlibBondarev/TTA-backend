@@ -12,7 +12,14 @@
 /// <param name="NegativeGoalLeadingActions">Total negative actions leading to a goal against.</param>
 /// <param name="TotalPositiveActions">Total positive actions registered.</param>
 /// <param name="TotalNegativeActions">Total negative actions registered.</param>
-/// <param name="PlayPercentage">The calculated percentage of time spent on the field.</param>
+/// <param name="PlayPercentage">
+/// The percentage (rounded to 2 decimals) of the nominal duration of the team's played periods that the player spent
+/// on the field, computed on the normalized clean-time basis: the player's stoppage-excluded active time of each played
+/// period is scaled by K = nominal period duration / total active real duration of the period, summed, and divided by
+/// (number of played periods * nominal period duration). It is therefore unaffected by unequal stoppage lengths across
+/// periods, and open presences are bounded by the period's PeriodEnd anchor. Returns 0 when the team has no played
+/// period (no active segment) or no sport configuration is available.
+/// </param>
 public record TeamMatchSummaryReportResponse(
     Guid MatchLineupId,
     string FirstName,

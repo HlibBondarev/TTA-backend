@@ -33,8 +33,12 @@ public class GameEvent : IKeyedEntity<Guid>
     public DateTime EventTimestamp { get; set; }
 
     /// <summary>
-    /// Gets or sets the normalized match time (duration from start of the match).
+    /// Gets or sets the normalized (clean) time elapsed from the start of the event's <see cref="PeriodNumber"/>, not from the start of the match.
     /// </summary>
+    /// <remarks>
+    /// The value ranges from <c>00:00:00</c> up to <c>SportConfiguration.PeriodDurationMinutes</c> and restarts in every period.
+    /// It is computed piecewise-linearly from the team's period <c>TimeAnchor</c> segments by <c>public.normalize_match_events_time</c>.
+    /// </remarks>
     public TimeSpan? NormalizedMatchTime { get; set; }
 
     /// <summary>
@@ -43,23 +47,37 @@ public class GameEvent : IKeyedEntity<Guid>
     public bool IsLeadToGoal { get; set; }
 
     /// <summary>
-    /// Gets or sets the optional X coordinate of the event on the field (0.00 to 100.00 percentage scale).
+    /// Gets or sets the optional position of the event along <c>SportConfiguration.FieldLength</c> on a 0.00 to 100.00 percentage scale.
     /// </summary>
+    /// <remarks>
+    /// <c>0</c> is the own goal line and <c>100</c> is the opponent goal line (the direction of attack).
+    /// Portrait UIs rotate the display axes by 90 degrees when capturing and rendering, but always persist and read this canonical landscape contract.
+    /// </remarks>
     public decimal? LocationX { get; set; }
 
     /// <summary>
-    /// Gets or sets the optional Y coordinate of the event on the field (0.00 to 100.00 percentage scale).
+    /// Gets or sets the optional position of the event along <c>SportConfiguration.FieldWidth</c> on a 0.00 to 100.00 percentage scale.
     /// </summary>
+    /// <remarks>
+    /// <c>0</c> is the left sideline and <c>100</c> is the right sideline when facing the direction of attack.
+    /// </remarks>
     public decimal? LocationY { get; set; }
 
     /// <summary>
-    /// Gets or sets the optional X coordinate on goal shot map (0.00 to 100.00 percentage scale).
+    /// Gets or sets the optional horizontal position across the full <c>SportConfiguration.ShotMap</c> SVG canvas on a 0.00 to 100.00 percentage scale.
     /// </summary>
+    /// <remarks>
+    /// <c>0</c> is the left edge and <c>100</c> is the right edge of the canvas. The goal mouth bounds depend on the <c>ShotMap</c> <c>viewBox</c> proportions.
+    /// </remarks>
     public decimal? ShotLocationX { get; set; }
 
     /// <summary>
-    /// Gets or sets the optional Y coordinate on goal shot map (0.00 to 100.00 percentage scale).
+    /// Gets or sets the optional vertical position across the full <c>SportConfiguration.ShotMap</c> SVG canvas on a 0.00 to 100.00 percentage scale, measured bottom-up.
     /// </summary>
+    /// <remarks>
+    /// <c>0</c> is the bottom baseline (the water surface in water polo) and <c>100</c> is the top edge above the crossbar.
+    /// For the default water polo <c>viewBox="0 0 615 247.5"</c>, the goal opening spans X in [25.61%, 74.39%] and Y in [0.00%, 36.36%].
+    /// </remarks>
     public decimal? ShotLocationY { get; set; }
 
     /// <summary>
