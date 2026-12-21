@@ -1,0 +1,176 @@
+# TTA Match Studio & Video Analyzer v2 — Architectural Roadmap
+
+This document defines the agreed architecture and phased implementation roadmap for the desktop post-match analyst workbench (**Match Studio — Block 1**), the database foundation for **video-linked reports (Block 2)**, the resolution of open GitHub backlog issues, and the adaptation of `services/video-analyzer` for static full-pool filming with **Fujifilm X-M5 (6.2K) + Viltrox AF 9mm f/2.8 Air XF**.
+
+> **North-Star Product Goal:** Reduce post-match breakdown of a water polo Super League game from **6–8 hours** of manual work (3–4 hours per team) down to **15–25 minutes on a desktop PC for both teams simultaneously**, using the official Ukrainian Water Polo Federation (FWP Ukraine) paper match sheet (printed header: `ПРОТОКОЛ ГРИ`) as authoritative beacons, an accelerated dead-time-skipped substitution pass, and instant active-7 player re-attribution backed by a native `6.2K Loupe`.
+
+---
+
+## 1. Target Workflow Architecture (Block 1 & Block 2 Foundation)
+
+```mermaid
+flowchart TD
+    A["Step 1: Select Match + Period Video Clips + FWP Paper Protocol Scan"] --> B["Protocol OCR (Gemini Vision + 4 Checksums) & Goalkeeper Selection"]
+    B --> C["Step 2 (Background): Stitch 1080p Proxy + Pass 1 (4 fps) + TimeAnchors + Protocol Alignment + 6.2K Crops"]
+    C --> D["Step 3 (Analyst, 2x Dead-Time Skip): Fast Substitution Pass (Active 7 / Bench 8 + Protocol Warnings)"]
+    D --> E["Step 4 (10-15s): Instant Re-Attribution of Open-Play TTAs Strictly Against Active 7"]
+    E --> F["Step 5 (Analyst): Final Dual-Team Review with 6.2K Loupe -> Atomic Publish to .NET DB"]
+    F --> G["Dual-Team Reports + videoTimeSec & reviewVideoUrl Persisted for Future Block 2"]
+```
+
+---
+
+## 2. Engineering Standards & Architectural Contracts
+
+### 2.1 Delivery & Quality Compliance
+Every implementation PR follows the repository rules and workflows in [`.agents/workflows/dev-workflow.md`](../.agents/workflows/dev-workflow.md), [`.agents/workflows/implement-feature-workflow.md`](../.agents/workflows/implement-feature-workflow.md), [`.agents/rules/tta-backend.md`](../.agents/rules/tta-backend.md), and the corresponding `TTA-frontend/.agents/` rules:
+- **Branching:** Always branch from up-to-date `dev` (`feat/<issue>-...`, `fix/<issue>-...`, `docs/...`). Never commit or push directly to `main` or `dev`.
+- **Language:** All code, comments, XML docs, SQL scripts, tests, commits, PR descriptions, and repository documentation must be written strictly in English.
+- **Architecture & Complexity:** Maintain SonarCloud cognitive complexity `< 15` per method/component. `.NET` features follow the full vertical slice (`PostgreSQL Routine` -> `SqlStatements` / `SqlParameters` -> `EntityRepositoryBase` -> `MediatR + FluentValidation` -> `Thin Controller` with end-to-end `CancellationToken`). Frontend follows feature-sliced architecture without `any`, reusing centralized `ModalDialog` with `inert` on sibling containers.
+- **Verification before commit:**
+  - `.NET`: `dotnet build TTA-backend.sln` and `dotnet test TTA-backend.sln`
+  - `Python`: `pytest`, `ruff check`, and `ruff format --check` inside `services/video-analyzer`
+  - `Frontend`: `npm run lint`, `npm test -- --run`, and `npm run build`
+
+### 2.2 Service URL Prefix Convention
+- **`.NET` Backend (`TTA.WebAPI`):** Uses the `/api/...` route prefix (e.g., `GET /api/matches/{matchId}/studio-snapshot`).
+- **Local Python Microservice (`services/video-analyzer`):** Already uses the versioned `/v1/...` prefix (see [`app.py`](../services/video-analyzer/src/video_analyzer/api/app.py), `/v1/analysis/jobs`), so all new Match Studio endpoints live under `/v1/studio/...`.
+
+### 2.3 Clean Time vs. Dirty Video Time Contract
+- In official water polo, the game clock stops on every referee whistle. In TTA, `TimeAnchors` track **dirty (real/video) time** only on major stoppages (`Goal`, `Penalty`, `Timeout`, technical referee pause), and `normalize_match_events_time` converts dirty timestamps into period-scoped clean `NormalizedMatchTime`.
+- **Protocol-locked clean time:** Events imported from the confirmed paper protocol already carry authoritative clean time (`PeriodDuration - ProtocolClock`). Their `NormalizedMatchTime` is stored directly without an extra `protocolclockseconds` column and **must not be recalculated or overwritten** by `normalize_match_events_time`. Non-protocol events are interpolated monotonically between surrounding anchors and locked protocol events.
+- **Video timecodes:** `videotimesec` (`gameevents`, `timeanchors`) and `timeinvideosec` / `timeoutvideosec` (`playerpresences`) store strictly **dirty video file seconds** relative to the stitched `match_review_1080p.mp4` timeline.
+
+### 2.4 Unidentifiable Players Policy
+- `public.gameevents.matchlineupid` remains `UUID NOT NULL` with no synthetic "Unassigned Player" slot.
+- If an open-play (non-protocol) event's actor cannot be identified even on video via the `6.2K Loupe`, the event is deleted during review rather than persisted with a guess.
+- Events recorded in the official paper protocol (`Goal`, `Exclusion`, `Red Card`, `Penalty`) receive exact player attribution from the confirmed protocol.
+
+---
+
+## 3. Open GitHub Issues Backlog Disposition (`#221`, `#233`–`#237`)
+
+| Issue | Target Stage | Planned Resolution |
+|---|---|---|
+| **`#221`** | **Close now** | `"opentelemetry-api<1.46"` is already pinned in [`services/video-analyzer/pyproject.toml`](../services/video-analyzer/pyproject.toml) (merged via PR `#220`). Close on GitHub with no code changes. |
+| **`#234`** | **Stage 1 (PR 1.1)** | Implement type-aware event matching and per-type recall/precision reporting in [`eval/full_match.py`](../services/video-analyzer/src/video_analyzer/eval/full_match.py) (`$0` API). |
+| **`#233`** | **Stage 1 (PR 1.1)** | Sort `draft.events` chronologically by `(periodNumber, videoTimeSec)` and move the final goal-stoppage cross-check *after* `refine_segmented_anchors` in [`orchestrator.py`](../services/video-analyzer/src/video_analyzer/pipeline/orchestrator.py), accepting `StoppageStart` **or** `PeriodEnd` within `[-1s, +5s]` so buzzer-beater goals are preserved. |
+| **`#235`** | **Stage 1 (PR 1.1)** | Block `needsReview = false` auto-confirmation in [`auto_confirm_gates.py`](../services/video-analyzer/src/video_analyzer/pass2/auto_confirm_gates.py) for `Sprint Lost` and ball-dependent events lacking `ballEvidence`. |
+| **`#236`** | **Stage 1 + Stage 3** | *Standalone mode (no protocol):* `#233` post-refinement check + minimum goal-stoppage duration threshold (`< 11s` drop, `11–14.5s` review) + optional `runtimeHints.finalScore`. *Match Studio mode (with protocol):* 100% deterministic elimination since only confirmed protocol goals exist. |
+| **`#237`** | **Defer / Freeze** | Avoid overfitting back-tracking prompts to a single legacy 1080p panning video. Exclusions and goals now arrive with 100% accuracy as protocol beacons, and Pass 1 moves to true `4 fps`. Re-evaluate only if gaps remain after validating the 3 December Super League matches. |
+
+---
+
+## 4. Phased Implementation Plan
+
+### Stage 1 — `video-analyzer` Hygiene & Core Accuracy (2–3 days)
+
+> **Goal:** Eliminate known pipeline bugs and restore the 75% of Pass 1 video frames currently discarded by default Gemini 1 fps sampling before building Studio features.
+
+#### PR 1.1 — Close `#233`, `#234`, `#235`, and Non-Protocol `#236` Gate (`$0` API)
+- Fix greedy time matching and add a per-type precision/recall breakdown in [`eval/full_match.py`](../services/video-analyzer/src/video_analyzer/eval/full_match.py) (`#234`).
+- Run the final goal-stoppage consistency check *after* `refine_segmented_anchors` (allowing `StoppageStart` **or** `PeriodEnd` within `[-1s, +5s]`) and sort `draft.events` by `(periodNumber, videoTimeSec)` (`#233`).
+- Enforce a minimum goal-stoppage duration gate and optional `runtimeHints.finalScore` (`#236`), and block auto-confirm on `Sprint Lost` or missing `ballEvidence` in [`auto_confirm_gates.py`](../services/video-analyzer/src/video_analyzer/pass2/auto_confirm_gates.py) (`#235`).
+- Validate via offline replay against saved `v5` artifacts plus `pytest`, `ruff check`, and `ruff format --check`.
+
+#### PR 1.2 — Pass 1 True `4 fps`, `Shot Blocked`, and Tiered Verifier
+- Wrap the uploaded file reference in a `types.Part` with `video_metadata=types.VideoMetadata(fps=mezzanine_fps)` on the `generate_content` request in [`pass1/gemini_client.py`](../services/video-analyzer/src/video_analyzer/pass1/gemini_client.py) (following the verifier's `Part` pattern rather than `files.upload`) so Gemini samples at `4 fps` instead of defaulting to `1 fps`.
+- Fix `_SHOT_OUTCOME_RULE` in [`sport/profile.py`](../services/video-analyzer/src/video_analyzer/sport/profile.py) to separate `Shot Blocked` (field-player block) from `Missed Shot` (off-target shot), and extend `_GOAL_SIDE_RULES` to `Field Block`, `Shot Blocked`, `Penalty Earned`, and `Penalty Committed`.
+- Route routine anchors and non-conflicting single events in the Verifier to `gemini-3.8-flash` (`120 RPM`), keeping `gemini-4-hydrogen` for conflicting event clusters (~2x faster and ~50% lower Verifier cost).
+
+---
+
+### Stage 2 — PostgreSQL & `.NET` Backend Updates for Block 1 & Block 2 (3–4 days)
+
+> **Goal:** Establish video timecode columns for both Match Studio and future Block 2 video-linked reports, streamline the system event catalog, and expose dual-team Studio endpoints.
+
+#### PR 2.1 — System Event Catalog Update (`Red Card` & `Timeout`)
+- **Single `Red Card` definition:** In [`03-Infrastructure-and-Seed.sql`](../TTA.DataAccess/SQLScripts/03-Infrastructure-and-Seed.sql), replace `Red Card (18s)`, `Red Card (4 Min)`, and `Red Card (Penalty)` with a single negative system event: **`Red Card` (`RC`, `isPositive = false`, `foulImpact = 2`, `penaltyDurationSeconds = NULL`)**. A red card accompanied by a penalty is recorded as two events (`Red Card` + `Penalty Committed`).
+- **New default `Timeout` (`TA`) event:** Add `Timeout` (`TA`, `isPositive = true`, `isShot = false`, `score = 0`, `foulImpact = 0`) to the default system event catalog.
+- **Clean individual player metrics:** Exclude `Timeout (TA)` from individual player `+TTA` counters and personal action cards in SQL team/player summary report routines while retaining it on the match timeline as a team timeout.
+- Sync UUID constants across [`water_polo_ids.py`](../services/video-analyzer/src/video_analyzer/sport/water_polo_ids.py), [`profile.py`](../services/video-analyzer/src/video_analyzer/sport/profile.py), and [`waterpolo_default_snapshot.json`](../services/video-analyzer/sample_snapshots/waterpolo_default_snapshot.json) (`test_seed_drift`).
+
+#### PR 2.2 — Video Timecodes in PostgreSQL & Protocol-Locked Clean Time
+- Update [`01-Tables.sql`](../TTA.DataAccess/SQLScripts/01-Tables.sql) (without adding an extra video metadata table):
+  - `public.matches`: add `reviewvideourl TEXT NULL`
+  - `public.gameevents`: add `videotimesec DOUBLE PRECISION NULL`
+  - `public.timeanchors`: add `videotimesec DOUBLE PRECISION NULL`
+  - `public.playerpresences`: add `timeinvideosec DOUBLE PRECISION NULL` and `timeoutvideosec DOUBLE PRECISION NULL`
+- Propagate these nullable fields through [`02-Storage-procedures.sql`](../TTA.DataAccess/SQLScripts/02-Storage-procedures.sql), `SqlStatements` / `SqlParameters`, Dapper repositories, MediatR commands/queries, DTOs (`sync-batch`, event CRUD), and all report responses (timeline, player detailed report, field and shot spatial maps).
+- Update `normalize_match_events_time` in [`02-Storage-procedures.sql`](../TTA.DataAccess/SQLScripts/02-Storage-procedures.sql) so pre-populated protocol `NormalizedMatchTime` values remain locked while remaining open-play events are interpolated monotonically between surrounding anchors and locked protocol events.
+
+#### PR 2.3 — Dual-Team Studio Snapshot & Atomic Match Publish
+- Add `GET /api/matches/{matchId}/studio-snapshot` (authorized for `Global Admin` or `X-Internal-Api-Key`) returning both teams' lineups (`homeLineup`, `guestLineup`), sport/pool configuration, and system `EventDefinitions`.
+- Add atomic idempotent publish/replace support for Match Studio (clearing prior match/team draft records, running `sync_match_batch`, updating `HomeScore` / `GuestScore` and `ReviewVideoUrl`, and executing `normalize_match_events_time` for both teams within one database transaction).
+- Verify with full xUnit coverage (`dotnet build TTA-backend.sln` and `dotnet test TTA-backend.sln`).
+
+---
+
+### Stage 3 — Local Python `Match Studio` Engine (`services/video-analyzer`, 1.5–2 weeks)
+
+> **Goal:** Support multi-file period recordings, parse FWP Ukraine paper protocol scans with deterministic validation, analyze both teams in a single run, and instantaneously re-attribute players after substitutions are entered.
+
+#### PR 3.1 — FWP Paper Protocol Scanner with 4 Checksums
+- Add `POST /v1/studio/protocol/parse` accepting a protocol photo/scan and the match `studio-snapshot`.
+- Use Gemini Vision to extract team cap colors (`White` / `Blue`), per-period and final scores, timeouts, and every chronological event row (`Clock`, `Cap`, `Color`, `Code`: `Г` [Goal], `В` [Exclusion], `ВЗ`/`БЗ` [Exclusion with/without substitution -> `Red Card`], `П` [Penalty] + `Г`/`НР` [Goal / Unrealized Penalty], `ТА` [Timeout], `Running Score`).
+- Run 4 deterministic validators:
+  1. Monotonically non-increasing clock within each period separated by `////////` (flags handwriting misreads such as `1:35` vs. `7:35`).
+  2. Running score continuity (`1-0` to final score) against the bottom score summary table (`РЕЗУЛЬТАТ`).
+  3. Per-player per-period goal tallies against roster goal columns.
+  4. Per-player foul counts (`В` [Exclusion], `П` [Penalty]) against roster `X`/`П` foul marks.
+
+#### PR 3.2 — Multi-Clip Period Stitcher, Disk Project Store & `6.2K Loupe`
+- Persist local project state on disk (`studio_project.json` inside the match workspace folder) so work survives restarts.
+- Accept period-mapped video files (including multi-part or truncated period clips) and build a unified `match_review_1080p.mp4` (`H.264`, served with HTTP Range streaming) plus a `SegmentMap` mapping stitched `videoTimeSec` back to native source `.MOV` files and offsets.
+- Add `GET /v1/studio/projects/{id}/native-crop`: extracts an uncompressed native `4K`/`6.2K` frame crop in `~0.2s` for the **`6.2K Loupe`** UI tool.
+
+#### PR 3.3 — Dual-Team Run with Protocol Beacons & Instant Re-Attribution
+- Switch Pass 1 to a neutral physical representation (`white` / `blue` + `left` / `right` goal) projecting events simultaneously for **both teams** (including mirrored pairs: `Shot on Goal <-> Save`, `Shot Blocked <-> Field Block`, `Sprint Won <-> Sprint Lost`, `Penalty Committed <-> Penalty Earned`), with single-team fallback when opponent roster is absent.
+- Elastically align confirmed protocol beacons to `videoTimeSec` via detected `TimeAnchors` while keeping protocol `NormalizedMatchTime` locked.
+  - For `Timeout (TA)` events (which have no cap number in the protocol), assign the technical `matchLineupId` via deterministic fallback: *active goalkeeper in water -> team captain in water (if not DQ) -> lowest-number active non-disqualified field player in water*.
+  - Tag protocol events outside truncated video coverage as `OUTSIDE_VIDEO_COVERAGE`.
+- Add `POST /v1/studio/projects/{id}/reattribute` (`10–15s`, zero video re-decoding): takes confirmed `PlayerPresences`, per-period goalkeepers, and 20-second protocol exclusion windows, and re-scores pre-cut `4K`/`6.2K` cap crops strictly against the **active 7 players in the water**.
+
+---
+
+### Stage 4 — Desktop `Match Studio` in `TTA-frontend` (1.5–2 weeks)
+
+> **Goal:** Deliver a desktop-only analyst workbench (initially gated to `isGlobalAdmin === true`) guiding the user through the 5-step dual-team workflow.
+
+#### PR 4.1 — `Match Studio` Navigation (Admin-Only) & Match/Protocol Setup (Steps 1–2)
+- Add `"MATCH_STUDIO"` to `src/store/slices/navigationSlice.ts`, `src/App.tsx`, and `MainDashboard.tsx` (visible only to `Global Admin` on desktop viewports).
+- Build the project setup wizard: Tournament/Match selector (dual-team default, single-team fallback), local `.MOV` file binding for Periods 1–4, protocol scan upload, interactive protocol verification table highlighting checksum warnings, per-period goalkeeper selector, and background analysis trigger.
+
+#### PR 4.2 — Accelerated Substitution Pass UI (Step 3)
+- `1080p` video player (`1x / 1.5x / 2x / 3x`) with a **"Skip Dead Time"** toggle driven by detected `TimeAnchors` and quick-jump controls for period starts and post-goal restarts.
+- Dual-team cap boards (`Active [7]` / `Bench [8]` with automatic `EX` 20s and `DQ` badges from the protocol) supporting 2-click substitutions (`Out -> In` at current `videoTimeSec`).
+- **Off-camera substitution detector:** alerts the analyst whenever a protocol event attributes a goal or foul to a player currently marked on the bench.
+- **"Re-attribute TTAs from Active Lineups"** action triggering `/v1/studio/projects/{id}/reattribute`.
+
+#### PR 4.3 — Final Dual-Team TTA Review with `6.2K Loupe` & Publish (Steps 4–5)
+- **Left pane:** `1080p` player with highlighted actor bounding box, interactive **`6.2K Loupe`** (on-demand native zoom on any paused region + cap crop filmstrip), and embedded `InteractivePlayground` and `InteractiveShotMap`.
+- **Right pane:** Unified chronological timeline for both teams (`TimeAnchors`, `Substitutions`, `TTAs`). Selecting any row seeks video to `videoTimeSec - 2s`; 1-click player attribution restricted to active players in the water; `Delete` removes unidentifiable non-protocol events; 1-click manual TTA creation at the current frame; **"Publish Match to TTA"** commits atomically to `.NET`.
+
+#### Milestone 1 — End-to-End Validation
+- Process all 3 real December Super League matches (`Match-1`, `Match-2`, `Match-3`) together with their 3 paper protocol scans end-to-end through `Match Studio`, verify both teams' generated reports, and measure actual analyst turnaround time per match.
+
+---
+
+### Stage 5 — Fujifilm X-M5 (6.2K) + Viltrox AF 9mm f/2.8 Calibration (1–1.5 weeks)
+
+> **Goal:** Validate static full-pool filming at training and enable distortion-corrected geometry before the February 2027 Super League tour.
+
+#### Step 5.0 — Pool Training Field Test
+- **Camera position (MiKomp pool):** Row 6–7 stands + `+2.3 m` weighted tripod (`~8 m` height above water, `~25°` downward pitch) to capture 100% of the `25 m` pool and all 4 corners without spectator or referee obstruction; remote control via `FUJIFILM XApp`.
+- **Camera settings:** `6.2K Open Gate (3:2, 6240x4160, 29.97p)`, **`10-bit 4:2:0` (`100 Mbps`)** for native GPU hardware decoding, **`Digital IS = OFF`**, manual focus and white balance, `1/500 s` shutter (plus brief `1/250 s` and `1/125 s` checks against pool LED flicker), external USB-PD power, and a 60-minute continuous thermal soak test.
+
+#### PR 5.1 — Static 6.2K Pipeline, Lens Undistortion & Automatic `LocationX / LocationY`
+- Calibrate and remove Viltrox 9mm `>8%` complex/mustache distortion (`undistort`) and support 4-corner pool homography in Match Studio to populate **`LocationX / LocationY` (`0..100%`)** automatically for open-play TTAs of both teams.
+- Crop a tight `Pool ROI` directly inside FFmpeg before mezzanine encoding (`1920x640` water-only frame without ceiling/stands), disable `SparseOpticalFlowGMC` for tripod-mounted video, and introduce **2-tile (left/right half-pool) detector inference** to eliminate the `6240 -> 1280 -> 640` double downscale.
+
+---
+
+### Stage 6 — Future Queue (Post-February 2027 Tour)
+
+1. **Block 2 — Video Playback in Coach & Player Reports:** Leverage `matches.reviewvideourl` and `videotimesec` already stored since Stage 2 to add a clickable `Play Video` button across `PlayerDetailedReportView`, `MatchSpatialReportView`, and shot maps, opening `ModalDialog` at `videoTimeSec - 2s` on the `1080p` review video.
+2. **Fine-Tuned Local ONNX Detector (`YOLO11s/m`):** Train on 300–500 real Fujifilm X-M5 pool frames to eliminate external Roboflow API latency and cost.
