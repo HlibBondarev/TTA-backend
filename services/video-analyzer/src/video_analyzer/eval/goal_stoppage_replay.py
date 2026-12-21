@@ -16,10 +16,10 @@ The goals that pass are then checked against the refined anchors with
 surviving ones; the stoppages the refinement dropped come from its ``STOPPAGE_TOO_SHORT`` warnings.
 A draft does not carry ``stoppage_reason``, so it is read back from the verdicts: without them no
 ``goal``-reason stoppage of a dropped goal can be recognized and its anchors stay. The verdicts also
-tell which stoppage ends the verifier confirmed, and only those can drop a goal. Without verdicts
-every end counts as confirmed when the draft names a verifier model, which the pipeline writes even
-when the verifier was disabled. Finally the optional final score is compared and the events are
-sorted by time.
+tell which stoppage ends the verifier confirmed, and only those let this check drop a goal. Without
+verdicts no end counts as confirmed, so the check only sends goals to review. Finally the optional
+final score is compared, the events are sorted by time and, when a goal or an anchor was removed,
+``isLeadToGoal`` is linked again as in the pipeline.
 
 Without ground truth the replay only reports what it changed; with ground truth every draft goal
 is matched (either polarity, within the tolerance) to a labelled goal, so the summary tells which
@@ -43,6 +43,7 @@ from video_analyzer.eval.period_replay import (
     validate_draft,
 )
 from video_analyzer.eval.schema import FullMatchGroundTruth
+from video_analyzer.pass1.goal_linker import GoalLinkRules, link_goals
 from video_analyzer.pass1.models import Pass1AnchorCandidate, Pass1EventCandidate
 from video_analyzer.pass1.stoppage_plausibility import STOPPAGE_TOO_SHORT
 from video_analyzer.pipeline.budget_scaling import scale_job_limits
@@ -67,6 +68,7 @@ from video_analyzer.verifier.goal_stoppage import (
 from video_analyzer.verifier.models import (
     FINAL_SCORE_MISMATCH_REASON,
     GOAL_WITHOUT_STOPPAGE_REASON,
+    REJECTED_GOAL_STOPPAGE_DROPPED,
     VerdictKind,
 )
 
@@ -95,6 +97,12 @@ _NON_CLOCK_STOPPING_START = re.compile(
 _SUPERSEDED_START = re.compile(
     r"^Removed unpaired StoppageStart at (-?\d+(?:\.\d+)?)s .*superseded by a later start"
 )
+# A stoppage anchor removed together with its rejected goal (#212, #236).
+_CASCADED_ANCHOR = re.compile(
+    "^"
+    + re.escape(REJECTED_GOAL_STOPPAGE_DROPPED)
+    + r": dropped (StoppageStart|StoppageEnd) at (-?\d+(?:\.\d+)?)s"
+)
 # A stoppage pair the anchor refinement dropped as implausibly short (#177).
 _TOO_SHORT_STOPPAGE = re.compile(
     "^"
@@ -118,6 +126,7 @@ _DIAGNOSTICS_KEY = "diagnostics"
 _WARNINGS_KEY = "warnings"
 _TIME_KEY = "videoTimeSec"
 _PERIOD_KEY = "periodNumber"
+_LEAD_TO_GOAL_KEY = "isLeadToGoal"
 _TIME_DECIMALS = 3
 # Definition id of a dropped event whose window is the profile default (never in a catalog).
 _UNKNOWN_DEFINITION_ID = UUID(int=0)
@@ -264,7 +273,7 @@ def replay_goal_stoppages(
     check = cross_check_goal_stoppages(events, judgements, profile)
     anchors = draft_anchor_candidates(replayed)
     _restore_stoppage_reasons(anchors, verdicts)
-    _restore_verification(anchors, replayed, verdicts)
+    _restore_verification(anchors, verdicts)
     refined = reconcile_post_refinement_goals(
         check.events, anchors, too_short_stoppages(replayed, verdicts), profile
     )
@@ -280,8 +289,10 @@ def replay_goal_stoppages(
         warnings=[*check.warnings, *refined.warnings, *score_warnings],
     )
     replay.goals = _replayed_goals(items, events, outcomes, profile, truth, tolerance_sec)
-    _apply_events(replayed, items, events, outcomes)
+    _apply_events(replayed, items, events, outcomes, profile)
     _remove_anchors(replayed, anchors, refined.removed_anchors)
+    if refined.removed_anchors or len(refined.events) < len(events):
+        _relink_goals(items, events, outcomes, refined.anchors, profile)
     _add_warnings(replayed, replay.warnings)
     return replay
 
@@ -291,7 +302,7 @@ def too_short_stoppages(
 ) -> list[Pass1AnchorCandidate]:
     """Stoppage pairs the anchor refinement dropped, rebuilt from the draft's warnings.
 
-    ``verified`` comes from ``verdicts``; see :func:`_restore_verification`.
+    ``verified`` comes from ``verdicts``; without them it stays False.
     """
     anchors: list[Pass1AnchorCandidate] = []
     for warning in _warnings(draft):
@@ -304,31 +315,31 @@ def too_short_stoppages(
                     (end_sec, TimeAnchorType.STOPPAGE_END),
                 )
             ]
-    _restore_verification(anchors, draft, verdicts)
+    _restore_verification(anchors, verdicts)
     return anchors
 
 
 def _restore_verification(
-    anchors: Sequence[Pass1AnchorCandidate],
-    draft: dict[str, Any],
-    verdicts: VerdictsArtifact | None,
+    anchors: Sequence[Pass1AnchorCandidate], verdicts: VerdictsArtifact | None
 ) -> None:
     """Set ``verified`` of every stoppage anchor to what it was in the pipeline.
 
     An anchor is matched to its verdict by type and final time; one without a verdict (missing,
-    skipped, inferred or verifier disabled) is unverified. Without ``verdicts`` all of them count
-    as verified when the draft names a verifier model.
+    skipped, inferred or verifier disabled) is unverified. Without ``verdicts`` all of them are: the
+    draft names its verifier model even when the verifier was disabled or failed open.
     """
     confirmed = {
         (record.label, _verdict_time_key(record))
         for record in (verdicts.verdicts if verdicts is not None else [])
         if record.item_kind == _ANCHOR_ITEM and record.survived and _is_confirmed(record)
     }
-    assumed = verdicts is None and _verifier_model(draft) is not None
     for anchor in anchors:
         if anchor.type in _STOPPAGE_TYPES:
-            key = (anchor.type.value, round(anchor.video_time_sec, _TIME_DECIMALS))
-            anchor.verified = assumed or key in confirmed
+            anchor.verified = _anchor_key(anchor) in confirmed
+
+
+def _anchor_key(anchor: Pass1AnchorCandidate) -> tuple[str, float]:
+    return anchor.type.value, round(anchor.video_time_sec, _TIME_DECIMALS)
 
 
 def _is_confirmed(record: VerdictArtifactRecord) -> bool:
@@ -555,14 +566,14 @@ def _apply_events(
     items: list[dict[str, Any]],
     events: Sequence[Pass1EventCandidate],
     outcomes: Mapping[int, _GoalOutcome],
+    profile: SportProfile,
 ) -> None:
-    """Remove dropped goals, flag the goals sent to review and sort the draft copy's events."""
+    """Remove dropped goals, write back every goal's review state and sort the draft's events."""
     kept: list[dict[str, Any]] = []
     for item, event in zip(items, events, strict=True):
-        action = outcomes[id(event)].action
-        if action == ACTION_DROPPED:
+        if outcomes[id(event)].dropped:
             continue
-        if action == ACTION_FLAGGED:
+        if event.definition.event_definition_id in profile.goal_event_ids:
             item["needsReview"] = event.needs_review
             item["reviewReasons"] = list(event.review_reasons)
         kept.append(item)
@@ -572,6 +583,25 @@ def _apply_events(
 def _chronological_key(item: dict[str, Any]) -> tuple[float, int]:
     """Order of the pipeline's draft events: video time, then period."""
     return float(item[_TIME_KEY]), int(item.get(_PERIOD_KEY) or 1)
+
+
+def _relink_goals(
+    items: Sequence[dict[str, Any]],
+    events: Sequence[Pass1EventCandidate],
+    outcomes: Mapping[int, _GoalOutcome],
+    anchors: Sequence[Pass1AnchorCandidate],
+    profile: SportProfile,
+) -> None:
+    """Re-derive ``isLeadToGoal`` of the kept events, so no cause points at a dropped goal."""
+    kept = [
+        (item, event)
+        for item, event in zip(items, events, strict=True)
+        if not outcomes[id(event)].dropped
+    ]
+    links = link_goals([event for _, event in kept], anchors, GoalLinkRules.for_profile(profile))
+    causes = links.cause_indices()
+    for index, (item, _) in enumerate(kept):
+        item[_LEAD_TO_GOAL_KEY] = index in causes
 
 
 def _remove_anchors(
@@ -672,7 +702,8 @@ def _dropped_events(draft: dict[str, Any], profile: SportProfile) -> list[Pass1E
 
 
 def _dropped_anchors(draft: dict[str, Any]) -> list[Pass1AnchorCandidate]:
-    anchors: list[Pass1AnchorCandidate] = []
+    """Anchors the verifier received that left the draft, rebuilt from the draft's warnings."""
+    anchors = _cascaded_anchors(draft)
     for warning in _warnings(draft):
         if match := _DROPPED_ANCHOR.match(warning):
             anchor_type = TimeAnchorType(match.group(1))
@@ -682,6 +713,17 @@ def _dropped_anchors(draft: dict[str, Any]) -> list[Pass1AnchorCandidate]:
                 Pass1AnchorCandidate(float(match.group(1)), 1, TimeAnchorType.STOPPAGE_START, 0.0)
             )
     return anchors
+
+
+def _cascaded_anchors(draft: dict[str, Any]) -> list[Pass1AnchorCandidate]:
+    """Stoppage anchors removed with their rejected goal, without any the draft still has."""
+    present = {_anchor_key(anchor) for anchor in draft_anchor_candidates(draft)}
+    removed = [
+        Pass1AnchorCandidate(float(match.group(2)), 1, TimeAnchorType(match.group(1)), 0.0)
+        for warning in _warnings(draft)
+        if (match := _CASCADED_ANCHOR.match(warning))
+    ]
+    return [anchor for anchor in removed if _anchor_key(anchor) not in present]
 
 
 def _verifier_model(draft: dict[str, Any]) -> str | None:

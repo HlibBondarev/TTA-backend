@@ -296,7 +296,7 @@ def test_short_stoppage_with_an_unverified_end_only_flags_the_goal() -> None:
     assert check.removed_anchors == []
     assert len(check.warnings) == 1
     assert check.warnings[0].startswith(f"{SHORT_GOAL_STOPPAGE_REASON}: flagged for review goal")
-    assert "did not confirm" in check.warnings[0]
+    assert "not confirmed by the verifier" in check.warnings[0]
 
 
 def test_too_short_stoppage_with_an_unverified_end_only_flags_the_goal() -> None:
@@ -353,6 +353,29 @@ def test_one_unverified_end_among_several_stoppages_protects_the_goal(
 
     assert check.flagged == [goal]
     assert check.removed_anchors == []
+
+
+@pytest.mark.parametrize(
+    ("surviving_confirmed", "refined_away_confirmed", "dropped"),
+    [(True, True, True), (True, False, False), (False, True, False)],
+)
+def test_a_refined_away_stoppage_beside_a_short_one_must_be_confirmed_too(
+    surviving_confirmed: bool, refined_away_confirmed: bool, dropped: bool
+) -> None:
+    goal = _goal()
+    surviving = _pair(9.0, start_sec=104.0)
+    refined_away = _pair(3.0, start_sec=100.5)
+    if not surviving_confirmed:
+        surviving = _unverified(surviving)
+    if not refined_away_confirmed:
+        refined_away = _unverified(refined_away)
+
+    check = _reconcile([goal], surviving, refined_away)
+
+    assert (goal in check.dropped) is dropped
+    assert (goal in check.flagged) is not dropped
+    assert check.decisions[0].reason == SHORT_GOAL_STOPPAGE_REASON
+    assert check.removed_anchors == (surviving if dropped else [])
 
 
 # ------------------------------------------------------------------ stoppage cascade

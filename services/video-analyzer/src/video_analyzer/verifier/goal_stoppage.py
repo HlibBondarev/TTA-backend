@@ -53,7 +53,7 @@ _STOPPAGE_TYPES: frozenset[TimeAnchorType] = frozenset(
     {TimeAnchorType.STOPPAGE_START, TimeAnchorType.STOPPAGE_END}
 )
 _TIME_DECIMALS: int = 3
-_END_NOT_CONFIRMED: str = "but the verifier did not confirm when it ended"
+_END_NOT_CONFIRMED: str = "but a stoppage end was not confirmed by the verifier"
 
 
 @dataclass(frozen=True, slots=True)
@@ -569,9 +569,10 @@ def reconcile_post_refinement_goals(
     4. With no stoppage at all, Pass 1 may simply have missed the anchor: the goal is only sent
        to review (``GOAL_WITHOUT_STOPPAGE``), and only when the match has any stoppage anchor.
 
-    Rules 2 and 3 drop a goal only when the verifier confirmed the end of every stoppage they
-    judged. Pass 1 often places an end too early and the verifier re-times it, so an unverified
-    end (verifier disabled, skipped or failed open) only sends the goal to review.
+    Rules 2 and 3 drop a goal only when the verifier confirmed the end of every stoppage in the
+    goal window, surviving or dropped by the refinement. Pass 1 often places an end too early and
+    the verifier re-times it, so an unverified end (verifier disabled, skipped or failed open) only
+    sends the goal to review.
 
     A goal dropped by rule 2 takes its own ``goal``-reason stoppage pair with it, unless the
     stoppage also belongs to a surviving goal (as in :func:`cascade_rejected_goal_stoppages`).
@@ -673,7 +674,11 @@ def _judge_duration(
     if duration >= rules.min_goal_stoppage_sec:
         return _review_decision(goal, SHORT_GOAL_STOPPAGE_REASON, f"{lasted}, under {trusted_sec}s")
     too_short = f"{lasted}, under the {rules.min_goal_stoppage_sec}s minimum"
-    if not backing.surviving.ends_confirmed(starts):
+    refined_away = backing.refined_away.of_goal(goal, rules)
+    if not (
+        backing.surviving.ends_confirmed(starts)
+        and backing.refined_away.ends_confirmed(refined_away)
+    ):
         return _review_decision(
             goal, SHORT_GOAL_STOPPAGE_REASON, f"{too_short}, {_END_NOT_CONFIRMED}"
         )
@@ -752,7 +757,9 @@ def check_final_score(
 
     The score is only a review gate: it says that a team has too many goals, never which one is
     false, so no goal is dropped. When a team has more goals than ``final_score`` allows, all of
-    its goals are flagged ``FINAL_SCORE_MISMATCH`` in place. Goal polarities must be final.
+    its goals are flagged ``FINAL_SCORE_MISMATCH`` in place. That reason is removed from every
+    other goal, so checking a corrected score leaves no stale one; ``needs_review`` is never
+    cleared, because something else may have set it. Goal polarities must be final.
 
     Args:
         events: Events with their final definitions.
@@ -767,15 +774,19 @@ def check_final_score(
     goals = _goals(events, profile)
     tracked = [goal for goal in goals if _is_tracked_goal(goal, profile) is True]
     opponent = [goal for goal in goals if _is_tracked_goal(goal, profile) is False]
-    if (len(tracked), len(opponent)) == (final_score.tracked, final_score.opponent):
-        return []
     excess: list[Pass1EventCandidate] = []
     if len(tracked) > final_score.tracked:
         excess += tracked
     if len(opponent) > final_score.opponent:
         excess += opponent
-    for goal in excess:
-        _flag_goal(goal, FINAL_SCORE_MISMATCH_REASON)
+    flagged = {id(goal) for goal in excess}
+    for goal in goals:
+        if id(goal) in flagged:
+            _flag_goal(goal, FINAL_SCORE_MISMATCH_REASON)
+        elif FINAL_SCORE_MISMATCH_REASON in goal.review_reasons:
+            goal.review_reasons.remove(FINAL_SCORE_MISMATCH_REASON)
+    if (len(tracked), len(opponent)) == (final_score.tracked, final_score.opponent):
+        return []
     return [
         f"{FINAL_SCORE_MISMATCH_REASON}: detected {len(tracked)}-{len(opponent)} "
         f"(tracked-opponent), expected {final_score.tracked}-{final_score.opponent}; "

@@ -138,7 +138,7 @@ if TYPE_CHECKING:
 _GOAL_SIDES: tuple[str, ...] = ("left", "right")
 _POOL_ROI_POINT_SEPARATOR = ";"
 _POOL_ROI_COORDINATE_SEPARATOR = ","
-_FINAL_SCORE = re.compile(r"\s*([0-9]+)\s*[-:]\s*([0-9]+)\s*")
+_FINAL_SCORE = re.compile(r"\s*(\d+)\s*[-:]\s*(\d+)\s*", re.ASCII)
 
 
 def _parse_pool_roi(text: str) -> list[tuple[float, float]]:
@@ -438,7 +438,8 @@ def _add_replay_goal_stoppages_parser(subparsers: argparse._SubParsersAction) ->
         help=(
             "The draft run's --debug-dir: its verifier verdicts supply the stoppage judgements "
             "(without it they are rebuilt from the draft's anchors and warnings) and the "
-            "stoppage reasons (without them the stoppage of a dropped goal is kept)."
+            "stoppage reasons and confirmed ends (without them a short stoppage only sends its "
+            "goal to review)."
         ),
     )
     replay_cmd.add_argument(

@@ -129,6 +129,24 @@ def test_the_reason_is_added_once() -> None:
     assert goals[0].review_reasons == [FINAL_SCORE_MISMATCH_REASON]
 
 
+def test_a_corrected_score_removes_only_the_stale_reason() -> None:
+    goals = _goals(1, 1)
+    check_final_score(goals, _score(0, 0), PROFILE)
+    goals[1].review_reasons.append("UNVERIFIED")
+
+    warnings = check_final_score(goals, _score(0, 1), PROFILE)
+
+    assert len(warnings) == 1
+    assert [goal.review_reasons for goal in goals] == [
+        [FINAL_SCORE_MISMATCH_REASON],
+        ["UNVERIFIED"],
+    ]
+    assert check_final_score(goals, _score(1, 1), PROFILE) == []
+    assert [goal.review_reasons for goal in goals] == [[], ["UNVERIFIED"]]
+    # Something else may have asked for the review, so the flag itself is never cleared.
+    assert all(goal.needs_review for goal in goals)
+
+
 def test_a_profile_without_goal_definitions_cannot_be_compared() -> None:
     goals = _goals(1, 0)
 
@@ -201,12 +219,15 @@ def test_cli_parses_the_final_score(
     assert args.final_score == _score(*expected)
 
 
-@pytest.mark.parametrize("text", ["", "5", "5-", "-7", "5-7-9", "a-b", "5.5-7", "5/7", "-1-7"])
+@pytest.mark.parametrize(
+    "text", ["", "5", "5-", "-7", "5-7-9", "a-b", "5.5-7", "5/7", "-1-7", "\u0665-\u0667"]
+)
 def test_cli_rejects_an_invalid_final_score(capsys: pytest.CaptureFixture[str], text: str) -> None:
+    parser = cli.build_parser()
+    argv = ["replay-goal-stoppages", "--draft", "draft.json", f"--final-score={text}"]
+
     with pytest.raises(SystemExit) as error:
-        cli.build_parser().parse_args(
-            ["replay-goal-stoppages", "--draft", "draft.json", f"--final-score={text}"]
-        )
+        parser.parse_args(argv)
 
     assert error.value.code == 2
     assert "invalid final score" in capsys.readouterr().err

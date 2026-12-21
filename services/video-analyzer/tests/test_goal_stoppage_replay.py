@@ -721,15 +721,9 @@ def test_the_stoppage_of_a_dropped_goal_is_removed_with_its_goal_reason() -> Non
     ]
 
 
-@pytest.mark.parametrize(
-    "verdicts",
-    [None, _kept_verdicts("timeout"), _kept_verdicts(None)],
-    ids=["no-verdicts", "timeout", "no-reason"],
-)
-def test_the_stoppage_of_a_dropped_goal_stays_without_a_goal_reason(
-    verdicts: VerdictsArtifact | None,
-) -> None:
-    replay = replay_goal_stoppages(_refined_draft(), PROFILE, verdicts=verdicts)
+@pytest.mark.parametrize("reason", ["timeout", None])
+def test_the_stoppage_of_a_dropped_goal_stays_without_a_goal_reason(reason: str | None) -> None:
+    replay = replay_goal_stoppages(_refined_draft(), PROFILE, verdicts=_kept_verdicts(reason))
 
     assert 99.5 not in _times(replay.draft)
     assert _anchor_times(replay.draft) == _anchor_times(_refined_draft())
@@ -815,27 +809,33 @@ def test_verdicts_of_a_disabled_verifier_confirm_no_stoppage() -> None:
     assert not any(goal.action == "dropped" for goal in replay.goals)
 
 
-@pytest.mark.parametrize(
-    ("metadata", "confirmed"),
-    [({"verifierModel": "gemini-4-hydrogen"}, True), ({"verifierModel": None}, False), ({}, False)],
-    ids=["model", "null", "absent"],
-)
-def test_without_verdicts_the_verifier_model_decides(
-    metadata: dict[str, Any], confirmed: bool
-) -> None:
-    draft = {**_refined_draft(), "modelMetadata": metadata}
+@pytest.mark.parametrize("model", ["gemini-4-hydrogen", None])
+def test_without_verdicts_short_stoppages_only_flag_the_goals(model: str | None) -> None:
+    # The pipeline names the verifier model even when the verifier was disabled or failed open.
+    draft = {**_refined_draft(), "modelMetadata": {"verifierModel": model}}
 
     replay = replay_goal_stoppages(draft, PROFILE)
 
-    assert _too_short_flags(draft) == [confirmed, confirmed]
-    dropped = [g.video_time_sec for g in replay.goals if g.action == "dropped"]
-    assert dropped == ([99.5, 1118.0] if confirmed else [])
+    assert _too_short_flags(draft) == [False, False]
+    outcomes = {g.video_time_sec: (g.action, g.reasons) for g in replay.goals}
+    assert outcomes[99.5] == ("flagged", (SHORT_GOAL_STOPPAGE_REASON,))
+    assert outcomes[1118.0] == ("flagged", (GOAL_WITHOUT_STOPPAGE_REASON,))
+    assert replay.removed_anchors == []
+
+
+# ------------------------------------------------------------------ final score replay
+
+
+def _reasons(draft: dict[str, Any]) -> dict[float, list[str]]:
+    return {item[TIME_KEY]: item["reviewReasons"] for item in draft["events"]}
 
 
 def test_final_score_mismatch_flags_the_excess_goals_and_drops_none() -> None:
     score = FinalScoreHint(tracked=1, opponent=1)
 
-    replay = replay_goal_stoppages(_refined_draft(), PROFILE, final_score=score)
+    replay = replay_goal_stoppages(
+        _refined_draft(), PROFILE, verdicts=_kept_verdicts("goal"), final_score=score
+    )
 
     # 1212.5 s is the only tracked goal left; the opponent has 801.0 s and 2103.5 s.
     assert _times(replay.draft) == [801.0, 1212.5, 1900.0, 2103.5]
@@ -851,14 +851,113 @@ def test_final_score_mismatch_flags_the_excess_goals_and_drops_none() -> None:
 
 
 def test_matching_final_score_adds_nothing() -> None:
-    plain = replay_goal_stoppages(_refined_draft(), PROFILE)
+    verdicts = _kept_verdicts("goal")
+    plain = replay_goal_stoppages(_refined_draft(), PROFILE, verdicts=verdicts)
 
     scored = replay_goal_stoppages(
-        _refined_draft(), PROFILE, final_score=FinalScoreHint(tracked=1, opponent=2)
+        _refined_draft(),
+        PROFILE,
+        verdicts=verdicts,
+        final_score=FinalScoreHint(tracked=1, opponent=2),
     )
 
     assert scored.warnings == plain.warnings
     assert [g.reasons for g in scored.goals] == [g.reasons for g in plain.goals]
+
+
+def _scored_draft(tracked: int, opponent: int) -> dict[str, Any]:
+    """The replayed draft saved with this final score: goals 801.0, 1212.5 (tracked), 2103.5 s."""
+    return replay_goal_stoppages(
+        _refined_draft(),
+        PROFILE,
+        verdicts=_kept_verdicts("goal"),
+        final_score=FinalScoreHint(tracked=tracked, opponent=opponent),
+    ).draft
+
+
+def test_a_corrected_final_score_removes_the_stale_reason_from_the_saved_draft() -> None:
+    draft = _scored_draft(0, 0)
+    assert all(FINAL_SCORE_MISMATCH_REASON in _reasons(draft)[t] for t in (801.0, 1212.5, 2103.5))
+
+    replay = replay_goal_stoppages(
+        draft, PROFILE, final_score=FinalScoreHint(tracked=1, opponent=2)
+    )
+
+    assert _reasons(replay.draft) == {
+        801.0: [],
+        1212.5: [SHORT_GOAL_STOPPAGE_REASON],
+        1900.0: [],
+        2103.5: [GOAL_WITHOUT_STOPPAGE_REASON],
+    }
+    needs_review = {item[TIME_KEY]: item["needsReview"] for item in replay.draft["events"]}
+    assert needs_review == {801.0: True, 1212.5: True, 1900.0: False, 2103.5: True}
+    assert (replay.goals[0].action, replay.goals[0].reasons) == ("kept", ())
+
+
+def test_a_final_score_mismatch_can_move_to_the_other_team() -> None:
+    draft = _scored_draft(1, 1)  # one opponent goal too many
+
+    replay = replay_goal_stoppages(
+        draft, PROFILE, final_score=FinalScoreHint(tracked=0, opponent=2)
+    )
+
+    assert _reasons(replay.draft) == {
+        801.0: [],
+        1212.5: [SHORT_GOAL_STOPPAGE_REASON, FINAL_SCORE_MISMATCH_REASON],
+        1900.0: [],
+        2103.5: [GOAL_WITHOUT_STOPPAGE_REASON],
+    }
+
+
+# ------------------------------------------------------------------ goal links
+
+
+def _linked_draft() -> dict[str, Any]:
+    """The refined draft with a linked assist before the goals at 99.5 s and 1212.5 s."""
+    draft = _refined_draft()
+    draft["events"][0].update(eventDefinitionId=str(wp.GOAL), isPositive=True)
+    draft["events"] += [
+        {**_event(wp.ASSIST, 97.0), "isLeadToGoal": True},
+        {**_event(wp.ASSIST, 1210.0), "periodNumber": 3, "isLeadToGoal": True},
+    ]
+    return draft
+
+
+def _linked_causes(draft: dict[str, Any]) -> list[float]:
+    return [item[TIME_KEY] for item in draft["events"] if item.get("isLeadToGoal")]
+
+
+def test_the_cause_of_a_dropped_goal_is_unlinked_and_other_links_stay() -> None:
+    replay = replay_goal_stoppages(_linked_draft(), PROFILE, verdicts=_kept_verdicts("goal"))
+
+    assert 99.5 not in _times(replay.draft)
+    assert 97.0 in _times(replay.draft)
+    assert _linked_causes(replay.draft) == [1210.0]
+
+
+def test_a_goal_dropped_by_the_verifier_cross_check_unlinks_its_cause() -> None:
+    draft = _draft()
+    draft["events"][0].update(eventDefinitionId=str(wp.GOAL), isPositive=True)
+    draft["events"].append({**_event(wp.ASSIST, 58.0), "isLeadToGoal": True})
+
+    replay = replay_goal_stoppages(draft, PROFILE)
+
+    assert 60.5 not in _times(replay.draft)
+    assert _linked_causes(replay.draft) == []
+
+
+def test_links_are_left_alone_when_nothing_was_removed() -> None:
+    draft = _linked_draft()
+    # The linker would never link this one: no goal follows it.
+    draft["events"].append({**_event(wp.ASSIST, 2300.0), "periodNumber": 4, "isLeadToGoal": True})
+
+    replay = replay_goal_stoppages(draft, PROFILE)
+
+    assert not any(goal.action == "dropped" for goal in replay.goals)
+    assert _linked_causes(replay.draft) == [97.0, 1210.0, 2300.0]
+
+
+# ------------------------------------------------------------------ warnings and budget
 
 
 def test_replayed_warnings_are_added_to_the_draft_copy_once() -> None:
@@ -875,15 +974,27 @@ def test_replayed_warnings_are_added_to_the_draft_copy_once() -> None:
     assert second.draft["diagnostics"] == first.draft["diagnostics"]
 
 
-def test_clip_budget_still_counts_the_goals_the_post_refinement_check_dropped() -> None:
+def test_clip_budget_still_counts_what_the_post_refinement_check_removed() -> None:
     draft = _refined_draft()
     before, _ = replay_clip_budget(draft, PROFILE)
 
-    replayed = replay_goal_stoppages(draft, PROFILE).draft
+    replayed = replay_goal_stoppages(draft, PROFILE, verdicts=_kept_verdicts("goal")).draft
     after, _ = replay_clip_budget(replayed, PROFILE)
 
     assert len(replayed["events"]) == len(draft["events"]) - 2
+    assert len(replayed["timeAnchors"]) == len(draft["timeAnchors"]) - 2
     assert after.event_count == before.event_count
+    assert after.anchor_count == before.anchor_count == 8
+
+
+def test_clip_budget_counts_a_cascaded_anchor_the_draft_still_has_once() -> None:
+    draft = _refined_draft()
+    replayed = replay_goal_stoppages(draft, PROFILE, verdicts=_kept_verdicts("goal")).draft
+    replayed["timeAnchors"] = draft["timeAnchors"]
+
+    estimate, _ = replay_clip_budget(replayed, PROFILE)
+
+    assert estimate.anchor_count == 8
 
 
 def test_cli_replays_the_post_refinement_check_and_the_final_score(
