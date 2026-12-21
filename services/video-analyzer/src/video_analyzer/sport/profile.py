@@ -861,6 +861,17 @@ class SportProfile(ABC):
         return frozenset()
 
     @property
+    def non_possession_actor_event_ids(self) -> frozenset[EventDefinitionId]:
+        """Ids of field events whose actor neither holds nor wins the ball (#235).
+
+        The ball cannot single out the actor of such an event among nearby teammates, so a
+        confident cap reading may still belong to the wrong player. These events never
+        auto-confirm. The set is disjoint from :attr:`ball_action_event_ids`, which also drives
+        the Pass 2 event-time refinement and must not be extended for this purpose.
+        """
+        return frozenset()
+
+    @property
     def scorer_distinct_event_ids(self) -> frozenset[EventDefinitionId]:
         """Ids of goal causes whose actor is never the scorer of the goal they lead to (#207).
 
@@ -1161,6 +1172,10 @@ class SportProfile(ABC):
         """Return True for a possession event whose actor holds or releases the ball."""
         return event_definition_id in self.ball_action_event_ids
 
+    def is_non_possession_actor_event(self, event_definition_id: EventDefinitionId) -> bool:
+        """Return True for a field event whose actor neither holds nor wins the ball (#235)."""
+        return event_definition_id in self.non_possession_actor_event_ids
+
     def is_field_only_event(self, event_definition_id: EventDefinitionId) -> bool:
         """Return True when the event can never be performed by a goalkeeper."""
         return event_definition_id in self.field_only_event_ids
@@ -1265,6 +1280,25 @@ class WaterPoloProfile(SportProfile):
     # Possession events whose actor holds or releases the ball (#183 event-time refinement).
     _BALL_ACTION_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
         {wp.GOAL, wp.KEY_PASS, wp.ASSIST, wp.TURNOVER, wp.BAD_PASS}
+    )
+    # Field events whose actor neither holds nor wins the ball (#235): the beaten sprinter or
+    # defender, the blocker and both sides of a foul. Sprint Won and Steal stay out because their
+    # actor takes the ball. Ball Under is in neither set: its actor holds the ball, but adding it
+    # to the ball actions would also move its Pass 2 time to a ball release it does not have.
+    _NON_POSSESSION_ACTOR_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
+        {
+            wp.SPRINT_LOST,
+            wp.PLAYER_BEATEN,
+            wp.FIELD_BLOCK,
+            wp.EXCLUSION,
+            wp.EXCLUSION_EARNED,
+            wp.PENALTY_COMMITTED,
+            wp.PENALTY_EARNED,
+            wp.OFFENSIVE_FOUL,
+            wp.RED_CARD_18S,
+            wp.RED_CARD_4MIN,
+            wp.RED_CARD_PENALTY,
+        }
     )
     # An assist is a pass to the scorer: its actor is never the scorer of the linked goal (#207).
     _SCORER_DISTINCT_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.ASSIST})
@@ -1730,6 +1764,10 @@ class WaterPoloProfile(SportProfile):
     @property
     def ball_action_event_ids(self) -> frozenset[EventDefinitionId]:
         return self._BALL_ACTION_EVENT_IDS
+
+    @property
+    def non_possession_actor_event_ids(self) -> frozenset[EventDefinitionId]:
+        return self._NON_POSSESSION_ACTOR_EVENT_IDS
 
     @property
     def scorer_distinct_event_ids(self) -> frozenset[EventDefinitionId]:

@@ -24,6 +24,7 @@ from video_analyzer.pass2.failure_reasons import (
     REVIEW_CONFLICTING_EVENT_NEARBY,
     REVIEW_GOAL_SIDE_INCONSISTENT,
     REVIEW_LOW_ACTOR_MARGIN,
+    REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS,
     REVIEW_SHOT_ACTOR_AMBIGUOUS,
 )
 from video_analyzer.sport.profile import WaterPoloProfile
@@ -380,6 +381,67 @@ def test_replay_rejects_a_non_draft_payload() -> None:
 
 def _suffix(index: int) -> str:
     return next(row[1] for row in V3_AUTO_CONFIRMS if row[0] == index)
+
+
+# ------------------------------------------------------------------ v5 sprints (#235)
+
+
+def _v5_sprint(suffix: str, name: str, is_positive: bool, time_sec: float, cap: int) -> dict:
+    lineup_id = str(uuid4())
+    return {
+        "eventDefinitionId": ID_PREFIX + suffix,
+        "promptCode": f"EVT_{suffix}",
+        "eventName": name,
+        "isPositive": is_positive,
+        "isShot": False,
+        "periodNumber": 2,
+        "videoTimeSec": time_sec,
+        "poolZoneHint": "center",
+        "matchLineupId": lineup_id,
+        "resolvedCapNumber": cap,
+        "capConfidence": 0.95,
+        "candidateLineupIds": [{"matchLineupId": lineup_id, "capNumber": cap, "score": 0.95}],
+        "needsReview": False,
+        "reviewReasons": [],
+    }
+
+
+def _v5_record(index: int) -> dict[str, Any]:
+    return {
+        "eventIndex": index,
+        "matchedTracklet": {
+            "trackId": 1,
+            "matchScore": 0.5,
+            "teamClass": "tracked",
+            "ballEvidence": {"present": False},
+        },
+        "candidates": [{"trackId": 1, "finalScore": 0.5, "ballBonus": 0.0}],
+    }
+
+
+def test_v5_sprint_lost_is_blocked_and_sprint_won_is_kept_without_ball_evidence() -> None:
+    # The actor of both sprints was never near the ball; only the event type separates them.
+    draft = {
+        "events": [
+            _v5_sprint("62", "Sprint Won", True, 568.0, 12),
+            _v5_sprint("78", "Sprint Lost", False, 1174.0, 10),
+        ],
+        "timeAnchors": [],
+    }
+
+    replay = replay_actor_gates(draft, {1: _v5_record(1), 2: _v5_record(2)}, PROFILE)
+    gated = gated_draft(draft, replay)
+
+    assert [row.event_index for row in replay.kept_rows] == [1]
+    assert _row(replay, 2).blocked_by == (REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS,)
+    assert gated["events"][0] == draft["events"][0]
+    assert gated["events"][1] == {
+        **draft["events"][1],
+        "matchLineupId": None,
+        "resolvedCapNumber": None,
+        "needsReview": True,
+        "reviewReasons": [REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS],
+    }
 
 
 # ------------------------------------------------------------------ records and CLI

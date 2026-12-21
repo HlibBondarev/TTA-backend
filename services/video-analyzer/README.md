@@ -376,6 +376,7 @@ Spatial actor matching reads the cap of the chosen tracklet correctly but often 
 | `GOAL_SIDE_INCONSISTENT` | The event's absolute goal (`poolZoneHint`) contradicts the resolved match orientation; the per-chunk Pass 1 direction never decides |
 | `LOW_ACTOR_MARGIN` | Optional (`PASS2_MIN_ACTOR_MARGIN`, default off): the top-2 actor scores are closer than the threshold |
 | `BALL_EVIDENCE_MISSING` | Ball-action events (Turnover, Assist and the profile's other ball actions): the chosen tracklet was never near the ball (`ballBonus` 0) and, with refined matching, never held or released it (#207) |
+| `NON_POSSESSION_ACTOR_AMBIGUOUS` | The event's actor neither holds nor wins the ball (`non_possession_actor_event_ids`: Sprint Lost, Player Beaten, Field Block, exclusions, penalties, offensive fouls and red cards), so the ball cannot tell the actor from a nearby teammate (#235). Sprint Won and Steal are not affected |
 
 Goalkeeper-role events (Save, Goal conceded, Goalkeeper error) bypass these gates; they keep the goalkeeper side and role checks. `replay-actor-gates` re-evaluates the gates on a draft's auto-confirms from its Pass 2 debug records and scores them against a full-match ground truth, fully offline:
 

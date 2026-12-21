@@ -1,9 +1,10 @@
-"""Deterministic signals behind the Pass 2 auto-confirm gates of #179.
+"""Deterministic signals behind the Pass 2 auto-confirm gates of #179, #207 and #235.
 
 Spatial actor matching cannot tell teammates apart reliably on shots, on events that overlap
-another verified event, or on events whose goal contradicts the match orientation. These
-helpers compute those signals without any model call so that the pipeline and the offline
-``replay-actor-gates`` command share exactly one implementation.
+another verified event, on events whose goal contradicts the match orientation, or on events
+whose actor never has the ball. These helpers compute those signals without any model call so
+that the pipeline and the offline ``replay-actor-gates`` command share exactly one
+implementation.
 """
 
 from __future__ import annotations
@@ -106,6 +107,19 @@ def ball_evidence_missing(
     if not profile.is_ball_action_event(candidate.definition.event_definition_id):
         return None
     return not has_ball_evidence
+
+
+def non_possession_actor_ambiguous(candidate: Pass1EventCandidate, profile: SportProfile) -> bool:
+    """True when the event's actor neither holds nor wins the ball (#235).
+
+    Unlike :func:`ball_evidence_missing`, the decision depends on the event only: missing ball
+    evidence is expected here, and a ball near the chosen tracklet would not confirm it either.
+    Goalkeeper-role events are attributed from the goalkeeper role and never block.
+    """
+    event_id = candidate.definition.event_definition_id
+    if profile.is_goalkeeper_event(event_id):
+        return False
+    return profile.is_non_possession_actor_event(event_id)
 
 
 def low_actor_margin(margin: float | None, min_margin: float | None) -> bool:

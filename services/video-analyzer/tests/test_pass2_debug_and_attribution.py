@@ -117,6 +117,7 @@ def test_matched_events_write_every_artifact_and_the_summary(
         "SHOT_ACTOR_AMBIGUOUS": False,
         "CONFLICTING_EVENT_NEARBY": False,
         "GOAL_SIDE_INCONSISTENT": False,
+        "NON_POSSESSION_ACTOR_AMBIGUOUS": False,
     }
     summary = json.loads((debug_dir / SUMMARY_FILENAME).read_text(encoding="utf-8"))
     assert summary["events"] == EVENT_COUNT

@@ -1,4 +1,4 @@
-"""Auto-confirm gates of #179: shot, nearby conflict, goal side and the optional margin gate."""
+"""Auto-confirm gates of #179 and #235: shot, conflict, goal side, non-possession and margin."""
 
 from __future__ import annotations
 
@@ -26,14 +26,17 @@ from video_analyzer.pass2.auto_confirm_gates import (
     conflicting_event_indices,
     goal_side_inconsistent,
     low_actor_margin,
+    non_possession_actor_ambiguous,
     runner_up_margin,
     verified_conflict_indices,
 )
 from video_analyzer.pass2.cap_resolver import CapResolutionResult
 from video_analyzer.pass2.failure_reasons import (
+    REVIEW_BALL_EVIDENCE_MISSING,
     REVIEW_CONFLICTING_EVENT_NEARBY,
     REVIEW_GOAL_SIDE_INCONSISTENT,
     REVIEW_LOW_ACTOR_MARGIN,
+    REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS,
     REVIEW_SHOT_ACTOR_AMBIGUOUS,
     REVIEW_WEAK_ACTOR_MATCH,
 )
@@ -47,7 +50,7 @@ from video_analyzer.pass2.team_classifier import TeamClass
 from video_analyzer.schemas.request import AnalyzeJobRequest
 from video_analyzer.sport import AnalysisContext
 from video_analyzer.sport.profile import DefaultProfile, WaterPoloProfile
-from video_analyzer.sport.water_polo_ids import SHOT_ON_GOAL, STEAL
+from video_analyzer.sport.water_polo_ids import SAVE, SHOT_ON_GOAL, STEAL
 
 GOOD_SCORE = 0.6
 MIN_CAP_CONFIDENCE = 0.6
@@ -56,6 +59,7 @@ NEW_GATES = (
     REVIEW_SHOT_ACTOR_AMBIGUOUS,
     REVIEW_CONFLICTING_EVENT_NEARBY,
     REVIEW_GOAL_SIDE_INCONSISTENT,
+    REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS,
 )
 
 
@@ -388,6 +392,106 @@ def test_low_cap_confidence_event_stays_in_review() -> None:
 def test_definition_ids_used_by_the_gates_are_the_system_ids() -> None:
     assert PROFILE.goal_side_rules[SHOT_ON_GOAL].expected_goal == "attacked"
     assert STEAL not in PROFILE.goal_side_rules
+
+
+# ------------------------------------------------------------------ non-possession actor (#235)
+
+NON_POSSESSION_EVENTS = [
+    ("Sprint Lost", False),
+    ("Player Beaten", False),
+    ("Field Block", True),
+    ("Exclusion", False),
+    ("Exclusion Earned", True),
+    ("Offensive Foul", False),
+]
+
+
+@pytest.mark.parametrize(("name", "is_positive"), NON_POSSESSION_EVENTS)
+def test_non_possession_actor_is_ambiguous(name: str, is_positive: bool) -> None:
+    assert non_possession_actor_ambiguous(_candidate(name, is_positive), PROFILE) is True
+
+
+@pytest.mark.parametrize(
+    ("name", "is_positive"),
+    [("Sprint Won", True), ("Steal", True), ("Turnover", False), ("Goal", True), ("Save", True)],
+)
+def test_possession_and_goalkeeper_actors_are_not_ambiguous(name: str, is_positive: bool) -> None:
+    assert non_possession_actor_ambiguous(_candidate(name, is_positive), PROFILE) is False
+
+
+@pytest.mark.parametrize(("name", "is_positive"), NON_POSSESSION_EVENTS)
+def test_neutral_profile_has_no_non_possession_actors(name: str, is_positive: bool) -> None:
+    candidate = _candidate(name, is_positive)
+
+    assert non_possession_actor_ambiguous(candidate, DefaultProfile()) is False
+    outcomes = evaluate_gates(candidate, DefaultProfile(), None)
+    assert outcomes[REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS] is False
+
+
+def test_non_possession_gate_leaves_goalkeeper_role_events_alone() -> None:
+    class _OverlappingProfile(WaterPoloProfile):
+        """A profile that wrongly lists a goalkeeper event as a non-possession one."""
+
+        _NON_POSSESSION_ACTOR_EVENT_IDS = frozenset({SAVE})
+
+    assert non_possession_actor_ambiguous(_candidate("Save"), _OverlappingProfile()) is False
+
+
+@pytest.mark.parametrize("has_ball_evidence", [False, True, None])
+def test_sprint_lost_stays_in_review_with_its_ranked_candidates(
+    has_ball_evidence: bool | None,
+) -> None:
+    # v5 e37: two tiles read #10 at 0.95, but the beaten sprinter was #12.
+    cap_result = CapResolutionResult(
+        resolved_cap_number=10, confidence=0.95, candidate_scores={12: 0.4, 10: 0.95}
+    )
+    evidence = ActorEvidence(GOOD_SCORE, TeamClass.TRACKED, has_ball_evidence=has_ball_evidence)
+
+    outcome = LineupMatcher().resolve(
+        _candidate("Sprint Lost", False),
+        cap_result,
+        make_context(),
+        MIN_CAP_CONFIDENCE,
+        actor_evidence=evidence,
+    )
+
+    assert outcome.match_lineup_id is None
+    assert outcome.resolved_cap_number is None
+    assert outcome.needs_review is True
+    assert outcome.review_reasons == [REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS]
+    assert outcome.gate_outcomes[REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS] is True
+    assert [c.cap_number for c in outcome.candidate_lineup_ids] == [10, 12]
+    assert outcome.cap_confidence == 0.95
+
+
+def test_sprint_won_without_ball_evidence_still_auto_confirms() -> None:
+    # v5 e17: a correct auto-confirm whose tracklet was never near the ball.
+    evidence = ActorEvidence(GOOD_SCORE, TeamClass.TRACKED, has_ball_evidence=False)
+
+    outcome = _resolve(_candidate("Sprint Won"), evidence)
+
+    assert outcome.match_lineup_id is not None
+    assert outcome.resolved_cap_number == 7
+    assert outcome.needs_review is False
+    assert outcome.review_reasons == []
+    assert outcome.gate_outcomes[REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS] is False
+    assert REVIEW_BALL_EVIDENCE_MISSING not in outcome.gate_outcomes
+
+
+def test_non_possession_reason_follows_the_other_event_level_gates() -> None:
+    evidence = ActorEvidence(0.1, TeamClass.TRACKED, runner_up_margin=0.0)
+    matcher = LineupMatcher(min_actor_margin=SIMULATED_MIN_ACTOR_MARGIN)
+
+    outcome = _resolve(
+        _candidate("Sprint Lost", False), evidence, matcher=matcher, conflicting_event_nearby=True
+    )
+
+    assert outcome.review_reasons == [
+        REVIEW_WEAK_ACTOR_MATCH,
+        REVIEW_CONFLICTING_EVENT_NEARBY,
+        REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS,
+        REVIEW_LOW_ACTOR_MARGIN,
+    ]
 
 
 # ------------------------------------------------------------------ actor matcher margin

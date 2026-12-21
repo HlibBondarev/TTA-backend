@@ -35,6 +35,7 @@ from video_analyzer.eval.period_replay import (
 from video_analyzer.eval.schema import EvalDraft, FullMatchGroundTruth, GroundTruthEvent
 from video_analyzer.pass1.dead_time_filter import build_stoppage_intervals
 from video_analyzer.pass1.models import Pass1EventCandidate
+from video_analyzer.pass2.cap_color_retry import REVIEW_OCR_CAP_COLOR_RETRY
 from video_analyzer.pass2.failure_reasons import (
     REVIEW_ACTOR_TEAM_UNVERIFIED,
     REVIEW_ASSIST_SAME_AS_SCORER,
@@ -43,6 +44,7 @@ from video_analyzer.pass2.failure_reasons import (
     REVIEW_GOAL_SIDE_INCONSISTENT,
     REVIEW_GOALKEEPER_ACTOR_ON_FIELD_ONLY_EVENT,
     REVIEW_LOW_ACTOR_MARGIN,
+    REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS,
     REVIEW_OCR_CAP_COLOR_MISMATCH,
     REVIEW_SHOT_ACTOR_AMBIGUOUS,
     REVIEW_SHOT_DIRECTION_INCONSISTENT,
@@ -56,6 +58,7 @@ from video_analyzer.pass2.goalkeeper_attribution import (
     GoalkeeperRules,
     attribute_goalkeeper,
     collect_attributed_exclusions,
+    exclusion_actor_id,
     goalkeeper_entries,
 )
 from video_analyzer.schemas.request import LineupEntry
@@ -76,6 +79,7 @@ PASS2_ACTOR_REASONS: frozenset[str] = frozenset(
         REVIEW_GOAL_SIDE_INCONSISTENT,
         REVIEW_LOW_ACTOR_MARGIN,
         REVIEW_BALL_EVIDENCE_MISSING,
+        REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS,
         REVIEW_ASSIST_SAME_AS_SCORER,
         REVIEW_SHOT_DIRECTION_INCONSISTENT,
         "LOW_CAP_CONFIDENCE",
@@ -88,6 +92,9 @@ PASS2_ACTOR_REASONS: frozenset[str] = frozenset(
     }
 )
 """Reasons produced by the Pass 2 actor attribution; the replay replaces them."""
+
+# A color-retried reading (#208) comes from a second pick, so it never identifies an exclusion.
+_EXCLUSION_BLOCKING_REASONS = PASS2_ACTOR_REASONS | {REVIEW_OCR_CAP_COLOR_RETRY}
 
 _RANKED_FIRST = "ranked_first"
 _RANKED_LOWER = "ranked_lower"
@@ -282,7 +289,8 @@ def replay_goalkeepers(
         profile=profile,
         starting_goalkeeper_cap=starting_goalkeeper_cap,
         exclusions=collect_attributed_exclusions(
-            [(event, _lineup_id(item)) for event, item in zip(events, items, strict=True)], rules
+            [(event, _exclusion_actor(item)) for event, item in zip(events, items, strict=True)],
+            rules,
         ),
         stoppage_intervals=build_stoppage_intervals(
             draft_anchor_candidates(replayed), include_unverified_trailing=False
@@ -303,9 +311,15 @@ def replay_goalkeepers(
     return replay
 
 
-def _lineup_id(item: Mapping[str, Any]) -> UUID | None:
+def _exclusion_actor(item: Mapping[str, Any]) -> UUID | None:
+    """Lineup entry a draft event counts against if it is an exclusion, as in the pipeline."""
     value = item.get("matchLineupId")
-    return UUID(str(value)) if value else None
+    candidates = item.get("candidateLineupIds") or []
+    return exclusion_actor_id(
+        UUID(str(value)) if value else None,
+        [UUID(str(candidate["matchLineupId"])) for candidate in candidates],
+        _EXCLUSION_BLOCKING_REASONS.intersection(item.get("reviewReasons") or []),
+    )
 
 
 def _without_actor_reasons(event: Pass1EventCandidate) -> Pass1EventCandidate:

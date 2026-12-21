@@ -6,7 +6,8 @@ comes from the lineup role, not from spatial matching, crops or cap OCR:
 * **One goalkeeper** in the lineup: auto-confirm that goalkeeper, unless an exclusion-class
   event attributed to that goalkeeper lies within the profile's look-back window of *active*
   play time before the event (``GOALKEEPER_RECENTLY_EXCLUDED``): another player then guards the
-  goal, so a person has to decide.
+  goal, so a person has to decide. Exclusions themselves always stay in review (#235); see
+  :func:`exclusion_actor_id` for the player such an exclusion counts against.
 * **Two or more goalkeepers**: the candidates are the goalkeepers only and the event stays in
   review (``MULTIPLE_GOALKEEPERS_IN_LINEUP``). The lineup has no starter flag and goalkeepers
   may rotate, so the event is never auto-confirmed. Without a starting-goalkeeper hint no cap is
@@ -22,7 +23,7 @@ Event-level review reasons from Pass 1 (low event confidence, verifier notes) an
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from uuid import UUID
 
@@ -32,6 +33,7 @@ from video_analyzer.pass2.failure_reasons import (
     REVIEW_GOALKEEPER_RECENTLY_EXCLUDED,
     REVIEW_MULTIPLE_GOALKEEPERS_IN_LINEUP,
     REVIEW_NO_GOALKEEPER_IN_LINEUP,
+    REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS,
     REVIEW_OPPONENT_GOALKEEPER_SIDE,
     REVIEW_STARTING_GOALKEEPER_ASSUMED,
 )
@@ -226,6 +228,30 @@ def attribute_goalkeeper(
         review_reasons=reasons,
         reason_code=None,
     )
+
+
+def exclusion_actor_id(
+    match_lineup_id: UUID | None,
+    candidate_ids: Sequence[UUID],
+    pass2_reasons: Collection[str],
+) -> UUID | None:
+    """Lineup entry an exclusion counts against in the look-back window (#235).
+
+    The non-possession gate clears the lineup entry of every exclusion, but its cap reading still
+    warns that the goalkeeper may be out of play. When that gate is the only Pass 2 reason, the
+    top-ranked candidate is the entry the gate cleared, so it is used here. This can only send
+    a later goalkeeper event to review; it never confirms a player.
+
+    Args:
+        match_lineup_id: Resolved lineup entry of the exclusion, if any.
+        candidate_ids: Ranked candidate lineup entries of the exclusion.
+        pass2_reasons: Review reasons Pass 2 added to the exclusion (no event-level reasons).
+    """
+    if match_lineup_id is not None:
+        return match_lineup_id
+    if set(pass2_reasons) != {REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS} or not candidate_ids:
+        return None
+    return candidate_ids[0]
 
 
 def collect_attributed_exclusions(

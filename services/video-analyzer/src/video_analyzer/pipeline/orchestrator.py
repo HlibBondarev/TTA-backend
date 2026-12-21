@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from video_analyzer.config import Settings
 from video_analyzer.debug.recorder import ReplayRecorder
@@ -98,6 +98,8 @@ from video_analyzer.pass2.goalkeeper_attribution import (
     GoalkeeperRules,
     attribute_goalkeeper,
     collect_attributed_exclusions,
+    event_review_reasons,
+    exclusion_actor_id,
 )
 from video_analyzer.pass2.lineup_matcher import (
     ActorEvidence,
@@ -1050,7 +1052,17 @@ class VideoAnalysisOrchestrator:
         return decisions
 
     @staticmethod
+    def _exclusion_actor(candidate: Pass1EventCandidate, event: DraftEvent) -> UUID | None:
+        """Lineup entry a finished event counts against if it is an exclusion (#235)."""
+        return exclusion_actor_id(
+            event.match_lineup_id,
+            [item.match_lineup_id for item in event.candidate_lineup_ids],
+            set(event.review_reasons) - set(event_review_reasons(candidate)),
+        )
+
+    @classmethod
     def _goalkeeper_context(
+        cls,
         prepared: list[_PreparedEvent],
         finished: Mapping[int, DraftEvent],
         ctx: _Pass2Context,
@@ -1058,7 +1070,10 @@ class VideoAnalysisOrchestrator:
         """Lineup, hint, attributed exclusions and stoppages shared by the goalkeeper events."""
         analysis = ctx.analysis
         resolved = [
-            (prepared[position].candidate, event.match_lineup_id)
+            (
+                prepared[position].candidate,
+                cls._exclusion_actor(prepared[position].candidate, event),
+            )
             for position, event in finished.items()
         ]
         return GoalkeeperContext(

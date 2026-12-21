@@ -405,6 +405,57 @@ def test_field_events_and_neutral_profile_are_not_restricted_by_the_goalkeeper_g
     assert neutral_outcome.match_lineup_id is not None
 
 
+# ------------------------------------------------------------ non-possession actors (#235)
+
+
+def test_water_polo_non_possession_actor_events() -> None:
+    profile = WaterPoloProfile()
+
+    assert profile.non_possession_actor_event_ids == frozenset(
+        {
+            wp.SPRINT_LOST,
+            wp.PLAYER_BEATEN,
+            wp.FIELD_BLOCK,
+            wp.EXCLUSION,
+            wp.EXCLUSION_EARNED,
+            wp.PENALTY_COMMITTED,
+            wp.PENALTY_EARNED,
+            wp.OFFENSIVE_FOUL,
+            wp.RED_CARD_18S,
+            wp.RED_CARD_4MIN,
+            wp.RED_CARD_PENALTY,
+        }
+    )
+    assert profile.is_non_possession_actor_event(wp.SPRINT_LOST)
+    for event_id in (wp.SPRINT_WON, wp.STEAL, wp.BALL_UNDER):
+        assert not profile.is_non_possession_actor_event(event_id)
+
+
+def test_non_possession_actor_events_exclude_ball_actions_and_goalkeeper_events() -> None:
+    profile = WaterPoloProfile()
+
+    assert profile.non_possession_actor_event_ids.isdisjoint(profile.ball_action_event_ids)
+    assert profile.non_possession_actor_event_ids.isdisjoint(profile.goalkeeper_event_ids)
+
+
+def test_sprint_lost_and_ball_under_do_not_refine_the_event_time() -> None:
+    profile = WaterPoloProfile()
+
+    # Ball actions also move the Pass 2 time to a ball release, which neither event has.
+    assert not profile.is_ball_action_event(wp.SPRINT_LOST)
+    assert not profile.is_ball_action_event(wp.BALL_UNDER)
+
+
+def test_default_profile_has_no_non_possession_actor_events() -> None:
+    profile = DefaultProfile()
+
+    assert profile.non_possession_actor_event_ids == frozenset()
+    assert not any(
+        profile.is_non_possession_actor_event(event_id)
+        for event_id in wp.SYSTEM_EVENT_DEFINITION_IDS
+    )
+
+
 # ------------------------------------------------------------ field-only role gate
 
 
