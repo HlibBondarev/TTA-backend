@@ -74,7 +74,7 @@ Every implementation PR follows the repository rules and workflows in [`.agents/
 - Validate via offline replay against saved `v5` artifacts plus `pytest`, `ruff check`, and `ruff format --check`.
 
 #### PR 1.2 — Pass 1 True `4 fps`, `Shot Blocked`, and Tiered Verifier
-- Pass `VideoMetadata(fps=mezzanine_fps)` when uploading chunks in [`pass1/gemini_client.py`](../services/video-analyzer/src/video_analyzer/pass1/gemini_client.py) so Gemini samples at `4 fps` instead of defaulting to `1 fps`.
+- Wrap the uploaded file reference in a `types.Part` with `video_metadata=types.VideoMetadata(fps=mezzanine_fps)` on the `generate_content` request in [`pass1/gemini_client.py`](../services/video-analyzer/src/video_analyzer/pass1/gemini_client.py) (following the verifier's `Part` pattern rather than `files.upload`) so Gemini samples at `4 fps` instead of defaulting to `1 fps`.
 - Fix `_SHOT_OUTCOME_RULE` in [`sport/profile.py`](../services/video-analyzer/src/video_analyzer/sport/profile.py) to separate `Shot Blocked` (field-player block) from `Missed Shot` (off-target shot), and extend `_GOAL_SIDE_RULES` to `Field Block`, `Shot Blocked`, `Penalty Earned`, and `Penalty Committed`.
 - Route routine anchors and non-conflicting single events in the Verifier to `gemini-3.8-flash` (`120 RPM`), keeping `gemini-4-hydrogen` for conflicting event clusters (~2x faster and ~50% lower Verifier cost).
 
