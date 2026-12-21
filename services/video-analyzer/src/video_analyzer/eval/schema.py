@@ -296,6 +296,7 @@ class EvalDraftEvent(CamelCaseModel):
     id: UUID | None = None
     video_time_sec: float
     event_definition_id: UUID
+    event_name: str | None = None
     resolved_cap_number: int | None = None
     period_number: int | None = None
     needs_review: bool | None = None

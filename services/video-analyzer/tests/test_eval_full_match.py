@@ -16,11 +16,14 @@ from pydantic import ValidationError
 
 from video_analyzer.cli import main as cli_main
 from video_analyzer.eval.full_match import (
+    EventTypeMetrics,
     FullMatchReport,
     MatchMode,
+    Ratio,
     available_match_modes,
     evaluate_full_match,
     format_full_match_report,
+    pair_events_by_time,
     period_at,
 )
 from video_analyzer.eval.schema import (
@@ -29,7 +32,7 @@ from video_analyzer.eval.schema import (
     GroundTruthLabels,
     parse_labels,
 )
-from video_analyzer.eval.scoring import DEFAULT_TOLERANCE_SEC
+from video_analyzer.eval.scoring import DEFAULT_TOLERANCE_SEC, match_by_time
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "eval"
 TRUTH_FIXTURE = FIXTURES / "synthetic_full_match_ground_truth.json"
@@ -528,3 +531,189 @@ def test_json_out_resolution_failure_exits_with_code_2(
 
     assert _write_json_report(str(tmp_path / "report.json"), {"ok": 1}) == 2
     assert "cannot write JSON report" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------------------------
+# Type-aware time matching and per-type metrics (#234)
+# --------------------------------------------------------------------------------------------
+
+ASSIST = "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f58"
+GOAL = "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f57"
+GOAL_CONCEDED = "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f72"
+PLAYER_BEATEN = "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f68"
+SHOT_ON_GOAL = "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f54"
+BAD_PASS = "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f65"
+EXCLUSION = "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f73"
+DRAWN_EXCLUSION = "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f53"
+FAST_TRANSITION = "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f59"
+
+NamedEvent = tuple[float, str, str | None]
+"""``(videoTimeSec, eventDefinitionId, name)``: ``shortName`` in labels, ``eventName`` in drafts."""
+
+
+def _truth_of(*events: NamedEvent) -> FullMatchGroundTruth:
+    return FullMatchGroundTruth.model_validate(
+        {
+            "schemaVersion": "1.0-ground-truth",
+            "groundTruthEvents": [
+                {"source": f"gt_{idx}", "videoTimeSec": time, "eventDefinitionId": definition}
+                | ({"shortName": name} if name else {})
+                for idx, (time, definition, name) in enumerate(events)
+            ],
+        }
+    )
+
+
+def _draft_of(*events: NamedEvent) -> EvalDraft:
+    return EvalDraft.model_validate(
+        {
+            "events": [
+                {"videoTimeSec": time, "eventDefinitionId": definition, "eventName": name}
+                for time, definition, name in events
+            ]
+        }
+    )
+
+
+def _old_pure_time_pairs(draft: EvalDraft, truth: FullMatchGroundTruth) -> dict[int, int]:
+    """The single-pass pairing ``time`` mode used before #234, kept to document the fix."""
+    return dict(
+        match_by_time(
+            [event.video_time_sec for event in draft.events],
+            [label.video_time_sec for label in truth.ground_truth_events],
+            DEFAULT_TOLERANCE_SEC,
+        )
+    )
+
+
+def test_time_mode_pairs_close_assist_and_goal_by_type_instead_of_cross_swapping() -> None:
+    draft = _draft_of((690.0, ASSIST, "Assist"), (693.0, GOAL, "Goal"))
+    truth = _truth_of((692.75, ASSIST, "A"), (694.0, GOAL, "G"))
+    assert _old_pure_time_pairs(draft, truth) == {0: 1, 1: 0}
+
+    assert pair_events_by_time(draft, truth, DEFAULT_TOLERANCE_SEC).pairs == {0: 0, 1: 1}
+    events = evaluate_full_match(draft, truth, match_mode=MatchMode.TIME).events
+    assert _pair(events.exact_row_level) == (2, 2)
+    assert _pair(events.real_event_precision) == (2, 2)
+
+
+def test_time_mode_goal_conceded_takes_its_own_label_not_the_closer_player_beaten() -> None:
+    draft = _draft_of((1930.5, GOAL_CONCEDED, "Goal"))
+    truth = _truth_of((1931.0, PLAYER_BEATEN, "PB"), (1931.5, GOAL_CONCEDED, "GC"))
+    assert _old_pure_time_pairs(draft, truth) == {0: 0}
+
+    assert pair_events_by_time(draft, truth, DEFAULT_TOLERANCE_SEC).pairs == {0: 1}
+    events = evaluate_full_match(draft, truth, match_mode=MatchMode.TIME).events
+    assert _pair(events.exact_row_level) == (1, 1)
+    assert _pair(events.any_label_recall) == (1, 2)
+
+
+def test_time_mode_fallback_pass_still_pairs_a_misclassified_event() -> None:
+    draft = _draft_of((100.0, SHOT_ON_GOAL, "Shot on Goal"), (300.0, GOAL, "Goal"))
+    truth = _truth_of((101.0, BAD_PASS, "BP"), (301.0, GOAL, "G"))
+
+    assert pair_events_by_time(draft, truth, DEFAULT_TOLERANCE_SEC).pairs == {0: 0, 1: 1}
+    events = evaluate_full_match(draft, truth, match_mode=MatchMode.TIME).events
+    assert _pair(events.exact_row_level) == (1, 2)
+    assert _pair(events.real_event_precision) == (2, 2)
+    assert _pair(events.any_label_recall) == (2, 2)
+
+
+def test_time_mode_fallback_only_uses_events_left_over_by_the_exact_pass() -> None:
+    # The shot is closest to the goal label, but the goal row claims it in the exact pass.
+    draft = _draft_of((10.0, GOAL, "Goal"), (11.9, SHOT_ON_GOAL, "Shot on Goal"))
+    truth = _truth_of((12.0, GOAL, "G"))
+
+    assert pair_events_by_time(draft, truth, DEFAULT_TOLERANCE_SEC).pairs == {0: 0}
+
+
+def test_time_mode_exact_pass_is_deterministic_on_equal_distances() -> None:
+    draft = _draft_of((9.0, GOAL, "Goal"), (11.0, GOAL, "Goal"))
+    truth = _truth_of((10.0, GOAL, "G"))
+
+    assert pair_events_by_time(draft, truth, DEFAULT_TOLERANCE_SEC).pairs == {0: 0}
+
+
+def _per_type_report() -> FullMatchReport:
+    draft = _draft_of(
+        (10.0, GOAL, "Goal"),
+        (50.0, GOAL, "Goal"),
+        (80.0, FAST_TRANSITION, "Fast Transition"),
+    )
+    truth = _truth_of(
+        (10.5, GOAL, "G"),
+        (30.0, EXCLUSION, "E"),
+        (120.0, DRAWN_EXCLUSION, "DA"),
+    )
+    return evaluate_full_match(draft, truth, match_mode=MatchMode.TIME)
+
+
+def test_per_type_metrics_cover_predicted_only_and_labeled_only_types() -> None:
+    by_type = _per_type_report().events.by_type
+
+    assert [metrics.display_name for metrics in by_type] == [
+        "G (Goal)",
+        "DA",
+        "E",
+        "Fast Transition",
+    ]
+    goal, drawn, exclusion, transition = by_type
+    assert (goal.predicted, goal.labeled, goal.exact) == (2, 1, 1)
+    assert (_pair(goal.precision), _pair(goal.recall)) == ((1, 2), (1, 1))
+    # Labeled but never predicted: precision has no denominator.
+    assert (exclusion.predicted, exclusion.labeled, exclusion.exact) == (0, 1, 0)
+    assert exclusion.precision == Ratio(numerator=0, denominator=0, value=None)
+    assert exclusion.recall.value == 0.0
+    assert drawn.name is None
+    # Predicted but never labeled: recall has no denominator.
+    assert (transition.predicted, transition.labeled, transition.exact) == (1, 0, 0)
+    assert transition.recall.value is None
+    assert transition.short_name is None
+    assert transition.event_definition_id == FAST_TRANSITION
+
+
+def test_per_type_metrics_are_rendered_and_serialized() -> None:
+    report = _per_type_report()
+
+    text = format_full_match_report(report)
+    assert "  Exact type by event type:\n    G (Goal)" in text
+    for fragment in (
+        "G (Goal)           2 pred    1 GT   precision 50.0% (1/2)      recall 100.0% (1/1)",
+        "E                  0 pred    1 GT   precision n/a (0/0)        recall 0.0% (0/1)",
+        "Fast Transition    1 pred    0 GT   precision 0.0% (0/1)       recall n/a (0/0)",
+    ):
+        assert fragment in text
+
+    payload = report.to_dict()
+    json.dumps(payload, allow_nan=False)
+    assert payload["events"]["by_type"][0] == {
+        "event_definition_id": GOAL,
+        "short_name": "G",
+        "name": "Goal",
+        "predicted": 2,
+        "labeled": 1,
+        "exact": 1,
+        "precision": {"numerator": 1, "denominator": 2, "value": 0.5},
+        "recall": {"numerator": 1, "denominator": 1, "value": 1.0},
+    }
+
+
+def test_per_type_metrics_render_none_without_events() -> None:
+    report = evaluate_full_match(_draft_of(), _truth_of(), match_mode=MatchMode.TIME)
+
+    assert report.events.by_type == ()
+    assert "  Exact type by event type:   none" in format_full_match_report(report)
+
+
+def test_per_type_display_name_falls_back_to_the_definition_id() -> None:
+    metrics = EventTypeMetrics(
+        event_definition_id=GOAL,
+        short_name=None,
+        name=None,
+        predicted=0,
+        labeled=0,
+        exact=0,
+        precision=Ratio.of(0, 0),
+        recall=Ratio.of(0, 0),
+    )
+    assert metrics.display_name == GOAL
