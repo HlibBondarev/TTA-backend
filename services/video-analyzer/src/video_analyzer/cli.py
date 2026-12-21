@@ -309,7 +309,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Full-match ground truth only: 'mapped' uses the coach's draftEventId mapping, "
-            "'time' matches greedily by time. Default: both when the mapping resolves, else time."
+            "'time' matches greedily by time, same event type first. Default: both when the "
+            "mapping resolves, else time."
         ),
     )
     evaluate_cmd.add_argument(

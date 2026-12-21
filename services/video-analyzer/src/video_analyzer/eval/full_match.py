@@ -5,7 +5,17 @@ Event matching modes
 * ``mapped``: draft events are paired with ground-truth events through the coach's
   ``v3ModelComparisons[].draftEventId`` mapping. Rows marked ``isFalsePositive`` and draft events
   absent from the mapping are unmatched.
-* ``time``: one-to-one greedy matching by time only (closest pair first, within the tolerance).
+* ``time``: one-to-one greedy matching by time within the tolerance, in two passes. Pass 1 pairs
+  only events with the same ``eventDefinitionId`` (closest ``abs(dt)`` first, ties broken by draft
+  index then ground-truth index). Pass 2 pairs the remaining draft and ground-truth events by
+  time regardless of type, so a misclassified event still counts for ``real_event_precision``
+  and ``any_label_recall``.
+
+  Migration note (#234): ``time`` mode used to be a single pure-time pass. A closer wrong-type
+  neighbour could then steal an exact-type match (e.g. a ``Goal`` released 0.25 s after the
+  labeled ``Assist`` took the ``Assist`` label and left the ``Assist`` row 4 s away from the
+  ``Goal`` label). Exact-type metrics in ``time`` mode are therefore not directly comparable with
+  reports produced before #234; re-score older drafts offline for apples-to-apples numbers.
 
 Event metrics (a "row" is one draft event; every ratio's denominator is shown in the report)
 ------------------------------------------------------------------------------------------
@@ -17,6 +27,9 @@ Event metrics (a "row" is one draft event; every ratio's denominator is shown in
 * ``exact_by_period`` groups rows by ground-truth period (the matched event's period, the
   mapping's period for false-positive rows, else the labeled period containing the draft time).
 * ``period_label`` = rows whose draft ``periodNumber`` equals that ground-truth period / rows.
+* ``by_type``: per ``eventDefinitionId``, exact-type ``precision`` = exact rows of the type /
+  rows predicted as the type, and ``recall`` = exact rows of the type / ground-truth events of
+  the type. Sorted by labeled count, then predicted count (both descending), then display name.
 * ``auto_confirm_precision`` = auto-confirmed rows (``needsReview`` is false) that are exact and
   whose cap is accepted (when the label has one) / **all** auto-confirmed rows.
 * ``cap_accuracy`` = matched rows whose ``resolvedCapNumber`` is the labeled cap or one of the
@@ -63,7 +76,11 @@ from video_analyzer.eval.schema import (
     GroundTruthEvent,
     GroundTruthPeriod,
 )
-from video_analyzer.eval.scoring import DEFAULT_TOLERANCE_SEC, match_by_time
+from video_analyzer.eval.scoring import (
+    DEFAULT_TOLERANCE_SEC,
+    match_by_time,
+    match_by_time_in_passes,
+)
 from video_analyzer.schemas.draft import TimeAnchorType
 from video_analyzer.verifier.models import GOAL_CAUSE_BACKTRACKED_REASON
 
@@ -132,6 +149,31 @@ class OffsetStats:
 
 
 @dataclass(frozen=True, slots=True)
+class EventTypeMetrics:
+    """Exact-type precision and recall of one event definition."""
+
+    event_definition_id: str
+    short_name: str | None
+    """Ground-truth ``shortName`` of the definition, e.g. ``GC`` (``None`` when unlabeled)."""
+    name: str | None
+    """Draft ``eventName`` of the definition, e.g. ``Goal`` (``None`` when never predicted)."""
+    predicted: int
+    labeled: int
+    exact: int
+    precision: Ratio
+    """Exact rows of this type / draft rows predicted as this type."""
+    recall: Ratio
+    """Exact rows of this type / ground-truth events of this type."""
+
+    @property
+    def display_name(self) -> str:
+        """``GC (Goal)``, ``GC``, ``Goal`` or the definition id, whichever names are known."""
+        if self.short_name and self.name:
+            return f"{self.short_name} ({self.name})"
+        return self.short_name or self.name or self.event_definition_id
+
+
+@dataclass(frozen=True, slots=True)
 class EventMetrics:
     """Event-level type, recall, precision and period metrics."""
 
@@ -145,6 +187,8 @@ class EventMetrics:
     any_label_recall: Ratio
     exact_by_period: dict[str, Ratio]
     period_label: Ratio
+    by_type: tuple[EventTypeMetrics, ...] = ()
+    """Per-definition exact-type precision and recall (see the module docstring for the order)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -265,11 +309,26 @@ def pair_events_mapped(draft: EvalDraft, truth: FullMatchGroundTruth) -> EventPa
 def pair_events_by_time(
     draft: EvalDraft, truth: FullMatchGroundTruth, tolerance_sec: float
 ) -> EventPairing:
-    """Pair events one-to-one by time only (closest first, within the tolerance)."""
-    pairs = match_by_time(
+    """Pair events one-to-one by time within the tolerance, same event type first.
+
+    Pass 1 pairs only draft and ground-truth events with the same ``eventDefinitionId``; pass 2
+    pairs the events left over by time alone. Both passes are greedy, closest ``abs(dt)`` first,
+    with ties broken by draft index then ground-truth index.
+
+    Migration note (#234): before this change ``time`` mode was a single pure-time pass, so a
+    closer wrong-type neighbour could steal an exact-type match; exact-type metrics of earlier
+    ``time`` reports are not directly comparable.
+    """
+    labels = truth.ground_truth_events
+
+    def same_type(draft_idx: int, truth_idx: int) -> bool:
+        return _is_exact(draft.events[draft_idx], labels[truth_idx])
+
+    pairs = match_by_time_in_passes(
         [event.video_time_sec for event in draft.events],
-        [event.video_time_sec for event in truth.ground_truth_events],
+        [label.video_time_sec for label in labels],
         tolerance_sec,
+        passes=(same_type, None),
     )
     return EventPairing(pairs=dict(pairs), unmatched_row_periods={})
 
@@ -394,6 +453,59 @@ def _exact_by_period(row_periods: Sequence[int | None], exact: set[int]) -> dict
     return {key: Ratio.of(hits[key], rows[key]) for key in ordered}
 
 
+def _first_names(named: Iterable[tuple[UUID, str | None]]) -> dict[UUID, str]:
+    """Map each definition id to its first non-empty name."""
+    names: dict[UUID, str] = {}
+    for definition_id, name in named:
+        if name:
+            names.setdefault(definition_id, name)
+    return names
+
+
+def _type_sort_key(metrics: EventTypeMetrics) -> tuple[int, int, str, str]:
+    return (
+        -metrics.labeled,
+        -metrics.predicted,
+        metrics.display_name.casefold(),
+        metrics.event_definition_id,
+    )
+
+
+def score_event_types(
+    draft: EvalDraft, truth: FullMatchGroundTruth, exact: Iterable[int]
+) -> tuple[EventTypeMetrics, ...]:
+    """Exact-type precision and recall per event definition, most labeled first.
+
+    Args:
+        draft: The scored draft.
+        truth: The ground truth it is scored against.
+        exact: Draft event indices paired with a ground-truth event of the same definition.
+
+    Returns:
+        One entry per definition that is predicted or labeled at least once.
+    """
+    labels = truth.ground_truth_events
+    predicted = Counter(event.event_definition_id for event in draft.events)
+    labeled = Counter(label.event_definition_id for label in labels)
+    hits = Counter(draft.events[draft_idx].event_definition_id for draft_idx in exact)
+    short_names = _first_names((label.event_definition_id, label.short_name) for label in labels)
+    names = _first_names((event.event_definition_id, event.event_name) for event in draft.events)
+    metrics = (
+        EventTypeMetrics(
+            event_definition_id=str(definition_id),
+            short_name=short_names.get(definition_id),
+            name=names.get(definition_id),
+            predicted=predicted[definition_id],
+            labeled=labeled[definition_id],
+            exact=hits[definition_id],
+            precision=Ratio.of(hits[definition_id], predicted[definition_id]),
+            recall=Ratio.of(hits[definition_id], labeled[definition_id]),
+        )
+        for definition_id in predicted.keys() | labeled.keys()
+    )
+    return tuple(sorted(metrics, key=_type_sort_key))
+
+
 def score_events(
     draft: EvalDraft,
     truth: FullMatchGroundTruth,
@@ -422,6 +534,7 @@ def score_events(
         any_label_recall=Ratio.of(matched, labeled),
         exact_by_period=_exact_by_period(row_periods, exact),
         period_label=Ratio.of(period_correct, predicted),
+        by_type=score_event_types(draft, truth, exact),
     )
 
 
@@ -693,7 +806,7 @@ def evaluate_full_match(
         draft: Lenient view of the draft JSON produced by ``tta-video-analyzer analyze``.
         truth: Coach-verified full-match ground truth.
         tolerance_sec: Time tolerance for time matching and for the strict exact-type metric.
-        match_mode: ``mapped`` (coach mapping) or ``time`` (greedy by time).
+        match_mode: ``mapped`` (coach mapping) or ``time`` (greedy by time, same type first).
 
     Returns:
         The full metric report for the requested mode.
@@ -753,7 +866,21 @@ def _event_lines(events: EventMetrics) -> list[str]:
         f"  Any-label recall:           {events.any_label_recall.render()}",
         f"  Exact type by GT period:    {by_period or 'n/a'}",
         f"  Period label correct:       {events.period_label.render()}",
+        *_event_type_lines(events.by_type),
     ]
+
+
+def _event_type_lines(by_type: Sequence[EventTypeMetrics]) -> list[str]:
+    """Per-type table: predicted and labeled counts, exact-type precision and recall."""
+    if not by_type:
+        return [f"  {'Exact type by event type:':<28}none"]
+    width = max(len(metrics.display_name) for metrics in by_type) + 1
+    rows = [
+        f"    {metrics.display_name:<{width}}{metrics.predicted:>4} pred {metrics.labeled:>4} GT"
+        f"   precision {metrics.precision.render():<16} recall {metrics.recall.render()}"
+        for metrics in by_type
+    ]
+    return ["  Exact type by event type:", *rows]
 
 
 def _anchor_lines(anchors: AnchorMetrics) -> list[str]:

@@ -12,7 +12,12 @@ from pydantic import ValidationError
 
 from video_analyzer.cli import main as cli_main
 from video_analyzer.eval.schema import EvalDraft, GroundTruthLabels
-from video_analyzer.eval.scoring import evaluate_draft, format_report, match_by_time
+from video_analyzer.eval.scoring import (
+    evaluate_draft,
+    format_report,
+    match_by_time,
+    match_by_time_in_passes,
+)
 
 SERVICE_ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "eval"
@@ -86,6 +91,32 @@ def test_matching_is_one_to_one_closest_first_and_deterministic() -> None:
 
     # Optimal-by-distance greedy assignment across several items.
     assert match_by_time([1.0, 5.0, 9.0], [5.5, 9.4, 100.0], tolerance_sec=2.0) == [(1, 0), (2, 1)]
+
+
+def test_matching_in_passes_gives_earlier_passes_priority_over_closer_pairs() -> None:
+    kinds_pred, kinds_label = ["a", "b"], ["a", "b"]
+
+    def same_kind(p_idx: int, l_idx: int) -> bool:
+        return kinds_pred[p_idx] == kinds_label[l_idx]
+
+    # Pure time pairing cross-swaps: prediction 1 takes label 0 (0.25 s) before anything else.
+    assert match_by_time([10.0, 13.0], [12.75, 14.0], tolerance_sec=5.0) == [(0, 1), (1, 0)]
+    # A same-kind first pass keeps each prediction on the label of its own kind.
+    assert match_by_time_in_passes(
+        [10.0, 13.0], [12.75, 14.0], tolerance_sec=5.0, passes=(same_kind, None)
+    ) == [(0, 0), (1, 1)]
+
+
+def test_matching_in_passes_only_pairs_leftovers_in_later_passes() -> None:
+    def never(p_idx: int, l_idx: int) -> bool:
+        return False
+
+    # The fallback pass pairs what the first pass left over, with the usual tie-breaking.
+    assert match_by_time_in_passes([8.0, 12.0], [10.0], 3.0, passes=(never, None)) == [(0, 0)]
+    # With only a first pass that accepts nothing, nothing is paired.
+    assert match_by_time_in_passes([10.0], [10.0], 3.0, passes=(never,)) == []
+    # A single ``None`` pass is plain time matching.
+    assert match_by_time_in_passes([9.0, 10.2], [10.0], 3.0, passes=(None,)) == [(1, 0)]
 
 
 def test_anchor_matching_requires_same_type_and_period() -> None:

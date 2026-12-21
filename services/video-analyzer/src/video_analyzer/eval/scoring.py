@@ -6,6 +6,9 @@ Full-match ground truth (``schemaVersion: "1.0-ground-truth"``) is scored by
 Metric definitions
 ------------------
 * Events are matched one-to-one by time only (greedy, closest pair first, within the tolerance).
+  Full-match ``time`` mode instead runs a same-type pass first (see
+  :func:`match_by_time_in_passes`); clip-format scoring keeps pure time matching so that
+  ``label_accuracy`` still measures how often the closest event has the right type.
 * ``event_precision`` = matched / predicted events; ``event_recall`` = matched / labeled events.
 * ``label_accuracy`` = matched pairs whose ``eventDefinitionId`` is equal / matched pairs.
 * ``anchor_accuracy`` = labeled anchors matched by type (and period when both are known) within
@@ -102,6 +105,52 @@ def match_by_time(
         used_pred.add(p_idx)
         used_label.add(l_idx)
         pairs.append((p_idx, l_idx))
+    return sorted(pairs)
+
+
+PairPredicate = Callable[[int, int], bool]
+"""``(predicted_index, labeled_index) -> bool``: whether a pair may be matched."""
+
+
+def _unpaired_and(
+    is_compatible: PairPredicate | None, used_pred: set[int], used_label: set[int]
+) -> PairPredicate:
+    def allowed(p_idx: int, l_idx: int) -> bool:
+        if p_idx in used_pred or l_idx in used_label:
+            return False
+        return is_compatible is None or is_compatible(p_idx, l_idx)
+
+    return allowed
+
+
+def match_by_time_in_passes(
+    predicted_times: Sequence[float],
+    labeled_times: Sequence[float],
+    tolerance_sec: float,
+    passes: Sequence[PairPredicate | None],
+) -> list[tuple[int, int]]:
+    """Run :func:`match_by_time` once per pass, each over the still-unpaired items only.
+
+    Earlier passes take priority: a pair accepted by pass ``n`` can never be taken by a closer
+    pair of a later pass. Each pass is greedy and deterministic like :func:`match_by_time`;
+    ``None`` accepts every pair within the tolerance.
+
+    Returns:
+        ``(predicted_index, labeled_index)`` pairs of every pass, sorted by predicted index.
+    """
+    used_pred: set[int] = set()
+    used_label: set[int] = set()
+    pairs: list[tuple[int, int]] = []
+    for is_compatible in passes:
+        pass_pairs = match_by_time(
+            predicted_times,
+            labeled_times,
+            tolerance_sec,
+            is_compatible=_unpaired_and(is_compatible, used_pred, used_label),
+        )
+        used_pred.update(p_idx for p_idx, _ in pass_pairs)
+        used_label.update(l_idx for _, l_idx in pass_pairs)
+        pairs.extend(pass_pairs)
     return sorted(pairs)
 
 
