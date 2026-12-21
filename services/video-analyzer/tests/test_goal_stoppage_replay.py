@@ -15,10 +15,13 @@ import pytest
 from video_analyzer.cli import main as cli_main
 from video_analyzer.debug.models import (
     StagesArtifact,
+    VerdictArtifactRecord,
     VerdictsArtifact,
     stages_path,
     verdicts_path,
 )
+from video_analyzer.eval.full_match import MatchMode, evaluate_full_match
+from video_analyzer.eval.goal_cause_replay import load_full_match_truth
 from video_analyzer.eval.goal_stoppage_replay import (
     SOURCE_DRAFT_WARNINGS,
     SOURCE_VERDICTS,
@@ -26,7 +29,7 @@ from video_analyzer.eval.goal_stoppage_replay import (
     replay_goal_stoppages,
     too_short_stoppages,
 )
-from video_analyzer.eval.schema import FullMatchGroundTruth
+from video_analyzer.eval.schema import EvalDraft, FullMatchGroundTruth
 from video_analyzer.pass1.models import Pass1AnchorCandidate
 from video_analyzer.pass1.stoppage_plausibility import (
     STOPPAGE_TOO_SHORT,
@@ -41,9 +44,15 @@ from video_analyzer.verifier.models import (
     FINAL_SCORE_MISMATCH_REASON,
     GOAL_WITHOUT_STOPPAGE_REASON,
     SHORT_GOAL_STOPPAGE_REASON,
+    VerdictKind,
+    VerdictStatus,
 )
 
 PROFILE = WaterPoloProfile()
+ROOT = Path(__file__).resolve().parents[1]
+V5_DRAFT = ROOT / "output" / "full_match_v5_draft.json"
+V5_DEBUG_DIR = ROOT / "debug" / "full_match_v5"
+FULL_MATCH_TRUTH = ROOT / "eval_labels" / "full_match_ground_truth.json"
 COMMAND = "replay-goal-stoppages"
 DRAFT_FILE = "draft.json"
 LABELS_FILE = "labels.json"
@@ -650,12 +659,26 @@ def _refined_draft() -> dict[str, Any]:
     }
 
 
-def _kept_verdicts(reason: str | None) -> VerdictsArtifact:
-    """Keep verdicts of the 101.0-110.0 s stoppage, whose start has the given reason."""
+def _kept_verdicts(reason: str | None, **end_verdict: Any) -> VerdictsArtifact:
+    """Keep verdicts of the 101.0-110.0 s and the dropped 1119.0-1125.0 s stoppage.
+
+    The first start has the given reason; ``end_verdict`` changes the verdict of both ends. A
+    ``moved_sec`` there is how far the verdict moved the end to its final time.
+    """
     base = _verdicts(0.95).verdicts[0]
-    start = base.model_copy(update={"video_time_sec": 101.0, "stoppage_reason": reason})
-    end = base.model_copy(update={"video_time_sec": 110.0, "label": "StoppageEnd"})
-    return VerdictsArtifact(job_id=uuid4(), verifier_enabled=True, verdicts=[start, end])
+    moved_sec = end_verdict.pop("moved_sec", 0.0)
+
+    def end(final_sec: float) -> VerdictArtifactRecord:
+        times = {"video_time_sec": final_sec - moved_sec, "final_video_time_sec": final_sec}
+        return base.model_copy(update={"label": "StoppageEnd", **times, **end_verdict})
+
+    verdicts = [
+        base.model_copy(update={"video_time_sec": 101.0, "stoppage_reason": reason}),
+        end(110.0),
+        base.model_copy(update={"video_time_sec": 1119.0}),
+        end(1125.0),
+    ]
+    return VerdictsArtifact(job_id=uuid4(), verifier_enabled=True, verdicts=verdicts)
 
 
 def _anchor_times(draft: dict[str, Any]) -> list[float]:
@@ -737,6 +760,76 @@ def test_a_real_refinement_warning_can_be_rebuilt() -> None:
     assert [(a.type, a.video_time_sec, a.period_number) for a in rebuilt] == [
         (a.type, a.video_time_sec, a.period_number) for a in result.dropped
     ]
+
+
+def _too_short_flags(draft: dict[str, Any], verdicts: VerdictsArtifact | None = None) -> list[bool]:
+    return [anchor.verified for anchor in too_short_stoppages(draft, verdicts)]
+
+
+@pytest.mark.parametrize(
+    "end_verdict",
+    [{"verdict": VerdictKind.KEEP}, {"verdict": VerdictKind.RETIME, "moved_sec": 2.0}],
+    ids=["keep", "accepted-retime"],
+)
+def test_a_confirmed_stoppage_end_drops_the_goal(end_verdict: dict[str, Any]) -> None:
+    verdicts = _kept_verdicts("goal", **end_verdict)
+
+    replay = replay_goal_stoppages(_refined_draft(), PROFILE, verdicts=verdicts)
+
+    assert _too_short_flags(_refined_draft(), verdicts) == [True, True]
+    assert [g.video_time_sec for g in replay.goals if g.action == "dropped"] == [99.5, 1118.0]
+    assert [anchor.video_time_sec for anchor in replay.removed_anchors] == [101.0, 110.0]
+
+
+@pytest.mark.parametrize(
+    "end_verdict",
+    [
+        {"status": VerdictStatus.MISSING, "verdict": None},
+        {"status": VerdictStatus.SKIPPED, "verdict": None},
+        {"status": VerdictStatus.SKIPPED, "verdict": VerdictKind.KEEP},
+        {"verdict": VerdictKind.RELABEL},
+        # The pipeline keeps the end of a rejected re-time at its time, unverified.
+        {"verdict": VerdictKind.RETIME, "moved_sec": 0.0},
+    ],
+    ids=["missing", "skipped", "skipped-with-keep", "relabel", "rejected-retime"],
+)
+def test_an_unconfirmed_stoppage_end_only_flags_the_goal(end_verdict: dict[str, Any]) -> None:
+    verdicts = _kept_verdicts("goal", **end_verdict)
+
+    replay = replay_goal_stoppages(_refined_draft(), PROFILE, verdicts=verdicts)
+
+    assert _too_short_flags(_refined_draft(), verdicts) == [True, False]
+    outcomes = {g.video_time_sec: (g.action, g.reasons) for g in replay.goals}
+    assert outcomes[99.5] == ("flagged", (SHORT_GOAL_STOPPAGE_REASON,))
+    assert outcomes[1118.0] == ("flagged", (GOAL_WITHOUT_STOPPAGE_REASON,))
+    assert replay.removed_anchors == []
+    assert _anchor_times(replay.draft) == _anchor_times(_refined_draft())
+
+
+def test_verdicts_of_a_disabled_verifier_confirm_no_stoppage() -> None:
+    disabled = VerdictsArtifact(job_id=uuid4(), verifier_enabled=False, verdicts=[])
+
+    replay = replay_goal_stoppages(_refined_draft(), PROFILE, verdicts=disabled)
+
+    assert _too_short_flags(_refined_draft(), disabled) == [False, False]
+    assert not any(goal.action == "dropped" for goal in replay.goals)
+
+
+@pytest.mark.parametrize(
+    ("metadata", "confirmed"),
+    [({"verifierModel": "gemini-4-hydrogen"}, True), ({"verifierModel": None}, False), ({}, False)],
+    ids=["model", "null", "absent"],
+)
+def test_without_verdicts_the_verifier_model_decides(
+    metadata: dict[str, Any], confirmed: bool
+) -> None:
+    draft = {**_refined_draft(), "modelMetadata": metadata}
+
+    replay = replay_goal_stoppages(draft, PROFILE)
+
+    assert _too_short_flags(draft) == [confirmed, confirmed]
+    dropped = [g.video_time_sec for g in replay.goals if g.action == "dropped"]
+    assert dropped == ([99.5, 1118.0] if confirmed else [])
 
 
 def test_final_score_mismatch_flags_the_excess_goals_and_drops_none() -> None:
@@ -839,3 +932,35 @@ def test_cli_replays_the_post_refinement_check_and_the_final_score(
     summary = json.loads(json_out.read_text(encoding="utf-8"))
     assert len(summary["removedAnchors"]) == 2
     assert summary["goals"][0]["reasons"] == [SHORT_GOAL_STOPPAGE_REASON]
+
+
+@pytest.mark.skipif(
+    not all(p.is_file() for p in (V5_DRAFT, verdicts_path(V5_DEBUG_DIR), FULL_MATCH_TRUTH)),
+    reason="local v5 draft, debug artifacts and ground truth are not committed",
+)
+def test_replay_of_the_local_v5_run_drops_two_false_goals_and_no_real_one(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    draft_out, json_out = tmp_path / "v5.json", tmp_path / "summary.json"
+    replay_args = [COMMAND, "--draft", str(V5_DRAFT), "--debug-dir", str(V5_DEBUG_DIR)]
+    truth_args = ["--labels", str(FULL_MATCH_TRUTH), "--final-score", "5-7"]
+    out_args = ["--draft-out", str(draft_out), "--json-out", str(json_out)]
+
+    assert cli_main([*replay_args, *truth_args, *out_args]) == 0
+
+    summary = json.loads(json_out.read_text(encoding="utf-8"))
+    assert summary["groundTruth"] == {
+        "realGoalsBefore": 12,
+        "realGoalsAfter": 12,
+        "falseGoalsBefore": 5,
+        "falseGoalsAfter": 3,
+    }
+    replayed = json.loads(draft_out.read_text(encoding="utf-8"))
+    assert _times(replayed) == sorted(_times(replayed))
+    truth = load_full_match_truth(FULL_MATCH_TRUTH)
+    recorded = json.loads(V5_DRAFT.read_text(encoding="utf-8"))
+    reports = [
+        evaluate_full_match(EvalDraft.model_validate(draft), truth, match_mode=MatchMode.TIME)
+        for draft in (recorded, replayed)
+    ]
+    assert [report.anchors.false_anchors for report in reports] == [7, 5]

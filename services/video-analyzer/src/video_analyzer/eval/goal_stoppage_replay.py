@@ -15,8 +15,11 @@ The goals that pass are then checked against the refined anchors with
 :func:`reconcile_post_refinement_goals`, again the pipeline's own rule. The draft's anchors are the
 surviving ones; the stoppages the refinement dropped come from its ``STOPPAGE_TOO_SHORT`` warnings.
 A draft does not carry ``stoppage_reason``, so it is read back from the verdicts: without them no
-``goal``-reason stoppage of a dropped goal can be recognized and its anchors stay. Finally the
-optional final score is compared and the events are sorted by time.
+``goal``-reason stoppage of a dropped goal can be recognized and its anchors stay. The verdicts also
+tell which stoppage ends the verifier confirmed, and only those can drop a goal. Without verdicts
+every end counts as confirmed when the draft names a verifier model, which the pipeline writes even
+when the verifier was disabled. Finally the optional final score is compared and the events are
+sorted by time.
 
 Without ground truth the replay only reports what it changed; with ground truth every draft goal
 is matched (either polarity, within the tolerance) to a labelled goal, so the summary tells which
@@ -64,6 +67,7 @@ from video_analyzer.verifier.goal_stoppage import (
 from video_analyzer.verifier.models import (
     FINAL_SCORE_MISMATCH_REASON,
     GOAL_WITHOUT_STOPPAGE_REASON,
+    VerdictKind,
 )
 
 if TYPE_CHECKING:
@@ -231,7 +235,8 @@ def replay_goal_stoppages(
     Args:
         draft: A ``VideoAnalysisDraft`` JSON payload (left unchanged).
         profile: Sport profile holding the goal-stoppage rules.
-        verdicts: The run's verifier verdicts: stoppage judgements and stoppage reasons.
+        verdicts: The run's verifier verdicts: stoppage judgements, stoppage reasons and which
+            stoppage anchors were confirmed.
         truth: Full-match ground truth used to score the goals.
         tolerance_sec: Time tolerance against ``truth``.
         assumed_drop_confidence: Confidence of the drops rebuilt from draft warnings.
@@ -259,8 +264,9 @@ def replay_goal_stoppages(
     check = cross_check_goal_stoppages(events, judgements, profile)
     anchors = draft_anchor_candidates(replayed)
     _restore_stoppage_reasons(anchors, verdicts)
+    _restore_verification(anchors, replayed, verdicts)
     refined = reconcile_post_refinement_goals(
-        check.events, anchors, too_short_stoppages(replayed), profile
+        check.events, anchors, too_short_stoppages(replayed, verdicts), profile
     )
     score_warnings = (
         check_final_score(refined.events, final_score, profile) if final_score is not None else []
@@ -280,8 +286,13 @@ def replay_goal_stoppages(
     return replay
 
 
-def too_short_stoppages(draft: dict[str, Any]) -> list[Pass1AnchorCandidate]:
-    """Stoppage pairs the anchor refinement dropped, rebuilt from the draft's warnings."""
+def too_short_stoppages(
+    draft: dict[str, Any], verdicts: VerdictsArtifact | None = None
+) -> list[Pass1AnchorCandidate]:
+    """Stoppage pairs the anchor refinement dropped, rebuilt from the draft's warnings.
+
+    ``verified`` comes from ``verdicts``; see :func:`_restore_verification`.
+    """
     anchors: list[Pass1AnchorCandidate] = []
     for warning in _warnings(draft):
         if match := _TOO_SHORT_STOPPAGE.match(warning):
@@ -293,7 +304,43 @@ def too_short_stoppages(draft: dict[str, Any]) -> list[Pass1AnchorCandidate]:
                     (end_sec, TimeAnchorType.STOPPAGE_END),
                 )
             ]
+    _restore_verification(anchors, draft, verdicts)
     return anchors
+
+
+def _restore_verification(
+    anchors: Sequence[Pass1AnchorCandidate],
+    draft: dict[str, Any],
+    verdicts: VerdictsArtifact | None,
+) -> None:
+    """Set ``verified`` of every stoppage anchor to what it was in the pipeline.
+
+    An anchor is matched to its verdict by type and final time; one without a verdict (missing,
+    skipped, inferred or verifier disabled) is unverified. Without ``verdicts`` all of them count
+    as verified when the draft names a verifier model.
+    """
+    confirmed = {
+        (record.label, _verdict_time_key(record))
+        for record in (verdicts.verdicts if verdicts is not None else [])
+        if record.item_kind == _ANCHOR_ITEM and record.survived and _is_confirmed(record)
+    }
+    assumed = verdicts is None and _verifier_model(draft) is not None
+    for anchor in anchors:
+        if anchor.type in _STOPPAGE_TYPES:
+            key = (anchor.type.value, round(anchor.video_time_sec, _TIME_DECIMALS))
+            anchor.verified = assumed or key in confirmed
+
+
+def _is_confirmed(record: VerdictArtifactRecord) -> bool:
+    """True for a ``keep`` and for an accepted ``retime``, as in ``apply_anchor_verdict``.
+
+    A rejected re-time is recorded as ``retime`` too, but an accepted one always moves the anchor.
+    """
+    if record.status != _VERDICT_STATUS:
+        return False
+    if record.verdict == VerdictKind.RETIME:
+        return _verdict_time_key(record) > round(record.video_time_sec, _TIME_DECIMALS)
+    return record.verdict == VerdictKind.KEEP
 
 
 def _restore_stoppage_reasons(

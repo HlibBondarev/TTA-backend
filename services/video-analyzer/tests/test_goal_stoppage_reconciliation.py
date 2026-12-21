@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -89,6 +90,12 @@ def _pair(
         _anchor(START, start_sec, reason, period),
         _anchor(END, start_sec + duration_sec, period=period),
     ]
+
+
+def _unverified(pair: Sequence[Pass1AnchorCandidate]) -> list[Pass1AnchorCandidate]:
+    """The same stoppage with a verified start and an end the verifier did not confirm."""
+    start, end = pair
+    return [start, replace(end, verified=False)]
 
 
 def _reconcile(
@@ -268,6 +275,84 @@ def test_goal_window_bounds_are_inclusive(start_sec: float, linked: bool) -> Non
     check = _reconcile([goal], _pair(9.0, start_sec=start_sec))
 
     assert (check.dropped == [goal]) is linked
+
+
+# ------------------------------------------------------------------ unverified stoppage ends
+
+
+def test_short_stoppage_with_an_unverified_end_only_flags_the_goal() -> None:
+    # Pass 1 ended the stoppage of the real v5 goal at 1444.5 s after 8.5 s; only the verifier
+    # moved that end to 1468.0 s, so an unverified end must never drop a goal.
+    goal = _goal(1444.5)
+    pair = _unverified(_pair(8.5, start_sec=1445.5))
+
+    check = _reconcile([goal], pair)
+
+    assert check.events == [goal]
+    assert check.flagged == [goal]
+    assert goal.needs_review is True
+    assert goal.review_reasons == [SHORT_GOAL_STOPPAGE_REASON]
+    assert check.anchors == pair
+    assert check.removed_anchors == []
+    assert len(check.warnings) == 1
+    assert check.warnings[0].startswith(f"{SHORT_GOAL_STOPPAGE_REASON}: flagged for review goal")
+    assert "did not confirm" in check.warnings[0]
+
+
+def test_too_short_stoppage_with_an_unverified_end_only_flags_the_goal() -> None:
+    # The same for the real v5 goal at 1382.8 s, whose Pass 1 stoppage lasted 6 s.
+    goal = _goal(1382.8)
+    refinement = refine_segmented_anchors(
+        _unverified(_pair(6.0, start_sec=1384.0)), [goal], PROFILE
+    )
+
+    check = _reconcile([goal], refinement.anchors, refinement.plausibility.dropped)
+
+    assert refinement.anchors == []
+    assert check.events == [goal]
+    assert goal.needs_review is True
+    assert goal.review_reasons == [GOAL_WITHOUT_STOPPAGE_REASON]
+    assert check.decisions[0].reason == GOAL_WITHOUT_STOPPAGE_REASON
+    assert check.warnings[0].startswith(f"{GOAL_WITHOUT_STOPPAGE_REASON}: flagged for review goal")
+    assert STOPPAGE_TOO_SHORT in check.warnings[0]
+
+
+@pytest.mark.parametrize("refined_away", [False, True], ids=["surviving", "refined-away"])
+def test_only_the_end_has_to_be_verified(refined_away: bool) -> None:
+    goal = _goal()
+    start, end = _pair(9.0)
+    pair = [replace(start, verified=False), end]
+
+    check = _reconcile([goal], [], pair) if refined_away else _reconcile([goal], pair)
+
+    assert check.dropped == [goal]
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_a_dropped_stoppage_without_an_end_is_judged_by_its_start(verified: bool) -> None:
+    goal = _goal()
+    start = replace(_anchor(START, WHISTLE_SEC), verified=verified)
+
+    check = _reconcile([goal], [], [start])
+
+    assert (goal in check.dropped) is verified
+    assert (goal in check.flagged) is not verified
+
+
+@pytest.mark.parametrize("refined_away", [False, True], ids=["surviving", "refined-away"])
+@pytest.mark.parametrize("unverified_index", [0, 1])
+def test_one_unverified_end_among_several_stoppages_protects_the_goal(
+    unverified_index: int, refined_away: bool
+) -> None:
+    goal = _goal()
+    pairs = [_pair(2.0, start_sec=99.5), _pair(9.0, start_sec=102.0)]
+    pairs[unverified_index] = _unverified(pairs[unverified_index])
+    anchors = [anchor for pair in pairs for anchor in pair]
+
+    check = _reconcile([goal], [], anchors) if refined_away else _reconcile([goal], anchors)
+
+    assert check.flagged == [goal]
+    assert check.removed_anchors == []
 
 
 # ------------------------------------------------------------------ stoppage cascade
@@ -492,6 +577,22 @@ class _TwoChunkFFmpeg(MockFFmpegClient):
         ]
 
 
+class _ConfirmingVerifier(BaseEventVerifier):
+    """Keeps every candidate and confirms every anchor at its time."""
+
+    def verify(self, context, events, anchors, mezzanine_path, work_dir, **kwargs):
+        for anchor in anchors:
+            anchor.verified = True
+        return VerificationResult(events=list(events), anchors=list(anchors))
+
+
+class _FailingVerifier(BaseEventVerifier):
+    """The verification stage fails open."""
+
+    def verify(self, context, events, anchors, mezzanine_path, work_dir, **kwargs):
+        raise RuntimeError("the verifier is unavailable")
+
+
 class _BacktrackingVerifier(BaseEventVerifier):
     """Keeps every candidate and answers one cause per scored goal, 7 s into its clip."""
 
@@ -540,7 +641,7 @@ def test_pipeline_drops_goals_with_too_short_stoppages_before_linking_and_pass2(
         stoppages=[(41.0, 47.0), (81.0, 90.0), (121.0, 135.0), (161.0, 181.0)],
     )
 
-    draft, debug_dir = _run(sample_job_request, tmp_path, pass1)
+    draft, debug_dir = _run(sample_job_request, tmp_path, pass1, _ConfirmingVerifier())
 
     assert [event.video_time_sec for event in draft.events] == [36.0, 85.0, 120.0, 160.0]
     assert draft.events[0].is_lead_to_goal is False  # its goal is gone
@@ -564,12 +665,32 @@ def test_pipeline_drops_goals_with_too_short_stoppages_before_linking_and_pass2(
     assert [link.goal_video_time_sec for link in links.links] == [120.0, 160.0]
 
 
+@pytest.mark.parametrize("verifier", [None, _FailingVerifier()], ids=["disabled", "failed-open"])
+def test_pipeline_never_drops_goals_on_unverified_stoppages(
+    sample_job_request: AnalyzeJobRequest, tmp_path: Path, verifier: BaseEventVerifier | None
+) -> None:
+    pass1 = _ScriptedPass1(
+        events=[(40.0, CODE_GOAL, 1), (80.0, CODE_GOAL_CONCEDED, 1)],
+        stoppages=[(41.0, 47.0), (81.0, 90.0)],
+    )
+
+    draft, _ = _run(sample_job_request, tmp_path, pass1, verifier)
+
+    assert [event.video_time_sec for event in draft.events] == [40.0, 80.0]
+    too_short, short = draft.events
+    assert too_short.needs_review is True
+    assert GOAL_WITHOUT_STOPPAGE_REASON in too_short.review_reasons
+    assert short.needs_review is True
+    assert SHORT_GOAL_STOPPAGE_REASON in short.review_reasons
+    assert [anchor.video_time_sec for anchor in draft.time_anchors][1:3] == [81.0, 90.0]
+
+
 def test_dropped_goals_and_stoppages_are_traceable_in_the_stage_artifact(
     sample_job_request: AnalyzeJobRequest, tmp_path: Path
 ) -> None:
     pass1 = _ScriptedPass1(events=[(80.0, CODE_GOAL_CONCEDED, 1)], stoppages=[(81.0, 90.0)])
 
-    _, debug_dir = _run(sample_job_request, tmp_path, pass1)
+    _, debug_dir = _run(sample_job_request, tmp_path, pass1, _ConfirmingVerifier())
 
     stages = load_replay_bundle(debug_dir).stages
     assert stages is not None

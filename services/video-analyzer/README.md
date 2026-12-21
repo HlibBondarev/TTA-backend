@@ -312,7 +312,7 @@ The cross-check runs before the anchor refinement, which drops stoppages shorter
 
 With several stoppages in the window, the longest decides. A goal dropped for a stoppage under 11 s takes that stoppage with it only when its `stoppage_reason` is `goal` and no surviving goal shares it (`REJECTED_GOAL_STOPPAGE_DROPPED`). The two durations are the profile's `GoalStoppageRules.min_goal_stoppage_sec` and `suspect_goal_stoppage_sec`; `0` disables a rule, which is the default for other sports.
 
-The durations rely on the verifier re-timing stoppage ends that Pass 1 placed too early. Without it (`VERIFIER_ENABLED=false`, or a failed verification) real goals with an early end can be dropped, so check the `GOAL_WITHOUT_STOPPAGE` warnings of such runs.
+A short or refinement-dropped stoppage drops its goal only when the verifier confirmed the stoppage end (a `keep` or an accepted `retime`); otherwise (`VERIFIER_ENABLED=false`, a skipped clip or a failed verification) the goal is kept and sent to review with `SHORT_GOAL_STOPPAGE` or `GOAL_WITHOUT_STOPPAGE`, and no stoppage is removed.
 
 After the match orientation is final, the optional `--final-score` is compared with the remaining goals (`FINAL_SCORE_MISMATCH`). The draft's `events` are then sorted by video time, and the `event_NNN` debug files follow that order.
 
@@ -322,7 +322,7 @@ After the match orientation is final, the optional `--final-score` is compared w
 tta-video-analyzer replay-goal-stoppages --draft .\output\full_match_v5_draft.json --debug-dir .\debug\full_match_v5 --labels .\eval_labels\full_match_ground_truth.json --final-score 5-7 --draft-out .\output\full_match_v5_goal_stoppages.json
 ```
 
-With the run's `--debug-dir`, the judgements and their confidences come from `verifier/verdicts.json`. Older drafts have no verdict artifact, so the judgements are rebuilt from the draft's stoppage anchors and verifier warnings; a dropped anchor's confidence was not recorded there, so it is the explicit `--assumed-drop-confidence` (default `1.0`) and is reported in the summary. The verdicts also supply the stoppage reasons, which the draft does not carry: without them, or with verdicts from before #211, the stoppage of a dropped goal stays in the draft. Stoppages dropped as `STOPPAGE_TOO_SHORT` are rebuilt from the draft's warnings.
+With the run's `--debug-dir`, the judgements and their confidences come from `verifier/verdicts.json`. Older drafts have no verdict artifact, so the judgements are rebuilt from the draft's stoppage anchors and verifier warnings; a dropped anchor's confidence was not recorded there, so it is the explicit `--assumed-drop-confidence` (default `1.0`) and is reported in the summary. The verdicts also supply the stoppage reasons, which the draft does not carry: without them, or with verdicts from before #211, the stoppage of a dropped goal stays in the draft. They also tell which stoppage ends were confirmed: without `--debug-dir` every end counts as confirmed when the draft names a `verifierModel`, which is written even when the verifier was disabled. Stoppages dropped as `STOPPAGE_TOO_SHORT` are rebuilt from the draft's warnings.
 
 `replay-anchors` re-applies the post-segmentation anchor refinement (stoppage plausibility, first-touch `PeriodStart`); with the run's `--debug-dir`, it first removes every inferred stoppage whose dropped end `verifier/verdicts.json` judged live play, fully offline:
 

@@ -53,6 +53,7 @@ _STOPPAGE_TYPES: frozenset[TimeAnchorType] = frozenset(
     {TimeAnchorType.STOPPAGE_START, TimeAnchorType.STOPPAGE_END}
 )
 _TIME_DECIMALS: int = 3
+_END_NOT_CONFIRMED: str = "but the verifier did not confirm when it ended"
 
 
 @dataclass(frozen=True, slots=True)
@@ -521,6 +522,13 @@ class _Stoppages:
             return math.inf
         return round(end.video_time_sec - start.video_time_sec, _TIME_DECIMALS)
 
+    def ends_confirmed(self, starts: Sequence[Pass1AnchorCandidate]) -> bool:
+        """True when the verifier confirmed the end of every stoppage in ``starts``.
+
+        A stoppage without an end is judged by its start.
+        """
+        return all(self.ends.get(id(start), start).verified for start in starts)
+
 
 @dataclass(frozen=True, slots=True)
 class _GoalBacking:
@@ -560,6 +568,10 @@ def reconcile_post_refinement_goals(
     3. A stoppage the refinement dropped (``STOPPAGE_TOO_SHORT``) drops the goal.
     4. With no stoppage at all, Pass 1 may simply have missed the anchor: the goal is only sent
        to review (``GOAL_WITHOUT_STOPPAGE``), and only when the match has any stoppage anchor.
+
+    Rules 2 and 3 drop a goal only when the verifier confirmed the end of every stoppage they
+    judged. Pass 1 often places an end too early and the verifier re-times it, so an unverified
+    end (verifier disabled, skipped or failed open) only sends the goal to review.
 
     A goal dropped by rule 2 takes its own ``goal``-reason stoppage pair with it, unless the
     stoppage also belongs to a surviving goal (as in :func:`cascade_rejected_goal_stoppages`).
@@ -617,26 +629,33 @@ def _judge_backing(
         return _judge_duration(goal, surviving, backing)
     refined_away = backing.refined_away.of_goal(goal, backing.rules)
     if refined_away:
-        return PostRefinementGoalDecision(
-            goal=goal,
-            dropped=True,
-            reason=STOPPAGE_TOO_SHORT,
-            warning=(
-                f"{_dropped_goal_prefix(goal)}; its only stoppage at "
-                f"{refined_away[0].video_time_sec}s was removed as {STOPPAGE_TOO_SHORT}."
-            ),
-        )
+        return _judge_refined_away(goal, refined_away, backing)
     if not backing.has_stoppages:
         return None
+    return _review_decision(
+        goal,
+        GOAL_WITHOUT_STOPPAGE_REASON,
+        f"no stoppage or period end was found from {backing.rules.pre_sec}s before to "
+        f"{backing.rules.post_sec}s after it",
+    )
+
+
+def _judge_refined_away(
+    goal: Pass1EventCandidate, starts: Sequence[Pass1AnchorCandidate], backing: _GoalBacking
+) -> PostRefinementGoalDecision:
+    """Judge a goal whose every stoppage was dropped by the anchor refinement."""
+    removed = (
+        f"its only stoppage at {starts[0].video_time_sec}s was removed as {STOPPAGE_TOO_SHORT}"
+    )
+    if not backing.refined_away.ends_confirmed(starts):
+        return _review_decision(
+            goal, GOAL_WITHOUT_STOPPAGE_REASON, f"{removed}, {_END_NOT_CONFIRMED}"
+        )
     return PostRefinementGoalDecision(
         goal=goal,
-        dropped=False,
-        reason=GOAL_WITHOUT_STOPPAGE_REASON,
-        warning=(
-            f"{_flagged_goal_prefix(GOAL_WITHOUT_STOPPAGE_REASON, goal)}; no stoppage or "
-            f"period end was found from {backing.rules.pre_sec}s before to "
-            f"{backing.rules.post_sec}s after it."
-        ),
+        dropped=True,
+        reason=STOPPAGE_TOO_SHORT,
+        warning=f"{_dropped_goal_prefix(goal)}; {removed}.",
     )
 
 
@@ -650,26 +669,32 @@ def _judge_duration(
     trusted_sec = rules.suspect_goal_stoppage_sec or rules.min_goal_stoppage_sec
     if duration >= trusted_sec:
         return None
+    lasted = f"its stoppage at {longest.video_time_sec}s lasted {duration}s"
     if duration >= rules.min_goal_stoppage_sec:
-        return PostRefinementGoalDecision(
-            goal=goal,
-            dropped=False,
-            reason=SHORT_GOAL_STOPPAGE_REASON,
-            warning=(
-                f"{_flagged_goal_prefix(SHORT_GOAL_STOPPAGE_REASON, goal)}; its stoppage at "
-                f"{longest.video_time_sec}s lasted {duration}s, under {trusted_sec}s."
-            ),
+        return _review_decision(goal, SHORT_GOAL_STOPPAGE_REASON, f"{lasted}, under {trusted_sec}s")
+    too_short = f"{lasted}, under the {rules.min_goal_stoppage_sec}s minimum"
+    if not backing.surviving.ends_confirmed(starts):
+        return _review_decision(
+            goal, SHORT_GOAL_STOPPAGE_REASON, f"{too_short}, {_END_NOT_CONFIRMED}"
         )
     return PostRefinementGoalDecision(
         goal=goal,
         dropped=True,
         reason=SHORT_GOAL_STOPPAGE_REASON,
-        warning=(
-            f"{_dropped_goal_prefix(goal)}; {SHORT_GOAL_STOPPAGE_REASON}: its stoppage at "
-            f"{longest.video_time_sec}s lasted {duration}s, under the "
-            f"{rules.min_goal_stoppage_sec}s minimum."
-        ),
+        warning=f"{_dropped_goal_prefix(goal)}; {SHORT_GOAL_STOPPAGE_REASON}: {too_short}.",
         short_starts=tuple(starts),
+    )
+
+
+def _review_decision(
+    goal: Pass1EventCandidate, reason: str, detail: str
+) -> PostRefinementGoalDecision:
+    """Keep ``goal`` but send it to review with ``reason``."""
+    return PostRefinementGoalDecision(
+        goal=goal,
+        dropped=False,
+        reason=reason,
+        warning=f"{_flagged_goal_prefix(reason, goal)}; {detail}.",
     )
 
 
