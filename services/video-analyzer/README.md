@@ -93,6 +93,7 @@ Useful optional flags:
 - `--period1-defended-side left|right`: Optional runtime hint (`runtimeHints.period1DefendedSide` in the job payload): the goal the tracked team defends in period 1. It is authoritative for the match orientation; see [Match orientation](#match-orientation-and-polarity-repair).
 - `--starting-gk-cap 13`: Optional runtime hint (`runtimeHints.startingGoalkeeperCapNumber`): the cap of the goalkeeper who starts the match. With two or more goalkeepers it ranks that goalkeeper first among the candidates of conceded goals and saves and resolves it, always in review (`STARTING_GOALKEEPER_ASSUMED`); see [Goalkeeper attribution](#goalkeeper-attribution). A cap that matches no goalkeeper lineup entry is rejected.
 - `--pool-roi "0,0.42;1,0.42;1,1;0,1"`: Optional runtime hint (`runtimeHints.poolRoi`): the pool polygon as normalized `x,y` points (at least 3, each within `[0, 1]`). It replaces the automatic water mask of the [Pass 2 scene filter](#pass-2-scene-filter-204) when the colour mask fails (unusual lighting, a covered pool).
+- `--final-score 5-7` (or `5:7`): Optional runtime hint (`runtimeHints.finalScore`, `{"tracked": 5, "opponent": 7}`): the known final score, tracked team first. When more goals of one team are detected than the score allows, all of that team's goals are sent to review (`FINAL_SCORE_MISMATCH`) and the draft gets a warning with the detected and expected score. No goal is ever dropped by it; see [Post-refinement goal check](#post-refinement-goal-check-233-236).
 - `--video-start-utc "2026-11-23T15:00:00Z"`: Align timestamps to a known recording start UTC time. If omitted, the pipeline automatically selects a safe past `T0` so `T0 + duration <= UtcNow`.
 - `--skip-pass2`: Quickly validate Pass 1 Gemini event detection and time anchors only.
 - `--generate-presences`: Opt in to emitting closed (`timeOut > timeIn`) player presence intervals for resolved players (disabled by default: `playerPresences: []`).
@@ -102,7 +103,7 @@ Useful optional flags:
   - `pass1/anchor_reconciliation.json`: the input and output anchors, plus one decision per input anchor with its time, type and reason. Input and output anchors carry `stoppageReason` (#211; absent in older artifacts). Decisions are `kept`, `paired`, `collapsed`, `ignored_out_of_range`, `ignored_low_confidence`, `ignored_non_clock_stopping` (#211) or `orphaned` (`ignored_out_of_bounds` only appears in artifacts from earlier versions: stoppages are now discarded after verification, in `pipeline/period_segmentation.json`).
   - `verifier/verdicts.json`: one record per verified item. Each record has the clip window and fps, the status (`verdict` / `missing` / `skipped`), the verdict, the relabel target, the confidence and rationale, the reported `stoppageReason` (#211; absent in older artifacts), and whether the item survived.
   - `pipeline/period_segmentation.json`: the chronological periods (observed or inferred boundaries, active play seconds), each anchor's and event's period before and after segmentation, and the discarded anchors with their reason.
-  - `pipeline/stages.json`: the ids and counts entering and leaving each stage (dedup, reconcile, verifier, period segmentation, dead-time filter, Pass 2), and the links from candidates to draft event ids.
+  - `pipeline/stages.json`: the ids and counts entering and leaving each stage (dedup, reconcile, verifier, period segmentation, anchor refinement, post-refinement goal check, dead-time filter, Pass 2), and the links from candidates to draft event ids.
 
   `video_analyzer.debug.load_replay_bundle(debug_dir)` loads these artifacts into typed models. The artifacts never contain API keys or uploaded file URIs. Lineup names are redacted from free text. The draft is byte-identical with and without `--debug-dir`.
 
@@ -296,13 +297,32 @@ The clip verifier runs in two phases: the anchors first, then (after a period se
 * **Orphaned stoppage starts.** A `StoppageStart` whose `StoppageEnd` was dropped is normally closed with an inferred end 15 s later (`STOPPAGE_END_INFERRED`). When the verifier saw live play at that dropped end (`isLivePlay = true`, confidence >= 0.8, within the 15 s of the start), the stoppage never happened: the start is dropped instead (`STOPPAGE_START_CONTRADICTED_BY_LIVE_PLAY`), so no fake interval removes events as dead time or blocks goal links. A low-confidence or later live-play end keeps the inference.
 * **Clip budget.** Before verification the expected clip seconds, tokens and cost are logged (`Verifier clip budget: ...`); a draft warning `VERIFIER_CLIP_BUDGET_EXCEEDED` is added only when the estimate exceeds the remaining job budget.
 
-`replay-goal-stoppages` applies the cross-check to an existing draft, estimates its clip budget and scores the goals against a full-match ground truth, fully offline:
+#### Post-refinement goal check (#233, #236)
+
+The cross-check runs before the anchor refinement, which drops stoppages shorter than 7 s (`STOPPAGE_TOO_SHORT`). Every goal is therefore checked once more against the refined anchors of its period, before the dead-time filter, goal linking and Pass 2. In the same window (1 s before to 5 s after the goal), the first match decides:
+
+| What is in the goal window | Goal | Reason |
+|---|---|---|
+| A `PeriodEnd` (buzzer-beater) | kept | – |
+| A stoppage of at least 15 s, or one still open | kept | – |
+| A stoppage of 11 s to under 15 s | kept, sent to review | `SHORT_GOAL_STOPPAGE` |
+| Only stoppages under 11 s | dropped | `GOAL_WITHOUT_STOPPAGE` warning naming `SHORT_GOAL_STOPPAGE` |
+| Only stoppages the refinement dropped | dropped | `GOAL_WITHOUT_STOPPAGE` warning naming `STOPPAGE_TOO_SHORT` |
+| Nothing, while the match has other stoppages | kept, sent to review | `GOAL_WITHOUT_STOPPAGE` |
+
+With several stoppages in the window, the longest decides. A goal dropped for a stoppage under 11 s takes that stoppage with it only when its `stoppage_reason` is `goal` and no surviving goal shares it (`REJECTED_GOAL_STOPPAGE_DROPPED`). The two durations are the profile's `GoalStoppageRules.min_goal_stoppage_sec` and `suspect_goal_stoppage_sec`; `0` disables a rule, which is the default for other sports.
+
+A short or refinement-dropped stoppage drops its goal only when the verifier confirmed the stoppage end (a `keep` or an accepted `retime`); otherwise (`VERIFIER_ENABLED=false`, a skipped clip or a failed verification) the goal is kept and sent to review with `SHORT_GOAL_STOPPAGE` or `GOAL_WITHOUT_STOPPAGE`, and no stoppage is removed.
+
+After the match orientation is final, the optional `--final-score` is compared with the remaining goals (`FINAL_SCORE_MISMATCH`). Replaying a draft with a corrected score removes that reason where it no longer applies, but never clears `needsReview`. The draft's `events` are then sorted by video time, and the `event_NNN` debug files follow that order.
+
+`replay-goal-stoppages` applies the cross-check, the post-refinement check, the optional final-score check and the event order to an existing draft, estimates its clip budget and scores the goals against a full-match ground truth, fully offline:
 
 ```powershell
-tta-video-analyzer replay-goal-stoppages --draft .\output\full_match_v3_draft.json --labels .\eval_labels\full_match_ground_truth.json --tolerance-sec 5.0 --draft-out .\output\full_match_v3_goal_stoppages.json
+tta-video-analyzer replay-goal-stoppages --draft .\output\full_match_v5_draft.json --debug-dir .\debug\full_match_v5 --labels .\eval_labels\full_match_ground_truth.json --final-score 5-7 --draft-out .\output\full_match_v5_goal_stoppages.json
 ```
 
-With the run's `--debug-dir`, the judgements and their confidences come from `verifier/verdicts.json`. Older drafts have no verdict artifact, so the judgements are rebuilt from the draft's stoppage anchors and verifier warnings; a dropped anchor's confidence was not recorded there, so it is the explicit `--assumed-drop-confidence` (default `1.0`) and is reported in the summary.
+With the run's `--debug-dir`, the judgements and their confidences come from `verifier/verdicts.json`. Older drafts have no verdict artifact, so the judgements are rebuilt from the draft's stoppage anchors and verifier warnings; a dropped anchor's confidence was not recorded there, so it is the explicit `--assumed-drop-confidence` (default `1.0`) and is reported in the summary. The verdicts also supply the stoppage reasons, which the draft does not carry: without them, or with verdicts from before #211, the stoppage of a dropped goal stays in the draft. They also tell which stoppage ends were confirmed, so the post-refinement check drops goals only with a `--debug-dir` that holds `verifier/verdicts.json`; without it, that check keeps those goals and sends them to review. Stoppages dropped as `STOPPAGE_TOO_SHORT` are rebuilt from the draft's warnings. When a goal or a stoppage is removed, `isLeadToGoal` is linked again on what is left.
 
 `replay-anchors` re-applies the post-segmentation anchor refinement (stoppage plausibility, first-touch `PeriodStart`); with the run's `--debug-dir`, it first removes every inferred stoppage whose dropped end `verifier/verdicts.json` judged live play, fully offline:
 

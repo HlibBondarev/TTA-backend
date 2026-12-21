@@ -139,6 +139,10 @@ from video_analyzer.sport.context import AnalysisContext, build_analysis_context
 from video_analyzer.sport.profile import Pass2Window
 from video_analyzer.usage import build_gemini_usage_diagnostics
 from video_analyzer.verifier.base import BaseEventVerifier
+from video_analyzer.verifier.goal_stoppage import (
+    check_final_score,
+    reconcile_post_refinement_goals,
+)
 from video_analyzer.verifier.models import VerificationResult
 
 logger = logging.getLogger(__name__)
@@ -578,22 +582,42 @@ class VideoAnalysisOrchestrator:
             warnings.extend(refinement.warnings)
             recorder.record_anchor_refinement(segmentation.anchors, refinement.anchors)
 
+            # The refinement may have dropped the stoppage behind a goal, and only now are the
+            # stoppage durations final: check the goals once more before anything uses them.
+            goal_check = reconcile_post_refinement_goals(
+                segmentation.events,
+                refinement.anchors,
+                refinement.plausibility.dropped,
+                analysis.profile,
+            )
+            warnings.extend(goal_check.warnings)
+            recorder.record_goal_stoppages(segmentation.events, refinement.anchors, goal_check)
+
             live_events, dead_time_warnings = filter_dead_time_events(
-                segmentation.events, refinement.anchors
+                goal_check.events, goal_check.anchors
             )
             warnings.extend(dead_time_warnings)
-            recorder.record_dead_time(segmentation.events, live_events)
+            recorder.record_dead_time(goal_check.events, live_events)
 
             # Dead time is judged on the verified labels first: its grace depends on the event
             # type, so a polarity relabel must never be what pushes a live goal into dead time.
             oriented = self._orientation.finalize(analysis, live_events, resolution.orientation)
             warnings.extend(oriented.warnings)
-            events_cand = oriented.events
-            draft_anchors = self._to_draft_anchors(refinement.anchors, video_start_utc)
+            if request.runtime_hints.final_score is not None:
+                warnings.extend(
+                    check_final_score(
+                        oriented.events, request.runtime_hints.final_score, analysis.profile
+                    )
+                )
+            # The goal linker, the Pass 2 debug indices and the draft all follow this order.
+            events_cand = sorted(
+                oriented.events, key=lambda event: (event.video_time_sec, event.period_number)
+            )
+            draft_anchors = self._to_draft_anchors(goal_check.anchors, video_start_utc)
 
             # Goal labels and polarities are final: link each goal to the action behind it.
             goal_links = link_goals(
-                events_cand, refinement.anchors, GoalLinkRules.for_profile(analysis.profile)
+                events_cand, goal_check.anchors, GoalLinkRules.for_profile(analysis.profile)
             )
             recorder.record_goal_links(events_cand, goal_links)
 
@@ -610,7 +634,7 @@ class VideoAnalysisOrchestrator:
                 warnings=warnings,
                 lead_to_goal_causes=goal_links.cause_indices(),
                 stoppage_intervals=build_stoppage_intervals(
-                    refinement.anchors, include_unverified_trailing=False
+                    goal_check.anchors, include_unverified_trailing=False
                 ),
             )
             timings.update(pass2.timings)

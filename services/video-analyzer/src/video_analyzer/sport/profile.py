@@ -67,6 +67,10 @@ _WATER_POLO_GOAL_STOPPAGE_POST_SEC: float = 5.0
 # A goal whose stoppage the verifier rejected at or above this confidence is dropped; a weaker
 # rejection only sends the goal to review.
 _WATER_POLO_GOAL_STOPPAGE_DROP_CONFIDENCE: float = 0.8
+# A goal stoppage runs until the centre restart (#236). v5: a false goal had a 9 s stoppage, while
+# a real goal (1988.5 s) and two false ones had 13-14 s, so only stoppages below this minimum
+# drop their goal; from here up to the suspect duration the goal is only sent to review.
+_WATER_POLO_MIN_GOAL_STOPPAGE_SEC: float = 11.0
 # Pass 2 role window of shot-class events and goals (#205). Pass 1 times them 1.5-2.0 s late, at
 # the impact, rebound or save, so the window reaches back far enough to hold the ball release.
 _WATER_POLO_SHOT_PASS2_BEFORE_SEC: float = 4.0
@@ -480,11 +484,17 @@ class GoalStoppageRules:
         post_sec: Seconds after the goal its ``StoppageStart`` may sit.
         drop_confidence: Smallest verifier confidence of the stoppage rejection that drops the
             goal; a weaker rejection only sends it to review.
+        min_goal_stoppage_sec: A goal backed only by shorter stoppages is dropped after the
+            anchor refinement (#236); ``0.0`` disables the rule.
+        suspect_goal_stoppage_sec: A goal backed only by stoppages shorter than this, but not
+            below the minimum, is sent to review (#236); ``0.0`` disables the rule.
     """
 
     pre_sec: float
     post_sec: float
     drop_confidence: float
+    min_goal_stoppage_sec: float = 0.0
+    suspect_goal_stoppage_sec: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -1437,6 +1447,8 @@ class WaterPoloProfile(SportProfile):
         pre_sec=_WATER_POLO_GOAL_STOPPAGE_PRE_SEC,
         post_sec=_WATER_POLO_GOAL_STOPPAGE_POST_SEC,
         drop_confidence=_WATER_POLO_GOAL_STOPPAGE_DROP_CONFIDENCE,
+        min_goal_stoppage_sec=_WATER_POLO_MIN_GOAL_STOPPAGE_SEC,
+        suspect_goal_stoppage_sec=_WATER_POLO_SUSPECT_STOPPAGE_SEC,
     )
     _DUPLICATE_SUPPRESSION_RULES = DuplicateSuppressionRules(
         same_definition_window_sec=_WATER_POLO_DUPLICATE_WINDOW_SEC,

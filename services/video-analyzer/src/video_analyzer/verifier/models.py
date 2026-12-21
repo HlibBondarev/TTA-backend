@@ -34,6 +34,11 @@ GOAL_CAUSE_BACKTRACKED_REASON: str = "GOAL_CAUSE_BACKTRACKED"
 GOAL_CONFIRMATION_CUES_MISSING: str = "GOAL_CONFIRMATION_CUES_MISSING"
 # The goal-reason stoppage pair of a rejected or relabeled-away goal was removed (#212).
 REJECTED_GOAL_STOPPAGE_DROPPED: str = "REJECTED_GOAL_STOPPAGE_DROPPED"
+# A goal whose stoppage is too short to be trusted: kept for review, or dropped below the
+# profile's minimum goal stoppage (#236).
+SHORT_GOAL_STOPPAGE_REASON: str = "SHORT_GOAL_STOPPAGE"
+# More goals of one team were detected than the final score given as a runtime hint (#236).
+FINAL_SCORE_MISMATCH_REASON: str = "FINAL_SCORE_MISMATCH"
 
 
 ACTOR_BBOX_DESCRIPTION: str = (

@@ -66,6 +66,7 @@ from video_analyzer.pass1.period_segmenter import (
     SegmentedPeriod,
 )
 from video_analyzer.schemas.draft import DraftEvent
+from video_analyzer.verifier.goal_stoppage import PostRefinementGoalCheck
 from video_analyzer.verifier.models import GoalCauseOutcome, VerdictRecord, VerificationResult
 
 logger = logging.getLogger(__name__)
@@ -76,6 +77,8 @@ STAGE_VERIFIER_EVENTS = "verifier_events"
 STAGE_VERIFIER_ANCHORS = "verifier_anchors"
 STAGE_PERIOD_SEGMENTATION = "period_segmentation"
 STAGE_ANCHOR_REFINEMENT = "anchor_refinement"
+STAGE_GOAL_STOPPAGE_EVENTS = "goal_stoppage_events"
+STAGE_GOAL_STOPPAGE_ANCHORS = "goal_stoppage_anchors"
 STAGE_DEAD_TIME = "dead_time_filter"
 STAGE_PASS2 = "pass2"
 UNTRACKED_ID = "untracked"
@@ -371,6 +374,21 @@ class ReplayRecorder:
         """Record the stoppage-plausibility and first-touch refinement stage."""
         self._add_stage(
             STAGE_ANCHOR_REFINEMENT, self._ids_of(anchors_in), self._ids_of(anchors_out)
+        )
+
+    @_guarded
+    def record_goal_stoppages(
+        self,
+        events_in: Sequence[Pass1EventCandidate],
+        anchors_in: Sequence[Pass1AnchorCandidate],
+        check: PostRefinementGoalCheck,
+    ) -> None:
+        """Record the post-refinement goal-stoppage check (#233, #236)."""
+        self._add_stage(
+            STAGE_GOAL_STOPPAGE_EVENTS, self._ids_of(events_in), self._ids_of(check.events)
+        )
+        self._add_stage(
+            STAGE_GOAL_STOPPAGE_ANCHORS, self._ids_of(anchors_in), self._ids_of(check.anchors)
         )
 
     @_guarded

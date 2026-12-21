@@ -364,6 +364,8 @@ def test_stage_flow_tracks_counts_and_ids_through_pass2(
         "verifier_anchors",
         "period_segmentation",
         "anchor_refinement",
+        "goal_stoppage_events",
+        "goal_stoppage_anchors",
         "dead_time_filter",
         "pass2",
     ]
