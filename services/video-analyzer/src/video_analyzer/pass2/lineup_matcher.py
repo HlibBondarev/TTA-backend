@@ -11,6 +11,7 @@ from video_analyzer.pass2.auto_confirm_gates import (
     ball_evidence_missing,
     goal_side_inconsistent,
     low_actor_margin,
+    non_possession_actor_ambiguous,
 )
 from video_analyzer.pass2.cap_resolver import CapResolutionResult
 from video_analyzer.pass2.failure_reasons import (
@@ -21,6 +22,7 @@ from video_analyzer.pass2.failure_reasons import (
     REVIEW_GOAL_SIDE_INCONSISTENT,
     REVIEW_GOALKEEPER_ACTOR_ON_FIELD_ONLY_EVENT,
     REVIEW_LOW_ACTOR_MARGIN,
+    REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS,
     REVIEW_OPPONENT_GOALKEEPER_SIDE,
     REVIEW_SHOT_ACTOR_AMBIGUOUS,
     REVIEW_WEAK_ACTOR_MATCH,
@@ -147,11 +149,12 @@ def evaluate_gates(
 ) -> dict[str, bool]:
     """Evaluate the auto-confirm gates (``True`` means the gate blocks).
 
-    The goalkeeper side check and the event-level gates of #179 (shot, nearby conflict, goal
-    side) are review-only and run without actor evidence. The score and team gates run only
-    when the caller supplies evidence about the tracked actor. Goalkeeper-role events bypass
-    the #179 gates: their actor comes from the goalkeeper role (#180), not from telling
-    teammates apart. Shared by the pipeline and the offline ``replay-actor-gates`` command.
+    The goalkeeper side check and the event-level gates of #179 and #235 (shot, nearby conflict,
+    goal side, non-possession actor) are review-only and run without actor evidence. The score
+    and team gates run only when the caller supplies evidence about the tracked actor.
+    Goalkeeper-role events bypass the event-level gates: their actor comes from the goalkeeper
+    role (#180), not from telling teammates apart. Shared by the pipeline and the offline
+    ``replay-actor-gates`` command.
     """
     signals = signals or GateSignals()
     outcomes: dict[str, bool] = {}
@@ -186,6 +189,7 @@ def _ambiguity_gates(
         REVIEW_SHOT_ACTOR_AMBIGUOUS: candidate.definition.is_shot,
         REVIEW_CONFLICTING_EVENT_NEARBY: signals.conflicting_event_nearby,
         REVIEW_GOAL_SIDE_INCONSISTENT: goal_side_inconsistent(candidate, profile),
+        REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS: non_possession_actor_ambiguous(candidate, profile),
     }
     if actor_evidence is None:
         return outcomes

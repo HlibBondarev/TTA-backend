@@ -23,12 +23,14 @@ from tests.test_verification_pipeline import _raw_event, _SingleChunkPass1
 from video_analyzer.cli import main as cli_main
 from video_analyzer.pass1.models import Pass1ChunkResult, Pass1EventCandidate
 from video_analyzer.pass2.cap_resolver import BaseCapResolver, CapResolutionResult
+from video_analyzer.pass2.failure_reasons import REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS
 from video_analyzer.pass2.goalkeeper_attribution import (
     GoalkeeperContext,
     GoalkeeperRules,
     attribute_goalkeeper,
     collect_attributed_exclusions,
     event_review_reasons,
+    exclusion_actor_id,
     recently_excluded,
 )
 from video_analyzer.pass2.lineup_matcher import LineupMatcher
@@ -231,6 +233,43 @@ def test_only_resolved_exclusion_class_events_are_collected() -> None:
     )
 
     assert [item.video_time_sec for item in collected] == [10.0]
+
+
+def test_resolved_exclusion_counts_against_its_lineup_entry() -> None:
+    snapshot = load_sample_snapshot()
+    resolved, other = _entry(snapshot, 1).id, _entry(snapshot, 7).id
+
+    assert exclusion_actor_id(resolved, [other], set()) == resolved
+
+
+def test_exclusion_gated_only_as_non_possession_counts_against_its_top_candidate() -> None:
+    snapshot = load_sample_snapshot()
+    ranked = [_entry(snapshot, 1).id, _entry(snapshot, 7).id]
+
+    actor = exclusion_actor_id(None, ranked, {REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS})
+
+    assert actor == ranked[0]
+
+
+@pytest.mark.parametrize(
+    "pass2_reasons",
+    [
+        set(),
+        {"LOW_CAP_CONFIDENCE"},
+        {REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS, "LOW_CAP_CONFIDENCE"},
+        {REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS, "WEAK_ACTOR_MATCH"},
+    ],
+)
+def test_exclusion_with_another_blocking_reason_counts_against_nobody(
+    pass2_reasons: set[str],
+) -> None:
+    ranked = [_entry(load_sample_snapshot(), 1).id]
+
+    assert exclusion_actor_id(None, ranked, pass2_reasons) is None
+
+
+def test_gated_exclusion_without_candidates_counts_against_nobody() -> None:
+    assert exclusion_actor_id(None, [], {REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS}) is None
 
 
 def test_event_level_reasons_are_kept_on_an_auto_confirmed_goalkeeper() -> None:
@@ -559,7 +598,10 @@ def test_pipeline_sends_the_goalkeeper_to_review_after_its_exclusion(
     draft = _run(sample_job_request, tmp_path, events, [1, 7], _ScriptedCapResolver(1))
 
     exclusion, save = draft.events
-    assert exclusion.resolved_cap_number == 1
+    # The exclusion itself stays in review (#235) but still counts against the goalkeeper.
+    assert exclusion.match_lineup_id is None
+    assert exclusion.review_reasons == [REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS]
+    assert [c.cap_number for c in exclusion.candidate_lineup_ids] == [1]
     assert save.match_lineup_id is None
     assert save.needs_review is True
     assert save.review_reasons == [_RECENTLY_EXCLUDED]
@@ -575,7 +617,8 @@ def test_pipeline_ignores_an_exclusion_of_a_field_player(
 
     draft = _run(sample_job_request, tmp_path, events, [1, 7], _ScriptedCapResolver(7))
 
-    assert draft.events[0].resolved_cap_number == 7
+    assert draft.events[0].match_lineup_id is None
+    assert [c.cap_number for c in draft.events[0].candidate_lineup_ids] == [7]
     assert draft.events[1].resolved_cap_number == 1
     assert draft.events[1].needs_review is False
 

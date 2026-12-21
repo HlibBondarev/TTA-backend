@@ -14,6 +14,7 @@ from tests.support import SAMPLE_SNAPSHOT_PATH, load_sample_snapshot
 from video_analyzer.cli import main as cli_main
 from video_analyzer.eval.goalkeeper_replay import GoalkeeperReplay, replay_goalkeepers
 from video_analyzer.eval.schema import FullMatchGroundTruth
+from video_analyzer.pass2.failure_reasons import REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS
 from video_analyzer.schemas.request import LineupEntry
 from video_analyzer.sport import WaterPoloProfile
 from video_analyzer.sport import water_polo_ids as wp
@@ -294,6 +295,30 @@ def test_single_goalkeeper_is_confirmed_once_its_exclusion_is_30_active_seconds_
     assert replay.rows[0].reason_code is None
 
 
+@pytest.mark.parametrize(
+    ("extra_reason", "expected"),
+    [
+        (None, "GOALKEEPER_RECENTLY_EXCLUDED"),
+        ("LOW_EVENT_CONFIDENCE", "GOALKEEPER_RECENTLY_EXCLUDED"),
+        ("LOW_CAP_CONFIDENCE", None),
+        ("OCR_CAP_COLOR_RETRY", None),
+    ],
+)
+def test_exclusion_held_by_the_non_possession_gate_still_guards_the_goalkeeper(
+    extra_reason: str | None, expected: str | None
+) -> None:
+    draft = _single_goalkeeper_draft(None)
+    reasons = (REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS, *([extra_reason] if extra_reason else []))
+    draft["events"][0] = _event(
+        wp.EXCLUSION, 50.0, name="Exclusion", positive=False, caps=(1, 7), reasons=reasons
+    )
+
+    replay = replay_goalkeepers(draft, _lineup([1, 7]), PROFILE)
+
+    assert replay.rows[0].reason_code == expected
+    assert replay.draft["events"][0] == draft["events"][0]
+
+
 def test_single_goalkeeper_review_when_a_stoppage_shrinks_the_active_gap() -> None:
     draft = _single_goalkeeper_draft((35.0, 50.0))
 
@@ -333,6 +358,16 @@ def test_rereplay_keeps_event_level_reasons_while_dropping_stale_goalkeeper_ones
     assert save["needsReview"] is True
     assert save["reviewReasons"] == ["ORIENTATION_POLARITY_REPAIRED", "OPPONENT_GOALKEEPER_SIDE"]
     assert replay.rows[0].reason_code is None
+
+
+def test_rereplay_drops_a_stale_non_possession_actor_reason() -> None:
+    draft = _stale_save_draft(REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS)
+
+    save = replay_goalkeepers(draft, _lineup([1, 7]), PROFILE).draft["events"][0]
+
+    assert save["resolvedCapNumber"] == 1
+    assert save["needsReview"] is False
+    assert save["reviewReasons"] == []
 
 
 def test_summary_and_report_lines() -> None:
