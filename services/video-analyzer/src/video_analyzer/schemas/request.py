@@ -160,6 +160,13 @@ MIN_POOL_ROI_POINTS = 3
 """A pool polygon needs at least a triangle."""
 
 
+class FinalScoreHint(CamelCaseModel):
+    """Final score of the match as goals of the tracked team and of its opponent."""
+
+    tracked: int = Field(ge=0)
+    opponent: int = Field(ge=0)
+
+
 class RuntimeHints(CamelCaseModel):
     """Optional visual hints supplied per job or CLI run, separate from the DB snapshot."""
 
@@ -176,6 +183,9 @@ class RuntimeHints(CamelCaseModel):
     # Normalized pool polygon ``[[x, y], ...]`` (fractions of the frame width and height). When
     # given it replaces the Pass 2 water-color mask (#204); only meaningful for a fixed camera.
     pool_roi: list[tuple[float, float]] | None = None
+    # Known final score. It is only a review gate (#236): when more goals of one team are detected
+    # than it allows, those goals are sent to review (FINAL_SCORE_MISMATCH); none is ever dropped.
+    final_score: FinalScoreHint | None = None
 
     @field_validator("pool_roi")
     @classmethod

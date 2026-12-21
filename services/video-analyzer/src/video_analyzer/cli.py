@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import math
+import re
 import sys
 from collections.abc import Callable
 from datetime import datetime
@@ -78,6 +79,7 @@ from video_analyzer.eval.goal_stoppage_replay import (
     ACTION_KEPT,
     DEFAULT_ASSUMED_DROP_CONFIDENCE,
     GoalStoppageReplay,
+    ReplayedGoal,
     replay_clip_budget,
     replay_goal_stoppages,
 )
@@ -114,6 +116,7 @@ from video_analyzer.schemas.draft import GeminiUsageDiagnostics
 from video_analyzer.schemas.request import (
     AnalysisOptions,
     AnalyzeJobRequest,
+    FinalScoreHint,
     MatchSnapshot,
     RuntimeHints,
     VideoSource,
@@ -126,6 +129,7 @@ from video_analyzer.sport.profile import (
     WaterPoloProfile,
     resolve_sport_profile,
 )
+from video_analyzer.verifier.models import FINAL_SCORE_MISMATCH_REASON
 
 if TYPE_CHECKING:
     # Type-only: importing the debug package first would close a debug <-> verifier cycle.
@@ -134,6 +138,7 @@ if TYPE_CHECKING:
 _GOAL_SIDES: tuple[str, ...] = ("left", "right")
 _POOL_ROI_POINT_SEPARATOR = ";"
 _POOL_ROI_COORDINATE_SEPARATOR = ","
+_FINAL_SCORE = re.compile(r"\s*([0-9]+)\s*[-:]\s*([0-9]+)\s*")
 
 
 def _parse_pool_roi(text: str) -> list[tuple[float, float]]:
@@ -153,6 +158,34 @@ def _parse_pool_roi(text: str) -> list[tuple[float, float]]:
             ) from exc
         points.append((x, y))
     return points
+
+
+def _parse_final_score(text: str) -> FinalScoreHint:
+    """Parse ``TRACKED-OPPONENT`` or ``TRACKED:OPPONENT`` goals, e.g. ``5-7``.
+
+    Raises:
+        argparse.ArgumentTypeError: When the text is not two non-negative integers.
+    """
+    match = _FINAL_SCORE.fullmatch(text)
+    if match is None:
+        raise argparse.ArgumentTypeError(
+            f"invalid final score {text!r}: expected TRACKED-OPPONENT goals, e.g. '5-7' or '5:7'."
+        )
+    return FinalScoreHint(tracked=int(match.group(1)), opponent=int(match.group(2)))
+
+
+def _add_final_score_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--final-score",
+        type=_parse_final_score,
+        default=None,
+        metavar="TRACKED-OPPONENT",
+        help=(
+            "Optional known final score, tracked team first (e.g. 5-7 or 5:7). When more goals "
+            "of one team are detected, all of its goals are flagged FINAL_SCORE_MISMATCH for "
+            "review; no goal is ever dropped."
+        ),
+    )
 
 
 _DRAFT_HELP = "Path to a generated draft JSON file."
@@ -239,6 +272,7 @@ def build_parser() -> argparse.ArgumentParser:
             "(fractions of the frame). Replaces the Pass 2 water-color mask; fixed cameras only."
         ),
     )
+    _add_final_score_argument(analyze_cmd)
     analyze_cmd.add_argument(
         "--out",
         required=True,
@@ -392,9 +426,9 @@ def _add_replay_goal_stoppages_parser(subparsers: argparse._SubParsersAction) ->
     replay_cmd = subparsers.add_parser(
         "replay-goal-stoppages",
         help=(
-            "Drop or flag a draft's goals whose own stoppage the verifier rejected, estimate "
-            "the verifier clip budget, and score the goals against a full-match ground truth "
-            "(fully offline)."
+            "Drop or flag a draft's goals whose own stoppage the verifier rejected, was too "
+            "short or is missing, sort the events by time, estimate the verifier clip budget, "
+            "and score the goals against a full-match ground truth (fully offline)."
         ),
     )
     replay_cmd.add_argument("--draft", required=True, help=_DRAFT_HELP)
@@ -403,7 +437,8 @@ def _add_replay_goal_stoppages_parser(subparsers: argparse._SubParsersAction) ->
         default=None,
         help=(
             "The draft run's --debug-dir: its verifier verdicts supply the stoppage judgements "
-            "(without it they are rebuilt from the draft's anchors and warnings)."
+            "(without it they are rebuilt from the draft's anchors and warnings) and the "
+            "stoppage reasons (without them the stoppage of a dropped goal is kept)."
         ),
     )
     replay_cmd.add_argument(
@@ -424,6 +459,7 @@ def _add_replay_goal_stoppages_parser(subparsers: argparse._SubParsersAction) ->
         default=DEFAULT_TOLERANCE_SEC,
         help=f"Time tolerance against the labels (default {DEFAULT_TOLERANCE_SEC}).",
     )
+    _add_final_score_argument(replay_cmd)
     replay_cmd.add_argument(
         "--draft-out", default=None, help="Optional path for the cross-checked draft."
     )
@@ -984,6 +1020,7 @@ def _run_replay_goal_stoppages(args: argparse.Namespace) -> int:
             truth=truth,
             tolerance_sec=args.tolerance_sec,
             assumed_drop_confidence=args.assumed_drop_confidence,
+            final_score=args.final_score,
         )
         replay.clip_budget, replay.budget_limit_usd = replay_clip_budget(draft, profile)
     except (KeyError, TypeError, ValueError) as exc:
@@ -1111,9 +1148,14 @@ def _format_goal_stoppage_replay(replay: GoalStoppageReplay) -> str:
             continue
         name = f"{goal.debug_id} " if goal.debug_id else ""
         lines.append(
-            f"  {goal.action} {name}goal at {goal.video_time_sec:.1f}s: rejected "
-            f"{goal.rejected_anchor}{_truth_suffix(goal.real_goal)}"
+            f"  {goal.action} {name}goal at {goal.video_time_sec:.1f}s: "
+            f"{_goal_causes(goal)}{_truth_suffix(goal.real_goal)}"
         )
+    lines.extend(
+        f"  removed {anchor.type.value} at {anchor.video_time_sec:.1f}s"
+        for anchor in replay.removed_anchors
+    )
+    lines.extend(f"  {w}" for w in replay.warnings if w.startswith(FINAL_SCORE_MISMATCH_REASON))
     if "groundTruth" in summary:
         scored = summary["groundTruth"]
         lines.append(
@@ -1126,6 +1168,12 @@ def _format_goal_stoppage_replay(replay: GoalStoppageReplay) -> str:
             f"{replay.clip_budget.describe(replay.budget_limit_usd)}"
         )
     return "\n".join(lines)
+
+
+def _goal_causes(goal: ReplayedGoal) -> str:
+    """The rejected anchor of the verifier cross-check, then the reason of every other check."""
+    rejected = [f"rejected {goal.rejected_anchor}"] if goal.rejected_anchor else []
+    return ", ".join([*rejected, *goal.reasons])
 
 
 def _truth_suffix(real_goal: bool | None) -> str:
@@ -1740,6 +1788,7 @@ def _build_analyze_request(
             period1_defended_side=args.period1_defended_side,
             starting_goalkeeper_cap_number=args.starting_gk_cap,
             pool_roi=args.pool_roi,
+            final_score=args.final_score,
         ),
         analysis_options=AnalysisOptions(
             generate_player_presences=args.generate_presences,

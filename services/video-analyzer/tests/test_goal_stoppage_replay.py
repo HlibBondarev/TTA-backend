@@ -24,11 +24,24 @@ from video_analyzer.eval.goal_stoppage_replay import (
     SOURCE_VERDICTS,
     replay_clip_budget,
     replay_goal_stoppages,
+    too_short_stoppages,
 )
 from video_analyzer.eval.schema import FullMatchGroundTruth
+from video_analyzer.pass1.models import Pass1AnchorCandidate
+from video_analyzer.pass1.stoppage_plausibility import (
+    STOPPAGE_TOO_SHORT,
+    StoppageRules,
+    enforce_stoppage_plausibility,
+)
+from video_analyzer.schemas.draft import TimeAnchorType
+from video_analyzer.schemas.request import FinalScoreHint
 from video_analyzer.sport import water_polo_ids as wp
 from video_analyzer.sport.profile import WaterPoloProfile
-from video_analyzer.verifier.models import GOAL_WITHOUT_STOPPAGE_REASON
+from video_analyzer.verifier.models import (
+    FINAL_SCORE_MISMATCH_REASON,
+    GOAL_WITHOUT_STOPPAGE_REASON,
+    SHORT_GOAL_STOPPAGE_REASON,
+)
 
 PROFILE = WaterPoloProfile()
 COMMAND = "replay-goal-stoppages"
@@ -157,11 +170,13 @@ def test_replay_is_idempotent() -> None:
     assert second.draft == first.draft
 
 
-def test_replay_without_rejections_changes_nothing() -> None:
+def test_replay_without_rejections_only_flags_goals_without_a_stoppage() -> None:
     replay = replay_goal_stoppages(_draft(warnings=[]), PROFILE)
 
     assert _times(replay.draft) == [60.5, 229.0, 500.0, 1214.0]
-    assert all(goal.action == "kept" for goal in replay.goals)
+    # Only the goal at 229.0 s has a stoppage in the draft (#233).
+    assert [goal.action for goal in replay.goals] == ["flagged", "kept", "flagged"]
+    assert all(goal.rejected_anchor is None for goal in replay.goals)
 
 
 def test_ground_truth_scores_real_and_false_goals() -> None:
@@ -216,11 +231,13 @@ def test_recorded_verdicts_supply_the_real_confidence(confidence: float, action:
 
     assert replay.source == SOURCE_VERDICTS
     assert replay.assumed_drop_confidence is None
+    # The other two goals have no stoppage at all, judged or not: review only (#233).
     assert [(g.video_time_sec, g.action) for g in replay.goals] == [
-        (60.5, "kept"),
+        (60.5, "flagged"),
         (229.0, action),
-        (1214.0, "kept"),
+        (1214.0, "flagged"),
     ]
+    assert replay.goals[1].rejected_anchor == "StoppageEnd at 255.0s"
 
 
 @pytest.mark.parametrize("confidence", [-0.1, 1.1])
@@ -395,7 +412,9 @@ def test_recorded_verdicts_keep_unjudged_starts_as_barriers() -> None:
 
     replay = replay_goal_stoppages(_draft(), PROFILE, verdicts=verdicts)
 
-    assert all(goal.action == "kept" for goal in replay.goals)
+    assert replay.goals[1].video_time_sec == 229.0
+    assert replay.goals[1].action == "kept"
+    assert all(goal.rejected_anchor is None for goal in replay.goals)
 
 
 def _debug_dir_with_verdicts(tmp_path: Path) -> Path:
@@ -587,3 +606,236 @@ def test_goals_removed_by_the_cross_check_count_as_verified_events() -> None:
     # The dropped goal was verified (15 s window); the flagged goal is still in the draft.
     assert estimate.event_count == 1
     assert estimate.clip_sec == 10.0 + 18.0 + 15.0
+
+
+# ------------------------------------------------------------------ post-refinement replay
+
+
+SHORT_STOPPAGE_WARNING = (
+    f"{STOPPAGE_TOO_SHORT}: dropped stoppage 1119.0s-1125.0s (period 2): 6.0s is shorter than "
+    "the 7.0s minimum."
+)
+
+
+def _refined_draft() -> dict[str, Any]:
+    """The v5 goals of #233 and #236, out of order as in the v5 draft."""
+
+    def event(definition, time_sec: float, period: int) -> dict[str, Any]:
+        return {**_event(definition, time_sec), "periodNumber": period}
+
+    def pair(start_sec: float, end_sec: float, period: int) -> list[dict[str, Any]]:
+        return [
+            {**_anchor("StoppageStart", start_sec), "periodNumber": period},
+            {**_anchor("StoppageEnd", end_sec), "periodNumber": period},
+        ]
+
+    return {
+        "videoMetadata": {"durationSec": 2417.081},
+        "modelMetadata": {"verifierModel": "gemini-4-hydrogen"},
+        "events": [
+            event(wp.GOAL_CONCEDED, 99.5, 1),  # 9 s stoppage
+            event(wp.GOAL_CONCEDED, 1118.0, 2),  # its 6 s stoppage was dropped
+            event(wp.GOAL, 1212.5, 3),  # 13 s stoppage
+            event(wp.GOAL_CONCEDED, 801.0, 2),  # 17 s stoppage
+            event(wp.GOAL_CONCEDED, 2103.5, 4),  # no stoppage
+            event(wp.STEAL, 1900.0, 4),
+        ],
+        "timeAnchors": [
+            *pair(101.0, 110.0, 1),
+            *pair(802.0, 819.0, 2),
+            *pair(1214.0, 1227.0, 3),
+            *pair(2109.5, 2129.5, 4),
+        ],
+        "diagnostics": {"warnings": [SHORT_STOPPAGE_WARNING]},
+    }
+
+
+def _kept_verdicts(reason: str | None) -> VerdictsArtifact:
+    """Keep verdicts of the 101.0-110.0 s stoppage, whose start has the given reason."""
+    base = _verdicts(0.95).verdicts[0]
+    start = base.model_copy(update={"video_time_sec": 101.0, "stoppage_reason": reason})
+    end = base.model_copy(update={"video_time_sec": 110.0, "label": "StoppageEnd"})
+    return VerdictsArtifact(job_id=uuid4(), verifier_enabled=True, verdicts=[start, end])
+
+
+def _anchor_times(draft: dict[str, Any]) -> list[float]:
+    return [item[TIME_KEY] for item in draft["timeAnchors"]]
+
+
+def test_post_refinement_check_is_replayed_and_events_are_sorted() -> None:
+    draft = _refined_draft()
+    original = copy.deepcopy(draft)
+
+    replay = replay_goal_stoppages(draft, PROFILE, verdicts=_kept_verdicts("goal"))
+
+    assert draft == original
+    assert _times(replay.draft) == [801.0, 1212.5, 1900.0, 2103.5]
+    assert [(g.video_time_sec, g.action, g.reasons) for g in replay.goals] == [
+        (99.5, "dropped", (SHORT_GOAL_STOPPAGE_REASON,)),
+        (801.0, "kept", ()),
+        (1118.0, "dropped", (STOPPAGE_TOO_SHORT,)),
+        (1212.5, "flagged", (SHORT_GOAL_STOPPAGE_REASON,)),
+        (2103.5, "flagged", (GOAL_WITHOUT_STOPPAGE_REASON,)),
+    ]
+    reasons = {item[TIME_KEY]: item["reviewReasons"] for item in replay.draft["events"]}
+    assert reasons == {
+        801.0: [],
+        1212.5: [SHORT_GOAL_STOPPAGE_REASON],
+        1900.0: [],
+        2103.5: [GOAL_WITHOUT_STOPPAGE_REASON],
+    }
+    needs_review = [i[TIME_KEY] for i in replay.draft["events"] if i["needsReview"]]
+    assert needs_review == [1212.5, 2103.5]
+
+
+def test_the_stoppage_of_a_dropped_goal_is_removed_with_its_goal_reason() -> None:
+    replay = replay_goal_stoppages(_refined_draft(), PROFILE, verdicts=_kept_verdicts("goal"))
+
+    assert _anchor_times(replay.draft) == [802.0, 819.0, 1214.0, 1227.0, 2109.5, 2129.5]
+    assert replay.to_dict()["removedAnchors"] == [
+        {"type": "StoppageStart", TIME_KEY: 101.0, "periodNumber": 1},
+        {"type": "StoppageEnd", TIME_KEY: 110.0, "periodNumber": 1},
+    ]
+
+
+@pytest.mark.parametrize(
+    "verdicts",
+    [None, _kept_verdicts("timeout"), _kept_verdicts(None)],
+    ids=["no-verdicts", "timeout", "no-reason"],
+)
+def test_the_stoppage_of_a_dropped_goal_stays_without_a_goal_reason(
+    verdicts: VerdictsArtifact | None,
+) -> None:
+    replay = replay_goal_stoppages(_refined_draft(), PROFILE, verdicts=verdicts)
+
+    assert 99.5 not in _times(replay.draft)
+    assert _anchor_times(replay.draft) == _anchor_times(_refined_draft())
+    assert replay.removed_anchors == []
+
+
+def test_too_short_stoppages_are_rebuilt_from_the_draft_warnings() -> None:
+    draft = _draft(warnings=[*WARNINGS, SHORT_STOPPAGE_WARNING, "STOPPAGE_TOO_SHORT: garbled"])
+
+    anchors = too_short_stoppages(draft)
+
+    assert [(a.type.value, a.video_time_sec, a.period_number) for a in anchors] == [
+        ("StoppageStart", 1119.0, 2),
+        ("StoppageEnd", 1125.0, 2),
+    ]
+
+
+def test_a_real_refinement_warning_can_be_rebuilt() -> None:
+    """The replay's pattern follows the wording of the pipeline warning."""
+    pair = [
+        Pass1AnchorCandidate(1119.0, 2, TimeAnchorType.STOPPAGE_START, 0.9),
+        Pass1AnchorCandidate(1125.0, 2, TimeAnchorType.STOPPAGE_END, 0.9),
+    ]
+    result = enforce_stoppage_plausibility(pair, StoppageRules.for_profile(PROFILE))
+
+    rebuilt = too_short_stoppages({"diagnostics": {"warnings": result.warnings}})
+
+    assert [(a.type, a.video_time_sec, a.period_number) for a in rebuilt] == [
+        (a.type, a.video_time_sec, a.period_number) for a in result.dropped
+    ]
+
+
+def test_final_score_mismatch_flags_the_excess_goals_and_drops_none() -> None:
+    score = FinalScoreHint(tracked=1, opponent=1)
+
+    replay = replay_goal_stoppages(_refined_draft(), PROFILE, final_score=score)
+
+    # 1212.5 s is the only tracked goal left; the opponent has 801.0 s and 2103.5 s.
+    assert _times(replay.draft) == [801.0, 1212.5, 1900.0, 2103.5]
+    flagged = [
+        item[TIME_KEY]
+        for item in replay.draft["events"]
+        if FINAL_SCORE_MISMATCH_REASON in item["reviewReasons"]
+    ]
+    assert flagged == [801.0, 2103.5]
+    assert replay.goals[1].reasons == (FINAL_SCORE_MISMATCH_REASON,)
+    assert replay.goals[1].action == "flagged"
+    assert replay.warnings[-1].startswith(f"{FINAL_SCORE_MISMATCH_REASON}: detected 1-2")
+
+
+def test_matching_final_score_adds_nothing() -> None:
+    plain = replay_goal_stoppages(_refined_draft(), PROFILE)
+
+    scored = replay_goal_stoppages(
+        _refined_draft(), PROFILE, final_score=FinalScoreHint(tracked=1, opponent=2)
+    )
+
+    assert scored.warnings == plain.warnings
+    assert [g.reasons for g in scored.goals] == [g.reasons for g in plain.goals]
+
+
+def test_replayed_warnings_are_added_to_the_draft_copy_once() -> None:
+    score = FinalScoreHint(tracked=0, opponent=0)
+    verdicts = _kept_verdicts("goal")
+
+    first = replay_goal_stoppages(_refined_draft(), PROFILE, verdicts=verdicts, final_score=score)
+    second = replay_goal_stoppages(first.draft, PROFILE, verdicts=verdicts, final_score=score)
+
+    warnings = first.draft["diagnostics"]["warnings"]
+    assert warnings == [SHORT_STOPPAGE_WARNING, *first.warnings]
+    assert second.draft["events"] == first.draft["events"]
+    assert second.draft["timeAnchors"] == first.draft["timeAnchors"]
+    assert second.draft["diagnostics"] == first.draft["diagnostics"]
+
+
+def test_clip_budget_still_counts_the_goals_the_post_refinement_check_dropped() -> None:
+    draft = _refined_draft()
+    before, _ = replay_clip_budget(draft, PROFILE)
+
+    replayed = replay_goal_stoppages(draft, PROFILE).draft
+    after, _ = replay_clip_budget(replayed, PROFILE)
+
+    assert len(replayed["events"]) == len(draft["events"]) - 2
+    assert after.event_count == before.event_count
+
+
+def test_cli_replays_the_post_refinement_check_and_the_final_score(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    draft = _write(tmp_path / DRAFT_FILE, _refined_draft())
+    debug_dir = tmp_path / "debug"
+    path = verdicts_path(debug_dir)
+    path.parent.mkdir(parents=True)
+    _write(path, _kept_verdicts("goal").model_dump(mode="json", by_alias=True))
+    draft_out, json_out = tmp_path / "out.json", tmp_path / "summary.json"
+
+    status = cli_main(
+        [
+            COMMAND,
+            "--draft",
+            str(draft),
+            "--debug-dir",
+            str(debug_dir),
+            "--final-score",
+            "0:2",
+            "--draft-out",
+            str(draft_out),
+            "--json-out",
+            str(json_out),
+        ]
+    )
+
+    assert status == 0
+    out = capsys.readouterr().out
+    assert "Goals dropped: 2, flagged for review: 2" in out
+    assert f"dropped goal at 99.5s: {SHORT_GOAL_STOPPAGE_REASON}" in out
+    assert f"dropped goal at 1118.0s: {STOPPAGE_TOO_SHORT}" in out
+    assert (
+        f"flagged goal at 1212.5s: {SHORT_GOAL_STOPPAGE_REASON}, {FINAL_SCORE_MISMATCH_REASON}"
+        in out
+    )
+    assert "removed StoppageStart at 101.0s" in out
+    assert f"{FINAL_SCORE_MISMATCH_REASON}: detected 1-2 (tracked-opponent), expected 0-2" in out
+    assert _times(json.loads(draft_out.read_text(encoding="utf-8"))) == [
+        801.0,
+        1212.5,
+        1900.0,
+        2103.5,
+    ]
+    summary = json.loads(json_out.read_text(encoding="utf-8"))
+    assert len(summary["removedAnchors"]) == 2
+    assert summary["goals"][0]["reasons"] == [SHORT_GOAL_STOPPAGE_REASON]
