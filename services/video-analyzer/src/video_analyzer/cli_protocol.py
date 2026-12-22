@@ -6,7 +6,7 @@ import argparse
 import base64
 import json
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from uuid import UUID
 
@@ -34,6 +34,7 @@ from video_analyzer.studio.protocol_models import (
     ProtocolParseRequest,
     ProtocolParseResponse,
     ProtocolTeamScoreSummary,
+    ProtocolUnplacedRosterHint,
 )
 from video_analyzer.studio.protocol_parser import ProtocolParserError, build_protocol_parser
 
@@ -214,7 +215,10 @@ def _encodable(text: str, encoding: str | None) -> str:
 def format_protocol_summary(
     response: ProtocolParseResponse, snapshot: MatchStudioSnapshot
 ) -> list[str]:
-    """Format the readable summary: teams, scores, checksums, issues and rows to review."""
+    """Format the readable summary: teams, scores, checksums, issues and rows to review.
+
+    Roster fouls without a timeline row are listed only when there are any.
+    """
     report = response.validation
     flagged = [event for event in response.events if event.needs_review]
     verdict = "VALID" if report.is_valid else "NEEDS CORRECTION"
@@ -229,6 +233,7 @@ def format_protocol_summary(
         *(f"  [{issue.severity}] {issue.code}: {issue.message}" for issue in report.issues),
         f"Rows to review: {len(flagged)} of {len(response.events)}",
         *(_format_row(event) for event in flagged),
+        *_format_unplaced_hints(response.unplaced_roster_hints),
         _format_usage(response.gemini_usage),
     ]
 
@@ -285,6 +290,19 @@ def _format_row(event: ParsedProtocolEvent) -> str:
         f"  row {event.row_index}: P{event.period_number} {event.clock or _UNKNOWN} "
         f"{_or_unknown(event.cap_color)} {cap} {event.action_code} "
         f"{event.running_score or '-'} -> {', '.join(event.issue_codes)}"
+    )
+
+
+def _format_unplaced_hints(hints: Sequence[ProtocolUnplacedRosterHint]) -> list[str]:
+    if not hints:
+        return []
+    return ["Unplaced roster hints:", *(_format_unplaced_hint(hint) for hint in hints)]
+
+
+def _format_unplaced_hint(hint: ProtocolUnplacedRosterHint) -> str:
+    return (
+        f"  {hint.team_side} {hint.cap_color} #{hint.cap_number}: {hint.count} x {hint.kind} "
+        f"-> {hint.reason}"
     )
 
 

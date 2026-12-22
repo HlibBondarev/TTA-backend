@@ -1339,7 +1339,14 @@ class WaterPoloProfile(SportProfile):
     _SCORER_DISTINCT_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.ASSIST})
     # The system catalog's ``isShot`` definitions; Shot Blocked is seeded with ``isShot = false``.
     _SHOT_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
-        {wp.GOAL, wp.SHOT_ON_GOAL, wp.MISSED_SHOT, wp.GOAL_CONCEDED, wp.OWN_GOAL}
+        {
+            wp.GOAL,
+            wp.SHOT_ON_GOAL,
+            wp.MISSED_SHOT,
+            wp.GOAL_CONCEDED,
+            wp.OWN_GOAL,
+            wp.PENALTY_MISSED,
+        }
     )
     # The shooter of a blocked shot held and released the ball, so Pass 2 handles it as a shot.
     _SHOT_ACTION_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.SHOT_BLOCKED})
@@ -1350,9 +1357,9 @@ class WaterPoloProfile(SportProfile):
         {wp.SPRINT_WON, wp.SPRINT_LOST}
     )
     # A save, a conceded goal, a field block or a committed penalty happens at the goal the tracked
-    # team defends; a shot on goal, a scored goal, a blocked or missed shot or an earned penalty
-    # at the goal it attacks. A missed shot at the tracked team's own goal is an opponent shot and
-    # is dropped.
+    # team defends; a shot on goal, a scored goal, a blocked or missed shot, an earned penalty or a
+    # missed penalty at the goal it attacks. A missed shot or a missed penalty at the tracked team's
+    # own goal is an opponent shot and is dropped.
     _GOAL_SIDE_RULES: Mapping[EventDefinitionId, GoalSideRule] = {
         wp.SAVE: GoalSideRule("defended", wp.SHOT_ON_GOAL),
         wp.SHOT_ON_GOAL: GoalSideRule("attacked", wp.SAVE),
@@ -1363,6 +1370,7 @@ class WaterPoloProfile(SportProfile):
         wp.SHOT_BLOCKED: GoalSideRule("attacked", wp.FIELD_BLOCK),
         wp.PENALTY_EARNED: GoalSideRule("attacked", wp.PENALTY_COMMITTED),
         wp.PENALTY_COMMITTED: GoalSideRule("defended", wp.PENALTY_EARNED),
+        wp.PENALTY_MISSED: GoalSideRule("attacked", None),
     }
     _TWIN_PAIRS: tuple[tuple[EventDefinitionId, EventDefinitionId], ...] = (
         (wp.GOAL, wp.GOAL_CONCEDED),
@@ -1390,17 +1398,22 @@ class WaterPoloProfile(SportProfile):
         wp.PENALTY_EARNED: _DISCIPLINARY_WINDOW,
         wp.RED_CARD: _DISCIPLINARY_WINDOW,
     }
+    # The outcomes of one shot that was not a goal. A penalty that was not scored is saved, blocked
+    # or off target too, so its shot can be taken for any of the open-play outcomes (#275).
+    _UNSCORED_SHOT_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
+        {wp.SHOT_ON_GOAL, wp.MISSED_SHOT, wp.SHOT_BLOCKED, wp.PENALTY_MISSED}
+    )
     _CONFUSABLE_SETS: tuple[frozenset[EventDefinitionId], ...] = (
-        frozenset({wp.SHOT_ON_GOAL, wp.MISSED_SHOT, wp.SHOT_BLOCKED}),
+        _UNSCORED_SHOT_EVENT_IDS,
         frozenset({wp.STEAL, wp.SAVE}),
         frozenset({wp.GOAL, wp.GOAL_CONCEDED}),
         frozenset({wp.SPRINT_WON, wp.SPRINT_LOST}),
     )
-    # A rejected scored goal (crossbar or post rebound, save, block, miss) becomes the shot it
-    # really was; a rejected conceded goal saved by the tracked goalkeeper becomes a save (#212).
-    # Never the reverse: a shot or a save is never promoted to a goal by a relabel.
+    # A rejected scored goal (crossbar or post rebound, save, block, miss, missed penalty) becomes
+    # the shot it really was; a rejected conceded goal saved by the tracked goalkeeper becomes a
+    # save (#212). Never the reverse: a shot or a save is never promoted to a goal by a relabel.
     _ONE_WAY_RELABELS: Mapping[EventDefinitionId, frozenset[EventDefinitionId]] = {
-        wp.GOAL: frozenset({wp.SHOT_ON_GOAL, wp.MISSED_SHOT, wp.SHOT_BLOCKED}),
+        wp.GOAL: _UNSCORED_SHOT_EVENT_IDS,
         wp.GOAL_CONCEDED: frozenset({wp.SAVE}),
     }
     _GOAL_CLIP_WINDOW = ClipWindow(_DEFAULT_EVENT_PRE_SEC, _WATER_POLO_GOAL_CLIP_POST_SEC)
@@ -1440,6 +1453,7 @@ class WaterPoloProfile(SportProfile):
         wp.GOAL: _SHOT_PASS2_WINDOW,
         wp.GOAL_CONCEDED: _SHOT_PASS2_WINDOW,
         wp.OWN_GOAL: _SHOT_PASS2_WINDOW,
+        wp.PENALTY_MISSED: _SHOT_PASS2_WINDOW,
     }
     _GOAL_BACKTRACK_WINDOW = ClipWindow(
         _WATER_POLO_GOAL_BACKTRACK_PRE_SEC, _WATER_POLO_GOAL_BACKTRACK_POST_SEC
@@ -1482,10 +1496,7 @@ class WaterPoloProfile(SportProfile):
     _DUPLICATE_SUPPRESSION_RULES = DuplicateSuppressionRules(
         same_definition_window_sec=_WATER_POLO_DUPLICATE_WINDOW_SEC,
         pair_rules=(
-            DuplicatePairRule(
-                frozenset({wp.SHOT_ON_GOAL, wp.MISSED_SHOT, wp.SHOT_BLOCKED}),
-                _WATER_POLO_DUPLICATE_WINDOW_SEC,
-            ),
+            DuplicatePairRule(_UNSCORED_SHOT_EVENT_IDS, _WATER_POLO_DUPLICATE_WINDOW_SEC),
             DuplicatePairRule(
                 frozenset({wp.SAVE, wp.STEAL}),
                 _WATER_POLO_SAVE_STEAL_DUPLICATE_WINDOW_SEC,

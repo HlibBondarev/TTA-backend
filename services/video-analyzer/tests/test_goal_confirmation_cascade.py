@@ -134,6 +134,7 @@ def _anchor(
         (wp.GOAL, wp.SHOT_ON_GOAL),
         (wp.GOAL, wp.MISSED_SHOT),
         (wp.GOAL, wp.SHOT_BLOCKED),
+        (wp.GOAL, wp.PENALTY_MISSED),
         (wp.GOAL_CONCEDED, wp.SAVE),
         (wp.GOAL, wp.GOAL_CONCEDED),
         (wp.GOAL_CONCEDED, wp.GOAL),
@@ -158,6 +159,8 @@ def test_can_relabel_allows_confusable_and_one_way_targets(
         (wp.SHOT_ON_GOAL, wp.GOAL),
         (wp.MISSED_SHOT, wp.GOAL),
         (wp.SHOT_BLOCKED, wp.GOAL),
+        (wp.PENALTY_MISSED, wp.GOAL),
+        (wp.GOAL_CONCEDED, wp.PENALTY_MISSED),
         (wp.SHOT_BLOCKED, wp.FIELD_BLOCK),
         (wp.GOAL_CONCEDED, wp.SHOT_BLOCKED),
         (wp.SAVE, wp.GOAL_CONCEDED),
@@ -190,6 +193,7 @@ def test_goal_to_shot_relabels_keep_the_same_actor() -> None:
     assert PROFILE.relabel_changes_actor(wp.GOAL, wp.SHOT_ON_GOAL) is False
     assert PROFILE.relabel_changes_actor(wp.GOAL, wp.MISSED_SHOT) is False
     assert PROFILE.relabel_changes_actor(wp.GOAL, wp.SHOT_BLOCKED) is False
+    assert PROFILE.relabel_changes_actor(wp.GOAL, wp.PENALTY_MISSED) is False
 
 
 # ------------------------------------------------------------------ cue rule

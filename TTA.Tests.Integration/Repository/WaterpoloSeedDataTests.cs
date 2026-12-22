@@ -7,7 +7,7 @@ using TTA.Tests.Integration.Infrastructure;
 namespace TTA.Tests.Integration.Repository;
 
 /// <summary>
-/// Integration tests verifying the Waterpolo system event definition catalog (25 definitions, their
+/// Integration tests verifying the Waterpolo system event definition catalog (26 definitions, their
 /// <c>defaultposition</c> ordering, the <c>isteamevent</c> flag and disciplinary attributes <c>maxpersonalfouls</c>,
 /// <c>foulimpact</c> and <c>penaltydurationseconds</c>) produced by <c>03-Infrastructure-and-Seed.sql</c>,
 /// including the in-place upgrade of databases seeded with the legacy split red card definitions.
@@ -20,12 +20,13 @@ public class WaterpoloSeedDataTests(DatabaseFixture fixture) : BaseIntegrationTe
     private static readonly Guid LegacyRedCard18SecondsId = Guid.Parse("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f83");
     private static readonly Guid LegacyRedCardPenaltyId = Guid.Parse("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f84");
     private static readonly Guid TimeoutId = Guid.Parse("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f85");
+    private static readonly Guid PenaltyMissedId = Guid.Parse("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f86");
 
     private static readonly string[] ExpectedPositiveShortNamesInOrder =
         ["G", "SOG", "ST", "A", "EE", "SP", "ASV", "FB", "SW", "PE", "TA"];
 
     private static readonly string[] ExpectedNegativeShortNamesInOrder =
-        ["GC", "MS", "TO", "E", "BP", "PB", "OF", "SB", "GKE", "BU", "SL", "PC", "RC", "OG"];
+        ["GC", "MS", "TO", "E", "BP", "PB", "OF", "SB", "GKE", "BU", "SL", "PC", "RC", "OG", "PM"];
 
     private static readonly string[] RemovedShortNames =
         ["DA", "FT", "CAS", "PEO", "PED", "STO", "STD", "CAC", "RC18", "RC4M", "RCP"];
@@ -35,6 +36,8 @@ public class WaterpoloSeedDataTests(DatabaseFixture fixture) : BaseIntegrationTe
         string Name,
         string ShortName,
         bool IsPositive,
+        bool IsShot,
+        int Score,
         int FoulImpact,
         int? PenaltyDurationSeconds,
         int? DefaultPosition,
@@ -100,8 +103,8 @@ public class WaterpoloSeedDataTests(DatabaseFixture fixture) : BaseIntegrationTe
         var others = definitions.Where(d => !disciplinaryShortNames.Contains(d.ShortName) || d.IsPositive).ToList();
 
         // Assert
-        definitions.Should().HaveCount(25);
-        others.Should().HaveCount(22);
+        definitions.Should().HaveCount(26);
+        others.Should().HaveCount(23);
         others.Should().OnlyContain(d => d.FoulImpact == (int)FoulImpact.None && d.PenaltyDurationSeconds == null);
 
         definitions.Where(d => d.IsPositive)
@@ -187,13 +190,31 @@ public class WaterpoloSeedDataTests(DatabaseFixture fixture) : BaseIntegrationTe
 
         // Assert
         definitions.Should().ContainSingle(d => d.IsTeamEvent).Which.Should().Be(ExpectedTimeout);
-        definitions.Where(d => !d.IsTeamEvent).Should().HaveCount(24);
+        definitions.Where(d => !d.IsTeamEvent).Should().HaveCount(25);
+    }
+
+    /// <summary>
+    /// Verifies that <c>Penalty Missed</c> (<c>PM</c>) is seeded as a negative, unscored shot without a personal foul,
+    /// at the last negative position.
+    /// </summary>
+    [Fact]
+    public async Task Seed_ShouldContainPenaltyMissedAsUnscoredShot()
+    {
+        // Arrange
+        await ReapplySeedAsync();
+
+        // Act
+        var definitions = await GetWaterpoloDefinitionsAsync();
+
+        // Assert
+        definitions.Should().ContainSingle(d => d.Id == PenaltyMissedId).Which.Should().Be(ExpectedPenaltyMissed);
     }
 
     /// <summary>
     /// Verifies that re-running the seed on a database holding the legacy split red cards upgrades the catalog in place:
     /// <c>RC4M</c> becomes the single <c>Red Card</c>, <c>RC18</c> and <c>RCP</c> are only soft-deleted (a historical
-    /// game event keeps referencing <c>RC18</c>), <c>Own Goal</c> is renumbered and <c>Timeout</c> is inserted.
+    /// game event keeps referencing <c>RC18</c>), <c>Own Goal</c> is renumbered,
+    /// <c>Timeout</c> and <c>Penalty Missed</c> are inserted.
     /// The seed is applied twice to prove that the upgrade is idempotent.
     /// </summary>
     [Fact]
@@ -210,9 +231,10 @@ public class WaterpoloSeedDataTests(DatabaseFixture fixture) : BaseIntegrationTe
 
         // Assert
         var all = (await GetWaterpoloDefinitionsAsync(includeSoftDeleted: true)).ToDictionary(d => d.Id);
-        all.Values.Count(d => !d.IsSoftDeleted).Should().Be(25);
+        all.Values.Count(d => !d.IsSoftDeleted).Should().Be(26);
         all[RedCardId].Should().Be(ExpectedRedCard);
         all[TimeoutId].Should().Be(ExpectedTimeout);
+        all[PenaltyMissedId].Should().Be(ExpectedPenaltyMissed);
         all[OwnGoalId].DefaultPosition.Should().Be(14);
         all[LegacyRedCard18SecondsId].IsSoftDeleted.Should().BeTrue();
         all[LegacyRedCardPenaltyId].IsSoftDeleted.Should().BeTrue();
@@ -225,21 +247,26 @@ public class WaterpoloSeedDataTests(DatabaseFixture fixture) : BaseIntegrationTe
     }
 
     private static SeededDefinition ExpectedRedCard => new(
-        RedCardId, "Red Card", "RC", IsPositive: false, (int)FoulImpact.DisqualificationWithSub,
+        RedCardId, "Red Card", "RC", IsPositive: false, IsShot: false, Score: 0, (int)FoulImpact.DisqualificationWithSub,
         PenaltyDurationSeconds: null, DefaultPosition: 13, IsTeamEvent: false, IsSoftDeleted: false);
 
     private static SeededDefinition ExpectedTimeout => new(
-        TimeoutId, "Timeout", "TA", IsPositive: true, (int)FoulImpact.None,
+        TimeoutId, "Timeout", "TA", IsPositive: true, IsShot: false, Score: 0, (int)FoulImpact.None,
         PenaltyDurationSeconds: null, DefaultPosition: 11, IsTeamEvent: true, IsSoftDeleted: false);
 
+    private static SeededDefinition ExpectedPenaltyMissed => new(
+        PenaltyMissedId, "Penalty Missed", "PM", IsPositive: false, IsShot: true, Score: 0, (int)FoulImpact.None,
+        PenaltyDurationSeconds: null, DefaultPosition: 15, IsTeamEvent: false, IsSoftDeleted: false);
+
     /// <summary>
-    /// Rewrites the seeded catalog to its legacy state: three split red cards, <c>Own Goal</c> at position 16 and no <c>Timeout</c>.
+    /// Rewrites the seeded catalog to its legacy state: three split red cards, <c>Own Goal</c> at position 16,
+    /// no <c>Timeout</c> and no <c>Penalty Missed</c>.
     /// </summary>
     private async Task RestoreLegacyRedCardCatalogAsync()
     {
         using var conn = Fixture.ConnectionFactory.CreateConnection();
         await conn.ExecuteAsync(@"
-            DELETE FROM public.eventdefinitions WHERE id = @TimeoutId;
+            DELETE FROM public.eventdefinitions WHERE id IN (@TimeoutId, @PenaltyMissedId);
             UPDATE public.eventdefinitions
             SET name = 'Red Card (4 Min)', shortname = 'RC4M', penaltydurationseconds = 240, defaultposition = 14
             WHERE id = @RedCardId;
@@ -249,7 +276,7 @@ public class WaterpoloSeedDataTests(DatabaseFixture fixture) : BaseIntegrationTe
             VALUES
                 (@LegacyRedCard18SecondsId, @WaterpoloSportId, NULL, 'Red Card (18s)', 'RC18', false, 13, 2, 18, NOW()),
                 (@LegacyRedCardPenaltyId, @WaterpoloSportId, NULL, 'Red Card (Penalty)', 'RCP', false, 15, 2, NULL, NOW());",
-            new { TimeoutId, RedCardId, OwnGoalId, LegacyRedCard18SecondsId, LegacyRedCardPenaltyId, WaterpoloSportId });
+            new { TimeoutId, PenaltyMissedId, RedCardId, OwnGoalId, LegacyRedCard18SecondsId, LegacyRedCardPenaltyId, WaterpoloSportId });
     }
 
     /// <summary>
@@ -291,6 +318,7 @@ public class WaterpoloSeedDataTests(DatabaseFixture fixture) : BaseIntegrationTe
         using var conn = Fixture.ConnectionFactory.CreateConnection();
         var rows = await conn.QueryAsync<SeededDefinition>(@"
             SELECT id AS Id, name AS Name, shortname AS ShortName, ispositive AS IsPositive,
+                   isshot AS IsShot, score AS Score,
                    foulimpact AS FoulImpact, penaltydurationseconds AS PenaltyDurationSeconds,
                    defaultposition AS DefaultPosition, isteamevent AS IsTeamEvent, issoftdeleted AS IsSoftDeleted
             FROM public.eventdefinitions

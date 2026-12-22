@@ -10,10 +10,16 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 
 from video_analyzer.schemas.request import LineupEntry, MatchStudioSnapshot
 from video_analyzer.studio.protocol_cap_colors import resolve_cap_colors
-from video_analyzer.studio.protocol_checksums import CHECKSUMS, ProtocolSheet
+from video_analyzer.studio.protocol_checksums import (
+    CHECKSUMS,
+    FoulSurplus,
+    ProtocolSheet,
+    find_foul_surpluses,
+)
 from video_analyzer.studio.protocol_models import (
     CAP_COLORS,
     ERROR,
@@ -28,13 +34,16 @@ from video_analyzer.studio.protocol_models import (
     ProtocolChecksumName,
     ProtocolChecksumResult,
     ProtocolIssueCode,
+    ProtocolUnplacedRosterHint,
     ProtocolValidationIssue,
     ProtocolValidationReport,
     RawProtocolExtraction,
     TeamSide,
 )
 from video_analyzer.studio.protocol_timeline import (
+    LineupIds,
     build_timeline,
+    index_lineups,
     is_same_moment,
     period_duration_seconds,
 )
@@ -47,6 +56,7 @@ _CODES_WITHOUT_REQUIRED_CAP: frozenset[str] = frozenset(
 _PENALTY_OUTCOME_CODES: frozenset[str] = frozenset(
     {ProtocolActionCode.GOAL, ProtocolActionCode.UNREALIZED_PENALTY}
 )
+_FIRST_CAP_NUMBER = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +66,7 @@ class ValidatedProtocol:
     cap_color_mapping: ProtocolCapColorMapping
     events: list[ParsedProtocolEvent]
     report: ProtocolValidationReport
+    unplaced_roster_hints: list[ProtocolUnplacedRosterHint]
 
 
 def validate_protocol(
@@ -71,12 +82,13 @@ def validate_protocol(
         home_cap_color_hint: Cap color of the home team, when the caller knows it.
 
     Returns:
-        The cap color mapping, the annotated timeline and the validation report.
+        The cap color mapping, the annotated timeline, the validation report and the roster fouls
+        without a timeline row.
     """
     mapping = resolve_cap_colors(
         extraction.header, extraction.rosters, snapshot, home_cap_color_hint
     )
-    events = build_timeline(extraction.events, mapping, snapshot)
+    events = _suggest_action_codes(build_timeline(extraction.events, mapping, snapshot))
     configuration = snapshot.sport_configuration
     sheet = ProtocolSheet(
         events=events,
@@ -97,6 +109,7 @@ def validate_protocol(
         cap_color_mapping=mapping,
         events=_annotate_events(events, issues),
         report=_build_report(issues),
+        unplaced_roster_hints=_unplaced_roster_hints(sheet, mapping, index_lineups(snapshot)),
     )
 
 
@@ -146,6 +159,68 @@ def _annotate_events(
         )
         for event in events
     ]
+
+
+# --------------------------------------------------------------------- reviewer hints
+
+
+def _suggest_action_codes(events: Sequence[ParsedProtocolEvent]) -> list[ParsedProtocolEvent]:
+    """Suggest ``НР`` for unreadable codes; the code itself, its error and the review flag stay."""
+    missed = {
+        event.row_index
+        for previous, event in pairwise(events)
+        if _is_probable_missed_penalty(previous, event)
+    }
+    suggestion = {"suggested_action_code": ProtocolActionCode.UNREALIZED_PENALTY}
+    return [
+        event.model_copy(update=suggestion) if event.row_index in missed else event
+        for event in events
+    ]
+
+
+def _is_probable_missed_penalty(previous: ParsedProtocolEvent, event: ParsedProtocolEvent) -> bool:
+    """Whether an unreadable row without a score directly follows a ``П`` of the other team."""
+    if not _has_unknown_code(event) or (event.running_score or "").strip():
+        return False
+    is_after_penalty = previous.action_code == ProtocolActionCode.PENALTY
+    has_opponents = None not in (previous.cap_color, event.cap_color) and (
+        previous.cap_color != event.cap_color
+    )
+    has_same_clock = event.clock_seconds is not None and is_same_moment(previous, event)
+    return is_after_penalty and has_opponents and has_same_clock
+
+
+def _unplaced_roster_hints(
+    sheet: ProtocolSheet, mapping: ProtocolCapColorMapping, lineup_ids: LineupIds
+) -> list[ProtocolUnplacedRosterHint]:
+    """Hints for roster fouls without a timeline row.
+
+    A misread cap number below 1 names no player to look for; its count mismatch is still reported.
+    """
+    return [
+        _unplaced_roster_hint(surplus, mapping, lineup_ids)
+        for surplus in find_foul_surpluses(sheet)
+        if surplus.player[1] >= _FIRST_CAP_NUMBER
+    ]
+
+
+def _unplaced_roster_hint(
+    surplus: FoulSurplus, mapping: ProtocolCapColorMapping, lineup_ids: LineupIds
+) -> ProtocolUnplacedRosterHint:
+    color, cap_number = surplus.player
+    side = HOME if color == mapping.home_cap_color else GUEST
+    return ProtocolUnplacedRosterHint(
+        team_side=side,
+        cap_color=color,
+        cap_number=cap_number,
+        match_lineup_id=lineup_ids.get((side, cap_number)),
+        kind=surplus.kind,
+        count=surplus.count,
+        reason=(
+            f"{color.capitalize()} #{cap_number}: {surplus.count} foul mark(s) of the roster have "
+            f"no timeline row ({surplus.comparison})."
+        ),
+    )
 
 
 def _mapping_issues(

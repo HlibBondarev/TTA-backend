@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 from types import MappingProxyType
@@ -25,6 +25,7 @@ from video_analyzer.studio.protocol_models import (
     ProtocolScoreSummary,
     ProtocolTeamScoreSummary,
     ProtocolValidationIssue,
+    UnplacedFoulKind,
 )
 from video_analyzer.studio.protocol_timeline import SECONDS_PER_MINUTE, is_same_moment
 
@@ -64,6 +65,14 @@ _FOUL_CLASS_BY_MARK: Mapping[str, str] = MappingProxyType(
         ProtocolFoulMark.UNKNOWN: _UNKNOWN_FOUL,
     }
 )
+_FOUL_KIND_BY_CLASS: Mapping[str, UnplacedFoulKind] = MappingProxyType(
+    {
+        _EXCLUSION_FOUL: "exclusion",
+        _PENALTY_FOUL: "penalty",
+        _DISQUALIFICATION_FOUL: "disqualification",
+    }
+)
+_MIXED_FOUL_KIND: UnplacedFoulKind = "foul"
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +118,61 @@ class ProtocolSheet:
             for event in self.events
             if event.action_code == ProtocolActionCode.GOAL and event.cap_color == color
         )
+
+
+@dataclass(frozen=True, slots=True)
+class PlayerFouls:
+    """Personal fouls of one player: the timeline rows and the marks of the roster table."""
+
+    player: PlayerKey
+    events: Sequence[ParsedProtocolEvent]
+    marks: Sequence[ProtocolFoulMark]
+    # Several roster rows share the cap, so it is unknown whose marks these are.
+    has_duplicate_rows: bool
+
+    @property
+    def timeline(self) -> Counter[str]:
+        """Fouls per class on the timeline."""
+        return Counter(_FOUL_CLASS_BY_ACTION[event.action_code] for event in self.events)
+
+    @property
+    def roster(self) -> Counter[str]:
+        """Fouls per class on the roster."""
+        return Counter(_FOUL_CLASS_BY_MARK[mark] for mark in self.marks)
+
+    @property
+    def comparison(self) -> str:
+        """Readable fouls of both tables, for messages."""
+        return f"timeline {_describe_fouls(self.timeline)}, roster {_describe_fouls(self.roster)}"
+
+    @property
+    def has_same_penalties(self) -> bool:
+        """Whether both tables have the same penalty fouls and every roster mark is legible."""
+        timeline, roster = self.timeline, self.roster
+        return timeline[_PENALTY_FOUL] == roster[_PENALTY_FOUL] and not roster[_UNKNOWN_FOUL]
+
+    def is_padded(self, max_personal_fouls: int | None) -> bool:
+        """Whether the marks of a disqualified player are filled up to the foul limit.
+
+        Secretaries mark a disqualification (``ВЗ``, ``БЗ``, ``ЧК``) by crossing out the boxes
+        that are still free, so two fouls may appear as ``X X X``.
+        """
+        return (
+            max_personal_fouls is not None
+            and len(self.events) < max_personal_fouls
+            and len(self.marks) == max_personal_fouls
+            and any(event.is_disqualification for event in self.events)
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class FoulSurplus:
+    """Roster foul marks of one player that no timeline row accounts for."""
+
+    player: PlayerKey
+    kind: UnplacedFoulKind
+    count: int
+    comparison: str
 
 
 def format_clock(clock_seconds: int) -> str:
@@ -555,20 +619,64 @@ def check_player_foul_counts(sheet: ProtocolSheet) -> list[ProtocolValidationIss
     A cap with several roster rows is reported instead of being compared with one of them.
     """
     issues: list[ProtocolValidationIssue] = []
+    for fouls in _player_fouls(sheet):
+        if fouls.has_duplicate_rows:
+            issues.append(_duplicate_marks_issue(fouls.player, fouls.events))
+        else:
+            issues += _foul_mark_issues(sheet, fouls)
+        issues += _max_foul_issues(sheet, fouls.player, fouls.events)
+    return [*issues, *_post_disqualification_issues(sheet)]
+
+
+def find_foul_surpluses(sheet: ProtocolSheet) -> list[FoulSurplus]:
+    """Find players with more foul marks on the roster than foul rows on the timeline.
+
+    A cap with several roster rows is left out, and so is the accepted ``X X X`` padding of a
+    disqualified player.
+
+    Args:
+        sheet: Timeline and tables of the protocol.
+
+    Returns:
+        One surplus per player, white caps first, in cap order.
+    """
+    limit = sheet.max_personal_fouls
+    return [
+        FoulSurplus(
+            player=fouls.player,
+            kind=_surplus_kind(fouls),
+            count=len(fouls.marks) - len(fouls.events),
+            comparison=fouls.comparison,
+        )
+        for fouls in _player_fouls(sheet)
+        if len(fouls.marks) > len(fouls.events)
+        and not fouls.has_duplicate_rows
+        and not (fouls.is_padded(limit) and fouls.has_same_penalties)
+    ]
+
+
+def _surplus_kind(fouls: PlayerFouls) -> UnplacedFoulKind:
+    """Kind shared by all marks left after the timeline rows took the marks of their own class."""
+    surplus = list(fouls.roster - fouls.timeline)
+    if len(surplus) != 1:
+        return _MIXED_FOUL_KIND
+    return _FOUL_KIND_BY_CLASS.get(surplus[0], _MIXED_FOUL_KIND)
+
+
+def _player_fouls(sheet: ProtocolSheet) -> Iterator[PlayerFouls]:
+    """Every player with a foul on the timeline or the roster, and every duplicate cap."""
     for color in CAP_COLORS:
-        fouls = _foul_events(sheet, color)
+        events = _foul_events(sheet, color)
         players = sheet.rosters.for_color(color).players
         marks = _foul_marks(players)
         duplicates = _duplicate_caps(players)
-        for cap_number in sorted(fouls.keys() | marks.keys() | duplicates):
-            player = (color, cap_number)
-            events = fouls.get(cap_number, [])
-            if cap_number in duplicates:
-                issues.append(_duplicate_marks_issue(player, events))
-            else:
-                issues += _foul_mark_issues(sheet, player, events, marks.get(cap_number, []))
-            issues += _max_foul_issues(sheet, player, events)
-    return [*issues, *_post_disqualification_issues(sheet)]
+        for cap_number in sorted(events.keys() | marks.keys() | duplicates):
+            yield PlayerFouls(
+                player=(color, cap_number),
+                events=events.get(cap_number, []),
+                marks=marks.get(cap_number, []),
+                has_duplicate_rows=cap_number in duplicates,
+            )
 
 
 def _foul_events(sheet: ProtocolSheet, color: CapColor) -> dict[int, list[ParsedProtocolEvent]]:
@@ -591,38 +699,32 @@ def _duplicate_marks_issue(
     return _foul_issue(ProtocolIssueCode.DUPLICATE_ROSTER_CAP, player, events, message)
 
 
-def _foul_mark_issues(
-    sheet: ProtocolSheet,
-    player: PlayerKey,
-    events: Sequence[ParsedProtocolEvent],
-    marks: Sequence[ProtocolFoulMark],
-) -> list[ProtocolValidationIssue]:
-    timeline = Counter(_FOUL_CLASS_BY_ACTION[event.action_code] for event in events)
-    roster = Counter(_FOUL_CLASS_BY_MARK[mark] for mark in marks)
-    comparison = f"timeline {_describe_fouls(timeline)}, roster {_describe_fouls(roster)}"
-    if len(events) != len(marks):
-        message = f"foul count differs ({comparison})."
+def _foul_mark_issues(sheet: ProtocolSheet, fouls: PlayerFouls) -> list[ProtocolValidationIssue]:
+    player, events = fouls.player, fouls.events
+    is_padded = fouls.is_padded(sheet.max_personal_fouls)
+    if len(events) != len(fouls.marks) and not is_padded:
+        message = f"foul count differs ({fouls.comparison})."
         return [_foul_issue(ProtocolIssueCode.PLAYER_FOUL_COUNT_MISMATCH, player, events, message)]
-    # Secretaries also circle the last ordinary foul of a player who fouled out.
-    limit = sheet.max_personal_fouls
-    fouled_out = limit is not None and len(events) >= limit
-    circled = marks.count(ProtocolFoulMark.CIRCLED_EXCLUSION) if fouled_out else 0
-    if _same_foul_types(timeline, roster, circled):
+    # Padding marks stand for no foul of their own, so only the penalties can be compared.
+    if fouls.has_same_penalties and (is_padded or _same_disqualifications(sheet, fouls)):
         return []
-    message = f"foul types differ ({comparison})."
+    message = f"foul types differ ({fouls.comparison})."
     return [
         _foul_issue(ProtocolIssueCode.PLAYER_FOUL_TYPE_MISMATCH, player, events, message, WARNING)
     ]
 
 
-def _same_foul_types(timeline: Counter[str], roster: Counter[str], ambiguous_circles: int) -> bool:
-    """Compare foul types; ``ambiguous_circles`` disqualification marks may be plain exclusions."""
-    marked = roster[_DISQUALIFICATION_FOUL]
-    return (
-        timeline[_PENALTY_FOUL] == roster[_PENALTY_FOUL]
-        and marked - ambiguous_circles <= timeline[_DISQUALIFICATION_FOUL] <= marked
-        and not roster[_UNKNOWN_FOUL]
-    )
+def _same_disqualifications(sheet: ProtocolSheet, fouls: PlayerFouls) -> bool:
+    """Compare the disqualifications of two tables with the same number of fouls.
+
+    Secretaries also circle the last ordinary foul of a player who fouled out, so then a circled
+    mark may be a plain exclusion.
+    """
+    limit = sheet.max_personal_fouls
+    fouled_out = limit is not None and len(fouls.events) >= limit
+    circled = fouls.marks.count(ProtocolFoulMark.CIRCLED_EXCLUSION) if fouled_out else 0
+    marked = fouls.roster[_DISQUALIFICATION_FOUL]
+    return marked - circled <= fouls.timeline[_DISQUALIFICATION_FOUL] <= marked
 
 
 def _describe_fouls(counts: Counter[str]) -> str:

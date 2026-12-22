@@ -69,6 +69,7 @@ def test_clean_protocol_prints_the_summary_and_writes_the_json(
     assert "Last running score: 6-4" in out
     assert out.count("[PASS]") == 4
     assert "Rows to review: 0 of 22" in out
+    assert "Unplaced roster hints" not in out
     assert "model=fake-model, total=1234 tokens" in out
     # The MIME type comes from the image content, not from the file extension.
     assert parser.images[0].mime_type == "image/png"
@@ -97,6 +98,28 @@ def test_flagged_rows_and_failed_checksums_are_listed_with_exit_code_zero(
     assert "[PASS] running_score_continuity" in out
     assert "row 10: P2 7:12 white #2 Г 3-2 -> CLOCK_NON_MONOTONIC" in out
     assert "row 8: P2 6:20 blue #8 UNKNOWN - -> UNKNOWN_ACTION_CODE" in out
+
+
+def test_unplaced_roster_hints_are_listed(
+    files: dict[str, Path], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sheet = sheet_payload()
+    player(sheet, "blue", 14)["foul_marks"] = ["X"]
+    player(sheet, "white", 15)["foul_marks"] = ["П", "П"]
+    _use_parser(monkeypatch, FakeProtocolParser(sheet))
+
+    exit_code = cli_main(_args(files))
+
+    lines = capsys.readouterr().out.splitlines()
+    start = lines.index("Unplaced roster hints:")
+    assert exit_code == 0
+    assert lines[start + 1 : start + 3] == [
+        "  home white #15: 2 x penalty -> White #15: 2 foul mark(s) of the roster have no "
+        "timeline row (timeline none, roster 2 П).",
+        "  guest blue #14: 1 x exclusion -> Blue #14: 1 foul mark(s) of the roster have no "
+        "timeline row (timeline none, roster 1 X).",
+    ]
+    assert lines[start + 3].startswith("Gemini usage:")
 
 
 def test_match_id_fetches_the_studio_snapshot_with_the_configured_key(

@@ -21,6 +21,7 @@ CapColor = Literal["white", "blue"]
 TeamSide = Literal["home", "guest"]
 IssueSeverity = Literal["error", "warning"]
 CapColorSource = Literal["hint", "team_name_match", "roster_name_match", "default_home_white"]
+UnplacedFoulKind = Literal["exclusion", "penalty", "disqualification", "foul"]
 
 WHITE: CapColor = "white"
 BLUE: CapColor = "blue"
@@ -61,8 +62,8 @@ ACTION_EVENT_DEFINITION_IDS: Mapping[ProtocolActionCode, EventDefinitionId | Non
             ProtocolActionCode.RED_CARD: wp.RED_CARD,
             ProtocolActionCode.PENALTY: wp.PENALTY_COMMITTED,
             ProtocolActionCode.TIMEOUT: wp.TIMEOUT,
+            ProtocolActionCode.UNREALIZED_PENALTY: wp.PENALTY_MISSED,
             # Kept on the protocol timeline for review and the later video alignment only.
-            ProtocolActionCode.UNREALIZED_PENALTY: None,
             ProtocolActionCode.YELLOW_CARD: None,
             ProtocolActionCode.UNKNOWN: None,
         }
@@ -355,6 +356,8 @@ class ParsedProtocolEvent(CamelCaseModel):
     clock_seconds: int | None = None
     normalized_match_time_sec: int | None = None
     action_code: ProtocolActionCode
+    # Likely code of an ``UNKNOWN`` row for the reviewer; it never replaces ``action_code``.
+    suggested_action_code: ProtocolActionCode | None = None
     mapped_event_definition_id: UUID | None = None
     is_team_event: bool = False
     is_disqualification: bool = False
@@ -403,6 +406,23 @@ class ProtocolValidationReport(CamelCaseModel):
     issues: list[ProtocolValidationIssue] = Field(default_factory=list)
 
 
+class ProtocolUnplacedRosterHint(CamelCaseModel):
+    """Roster foul marks of one player without a row on the timeline.
+
+    Such a foul has no period and no clock, so it cannot become a timeline event. The hint tells
+    the video analysis and the reviewer what to look for.
+    """
+
+    team_side: TeamSide
+    cap_color: CapColor
+    cap_number: int = Field(ge=1)
+    match_lineup_id: UUID | None = None
+    # ``foul`` when the surplus marks are of several types or illegible.
+    kind: UnplacedFoulKind
+    count: int = Field(ge=1)
+    reason: str
+
+
 class ProtocolParseResponse(CamelCaseModel):
     """Validated protocol returned by ``POST /v1/studio/protocol/parse``."""
 
@@ -413,4 +433,5 @@ class ProtocolParseResponse(CamelCaseModel):
     rosters: ProtocolRosterSummaries
     events: list[ParsedProtocolEvent]
     validation: ProtocolValidationReport
+    unplaced_roster_hints: list[ProtocolUnplacedRosterHint] = Field(default_factory=list)
     gemini_usage: GeminiStageUsageDiagnostics

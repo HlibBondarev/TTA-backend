@@ -26,6 +26,7 @@ _CLOCK_PATTERN = re.compile(r"(\d{1,2}):([0-5]\d)", re.ASCII)
 _RUNNING_SCORE_PATTERN = re.compile(r"(\d{1,2})\s*[-–—:]\s*(\d{1,2})", re.ASCII)
 
 LineupIds = Mapping[tuple[TeamSide, int], UUID]
+"""Lineup entry ids by ``(side, cap number)``."""
 
 
 def parse_clock(text: str | None) -> int | None:
@@ -89,7 +90,7 @@ def build_timeline(
         One event per row, with ``row_index`` equal to its position in ``rows``.
     """
     duration_sec = period_duration_seconds(snapshot)
-    lineup_ids = _index_lineups(snapshot)
+    lineup_ids = index_lineups(snapshot)
     return [
         _build_event(index, row, mapping, duration_sec, lineup_ids)
         for index, row in enumerate(rows)
@@ -136,7 +137,7 @@ def _lineup_id(lineup_ids: LineupIds, side: TeamSide | None, cap_number: int | N
     return lineup_ids.get((side, cap_number))
 
 
-def _index_lineups(snapshot: MatchStudioSnapshot) -> dict[tuple[TeamSide, int], UUID]:
+def index_lineups(snapshot: MatchStudioSnapshot) -> LineupIds:
     """Lineup entry ids by ``(side, cap number)``; a cap worn by two entries stays unresolved."""
     return {
         **_index_lineup(HOME, snapshot.home_lineup),

@@ -22,7 +22,11 @@ from video_analyzer.gemini.resilience import (
 )
 from video_analyzer.schemas.draft import GeminiStageUsageDiagnostics
 from video_analyzer.schemas.request import MatchStudioSnapshot
-from video_analyzer.studio.protocol_image import ProtocolImage, decode_protocol_image
+from video_analyzer.studio.protocol_image import (
+    ProtocolImage,
+    build_protocol_detail_crops,
+    decode_protocol_image,
+)
 from video_analyzer.studio.protocol_models import (
     ProtocolParseRequest,
     ProtocolParseResponse,
@@ -94,6 +98,7 @@ class BaseProtocolParser(ABC):
             rosters=protocol.rosters,
             events=validated.events,
             validation=validated.report,
+            unplaced_roster_hints=validated.unplaced_roster_hints,
             gemini_usage=extraction.usage,
         )
 
@@ -113,6 +118,8 @@ class BaseProtocolParser(ABC):
 
 class GeminiProtocolParser(BaseProtocolParser):
     """Protocol parser sending the image to Gemini Vision with a structured response schema.
+
+    Zoomed crops of a landscape sheet travel in the same request as the full image.
 
     The RPM pacer is process-wide because the quota is, but every request gets its own circuit
     breaker, so one rejected image never blocks later requests.
@@ -183,7 +190,10 @@ class GeminiProtocolParser(BaseProtocolParser):
         prompt = build_protocol_prompt(
             configuration.periods_count, configuration.period_duration_minutes
         )
-        image_part = types.Part.from_bytes(data=image.data, mime_type=image.mime_type)
+        image_parts = [
+            types.Part.from_bytes(data=item.data, mime_type=item.mime_type)
+            for item in (image, *build_protocol_detail_crops(image))
+        ]
         config = build_generate_content_config(
             types,
             thinking_level=self._thinking_level,
@@ -194,7 +204,7 @@ class GeminiProtocolParser(BaseProtocolParser):
         return self._resilience.call(
             lambda: client.models.generate_content(
                 model=self._model_name,
-                contents=[image_part, prompt],
+                contents=[*image_parts, prompt],
                 config=config,
             ),
             label=GENERATE_CONTENT_LABEL,

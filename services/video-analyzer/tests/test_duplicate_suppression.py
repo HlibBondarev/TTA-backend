@@ -311,11 +311,14 @@ def test_water_polo_rules_are_keyed_by_system_definition_ids() -> None:
     assert rules is not None
 
     assert rules.window_sec(wp.SAVE, wp.SAVE, same_conflict_group=False) == 1.5
-    shots = (wp.SHOT_ON_GOAL, wp.MISSED_SHOT, wp.SHOT_BLOCKED)
+    shots = (wp.SHOT_ON_GOAL, wp.MISSED_SHOT, wp.SHOT_BLOCKED, wp.PENALTY_MISSED)
     for first, second in permutations(shots, 2):
         assert rules.window_sec(first, second, same_conflict_group=False) == 1.5
     assert rules.window_sec(wp.SHOT_BLOCKED, wp.FIELD_BLOCK, same_conflict_group=True) is None
     assert rules.window_sec(wp.SHOT_BLOCKED, wp.GOAL, same_conflict_group=True) is None
+    # The foul and the shot of one penalty are two events of different players.
+    for other in (wp.PENALTY_EARNED, wp.PENALTY_COMMITTED, wp.GOAL):
+        assert rules.window_sec(wp.PENALTY_MISSED, other, same_conflict_group=True) is None
     assert rules.window_sec(wp.STEAL, wp.SAVE, same_conflict_group=False) is None
     assert rules.window_sec(wp.STEAL, wp.SAVE, same_conflict_group=True) == 0.5
     assert rules.window_sec(wp.ASSIST, wp.GOAL, same_conflict_group=True) is None
@@ -330,6 +333,13 @@ def test_a_blocked_shot_re_detected_as_another_shot_outcome_collapses(
     duplicate = _event(other, 101.0, positive=positive, zone="right_goal", confidence=0.7)
 
     assert _kept([blocked, duplicate]) == [blocked]
+
+
+def test_a_missed_penalty_re_detected_as_a_shot_on_goal_collapses() -> None:
+    penalty = _event("Penalty Missed", 100.0, positive=False, zone="right_goal", confidence=0.9)
+    shot = _event("Shot on Goal", 101.0, zone="right_goal", confidence=0.7)
+
+    assert _kept([penalty, shot]) == [penalty]
 
 
 def test_one_shot_detected_with_all_three_outcomes_keeps_only_the_best() -> None:

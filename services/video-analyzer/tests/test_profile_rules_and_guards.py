@@ -189,6 +189,32 @@ def test_shot_blocked_is_a_shot_action_outside_every_other_actor_set() -> None:
     assert DefaultProfile().shot_action_event_ids == frozenset()
 
 
+def test_penalty_missed_is_a_shot_at_the_attacked_goal_like_a_missed_shot() -> None:
+    profile = WaterPoloProfile()
+
+    assert wp.PENALTY_MISSED in profile.shot_event_ids
+    assert profile.goal_side_rules[wp.PENALTY_MISSED] == profile.goal_side_rules[wp.MISSED_SHOT]
+    assert profile.goal_side_rules[wp.PENALTY_MISSED].expected_goal == "attacked"
+    # Its shooter is a field player with the ball, and a missed penalty never causes a goal.
+    assert not profile.is_shot_action_event(wp.PENALTY_MISSED)
+    assert not profile.is_ball_action_event(wp.PENALTY_MISSED)
+    assert not profile.is_non_possession_actor_event(wp.PENALTY_MISSED)
+    assert not profile.is_goalkeeper_event(wp.PENALTY_MISSED)
+    assert not profile.is_field_only_event(wp.PENALTY_MISSED)
+    assert wp.PENALTY_MISSED not in profile.goal_event_ids
+    assert wp.PENALTY_MISSED not in profile.lead_to_goal_windows
+
+
+@pytest.mark.parametrize("other", [wp.SHOT_ON_GOAL, wp.MISSED_SHOT, wp.SHOT_BLOCKED])
+def test_penalty_missed_is_confusable_with_every_unscored_shot(other: EventDefinitionId) -> None:
+    profile = WaterPoloProfile()
+
+    assert profile.are_confusable(wp.PENALTY_MISSED, other)
+    assert not profile.relabel_changes_actor(wp.PENALTY_MISSED, other)
+    assert not profile.are_confusable(wp.PENALTY_MISSED, wp.PENALTY_COMMITTED)
+    assert not profile.are_confusable(wp.PENALTY_MISSED, wp.SAVE)
+
+
 # ---------------------------------------------------------------------- Pass 1 prompt rules
 
 

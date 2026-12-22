@@ -260,7 +260,7 @@ def test_cap_worn_by_two_lineup_entries_is_never_guessed() -> None:
         ("ЧК", wp.RED_CARD, True),
         ("П", wp.PENALTY_COMMITTED, False),
         ("ТА", wp.TIMEOUT, False),
-        ("НР", None, False),
+        ("НР", wp.PENALTY_MISSED, False),
         ("ЖК", None, False),
         ("UNKNOWN", None, False),
     ],

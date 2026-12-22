@@ -10,7 +10,7 @@ from io import BytesIO
 from typing import Any
 from uuid import UUID
 
-from PIL import Image
+from PIL import ExifTags, Image
 
 from tests.support import SAMPLE_SNAPSHOT_PATH
 from video_analyzer.schemas.draft import GeminiStageUsageDiagnostics, GeminiTokenUsage
@@ -23,6 +23,8 @@ from video_analyzer.studio.protocol_validator import ValidatedProtocol, validate
 Row = tuple[int, str, str | None, int | None, str]
 """``(period, clock, cap color, cap number, action code)``."""
 
+# EXIF orientation value "rotate 90 degrees clockwise to view".
+_ROTATE_CLOCKWISE_TO_VIEW = 6
 PERIODS = 4
 LINEUP_SIZE = 15
 HOME_TEAM = "Динамо Львів"
@@ -200,6 +202,29 @@ def image_bytes(image_format: str = "JPEG", size: tuple[int, int] = (64, 48)) ->
     """A small valid encoded image."""
     buffer = BytesIO()
     Image.effect_noise(size, 60).convert("RGB").save(buffer, format=image_format)
+    return buffer.getvalue()
+
+
+def two_color_image(
+    size: tuple[int, int], image_format: str = "JPEG", *, is_rotated_photo: bool = False
+) -> bytes:
+    """An encoded image whose upright view has a red left and a blue right half.
+
+    Args:
+        size: Upright width and height.
+        image_format: Pillow format name.
+        is_rotated_photo: Store the pixels turned by 90 degrees plus the EXIF orientation that
+            restores the upright view, like a phone camera.
+    """
+    width, height = size
+    upright = Image.new("RGB", size, "red")
+    upright.paste("blue", (width // 2, 0, width, height))
+    exif = Image.Exif()
+    if is_rotated_photo:
+        upright = upright.transpose(Image.Transpose.ROTATE_90)
+        exif[ExifTags.Base.Orientation] = _ROTATE_CLOCKWISE_TO_VIEW
+    buffer = BytesIO()
+    upright.save(buffer, format=image_format, exif=exif)
     return buffer.getvalue()
 
 

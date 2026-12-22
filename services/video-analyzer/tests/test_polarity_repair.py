@@ -35,6 +35,7 @@ _DEFINITIONS = {
     "SB": ("Shot Blocked", False),
     "PE": ("Penalty Earned", True),
     "PC": ("Penalty Committed", False),
+    "PM": ("Penalty Missed", False),
     "ST": ("Steal", True),
 }
 FIRST_HALF_LEFT = resolve_match_orientation(ends_swap_after_period=2, hint="left")
@@ -135,8 +136,11 @@ def test_relative_or_ambiguous_zones_never_trigger_a_repair(
     assert result.repairs == []
 
 
-def test_missed_shot_at_the_tracked_teams_own_goal_is_dropped(context: AnalysisContext) -> None:
-    event = _event(context, "MS", "right_attack", period=4)
+@pytest.mark.parametrize("code", ["MS", "PM"])
+def test_missed_shot_at_the_tracked_teams_own_goal_is_dropped(
+    context: AnalysisContext, code: str
+) -> None:
+    event = _event(context, code, "right_attack", period=4)
 
     result = _repairer(context).repair([event], FIRST_HALF_LEFT)
 
