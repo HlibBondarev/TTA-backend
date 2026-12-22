@@ -779,6 +779,9 @@ class VideoAnalysisOrchestrator:
             ),
             pass2_cap_model=settings.gemini_pass2_model if uses_gemini_cap_model else None,
             verifier_model=settings.gemini_verifier_model,
+            verifier_fast_model=(
+                None if self._verifier is None else settings.resolved_verifier_fast_model
+            ),
         )
 
     @staticmethod

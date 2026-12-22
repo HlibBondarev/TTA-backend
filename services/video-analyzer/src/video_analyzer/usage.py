@@ -342,19 +342,61 @@ def build_gemini_usage_diagnostics(
     verifier_model: str | None = None,
     verifier_usages: Iterable[GeminiTokenUsage | None] = (),
 ) -> GeminiUsageDiagnostics:
-    """Aggregate per-slot Gemini token usage (Pass 1, verifier, Pass 2) and estimated USD cost."""
-    pass1_stage = _build_stage_diagnostics(pass1_model, pass1_usages, pricing_table)
-    pass2_stage = _build_stage_diagnostics(pass2_model, pass2_usages, pricing_table)
-    verifier_stage = _build_stage_diagnostics(verifier_model, verifier_usages, pricing_table)
-    stages = (pass1_stage, verifier_stage, pass2_stage)
-    total_usage = aggregate_token_usage(stage.usage for stage in stages)
+    """Aggregate per-slot Gemini token usage (Pass 1, verifier, Pass 2) and estimated USD cost.
+
+    Usages tagged with a ``model_name`` are priced at that model's rates; the others at the rates
+    of their slot's model.
+    """
+    pass1_parts = _per_model_stages(pass1_model, pass1_usages, pricing_table)
+    verifier_parts = _per_model_stages(verifier_model, verifier_usages, pricing_table)
+    pass2_parts = _per_model_stages(pass2_model, pass2_usages, pricing_table)
+    pass1_stage = _merge_model_stages(pass1_model, pass1_parts)
+    verifier_stage = _merge_model_stages(verifier_model, verifier_parts)
+    pass2_stage = _merge_model_stages(pass2_model, pass2_parts)
 
     return GeminiUsageDiagnostics(
         pass1=pass1_stage,
         verifier=verifier_stage,
         pass2=pass2_stage,
-        total=total_usage,
-        estimated_cost=_combine_stage_costs(stages),
+        total=aggregate_token_usage(
+            stage.usage for stage in (pass1_stage, verifier_stage, pass2_stage)
+        ),
+        # Combined per model, so a missing price is reported for the model that lacks it.
+        estimated_cost=_combine_stage_costs([*pass1_parts, *verifier_parts, *pass2_parts]),
+    )
+
+
+def _per_model_stages(
+    model_name: str | None,
+    usages: Iterable[GeminiTokenUsage | None],
+    pricing_table: Mapping[str, Mapping[str, float]],
+) -> list[GeminiStageUsageDiagnostics]:
+    """One diagnostics entry per model that served the stage, in first-use order.
+
+    An untagged usage belongs to the stage's ``model_name``. Empty when the stage made no call.
+    """
+    groups: dict[str, tuple[str | None, list[GeminiTokenUsage]]] = {}
+    for item in usages:
+        if item is None or item.call_count <= 0:
+            continue
+        effective = item.model_name or model_name
+        key = normalize_gemini_model_name(effective or "")
+        groups.setdefault(key, (effective, []))[1].append(item)
+    return [
+        _build_stage_diagnostics(effective, items, pricing_table)
+        for effective, items in groups.values()
+    ]
+
+
+def _merge_model_stages(
+    model_name: str | None, parts: list[GeminiStageUsageDiagnostics]
+) -> GeminiStageUsageDiagnostics:
+    """Merge the per-model entries of one stage; costs are summed at each model's own rates."""
+    cost = parts[0].estimated_cost if len(parts) == 1 else _combine_stage_costs(parts)
+    return GeminiStageUsageDiagnostics(
+        model=model_name,
+        usage=aggregate_token_usage(part.usage for part in parts),
+        estimated_cost=cost,
     )
 
 
@@ -363,6 +405,7 @@ def _build_stage_diagnostics(
     usages: Iterable[GeminiTokenUsage | None],
     pricing_table: Mapping[str, Mapping[str, float]],
 ) -> GeminiStageUsageDiagnostics:
+    """Aggregate and price usages that were all served by ``model_name``."""
     usage = aggregate_token_usage(usages)
     cost = (
         estimate_stage_cost(model_name, usage, pricing_table)

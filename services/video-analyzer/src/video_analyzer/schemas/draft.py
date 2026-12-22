@@ -77,6 +77,8 @@ class ModelMetadata(CamelCaseModel):
     cap_resolver: str
     pass2_cap_model: str | None = None
     verifier_model: str | None = None
+    # Fast verifier tier; ``None`` when the verifier is off or uses a single model.
+    verifier_fast_model: str | None = None
 
 
 class DraftTimeAnchor(CamelCaseModel):
@@ -161,6 +163,9 @@ class GeminiTokenUsage(CamelCaseModel):
     cached_content_tokens: int | None = Field(default=None, ge=0)
     total_tokens: int | None = Field(default=None, ge=0)
     has_unaccounted_tokens: bool = Field(default=False, exclude=True)
+    # Model that served the call(s), for per-model pricing of a stage that uses several models;
+    # ``None``: the stage's model. Internal: never serialized.
+    model_name: str | None = Field(default=None, exclude=True)
 
 
 class GeminiCostEstimate(CamelCaseModel):

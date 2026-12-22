@@ -133,11 +133,16 @@ def _anchor(
     [
         (wp.GOAL, wp.SHOT_ON_GOAL),
         (wp.GOAL, wp.MISSED_SHOT),
+        (wp.GOAL, wp.SHOT_BLOCKED),
         (wp.GOAL_CONCEDED, wp.SAVE),
         (wp.GOAL, wp.GOAL_CONCEDED),
         (wp.GOAL_CONCEDED, wp.GOAL),
         (wp.SHOT_ON_GOAL, wp.MISSED_SHOT),
         (wp.MISSED_SHOT, wp.SHOT_ON_GOAL),
+        (wp.SHOT_BLOCKED, wp.SHOT_ON_GOAL),
+        (wp.SHOT_ON_GOAL, wp.SHOT_BLOCKED),
+        (wp.SHOT_BLOCKED, wp.MISSED_SHOT),
+        (wp.MISSED_SHOT, wp.SHOT_BLOCKED),
     ],
 )
 def test_can_relabel_allows_confusable_and_one_way_targets(
@@ -152,6 +157,9 @@ def test_can_relabel_allows_confusable_and_one_way_targets(
         (wp.SHOT_ON_GOAL, wp.GOAL_CONCEDED),
         (wp.SHOT_ON_GOAL, wp.GOAL),
         (wp.MISSED_SHOT, wp.GOAL),
+        (wp.SHOT_BLOCKED, wp.GOAL),
+        (wp.SHOT_BLOCKED, wp.FIELD_BLOCK),
+        (wp.GOAL_CONCEDED, wp.SHOT_BLOCKED),
         (wp.SAVE, wp.GOAL_CONCEDED),
         (wp.GOAL_CONCEDED, wp.SHOT_ON_GOAL),
         (wp.GOAL_CONCEDED, wp.MISSED_SHOT),
@@ -181,6 +189,7 @@ def test_neutral_profile_has_no_one_way_relabels() -> None:
 def test_goal_to_shot_relabels_keep_the_same_actor() -> None:
     assert PROFILE.relabel_changes_actor(wp.GOAL, wp.SHOT_ON_GOAL) is False
     assert PROFILE.relabel_changes_actor(wp.GOAL, wp.MISSED_SHOT) is False
+    assert PROFILE.relabel_changes_actor(wp.GOAL, wp.SHOT_BLOCKED) is False
 
 
 # ------------------------------------------------------------------ cue rule
@@ -970,21 +979,24 @@ def test_pass1_prompt_states_the_shot_outcome_and_release_time_rules(
     prompt = Pass1PromptBuilder().build_chunk_prompt(sample_context, chunk)
 
     for line in (
-        "- `Shot on Goal` vs `Missed Shot` vs `Goal`: a confirmed goal-line crossing always wins.",
+        "- `Shot on Goal` vs `Shot Blocked` vs `Missed Shot` vs `Goal`: a confirmed goal-line "
+        "crossing always wins.",
         "A shot that hits the goalpost or crossbar and does NOT cross the goal line (it "
         "rebounds back into play or goes out) or is saved by the goalkeeper is a "
         "`Shot on Goal`, NEVER a `Missed Shot` and NEVER a `Goal`.",
         "A shot that deflects off the goalpost or crossbar and crosses the goal line into the "
         "net is a `Goal`.",
-        "A shot that clearly misses wide or over the goal frame or is blocked by a field player "
-        "is a `Missed Shot`.",
+        "A shot that is blocked or deflected away from the goal by an opponent field player before "
+        "it reaches the goalkeeper or the goal frame is a `Shot Blocked`, NEVER a `Missed Shot`.",
+        "A shot that clearly misses wide or over the goal frame without being saved by the "
+        "goalkeeper or blocked by a field player is a `Missed Shot`.",
         "### Shot And Goal Timestamps",
-        "- Timestamp every shot (`Shot on Goal`, `Missed Shot`) and every goal (`Goal` POSITIVE "
-        "/ NEGATIVE, `Own Goal`) at BALL RELEASE: the moment the shooter's hand releases the "
-        "ball.",
+        "- Timestamp every shot (`Shot on Goal`, `Shot Blocked`, `Missed Shot`) and every goal "
+        "(`Goal` POSITIVE / NEGATIVE, `Own Goal`) at BALL RELEASE: the moment the shooter's hand "
+        "releases the ball.",
         "- NEVER timestamp a shot or a goal at the net impact, the goalpost or crossbar "
-        "rebound, the goalkeeper save or the referee whistle; these come later than the "
-        "release.",
+        "rebound, the field player's block, the goalkeeper save or the referee whistle; these "
+        "come later than the release.",
         "- Only when the centre restart is visible in the chunk",
     ):
         assert line in prompt
@@ -1007,8 +1019,10 @@ def test_verifier_prompt_states_the_goal_confirmation_cues(
         "teams leaving or lining up for the break) replace `TEAMS_RETURN_TO_HALVES`;",
         "- `PLAY_CONTINUES`: live play continues after the shot (a rebound contest, a save and "
         "outlet, a counterattack, or a post or crossbar rebound staying in play).",
-        "answer `relabel` with `Shot on Goal`; when it missed wide or over or was blocked by a "
-        "field player, answer `relabel` with `Missed Shot`.",
+        "whose ball hit the goalpost or crossbar or was saved by the opponent goalkeeper, answer "
+        "`relabel` with `Shot on Goal`; when it was blocked by an opponent field player, answer "
+        "`relabel` with `Shot Blocked`; when it missed wide or over the goal frame, answer "
+        "`relabel` with `Missed Shot`.",
         "- For a conceded `Goal` (NEGATIVE) that the tracked goalkeeper saved, answer `relabel` "
         "with `Save`.",
         "never relabel a conceded goal to `Shot on Goal`.",
@@ -1027,7 +1041,8 @@ def test_verifier_prompt_states_the_shot_outcome_and_release_time_rules(
     assert "deflects off the goalpost or crossbar and crosses the goal line into the net is a " in (
         prompt
     )
-    assert "normally comes 0.5-2.0 s AFTER the claimed moment" in prompt
+    assert "it reaches the goalkeeper or the goal frame is a `Shot Blocked`" in prompt
+    assert "block, save or goal whistle normally comes 0.5-2.0 s AFTER the claimed moment" in prompt
     assert "Never reject a shot or a goal only because the whistle" in prompt
 
 

@@ -1483,6 +1483,31 @@ def test_model_metadata_reports_all_three_slots_and_verifier_unused_without_a_ve
     assert usage.pass2.model == "gemini-3.8-flash"
 
 
+@pytest.mark.parametrize(
+    ("with_verifier", "fast_model", "expected"),
+    [
+        (True, "gemini-3.8-flash", "gemini-3.8-flash"),
+        (True, "none", None),
+        (True, "gemini-4-hydrogen", None),
+        (False, "gemini-3.8-flash", None),
+    ],
+)
+def test_model_metadata_names_the_fast_verifier_model_only_when_the_tier_is_active(
+    sample_job_request: AnalyzeJobRequest,
+    tmp_path: Path,
+    with_verifier: bool,
+    fast_model: str,
+    expected: str | None,
+) -> None:
+    orchestrator = _orchestrator_with(tmp_path, gemini_verifier_fast_model=fast_model)
+    orchestrator._verifier = SimpleNamespace() if with_verifier else None  # type: ignore[assignment]
+
+    metadata = orchestrator._build_model_metadata(sample_job_request, {})
+
+    assert metadata.verifier_fast_model == expected
+    assert metadata.model_dump(by_alias=True)["verifierFastModel"] == expected
+
+
 def test_gemini_job_scope_budget_is_applied_per_job_through_worker_threads(
     sample_job_request: AnalyzeJobRequest,
     tmp_path: Path,

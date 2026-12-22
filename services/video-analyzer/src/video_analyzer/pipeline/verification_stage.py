@@ -203,6 +203,8 @@ class VerificationStage:
             model_name=settings.gemini_verifier_model,
             pricing_table=settings.resolved_gemini_model_pricing,
             duration_sec=job.duration_sec,
+            fast_model_name=settings.resolved_verifier_fast_model,
+            conflict_groups=job.dedup.conflict_groups,
         )
 
     @staticmethod

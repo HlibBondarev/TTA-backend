@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from tests.support import (
     CODE_GOAL,
     CODE_GOAL_CONCEDED,
@@ -91,12 +93,16 @@ def test_confusable_sets_cover_the_tta_disambiguation_pairs(
     profile = WaterPoloProfile()
     sog = _id(sample_context, "Shot on Goal")
     miss = _id(sample_context, "Missed Shot", positive=False)
+    blocked = _id(sample_context, "Shot Blocked", positive=False)
     steal = _id(sample_context, "Steal")
     save = _id(sample_context, "Save")
     goal_pos = _id(sample_context, "Goal")
     goal_neg = _id(sample_context, "Goal", positive=False)
 
     assert profile.are_confusable(sog, miss)
+    assert profile.are_confusable(sog, blocked)
+    assert profile.are_confusable(blocked, miss)
+    assert not profile.are_confusable(blocked, goal_pos)
     assert profile.are_confusable(steal, save)
     assert profile.are_confusable(goal_pos, goal_neg)
     assert not profile.are_confusable(sog, steal)
@@ -137,6 +143,42 @@ def test_relabel_changes_actor_only_for_goalkeeper_or_conceded_status_changes(
     assert profile.relabel_changes_actor(save, steal)
     assert profile.relabel_changes_actor(goal_pos, goal_neg)
     assert profile.relabel_changes_actor(goal_neg, goal_pos)
+
+
+@pytest.mark.parametrize(
+    ("event_id", "expected_goal", "counterpart"),
+    [
+        (wp.FIELD_BLOCK, "defended", wp.SHOT_BLOCKED),
+        (wp.SHOT_BLOCKED, "attacked", wp.FIELD_BLOCK),
+        (wp.PENALTY_EARNED, "attacked", wp.PENALTY_COMMITTED),
+        (wp.PENALTY_COMMITTED, "defended", wp.PENALTY_EARNED),
+    ],
+)
+def test_blocks_and_penalties_are_goal_side_counterparts_with_different_actors(
+    event_id: EventDefinitionId, expected_goal: str, counterpart: EventDefinitionId
+) -> None:
+    profile = WaterPoloProfile()
+    rule = profile.goal_side_rules[event_id]
+
+    assert (rule.expected_goal, rule.counterpart) == (expected_goal, counterpart)
+    # The counterpart is the other team's side of the action: blocker <-> shooter, fouler <->
+    # fouled player.
+    assert profile.relabel_changes_actor(event_id, counterpart)
+
+
+def test_every_goal_side_counterpart_rule_is_mutual_and_flips_the_goal() -> None:
+    rules = WaterPoloProfile().goal_side_rules
+
+    for event_id, rule in rules.items():
+        if rule.counterpart is not None:
+            mirrored = rules[rule.counterpart]
+            assert mirrored.counterpart == event_id
+            assert mirrored.expected_goal != rule.expected_goal
+
+
+def test_shot_blocked_stays_outside_the_is_shot_definitions() -> None:
+    # The database seeds Shot Blocked with isShot = false.
+    assert wp.SHOT_BLOCKED not in WaterPoloProfile().shot_event_ids
 
 
 # ---------------------------------------------------------------------- Pass 1 prompt rules

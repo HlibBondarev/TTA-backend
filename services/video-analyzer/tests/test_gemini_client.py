@@ -22,6 +22,7 @@ from video_analyzer.media.ffmpeg_client import VideoChunk
 from video_analyzer.pass1.gemini_client import (
     GeminiPass1Analyzer,
     _build_pass1_response_schema,
+    _build_video_content,
 )
 from video_analyzer.pass1.models import Pass1ChunkResult, Pass1RawEvent
 from video_analyzer.pass1.prompt_builder import Pass1PromptBuilder
@@ -686,3 +687,113 @@ def test_gemini_calls_count_against_the_per_job_call_budget(
             analyzer.analyze_chunk(sample_context, chunk)
     assert exc_info.value.reason is BreakerReason.BUDGET_EXCEEDED
     assert client.generate_calls == 2
+
+
+# ------------------------------------------------------------------ Pass 1 sampling rate (#265)
+
+_FILE_URI = "https://generativelanguage.googleapis.com/v1beta/files/c0"
+
+
+class _SamplingClient:
+    """Fake google-genai client whose upload has the given attributes; records the contents."""
+
+    def __init__(self, **file_attributes: object) -> None:
+        self.contents: list[list[object]] = []
+        self.uploaded = SimpleNamespace(
+            name="files/c0", state=SimpleNamespace(name="ACTIVE"), **file_attributes
+        )
+        self.files = SimpleNamespace(upload=lambda file: self.uploaded, delete=lambda name: None)
+        self.models = SimpleNamespace(generate_content=self._generate_content)
+
+    def _generate_content(self, **kwargs):
+        self.contents.append(kwargs["contents"])
+        return SimpleNamespace(parsed=None, text=_EMPTY_PASS1_JSON)
+
+
+def _sampled_content(
+    client: _SamplingClient,
+    context: AnalysisContext,
+    tmp_path: Path,
+    *,
+    chunk_fps: float | None,
+    sample_fps: float | None = None,
+) -> object:
+    """Run one chunk and return the video content sent in front of the prompt."""
+    analyzer = GeminiPass1Analyzer(
+        api_key="k", client=client, resilience=_fast_resilience(), sample_fps=sample_fps
+    )
+    chunk = VideoChunk(
+        index=0, start_sec=0.0, end_sec=30.0, path=tmp_path / "c0.mp4", fps=chunk_fps
+    )
+
+    analyzer.analyze_chunk(context, chunk)
+
+    video_content, prompt = client.contents[0]
+    assert isinstance(prompt, str)
+    return video_content
+
+
+@pytest.mark.parametrize(
+    ("chunk_fps", "sample_fps", "expected_fps"),
+    [(4.0, None, 4.0), (None, 4.0, 4.0), (2.0, 4.0, 2.0)],
+    ids=["chunk rate", "analyzer fallback", "chunk rate wins"],
+)
+def test_pass1_sends_the_uploaded_file_as_a_part_with_the_sampling_rate(
+    sample_context: AnalysisContext,
+    tmp_path: Path,
+    chunk_fps: float | None,
+    sample_fps: float | None,
+    expected_fps: float,
+) -> None:
+    client = _SamplingClient(uri=_FILE_URI, mime_type="video/quicktime")
+
+    part = _sampled_content(
+        client, sample_context, tmp_path, chunk_fps=chunk_fps, sample_fps=sample_fps
+    )
+
+    assert isinstance(part, genai_types.Part)
+    assert part.file_data is not None
+    assert part.file_data.file_uri == _FILE_URI
+    assert part.file_data.mime_type == "video/quicktime"
+    assert part.video_metadata == genai_types.VideoMetadata(fps=expected_fps)
+
+
+def test_pass1_defaults_to_mp4_when_the_upload_reports_no_mime_type(
+    sample_context: AnalysisContext, tmp_path: Path
+) -> None:
+    part = _sampled_content(
+        _SamplingClient(uri=_FILE_URI, mime_type=None), sample_context, tmp_path, chunk_fps=4.0
+    )
+
+    assert isinstance(part, genai_types.Part)
+    assert part.file_data is not None
+    assert part.file_data.mime_type == "video/mp4"
+
+
+@pytest.mark.parametrize("attributes", [{}, {"uri": None}, {"uri": "  "}])
+def test_pass1_falls_back_to_the_uploaded_file_with_a_warning_without_a_uri(
+    sample_context: AnalysisContext,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    attributes: dict[str, object],
+) -> None:
+    client = _SamplingClient(**attributes)
+
+    with caplog.at_level("WARNING", logger="video_analyzer.pass1.gemini_client"):
+        content = _sampled_content(client, sample_context, tmp_path, chunk_fps=4.0)
+
+    assert content is client.uploaded
+    assert "has no URI" in caplog.text
+
+
+@pytest.mark.parametrize("fps", [None, 0.0, -1.0])
+def test_video_content_without_a_positive_rate_is_the_uploaded_file(
+    caplog: pytest.LogCaptureFixture, fps: float | None
+) -> None:
+    uploaded = SimpleNamespace(name="files/c0", uri=_FILE_URI, mime_type="video/mp4")
+
+    with caplog.at_level("WARNING", logger="video_analyzer.pass1.gemini_client"):
+        content = _build_video_content(genai_types, uploaded, fps)
+
+    assert content is uploaded
+    assert caplog.text == ""

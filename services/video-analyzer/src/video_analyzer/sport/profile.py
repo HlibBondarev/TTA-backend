@@ -86,12 +86,14 @@ _WATER_POLO_DUPLICATE_WINDOW_SEC: float = 1.5
 _WATER_POLO_SAVE_STEAL_DUPLICATE_WINDOW_SEC: float = 0.5
 # Water polo shot outcome rule shared by the Pass 1 and verifier prompts (#212).
 _SHOT_OUTCOME_RULE: str = (
-    "`Shot on Goal` vs `Missed Shot` vs `Goal`: a confirmed goal-line crossing always wins. A "
-    "shot that hits the goalpost or crossbar and does NOT cross the goal line (it rebounds back "
-    "into play or goes out) or is saved by the goalkeeper is a `Shot on Goal`, NEVER a "
-    "`Missed Shot` and NEVER a `Goal`. A shot that deflects off the goalpost or crossbar and "
-    "crosses the goal line into the net is a `Goal`. A shot that clearly misses wide or over "
-    "the goal frame or is blocked by a field player is a `Missed Shot`."
+    "`Shot on Goal` vs `Shot Blocked` vs `Missed Shot` vs `Goal`: a confirmed goal-line crossing "
+    "always wins. A shot that hits the goalpost or crossbar and does NOT cross the goal line (it "
+    "rebounds back into play or goes out) or is saved by the goalkeeper is a `Shot on Goal`, "
+    "NEVER a `Missed Shot` and NEVER a `Goal`. A shot that deflects off the goalpost or crossbar "
+    "and crosses the goal line into the net is a `Goal`. A shot that is blocked or deflected away "
+    "from the goal by an opponent field player before it reaches the goalkeeper or the goal frame "
+    "is a `Shot Blocked`, NEVER a `Missed Shot`. A shot that clearly misses wide or over the goal "
+    "frame without being saved by the goalkeeper or blocked by a field player is a `Missed Shot`."
 )
 _SHOT_TIMING_TITLE: str = "Shot And Goal Timestamps"
 _SHOT_OUTCOME_TITLE: str = "Shot Outcome And Timing"
@@ -502,7 +504,8 @@ class DuplicatePairRule:
     """Two different definitions that can be the same action detected twice (#203).
 
     Attributes:
-        definitions: The two system event definition ids of the pair.
+        definitions: System event definition ids that can stand for one action; any two different
+            ids of the set are such a pair.
         window_sec: Largest time difference at which the pair is one action.
         same_conflict_group_only: Collapse the pair only when both events belong to the same
             Pass 1 label-conflict group (the same moment re-detected in overlapping chunks).
@@ -545,7 +548,7 @@ class DuplicateSuppressionRules:
         if first == second:
             return self.same_definition_window_sec
         pair = frozenset({first, second})
-        rule = next((item for item in self.pair_rules if item.definitions == pair), None)
+        rule = next((item for item in self.pair_rules if pair <= item.definitions), None)
         if rule is None or (rule.same_conflict_group_only and not same_conflict_group):
             return None
         return rule.window_sec
@@ -1219,12 +1222,22 @@ class SportProfile(ABC):
 
         The acting player changes when the goalkeeper-event status differs (for example
         ``Steal`` <-> ``Save``) or when the conceded-event status differs, i.e. the acting team
-        flips with the goal polarity (``Goal`` POSITIVE <-> ``Goal`` NEGATIVE). Same-actor
-        relabels such as ``Shot on Goal`` <-> ``Missed Shot`` return False.
+        flips with the goal polarity (``Goal`` POSITIVE <-> ``Goal`` NEGATIVE). It also changes
+        between goal-side counterparts, which are the two teams' sides of one action (the blocker
+        of a ``Field Block`` <-> the shooter of a ``Shot Blocked``). Same-actor relabels such as
+        ``Shot on Goal`` <-> ``Missed Shot`` return False.
         """
-        return self.is_goalkeeper_event(previous) != self.is_goalkeeper_event(
-            relabeled
-        ) or self.is_conceded_event(previous) != self.is_conceded_event(relabeled)
+        return (
+            self.is_goalkeeper_event(previous) != self.is_goalkeeper_event(relabeled)
+            or self.is_conceded_event(previous) != self.is_conceded_event(relabeled)
+            or self._is_goal_side_counterpart(previous, relabeled)
+        )
+
+    def _is_goal_side_counterpart(
+        self, previous: EventDefinitionId, relabeled: EventDefinitionId
+    ) -> bool:
+        rule = self.goal_side_rules.get(previous)
+        return rule is not None and rule.counterpart == relabeled
 
     def expected_actor_cap_color(
         self, event_definition_id: EventDefinitionId, tracked_hint: str | None
@@ -1312,7 +1325,7 @@ class WaterPoloProfile(SportProfile):
     )
     # An assist is a pass to the scorer: its actor is never the scorer of the linked goal (#207).
     _SCORER_DISTINCT_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.ASSIST})
-    # The system catalog's ``isShot`` definitions.
+    # The system catalog's ``isShot`` definitions; Shot Blocked is seeded with ``isShot = false``.
     _SHOT_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
         {wp.GOAL, wp.SHOT_ON_GOAL, wp.MISSED_SHOT, wp.GOAL_CONCEDED, wp.OWN_GOAL}
     )
@@ -1322,15 +1335,20 @@ class WaterPoloProfile(SportProfile):
     _FIRST_TOUCH_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
         {wp.SPRINT_WON, wp.SPRINT_LOST}
     )
-    # A save or a conceded goal happens at the goal the tracked team defends; a shot on goal,
-    # a scored goal or a missed shot at the goal it attacks. A missed shot at the tracked team's
-    # own goal is an opponent shot and is dropped.
+    # A save, a conceded goal, a field block or a committed penalty happens at the goal the tracked
+    # team defends; a shot on goal, a scored goal, a blocked or missed shot or an earned penalty
+    # at the goal it attacks. A missed shot at the tracked team's own goal is an opponent shot and
+    # is dropped.
     _GOAL_SIDE_RULES: Mapping[EventDefinitionId, GoalSideRule] = {
         wp.SAVE: GoalSideRule("defended", wp.SHOT_ON_GOAL),
         wp.SHOT_ON_GOAL: GoalSideRule("attacked", wp.SAVE),
         wp.GOAL_CONCEDED: GoalSideRule("defended", wp.GOAL),
         wp.GOAL: GoalSideRule("attacked", wp.GOAL_CONCEDED),
         wp.MISSED_SHOT: GoalSideRule("attacked", None),
+        wp.FIELD_BLOCK: GoalSideRule("defended", wp.SHOT_BLOCKED),
+        wp.SHOT_BLOCKED: GoalSideRule("attacked", wp.FIELD_BLOCK),
+        wp.PENALTY_EARNED: GoalSideRule("attacked", wp.PENALTY_COMMITTED),
+        wp.PENALTY_COMMITTED: GoalSideRule("defended", wp.PENALTY_EARNED),
     }
     _TWIN_PAIRS: tuple[tuple[EventDefinitionId, EventDefinitionId], ...] = (
         (wp.GOAL, wp.GOAL_CONCEDED),
@@ -1363,16 +1381,16 @@ class WaterPoloProfile(SportProfile):
         wp.RED_CARD_4MIN: _LONG_DISCIPLINARY_WINDOW,
     }
     _CONFUSABLE_SETS: tuple[frozenset[EventDefinitionId], ...] = (
-        frozenset({wp.SHOT_ON_GOAL, wp.MISSED_SHOT}),
+        frozenset({wp.SHOT_ON_GOAL, wp.MISSED_SHOT, wp.SHOT_BLOCKED}),
         frozenset({wp.STEAL, wp.SAVE}),
         frozenset({wp.GOAL, wp.GOAL_CONCEDED}),
         frozenset({wp.SPRINT_WON, wp.SPRINT_LOST}),
     )
-    # A rejected scored goal (crossbar or post rebound, save, miss) becomes the shot it really
-    # was; a rejected conceded goal saved by the tracked goalkeeper becomes a save (#212). Never
-    # the reverse: a shot or a save is never promoted to a goal by a relabel.
+    # A rejected scored goal (crossbar or post rebound, save, block, miss) becomes the shot it
+    # really was; a rejected conceded goal saved by the tracked goalkeeper becomes a save (#212).
+    # Never the reverse: a shot or a save is never promoted to a goal by a relabel.
     _ONE_WAY_RELABELS: Mapping[EventDefinitionId, frozenset[EventDefinitionId]] = {
-        wp.GOAL: frozenset({wp.SHOT_ON_GOAL, wp.MISSED_SHOT}),
+        wp.GOAL: frozenset({wp.SHOT_ON_GOAL, wp.MISSED_SHOT, wp.SHOT_BLOCKED}),
         wp.GOAL_CONCEDED: frozenset({wp.SAVE}),
     }
     _GOAL_CLIP_WINDOW = ClipWindow(_DEFAULT_EVENT_PRE_SEC, _WATER_POLO_GOAL_CLIP_POST_SEC)
@@ -1408,6 +1426,7 @@ class WaterPoloProfile(SportProfile):
     _PASS2_EVENT_WINDOWS: Mapping[EventDefinitionId, Pass2Window] = {
         wp.SHOT_ON_GOAL: _SHOT_PASS2_WINDOW,
         wp.MISSED_SHOT: _SHOT_PASS2_WINDOW,
+        wp.SHOT_BLOCKED: _SHOT_PASS2_WINDOW,
         wp.GOAL: _SHOT_PASS2_WINDOW,
         wp.GOAL_CONCEDED: _SHOT_PASS2_WINDOW,
         wp.OWN_GOAL: _SHOT_PASS2_WINDOW,
@@ -1454,7 +1473,8 @@ class WaterPoloProfile(SportProfile):
         same_definition_window_sec=_WATER_POLO_DUPLICATE_WINDOW_SEC,
         pair_rules=(
             DuplicatePairRule(
-                frozenset({wp.SHOT_ON_GOAL, wp.MISSED_SHOT}), _WATER_POLO_DUPLICATE_WINDOW_SEC
+                frozenset({wp.SHOT_ON_GOAL, wp.MISSED_SHOT, wp.SHOT_BLOCKED}),
+                _WATER_POLO_DUPLICATE_WINDOW_SEC,
             ),
             DuplicatePairRule(
                 frozenset({wp.SAVE, wp.STEAL}),
@@ -1522,12 +1542,12 @@ class WaterPoloProfile(SportProfile):
         PromptRuleBlock(
             title=_SHOT_TIMING_TITLE,
             rules=(
-                "Timestamp every shot (`Shot on Goal`, `Missed Shot`) and every goal (`Goal` "
-                "POSITIVE / NEGATIVE, `Own Goal`) at BALL RELEASE: the moment the shooter's hand "
-                "releases the ball.",
+                "Timestamp every shot (`Shot on Goal`, `Shot Blocked`, `Missed Shot`) and every "
+                "goal (`Goal` POSITIVE / NEGATIVE, `Own Goal`) at BALL RELEASE: the moment the "
+                "shooter's hand releases the ball.",
                 "NEVER timestamp a shot or a goal at the net impact, the goalpost or crossbar "
-                "rebound, the goalkeeper save or the referee whistle; these come later than the "
-                "release.",
+                "rebound, the field player's block, the goalkeeper save or the referee whistle; "
+                "these come later than the release.",
             ),
         ),
         PromptRuleBlock(
@@ -1616,8 +1636,9 @@ class WaterPoloProfile(SportProfile):
                 "other cues are.",
                 "When play continues, the shot was NOT a goal. For a tracked-team `Goal` "
                 "(POSITIVE) whose ball hit the goalpost or crossbar or was saved by the opponent "
-                "goalkeeper, answer `relabel` with `Shot on Goal`; when it missed wide or over "
-                "or was blocked by a field player, answer `relabel` with `Missed Shot`.",
+                "goalkeeper, answer `relabel` with `Shot on Goal`; when it was blocked by an "
+                "opponent field player, answer `relabel` with `Shot Blocked`; when it missed wide "
+                "or over the goal frame, answer `relabel` with `Missed Shot`.",
                 "For a conceded `Goal` (NEGATIVE) that the tracked goalkeeper saved, answer "
                 "`relabel` with `Save`. When the opponent shot missed or hit the goalpost or "
                 "crossbar without a touch of the tracked goalkeeper, answer `drop`: never relabel "
@@ -1631,8 +1652,8 @@ class WaterPoloProfile(SportProfile):
             rules=(
                 _SHOT_OUTCOME_RULE,
                 "Shots and goals are timestamped at BALL RELEASE, so the net impact, rebound, "
-                "save or goal whistle normally comes 0.5-2.0 s AFTER the claimed moment. Never "
-                "reject a shot or a goal only because the whistle or impact arrives shortly "
+                "block, save or goal whistle normally comes 0.5-2.0 s AFTER the claimed moment. "
+                "Never reject a shot or a goal only because the whistle or impact arrives shortly "
                 "after the claimed release time.",
             ),
         ),

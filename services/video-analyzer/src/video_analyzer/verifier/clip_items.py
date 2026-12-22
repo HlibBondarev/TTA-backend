@@ -1,11 +1,15 @@
-"""Verification items: one clip per candidate, with its window, retime bound and priority."""
+"""Verification items: one clip per candidate, with its window, retime bound, priority and tier."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from video_analyzer.pass1.models import Pass1AnchorCandidate, Pass1EventCandidate
+from video_analyzer.pass1.models import (
+    LabelConflictGroup,
+    Pass1AnchorCandidate,
+    Pass1EventCandidate,
+)
 from video_analyzer.pass1.stoppage_plausibility import (
     StoppageRules,
     possibly_early_stoppage_ends,
@@ -103,6 +107,47 @@ def select_items(items: Sequence[ClipItem], limit: int) -> tuple[list[ClipItem],
     for index, item in enumerate(items):
         (selected if index < limit or item.always_send else skipped).append(item)
     return selected, skipped
+
+
+def conflicting_event_ids(conflict_groups: Sequence[LabelConflictGroup]) -> frozenset[int]:
+    """``id()`` of every candidate that belongs to a Pass 1 label-conflict group."""
+    return frozenset(id(member) for group in conflict_groups for member in group.candidates)
+
+
+def requires_strong_verifier(
+    item: ClipItem, profile: SportProfile, conflict_ids: frozenset[int]
+) -> bool:
+    """True when ``item`` must be judged by the strong verifier model.
+
+    Goal-role events (scored and conceded) and events with a competing label need the strong
+    model; every anchor and every other event is routine and may go to the fast tier.
+
+    Args:
+        item: The clip item to route.
+        profile: Supplies the goal-role event definitions.
+        conflict_ids: Members of the label-conflict groups (:func:`conflicting_event_ids`).
+    """
+    if item.event is None:
+        return False
+    is_goal = item.event.definition.event_definition_id in profile.goal_event_ids
+    return is_goal or id(item.event) in conflict_ids
+
+
+def split_by_tier(
+    items: Sequence[ClipItem],
+    profile: SportProfile,
+    conflict_groups: Sequence[LabelConflictGroup],
+) -> tuple[list[ClipItem], list[ClipItem]]:
+    """Split ``items`` into ``(strong, fast)`` tier items, both in input order.
+
+    The verifier and the clip budget estimate share this split, so they cannot drift apart.
+    """
+    conflict_ids = conflicting_event_ids(conflict_groups)
+    strong: list[ClipItem] = []
+    fast: list[ClipItem] = []
+    for item in items:
+        (strong if requires_strong_verifier(item, profile, conflict_ids) else fast).append(item)
+    return strong, fast
 
 
 def _retime_latest_sec(

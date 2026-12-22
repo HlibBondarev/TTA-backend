@@ -9,7 +9,8 @@ the per-anchor-type window deltas), and warns when they would not fit the job's 
 Token rates are calibrated on the v3 full-match run (``gemini-4-hydrogen``, 4 fps clips): 27
 verifier calls for 108 clips of 5 s cost 220,604 prompt tokens and 39,257 output (answer plus
 thinking) tokens, i.e. about 350 prompt tokens per clip second plus 1,200 per call, and about
-1,500 output tokens per call.
+1,500 output tokens per call. The fast verifier tier (#265) is estimated with the same token
+rates and priced at its own model.
 """
 
 from __future__ import annotations
@@ -18,7 +19,12 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from video_analyzer.pass1.models import Pass1AnchorCandidate, Pass1EventCandidate
+from video_analyzer.config import distinct_fast_model
+from video_analyzer.pass1.models import (
+    LabelConflictGroup,
+    Pass1AnchorCandidate,
+    Pass1EventCandidate,
+)
 from video_analyzer.schemas.draft import GeminiTokenUsage, TimeAnchorType
 from video_analyzer.sport.profile import (
     DEFAULT_ANCHOR_CLIP_WINDOW,
@@ -27,12 +33,18 @@ from video_analyzer.sport.profile import (
     SportProfile,
 )
 from video_analyzer.usage import estimate_stage_cost
-from video_analyzer.verifier.clip_items import ClipItem, build_items, select_items
+from video_analyzer.verifier.clip_items import (
+    ClipItem,
+    build_items,
+    select_items,
+    split_by_tier,
+)
 from video_analyzer.verifier.goal_backtrack import count_backtrack_goals
 
 PROMPT_TOKENS_PER_CLIP_SEC: int = 350
 PROMPT_TOKENS_PER_CALL: int = 1_200
 OUTPUT_TOKENS_PER_CALL: int = 1_500
+_USD_DECIMALS: int = 6
 
 
 def _fits(cost_usd: float | None, remaining_budget_usd: float | None) -> bool:
@@ -121,12 +133,13 @@ class ClipBudgetEstimate:
     Attributes:
         anchor_count: Anchors sent to the verifier.
         event_count: Events sent to the verifier.
-        call_count: Gemini calls (anchors and events are batched separately).
+        call_count: Gemini calls (anchors and events, and the verifier tiers, are batched
+            separately).
         clip_sec: Total clip seconds with the per-role windows.
         baseline_clip_sec: Total clip seconds with the generic (pre-#181) windows.
         prompt_tokens: Estimated prompt tokens.
         output_tokens: Estimated output tokens (answer plus thinking).
-        cost_usd: Estimated cost, or ``None`` when the model has no configured pricing.
+        cost_usd: Estimated cost, or ``None`` when a used model has no configured pricing.
         backtrack: Goal back-tracking clips on top (``None``: none expected); an upper bound,
             since verification may still drop goals.
         anchor_deltas: Per anchor type with a non-generic window, the clip seconds it adds
@@ -159,7 +172,7 @@ class ClipBudgetEstimate:
             return self.cost_usd
         if self.cost_usd is None or self.backtrack.cost_usd is None:
             return None
-        return round(self.cost_usd + self.backtrack.cost_usd, 6)
+        return round(self.cost_usd + self.backtrack.cost_usd, _USD_DECIMALS)
 
     def fits(self, remaining_budget_usd: float | None) -> bool:
         """True when the total estimate fits the remaining budget."""
@@ -209,6 +222,49 @@ def _token_cost(
     return _TokenCost(prompt_tokens, output_tokens, cost)
 
 
+@dataclass(frozen=True, slots=True)
+class _TierLoad:
+    """Clips one verifier model is expected to judge."""
+
+    model_name: str
+    items: list[ClipItem]
+
+    def call_count(self, batch_size: int) -> int:
+        """Calls needed: anchors and events are verified in separate phases, so never share one."""
+        anchors = sum(1 for item in self.items if item.is_anchor)
+        events = len(self.items) - anchors
+        return math.ceil(anchors / batch_size) + math.ceil(events / batch_size)
+
+    def clip_sec(self) -> float:
+        return sum(_length(item.window) for item in self.items)
+
+
+def _tier_loads(
+    selected: list[ClipItem],
+    profile: SportProfile,
+    model_name: str,
+    fast_model_name: str | None,
+    conflict_groups: Sequence[LabelConflictGroup],
+) -> list[_TierLoad]:
+    """The load of every tier that receives clips; one load when no fast tier is active."""
+    fast_model = distinct_fast_model(fast_model_name, model_name)
+    if fast_model is None or not selected:
+        return [_TierLoad(model_name, selected)]
+    strong, fast = split_by_tier(selected, profile, conflict_groups)
+    loads = (_TierLoad(model_name, strong), _TierLoad(fast_model, fast))
+    return [load for load in loads if load.items]
+
+
+def _sum_token_costs(costs: Sequence[_TokenCost]) -> _TokenCost:
+    """Add up token costs; the total is unpriced when any part is."""
+    amounts = [cost.cost_usd for cost in costs if cost.cost_usd is not None]
+    return _TokenCost(
+        prompt_tokens=sum(cost.prompt_tokens for cost in costs),
+        output_tokens=sum(cost.output_tokens for cost in costs),
+        cost_usd=round(sum(amounts), _USD_DECIMALS) if len(amounts) == len(costs) else None,
+    )
+
+
 def estimate_backtrack_budget(
     profile: SportProfile,
     clip_count: int,
@@ -244,25 +300,46 @@ def estimate_clip_budget(
     model_name: str,
     pricing_table: Mapping[str, Mapping[str, float]],
     duration_sec: float | None = None,
+    fast_model_name: str | None = None,
+    conflict_groups: Sequence[LabelConflictGroup] = (),
 ) -> ClipBudgetEstimate:
-    """Estimate the verifier load for the candidates the verifier would actually send."""
+    """Estimate the verifier load for the candidates the verifier would actually send.
+
+    Args:
+        profile: Supplies the clip windows and the goal events.
+        events: Event candidates.
+        anchors: Anchor candidates.
+        max_candidates: Candidate cap of the verifier.
+        batch_size: Clips per Gemini call.
+        model_name: Verifier model; the strong tier when a fast one is active.
+        pricing_table: USD rates per 1M tokens by model.
+        duration_sec: Video duration, when known.
+        fast_model_name: Fast-tier model. When it names a second model, the clips are routed and
+            priced per tier exactly as the verifier does; goal back-tracking stays on
+            ``model_name``.
+        conflict_groups: Pass 1 label-conflict groups, whose members need the strong tier.
+    """
     selected, _ = select_items(
         build_items(profile, events, anchors, duration_sec), max(1, max_candidates)
     )
     anchor_items = [item for item in selected if item.is_anchor]
     event_items = [item for item in selected if not item.is_anchor]
     batch = max(1, batch_size)
-    calls = math.ceil(len(anchor_items) / batch) + math.ceil(len(event_items) / batch)
-    clip_sec = sum(_length(item.window) for item in selected)
+    loads = _tier_loads(selected, profile, model_name, fast_model_name, conflict_groups)
     baseline = len(anchor_items) * _length(DEFAULT_ANCHOR_CLIP_WINDOW) + len(event_items) * _length(
         DEFAULT_EVENT_CLIP_WINDOW
     )
-    tokens = _token_cost(clip_sec, calls, model_name, pricing_table)
+    tokens = _sum_token_costs(
+        [
+            _token_cost(load.clip_sec(), load.call_count(batch), load.model_name, pricing_table)
+            for load in loads
+        ]
+    )
     return ClipBudgetEstimate(
         anchor_count=len(anchor_items),
         event_count=len(event_items),
-        call_count=calls,
-        clip_sec=round(clip_sec, 3),
+        call_count=sum(load.call_count(batch) for load in loads),
+        clip_sec=round(sum(load.clip_sec() for load in loads), 3),
         baseline_clip_sec=round(baseline, 3),
         prompt_tokens=tokens.prompt_tokens,
         output_tokens=tokens.output_tokens,

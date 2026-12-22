@@ -94,7 +94,14 @@ def _shot_hint(window: Pass2Window | None = SHOT_WINDOW, name: str = "Shot on Go
 
 @pytest.mark.parametrize(
     "definition_id",
-    [wp.SHOT_ON_GOAL, wp.MISSED_SHOT, wp.GOAL, wp.GOAL_CONCEDED, wp.OWN_GOAL],
+    [
+        wp.SHOT_ON_GOAL,
+        wp.MISSED_SHOT,
+        wp.SHOT_BLOCKED,
+        wp.GOAL,
+        wp.GOAL_CONCEDED,
+        wp.OWN_GOAL,
+    ],
 )
 def test_shot_class_events_and_goals_use_the_asymmetric_role_window(definition_id) -> None:
     default = Pass2Window.symmetric(DEFAULT_HALF_SEC)

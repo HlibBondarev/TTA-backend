@@ -5,9 +5,10 @@ Runs after verification and chronological period segmentation. An event's absolu
 ``right_attack_zone``), tells at which goal it happened; when
 that goal contradicts the goal the sport profile expects for the event (see
 :attr:`SportProfile.goal_side_rules`), the event is relabelled to its counterpart (``Save`` <->
-``Shot on Goal``, ``Goal`` <-> ``Goal`` conceded) or dropped (a ``Missed Shot`` at the tracked
-team's own goal). Opposite-polarity goal twins at the same moment are settled first: the twin
-consistent with the orientation is kept. Relative hints (``tracked_goal``) never trigger a repair.
+``Shot on Goal``, ``Goal`` <-> ``Goal`` conceded, ``Field Block`` <-> ``Shot Blocked``,
+``Penalty Committed`` <-> ``Penalty Earned``) or dropped (a ``Missed Shot`` at the tracked team's
+own goal). Opposite-polarity goal twins at the same moment are settled first: the twin consistent
+with the orientation is kept. Relative hints (``tracked_goal``) never trigger a repair.
 """
 
 from __future__ import annotations

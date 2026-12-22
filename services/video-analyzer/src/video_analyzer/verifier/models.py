@@ -187,6 +187,8 @@ class VerdictRecord:
     # Time of the candidate after the verdict (differs from ``video_time_sec`` after a retime).
     final_video_time_sec: float | None = None
     survived: bool = True
+    # Verifier model the item was routed to; ``None`` for a skipped item.
+    model_name: str | None = None
     # ``id()`` of the verified candidate object: links the record to upstream debug ids within
     # the running process only and is never persisted.
     subject_object_id: int = 0

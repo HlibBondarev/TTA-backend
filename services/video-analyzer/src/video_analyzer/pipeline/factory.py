@@ -9,7 +9,11 @@ from video_analyzer.config import Settings
 from video_analyzer.detectors.base import BaseObjectDetector
 from video_analyzer.detectors.counting import CountingDetector
 from video_analyzer.detectors.factory import DetectorFactory
-from video_analyzer.gemini.resilience import GeminiResilience
+from video_analyzer.gemini.resilience import (
+    VERIFIER_FAST_SLOT,
+    VERIFIER_SLOT,
+    GeminiResilience,
+)
 from video_analyzer.media.ffmpeg_client import FFmpegClient
 from video_analyzer.pass1.gemini_client import BasePass1Analyzer, GeminiPass1Analyzer
 from video_analyzer.pass2.cap_resolver import (
@@ -37,19 +41,32 @@ def build_fallback_cap_resolver(settings: Settings) -> BaseCapResolver | None:
 
 
 def build_verifier(settings: Settings, ffmpeg_client: FFmpegClient) -> BaseEventVerifier | None:
-    """Return the clip verifier, or None when ``VERIFIER_ENABLED`` is false."""
+    """Return the clip verifier, or None when ``VERIFIER_ENABLED`` is false.
+
+    The fast tier is wired only when ``GEMINI_VERIFIER_FAST_MODEL`` names a second model.
+    """
     if not settings.verifier_enabled:
         return None
+    fast_model = settings.resolved_verifier_fast_model
     return GeminiClipVerifier(
         api_key=settings.gemini_api_key,
         ffmpeg_client=ffmpeg_client,
         model_name=settings.gemini_verifier_model,
         timeout_sec=settings.gemini_request_timeout_sec,
         thinking_level=settings.gemini_verifier_thinking_level,
-        resilience=GeminiResilience.from_settings(settings, "verifier"),
+        resilience=GeminiResilience.from_settings(settings, VERIFIER_SLOT),
         max_candidates=settings.verifier_max_candidates,
         batch_size=settings.verifier_batch_size,
         max_concurrency=settings.verifier_max_concurrency,
+        fast_model_name=fast_model,
+        fast_thinking_level=(
+            None if fast_model is None else settings.gemini_verifier_fast_thinking_level
+        ),
+        fast_resilience=(
+            None
+            if fast_model is None
+            else GeminiResilience.from_settings(settings, VERIFIER_FAST_SLOT)
+        ),
     )
 
 

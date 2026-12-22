@@ -23,6 +23,7 @@ import pytest
 from video_analyzer.media.ffmpeg_client import (
     FFmpegCancelledError,
     FFmpegClient,
+    VideoChunk,
     VideoProbeResult,
     _RawFrameStream,
     compute_keyframe_interval,
@@ -1469,3 +1470,41 @@ def test_extract_frame_at_rejects_degenerate_frame_sizes() -> None:
 
     with pytest.raises(ValueError, match="at least 2 pixels"):
         client.extract_frame_at(mezzanine, 1.0, frame_width=1, frame_height=18)
+
+
+# ------------------------------------------------------------- chunk sampling rate (#265)
+
+
+@pytest.mark.parametrize(
+    ("keyframes", "expected_recuts"),
+    [(_GRID_KEYFRAMES, 0), (_SPARSE_KEYFRAMES, 2)],
+    ids=["stream copy", "re-cut"],
+)
+def test_pass1_chunks_carry_the_mezzanine_frame_rate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, keyframes: str, expected_recuts: int
+) -> None:
+    fake = _MediaFake(keyframes=keyframes)
+    client = _media_client(monkeypatch, fake, video_encoder="libx264")
+
+    chunks = client.create_pass1_chunks(
+        video_path=tmp_path / "m.mp4",
+        probe=_probe(duration_sec=300.0),
+        output_dir=tmp_path / "chunks",
+        mezzanine_fps=5.0,
+    )
+
+    assert len(fake.stage("ffmpeg pass1 chunk re-cut")) == expected_recuts
+    assert [chunk.fps for chunk in chunks] == [5.0, 5.0, 5.0]
+
+
+def test_pass1_chunks_default_to_four_fps_and_bare_chunks_to_an_unknown_rate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    client = _media_client(monkeypatch, _MediaFake(keyframes=_GRID_KEYFRAMES))
+
+    chunks = client.create_pass1_chunks(
+        video_path=tmp_path / "m.mp4", probe=_probe(), output_dir=tmp_path / "chunks"
+    )
+
+    assert {chunk.fps for chunk in chunks} == {4.0}
+    assert VideoChunk(0, 0.0, 30.0, tmp_path / "c.mp4").fps is None

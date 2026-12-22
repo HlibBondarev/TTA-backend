@@ -7,9 +7,9 @@ survives verification twice. This step runs on the verified events, after the go
 cross-check and before goal back-tracking and goal linking:
 
 * two verified events of the same definition within the profile window are one action;
-* a cross-definition pair collapses only when the sport profile lists it (for water polo
-  ``Shot on Goal`` / ``Missed Shot``, and ``Save`` / ``Steal`` only inside one Pass 1
-  label-conflict group and a much shorter window); every other pair is kept;
+* a cross-definition pair collapses only when the sport profile lists it (for water polo any two
+  of ``Shot on Goal`` / ``Missed Shot`` / ``Shot Blocked``, and ``Save`` / ``Steal`` only inside
+  one Pass 1 label-conflict group and a much shorter window); every other pair is kept;
 * relative zones are resolved through the side the tracked team defends in the event's period:
   ``opponent_goal_*`` is the attacked goal and ``tracked_goal_*`` the defended one. Events at
   different goals never merge;
