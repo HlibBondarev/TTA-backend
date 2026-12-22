@@ -333,6 +333,13 @@ public static class SqlStatements
             "SELECT * FROM public.get_match_analysis_lineup(@p_match_id, @p_team_id)";
 
         /// <summary>
+        /// SQL to retrieve the match studio context (match, teams, sport and actual sport configuration) without a tracked team.
+        /// Returns no rows when the match does not exist.
+        /// </summary>
+        public const string GetMatchStudioContext =
+            "SELECT * FROM public.get_match_studio_context(@p_match_id)";
+
+        /// <summary>
         /// SQL to retrieve active system-level event definitions (excluding custom and soft-deleted ones) for a sport.
         /// </summary>
         public const string GetSystemEventDefinitionsBySport =
@@ -400,6 +407,32 @@ public static class SqlStatements
                 @p_events::jsonb, 
                 @p_anchors::jsonb, 
                 @p_presences::jsonb
+            );";
+
+        /// <summary>
+        /// Executes the storage function that atomically replaces the timeline of the published teams of a match,
+        /// updates the match metadata and optionally recalculates the clean time of those teams.
+        /// </summary>
+        public const string PublishMatchStudioData = @"
+            SELECT
+                synced_event_ids AS SyncedEventIds,
+                synced_anchor_ids AS SyncedAnchorIds,
+                synced_presence_ids AS SyncedPresenceIds,
+                normalized_team_ids AS NormalizedTeamIds,
+                home_score AS HomeScore,
+                guest_score AS GuestScore,
+                review_video_url AS ReviewVideoUrl
+            FROM public.publish_match_studio_data(
+                @p_match_id,
+                @p_team_ids,
+                @p_events::jsonb,
+                @p_anchors::jsonb,
+                @p_presences::jsonb,
+                @p_home_score,
+                @p_guest_score,
+                @p_temperature,
+                @p_review_video_url,
+                @p_normalize_time
             );";
     }
 

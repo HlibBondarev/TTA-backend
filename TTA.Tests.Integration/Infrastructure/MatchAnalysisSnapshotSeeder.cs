@@ -9,7 +9,7 @@ namespace TTA.Tests.Integration.Infrastructure;
 /// </summary>
 /// <param name="MatchId">The seeded match.</param>
 /// <param name="HomeTeamId">The home team (has lineup entries).</param>
-/// <param name="GuestTeamId">The guest team (has exactly one lineup entry).</param>
+/// <param name="GuestTeamId">The guest team (has one lineup entry unless requested otherwise).</param>
 /// <param name="SportId">The seeded sport.</param>
 /// <param name="TournamentConfigurationId">The configuration actually used by the tournament.</param>
 /// <param name="DefaultConfigurationId">The sport default configuration (NOT used by the tournament).</param>
@@ -33,15 +33,20 @@ public sealed record SeededMatchAnalysis(
 /// </summary>
 public static class MatchAnalysisSnapshotSeeder
 {
-    private const string OwnerId = "auth0|snapshot-owner";
+    /// <summary>
+    /// The owner of the seeded tournament. Holds no access policies.
+    /// </summary>
+    public const string OwnerId = "auth0|snapshot-owner";
 
     /// <summary>
     /// Seeds the scenario.
     /// </summary>
     /// <param name="factory">The connection factory of the test database.</param>
     /// <param name="homeLineupCount">The number of lineup entries of the home team.</param>
+    /// <param name="guestLineupCount">The number of lineup entries of the guest team.</param>
     /// <returns>The identifiers of the seeded entities.</returns>
-    public static async Task<SeededMatchAnalysis> SeedAsync(IDbConnectionFactory factory, int homeLineupCount = 2)
+    public static async Task<SeededMatchAnalysis> SeedAsync(
+        IDbConnectionFactory factory, int homeLineupCount = 2, int guestLineupCount = 1)
     {
         await using var conn = (NpgsqlConnection)factory.CreateConnection();
         await conn.OpenAsync();
@@ -74,7 +79,7 @@ public static class MatchAnalysisSnapshotSeeder
             new { matchId, tournamentId, homeTeamId, guestTeamId }, tx);
 
         await SeedLineupAsync(conn, tx, new LineupSeed(matchId, tournamentId, homeTeamId, clubId, positionIds, homeLineupCount));
-        await SeedLineupAsync(conn, tx, new LineupSeed(matchId, tournamentId, guestTeamId, clubId, positionIds, 1));
+        await SeedLineupAsync(conn, tx, new LineupSeed(matchId, tournamentId, guestTeamId, clubId, positionIds, guestLineupCount));
 
         await tx.CommitAsync();
 
@@ -104,8 +109,8 @@ public static class MatchAnalysisSnapshotSeeder
 
         var cityId = Guid.NewGuid();
         await conn.ExecuteAsync(
-            "INSERT INTO public.cities (id, regionid, name) VALUES (@cityId, @regionId, 'Snapshot City')",
-            new { cityId, regionId }, tx);
+            "INSERT INTO public.cities (id, regionid, name) VALUES (@cityId, @regionId, @name)",
+            new { cityId, regionId, name = $"Snapshot City {cityId:N}" }, tx);
 
         await conn.ExecuteAsync(@"
             INSERT INTO public.users (id, email, displayname, createdat)

@@ -1212,6 +1212,8 @@ $$ LANGUAGE plpgsql;
  *   - an unlocked payload with a normalized time replaces the stored value and unlocks it;
  *   - an unlocked payload without a normalized time keeps both the stored value and its lock,
  *     so a client that does not know about protocol locks can never release them.
+ * A stored event, anchor or presence can only be updated within its own match and team: reusing its ID
+ * for another match or for the other team of the match is rejected with ERRCODE P0001.
  **********************************************************************************/
 CREATE OR REPLACE FUNCTION public.sync_match_batch(
     p_match_id UUID,
@@ -1369,9 +1371,16 @@ BEGIN
                 shotlocationx = EXCLUDED.shotlocationx,
                 shotlocationy = EXCLUDED.shotlocationy,
                 videotimesec = EXCLUDED.videotimesec
+            -- Forbid reassigning an existing event to another match or team; another lineup entry of the same team is allowed
             WHERE EXISTS (
-                SELECT 1 FROM public.matchlineups ml
-                WHERE ml.id = public.gameevents.matchlineupid AND ml.matchid = p_match_id
+                SELECT 1
+                FROM public.matchlineups existing_ml
+                INNER JOIN public.playerrosters existing_pr ON existing_pr.id = existing_ml.playerrosterid
+                INNER JOIN public.matchlineups excluded_ml ON excluded_ml.id = EXCLUDED.matchlineupid
+                INNER JOIN public.playerrosters excluded_pr ON excluded_pr.id = excluded_ml.playerrosterid
+                WHERE existing_ml.id = public.gameevents.matchlineupid
+                  AND existing_ml.matchid = p_match_id
+                  AND existing_pr.teamid = excluded_pr.teamid
             )
             RETURNING id
         )
@@ -1464,9 +1473,16 @@ BEGIN
                 timeout = EXCLUDED.timeout,
                 timeinvideosec = EXCLUDED.timeinvideosec,
                 timeoutvideosec = EXCLUDED.timeoutvideosec
+            -- Forbid reassigning an existing presence to another match or team; another lineup entry of the same team is allowed
             WHERE EXISTS (
-                SELECT 1 FROM public.matchlineups ml
-                WHERE ml.id = public.playerpresences.matchlineupid AND ml.matchid = p_match_id
+                SELECT 1
+                FROM public.matchlineups existing_ml
+                INNER JOIN public.playerrosters existing_pr ON existing_pr.id = existing_ml.playerrosterid
+                INNER JOIN public.matchlineups excluded_ml ON excluded_ml.id = EXCLUDED.matchlineupid
+                INNER JOIN public.playerrosters excluded_pr ON excluded_pr.id = excluded_ml.playerrosterid
+                WHERE existing_ml.id = public.playerpresences.matchlineupid
+                  AND existing_ml.matchid = p_match_id
+                  AND existing_pr.teamid = excluded_pr.teamid
             )
             RETURNING id
         )
@@ -1482,6 +1498,201 @@ BEGIN
         v_event_ids AS synced_event_ids,
         v_anchor_ids AS synced_anchor_ids,
         v_presence_ids AS synced_presence_ids;
+END;
+$$ LANGUAGE plpgsql;
+
+/**********************************************************************************
+ * Atomically publishes the Match Studio timeline of one or both teams of a match.
+ * The stored events, anchors and presences of the published teams (p_team_ids) are replaced
+ * by the payload, so publishing the same payload again is idempotent. The data of a team that
+ * is not published is never read, changed or deleted.
+ *
+ * Scores (always supplied as a pair), temperature and review video URL keep their stored values
+ * when the corresponding parameter is NULL. Unless p_normalize_time is FALSE, the clean time of
+ * every published team is recalculated by public.normalize_match_events_time.
+ *
+ * The match row is locked first, so concurrent publishes of one match are serialized.
+ * Any error rolls back the whole publish, including the deletion of the previous data.
+ *
+ * Raises P0002 when the match does not exist and P0001 when:
+ *   - p_team_ids is empty, contains NULL or duplicates, or lists a team that does not play the match;
+ *   - only one score is supplied, or a score is negative;
+ *   - an event, presence or anchor is outside the match or outside the published teams;
+ *   - a payload identifier already belongs to another match or to the team that is not published;
+ *   - public.sync_match_batch or public.normalize_match_events_time rejects the data.
+ **********************************************************************************/
+CREATE OR REPLACE FUNCTION public.publish_match_studio_data(
+    p_match_id UUID,
+    p_team_ids UUID[],
+    p_events JSONB DEFAULT '[]'::jsonb,
+    p_anchors JSONB DEFAULT '[]'::jsonb,
+    p_presences JSONB DEFAULT '[]'::jsonb,
+    p_home_score INT DEFAULT NULL,
+    p_guest_score INT DEFAULT NULL,
+    p_temperature DOUBLE PRECISION DEFAULT NULL,
+    p_review_video_url TEXT DEFAULT NULL,
+    p_normalize_time BOOLEAN DEFAULT TRUE
+)
+RETURNS TABLE (
+    synced_event_ids UUID[],
+    synced_anchor_ids UUID[],
+    synced_presence_ids UUID[],
+    normalized_team_ids UUID[],
+    home_score INT,
+    guest_score INT,
+    review_video_url TEXT
+) AS $$
+DECLARE
+    v_home_team_id UUID;
+    v_guest_team_id UUID;
+    v_team_id UUID;
+    v_event_ids UUID[];
+    v_anchor_ids UUID[];
+    v_presence_ids UUID[];
+    v_normalized_team_ids UUID[] := ARRAY[]::UUID[];
+    v_home_score INT;
+    v_guest_score INT;
+    v_review_video_url TEXT;
+BEGIN
+    -- 1. Lock the match so that concurrent publishes of the same match are serialized
+    SELECT m.hometeamid, m.guestteamid
+    INTO v_home_team_id, v_guest_team_id
+    FROM public.matches m
+    WHERE m.id = p_match_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Match with ID % not found.', p_match_id USING ERRCODE = 'P0002';
+    END IF;
+
+    -- 2. Validate the published teams
+    IF p_team_ids IS NULL OR CARDINALITY(p_team_ids) = 0 THEN
+        RAISE EXCEPTION 'At least one team must be published for match %.', p_match_id USING ERRCODE = 'P0001';
+    END IF;
+
+    IF EXISTS (SELECT 1 FROM unnest(p_team_ids) AS t(team_id) WHERE t.team_id IS NULL) THEN
+        RAISE EXCEPTION 'Published teams of match % contain an empty identifier.', p_match_id USING ERRCODE = 'P0001';
+    END IF;
+
+    IF EXISTS (SELECT 1 FROM unnest(p_team_ids) AS t(team_id) GROUP BY t.team_id HAVING COUNT(*) > 1) THEN
+        RAISE EXCEPTION 'Published teams of match % contain duplicate identifiers.', p_match_id USING ERRCODE = 'P0001';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1 FROM unnest(p_team_ids) AS t(team_id)
+        WHERE t.team_id NOT IN (v_home_team_id, v_guest_team_id)
+    ) THEN
+        RAISE EXCEPTION 'Published teams include a team that does not participate in match %.', p_match_id USING ERRCODE = 'P0001';
+    END IF;
+
+    -- 3. Validate the score pair
+    IF (p_home_score IS NULL) <> (p_guest_score IS NULL) THEN
+        RAISE EXCEPTION 'Home and guest scores of match % must be provided together.', p_match_id USING ERRCODE = 'P0001';
+    END IF;
+
+    IF p_home_score < 0 OR p_guest_score < 0 THEN
+        RAISE EXCEPTION 'Scores of match % cannot be negative.', p_match_id USING ERRCODE = 'P0001';
+    END IF;
+
+    -- 4. Validate that the whole payload belongs to the published teams of this match
+    IF EXISTS (
+        SELECT 1
+        FROM (
+            SELECT x.matchlineupid FROM jsonb_to_recordset(p_events) AS x(matchlineupid UUID)
+            UNION ALL
+            SELECT x.matchlineupid FROM jsonb_to_recordset(p_presences) AS x(matchlineupid UUID)
+        ) r
+        WHERE NOT EXISTS (
+            SELECT 1
+            FROM public.matchlineups ml
+            INNER JOIN public.playerrosters pr ON ml.playerrosterid = pr.id
+            WHERE ml.id = r.matchlineupid
+              AND ml.matchid = p_match_id
+              AND pr.teamid = ANY(p_team_ids)
+        )
+    ) THEN
+        RAISE EXCEPTION 'Events or presences reference lineups outside the published teams of match %.', p_match_id USING ERRCODE = 'P0001';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM jsonb_to_recordset(p_anchors) AS x(matchid UUID, teamid UUID)
+        WHERE x.matchid IS DISTINCT FROM p_match_id
+           OR x.teamid IS NULL
+           OR x.teamid <> ALL(p_team_ids)
+    ) THEN
+        RAISE EXCEPTION 'Anchors reference another match or a team outside the published teams of match %.', p_match_id USING ERRCODE = 'P0001';
+    END IF;
+
+    -- 5. Delete the previous data of the published teams only
+    DELETE FROM public.gameevents ge
+    USING public.matchlineups ml, public.playerrosters pr
+    WHERE ge.matchlineupid = ml.id
+      AND ml.playerrosterid = pr.id
+      AND ml.matchid = p_match_id
+      AND pr.teamid = ANY(p_team_ids);
+
+    DELETE FROM public.playerpresences pp
+    USING public.matchlineups ml, public.playerrosters pr
+    WHERE pp.matchlineupid = ml.id
+      AND ml.playerrosterid = pr.id
+      AND ml.matchid = p_match_id
+      AND pr.teamid = ANY(p_team_ids);
+
+    DELETE FROM public.timeanchors ta
+    WHERE ta.matchid = p_match_id
+      AND ta.teamid = ANY(p_team_ids);
+
+    -- 6. A payload identifier that still exists belongs to another match or to the unpublished team.
+    --    Rejecting it here gives an explicit error; rows committed concurrently after this check are rejected
+    --    by the ownership guards of public.sync_match_batch at write time.
+    IF EXISTS (
+        SELECT 1 FROM jsonb_to_recordset(p_events) AS x(id UUID)
+        INNER JOIN public.gameevents ge ON ge.id = x.id
+    ) OR EXISTS (
+        SELECT 1 FROM jsonb_to_recordset(p_anchors) AS x(id UUID)
+        INNER JOIN public.timeanchors ta ON ta.id = x.id
+    ) OR EXISTS (
+        SELECT 1 FROM jsonb_to_recordset(p_presences) AS x(id UUID)
+        INNER JOIN public.playerpresences pp ON pp.id = x.id
+    ) THEN
+        RAISE EXCEPTION 'Payload of match % reuses identifiers of another match or of a team that is not published.', p_match_id USING ERRCODE = 'P0001';
+    END IF;
+
+    -- 7. Insert the new data through the shared batch routine
+    SELECT s.synced_event_ids, s.synced_anchor_ids, s.synced_presence_ids
+    INTO v_event_ids, v_anchor_ids, v_presence_ids
+    FROM public.sync_match_batch(p_match_id, p_events, p_anchors, p_presences) s;
+
+    -- 8. Update the match metadata, keeping the stored value of every omitted parameter
+    UPDATE public.matches m
+    SET homescore = COALESCE(p_home_score, m.homescore),
+        guestscore = COALESCE(p_guest_score, m.guestscore),
+        temperature = COALESCE(p_temperature, m.temperature),
+        reviewvideourl = COALESCE(p_review_video_url, m.reviewvideourl)
+    WHERE m.id = p_match_id
+    RETURNING m.homescore, m.guestscore, m.reviewvideourl
+    INTO v_home_score, v_guest_score, v_review_video_url;
+
+    -- 9. Recalculate the clean time of every published team
+    IF COALESCE(p_normalize_time, TRUE) THEN
+        FOREACH v_team_id IN ARRAY p_team_ids LOOP
+            PERFORM public.normalize_match_events_time(p_match_id, v_team_id);
+        END LOOP;
+
+        v_normalized_team_ids := p_team_ids;
+    END IF;
+
+    -- 10. Return the publish summary
+    RETURN QUERY
+    SELECT
+        v_event_ids,
+        v_anchor_ids,
+        v_presence_ids,
+        v_normalized_team_ids,
+        v_home_score,
+        v_guest_score,
+        v_review_video_url;
 END;
 $$ LANGUAGE plpgsql;
 
@@ -1756,6 +1967,69 @@ BEGIN
       AND ed.ownerid IS NULL
       AND ed.issoftdeleted = FALSE
     ORDER BY ed.ispositive DESC, ed.defaultposition ASC NULLS LAST, ed.name ASC;
+END;$$ LANGUAGE plpgsql;
+
+/**********************************************************************************
+ * Match Studio snapshot: match context.
+ * Returns the same columns as public.get_match_analysis_context, but without a tracked team:
+ * the match is resolved by its identifier only. The lineups of both teams and the event
+ * definitions are read by public.get_match_analysis_lineup and
+ * public.get_system_event_definitions_by_sport.
+ * Returns zero rows when the match does not exist.
+ **********************************************************************************/
+CREATE OR REPLACE FUNCTION public.get_match_studio_context(
+    p_match_id UUID
+)
+RETURNS TABLE (
+    matchid UUID,
+    tournamentid UUID,
+    tournamentname VARCHAR,
+    scheduledat TIMESTAMPTZ,
+    matchnumber VARCHAR,
+    venue VARCHAR,
+    temperature DOUBLE PRECISION,
+    homescore INT,
+    guestscore INT,
+    hometeamid UUID,
+    hometeamname VARCHAR,
+    guestteamid UUID,
+    guestteamname VARCHAR,
+    sportid UUID,
+    sportname VARCHAR,
+    sportshortname VARCHAR,
+    configurationid UUID,
+    usescleantime BOOLEAN,
+    periodscount INT,
+    perioddurationminutes INT,
+    fieldsize VARCHAR,
+    rosterlimit INT,
+    lineuplimit INT,
+    activeplayerslimit INT,
+    playground TEXT,
+    shotmap TEXT,
+    fieldlength NUMERIC,
+    fieldwidth NUMERIC,
+    maxpersonalfouls INT,
+    reviewvideourl TEXT
+) AS $$
+BEGIN
+    RETURN QUERY
+    SELECT
+        m.id, m.tournamentid, t.name,
+        m.scheduledat, m.matchnumber, m.venue, m.temperature, m.homescore, m.guestscore,
+        m.hometeamid, ht.name, m.guestteamid, gt.name,
+        s.id, s.name, s.shortname,
+        sc.id, sc.usescleantime, sc.periodscount, sc.perioddurationminutes, sc.fieldsize,
+        sc.rosterlimit, sc.lineuplimit, sc.activeplayerslimit,
+        sc.playground, sc.shotmap, sc.fieldlength, sc.fieldwidth, sc.maxpersonalfouls,
+        m.reviewvideourl
+    FROM public.matches m
+    INNER JOIN public.tournaments t ON m.tournamentid = t.id
+    INNER JOIN public.teams ht ON m.hometeamid = ht.id
+    INNER JOIN public.teams gt ON m.guestteamid = gt.id
+    INNER JOIN public.sports s ON t.sportid = s.id
+    INNER JOIN public.sportconfigurations sc ON t.configurationid = sc.id AND t.sportid = sc.sportid
+    WHERE m.id = p_match_id;
 END;$$ LANGUAGE plpgsql;
 
 /**********************************************************************************

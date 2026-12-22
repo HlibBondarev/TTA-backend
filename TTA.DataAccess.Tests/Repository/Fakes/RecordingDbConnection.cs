@@ -7,14 +7,25 @@ namespace TTA.DataAccess.Tests.Repository.Fakes;
 
 /// <summary>
 /// Captures the SQL text, parameters and cancellation token of every command executed through it and
-/// answers each query with an empty result set, so repository calls can be asserted without a database.
+/// answers each query with the next queued result set (an empty one when nothing is queued),
+/// so repository calls can be asserted without a database.
 /// </summary>
 public sealed class RecordingDbConnection : DbConnection
 {
+    private readonly Queue<DataTable> _results = new();
     private ConnectionState _state = ConnectionState.Closed;
 
     /// <summary>Gets the commands executed through this connection.</summary>
     public List<RecordedCommand> Commands { get; } = [];
+
+    /// <summary>Gets the transactions started on this connection.</summary>
+    public List<RecordingDbTransaction> Transactions { get; } = [];
+
+    /// <summary>
+    /// Queues the result set returned by the next query that has no result yet.
+    /// </summary>
+    /// <param name="result">The result set.</param>
+    public void EnqueueResult(DataTable result) => _results.Enqueue(result);
 
     /// <inheritdoc />
     [System.Diagnostics.CodeAnalysis.AllowNull]
@@ -42,8 +53,13 @@ public sealed class RecordingDbConnection : DbConnection
     public override void Open() => _state = ConnectionState.Open;
 
     /// <inheritdoc />
-    protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel) =>
-        throw new NotSupportedException();
+    protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel)
+    {
+        var transaction = new RecordingDbTransaction(this, isolationLevel);
+        Transactions.Add(transaction);
+
+        return transaction;
+    }
 
     /// <inheritdoc />
     protected override DbCommand CreateDbCommand() => new RecordingDbCommand(this);
@@ -55,6 +71,32 @@ public sealed class RecordingDbConnection : DbConnection
     /// <param name="Parameters">The parameter values keyed by parameter name.</param>
     /// <param name="CancellationToken">The cancellation token the command was executed with.</param>
     public sealed record RecordedCommand(string Sql, IReadOnlyDictionary<string, object?> Parameters, CancellationToken CancellationToken);
+
+    /// <summary>
+    /// Records how a transaction started on the <see cref="RecordingDbConnection"/> was completed.
+    /// </summary>
+    /// <param name="connection">The owning connection.</param>
+    /// <param name="isolationLevel">The requested isolation level.</param>
+    public sealed class RecordingDbTransaction(DbConnection connection, IsolationLevel isolationLevel) : DbTransaction
+    {
+        /// <summary>Gets a value indicating whether the transaction was committed.</summary>
+        public bool IsCommitted { get; private set; }
+
+        /// <summary>Gets a value indicating whether the transaction was rolled back explicitly.</summary>
+        public bool IsRolledBack { get; private set; }
+
+        /// <inheritdoc />
+        public override IsolationLevel IsolationLevel => isolationLevel;
+
+        /// <inheritdoc />
+        protected override DbConnection DbConnection => connection;
+
+        /// <inheritdoc />
+        public override void Commit() => IsCommitted = true;
+
+        /// <inheritdoc />
+        public override void Rollback() => IsRolledBack = true;
+    }
 
     private sealed class RecordingDbCommand(RecordingDbConnection owner) : DbCommand
     {
@@ -86,7 +128,8 @@ public sealed class RecordingDbConnection : DbConnection
         {
             var values = _parameters.Items.ToDictionary(p => p.ParameterName, p => p.Value is DBNull ? null : p.Value);
             owner.Commands.Add(new RecordedCommand(CommandText, values, cancellationToken));
-            return new DataTable().CreateDataReader();
+            var result = owner._results.TryDequeue(out var queued) ? queued : new DataTable();
+            return result.CreateDataReader();
         }
     }
 

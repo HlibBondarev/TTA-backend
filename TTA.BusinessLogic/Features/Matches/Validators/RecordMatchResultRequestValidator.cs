@@ -9,7 +9,10 @@ namespace TTA.BusinessLogic.Features.Matches.Validators;
 /// </summary>
 public class RecordMatchResultRequestValidator : AbstractValidator<RecordMatchResultRequest>
 {
-    private const int ReviewVideoUrlMaxLength = 2048;
+    /// <summary>
+    /// The maximum length of a review video location accepted by any match request.
+    /// </summary>
+    internal const int ReviewVideoUrlMaxLength = 2048;
 
     /// <summary>
     /// Initializes validation rules for match result recording.

@@ -1,4 +1,5 @@
 ﻿using Dapper;
+using System.Data;
 using System.Text.Json;
 using TTA.DataAccess.Models;
 using TTA.DataAccess.Repository.Api;
@@ -80,20 +81,37 @@ public class MatchRepository(IDbConnectionFactory connectionFactory)
             return null;
         }
 
-        var lineup = await connection.QueryAsync<MatchAnalysisLineupProjection>(new CommandDefinition(
-            SqlStatements.ForMatches.GetMatchAnalysisLineup,
+        var lineup = await QueryLineupAsync(connection, matchId, teamId, cancellationToken);
+        var eventDefinitions = await QuerySystemEventDefinitionsAsync(connection, context.SportId, cancellationToken);
+
+        return new MatchAnalysisSnapshotProjection(context, lineup, eventDefinitions);
+    }
+
+    /// <inheritdoc />
+    public async Task<MatchStudioSnapshotProjection?> GetMatchStudioSnapshotAsync(
+        Guid matchId,
+        CancellationToken cancellationToken = default)
+    {
+        var parameters = new DynamicParameters();
+        parameters.Add(SqlParameters.MatchId, matchId);
+
+        using var connection = await OpenConnectionAsync(cancellationToken);
+
+        var context = await connection.QueryFirstOrDefaultAsync<MatchAnalysisContextProjection>(new CommandDefinition(
+            SqlStatements.ForMatches.GetMatchStudioContext,
             parameters,
             cancellationToken: cancellationToken));
 
-        var sportParameters = new DynamicParameters();
-        sportParameters.Add(SqlParameters.SportId, context.SportId);
+        if (context is null)
+        {
+            return null;
+        }
 
-        var eventDefinitions = await connection.QueryAsync<MatchAnalysisEventDefinitionProjection>(new CommandDefinition(
-            SqlStatements.ForMatches.GetSystemEventDefinitionsBySport,
-            sportParameters,
-            cancellationToken: cancellationToken));
+        var homeLineup = await QueryLineupAsync(connection, matchId, context.HomeTeamId, cancellationToken);
+        var guestLineup = await QueryLineupAsync(connection, matchId, context.GuestTeamId, cancellationToken);
+        var eventDefinitions = await QuerySystemEventDefinitionsAsync(connection, context.SportId, cancellationToken);
 
-        return new MatchAnalysisSnapshotProjection(context, lineup.AsList(), eventDefinitions.AsList());
+        return new MatchStudioSnapshotProjection(context, homeLineup, guestLineup, eventDefinitions);
     }
 
     /// <inheritdoc />
@@ -226,55 +244,11 @@ public class MatchRepository(IDbConnectionFactory connectionFactory)
         IEnumerable<PlayerPresence> presences,
         CancellationToken cancellationToken = default)
     {
-        var eventsList = events.ToList();
-        var anchorsList = anchors.ToList();
-        var presencesList = presences.ToList();
-
-        var eventsJson = JsonSerializer.Serialize(eventsList.Select(e => new
-        {
-            id = e.Id,
-            matchlineupid = e.MatchLineupId,
-            eventdefinitionid = e.EventDefinitionId,
-            periodnumber = e.PeriodNumber,
-            eventtimestamp = e.EventTimestamp,
-            normalizedmatchtime = e.NormalizedMatchTime,
-            isleadtogoal = e.IsLeadToGoal,
-            locationx = e.LocationX,
-            locationy = e.LocationY,
-            shotlocationx = e.ShotLocationX,
-            shotlocationy = e.ShotLocationY,
-            createdat = e.CreatedAt,
-            isnormalizedtimelocked = e.IsNormalizedTimeLocked,
-            videotimesec = e.VideoTimeSec
-        }));
-
-        var anchorsJson = JsonSerializer.Serialize(anchorsList.Select(a => new
-        {
-            id = a.Id,
-            matchid = a.MatchId,
-            teamid = a.TeamId,
-            periodnumber = a.PeriodNumber,
-            type = (int)a.Type,
-            timestamp = a.Timestamp,
-            videotimesec = a.VideoTimeSec
-        }));
-
-        var presencesJson = JsonSerializer.Serialize(presencesList.Select(p => new
-        {
-            id = p.Id,
-            matchlineupid = p.MatchLineupId,
-            periodnumber = p.PeriodNumber,
-            timein = p.TimeIn,
-            timeout = p.TimeOut,
-            timeinvideosec = p.TimeInVideoSec,
-            timeoutvideosec = p.TimeOutVideoSec
-        }));
-
         var parameters = new DynamicParameters();
         parameters.Add(SqlParameters.MatchId, matchId);
-        parameters.Add(SqlParameters.Events, eventsJson);
-        parameters.Add(SqlParameters.Anchors, anchorsJson);
-        parameters.Add(SqlParameters.Presences, presencesJson);
+        parameters.Add(SqlParameters.Events, SerializeEvents(events));
+        parameters.Add(SqlParameters.Anchors, SerializeAnchors(anchors));
+        parameters.Add(SqlParameters.Presences, SerializePresences(presences));
 
         using var connection = await OpenConnectionAsync(cancellationToken);
 
@@ -285,4 +259,117 @@ public class MatchRepository(IDbConnectionFactory connectionFactory)
 
         return result ?? new MatchSyncBatchProjection([], [], []);
     }
+
+    /// <inheritdoc />
+    public async Task<MatchStudioPublishProjection> PublishMatchStudioDataAsync(
+        Guid matchId,
+        MatchStudioPublishData data,
+        CancellationToken cancellationToken = default)
+    {
+        var parameters = new DynamicParameters();
+        parameters.Add(SqlParameters.MatchId, matchId);
+        parameters.Add(SqlParameters.TeamIds, data.TeamIds.ToArray());
+        parameters.Add(SqlParameters.Events, SerializeEvents(data.Events));
+        parameters.Add(SqlParameters.Anchors, SerializeAnchors(data.Anchors));
+        parameters.Add(SqlParameters.Presences, SerializePresences(data.Presences));
+        parameters.Add(SqlParameters.HomeScore, data.HomeScore, DbType.Int32);
+        parameters.Add(SqlParameters.GuestScore, data.GuestScore, DbType.Int32);
+        parameters.Add(SqlParameters.Temperature, data.Temperature, DbType.Double);
+        parameters.Add(SqlParameters.ReviewVideoUrl, data.ReviewVideoUrl, DbType.String);
+        parameters.Add(SqlParameters.NormalizeTime, data.NormalizeTime);
+
+        return await ExecuteQueryInTransaction<MatchStudioPublishProjection>(
+            SqlStatements.ForMatches.PublishMatchStudioData,
+            parameters,
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Reads the lineup of one team of a match on an open connection.
+    /// </summary>
+    private static async Task<IReadOnlyList<MatchAnalysisLineupProjection>> QueryLineupAsync(
+        IDbConnection connection,
+        Guid matchId,
+        Guid teamId,
+        CancellationToken cancellationToken)
+    {
+        var parameters = new DynamicParameters();
+        parameters.Add(SqlParameters.MatchId, matchId);
+        parameters.Add(SqlParameters.TeamId, teamId);
+
+        var lineup = await connection.QueryAsync<MatchAnalysisLineupProjection>(new CommandDefinition(
+            SqlStatements.ForMatches.GetMatchAnalysisLineup,
+            parameters,
+            cancellationToken: cancellationToken));
+
+        return lineup.AsList();
+    }
+
+    /// <summary>
+    /// Reads the active system-level event definitions of a sport on an open connection.
+    /// </summary>
+    private static async Task<IReadOnlyList<MatchAnalysisEventDefinitionProjection>> QuerySystemEventDefinitionsAsync(
+        IDbConnection connection,
+        Guid sportId,
+        CancellationToken cancellationToken)
+    {
+        var parameters = new DynamicParameters();
+        parameters.Add(SqlParameters.SportId, sportId);
+
+        var eventDefinitions = await connection.QueryAsync<MatchAnalysisEventDefinitionProjection>(new CommandDefinition(
+            SqlStatements.ForMatches.GetSystemEventDefinitionsBySport,
+            parameters,
+            cancellationToken: cancellationToken));
+
+        return eventDefinitions.AsList();
+    }
+
+    /// <summary>
+    /// Serializes game events to the JSON array read by <c>public.sync_match_batch</c>.
+    /// </summary>
+    private static string SerializeEvents(IEnumerable<GameEvent> events) => JsonSerializer.Serialize(events.Select(e => new
+    {
+        id = e.Id,
+        matchlineupid = e.MatchLineupId,
+        eventdefinitionid = e.EventDefinitionId,
+        periodnumber = e.PeriodNumber,
+        eventtimestamp = e.EventTimestamp,
+        normalizedmatchtime = e.NormalizedMatchTime,
+        isleadtogoal = e.IsLeadToGoal,
+        locationx = e.LocationX,
+        locationy = e.LocationY,
+        shotlocationx = e.ShotLocationX,
+        shotlocationy = e.ShotLocationY,
+        createdat = e.CreatedAt,
+        isnormalizedtimelocked = e.IsNormalizedTimeLocked,
+        videotimesec = e.VideoTimeSec
+    }));
+
+    /// <summary>
+    /// Serializes time anchors to the JSON array read by <c>public.sync_match_batch</c>.
+    /// </summary>
+    private static string SerializeAnchors(IEnumerable<TimeAnchor> anchors) => JsonSerializer.Serialize(anchors.Select(a => new
+    {
+        id = a.Id,
+        matchid = a.MatchId,
+        teamid = a.TeamId,
+        periodnumber = a.PeriodNumber,
+        type = (int)a.Type,
+        timestamp = a.Timestamp,
+        videotimesec = a.VideoTimeSec
+    }));
+
+    /// <summary>
+    /// Serializes player presences to the JSON array read by <c>public.sync_match_batch</c>.
+    /// </summary>
+    private static string SerializePresences(IEnumerable<PlayerPresence> presences) => JsonSerializer.Serialize(presences.Select(p => new
+    {
+        id = p.Id,
+        matchlineupid = p.MatchLineupId,
+        periodnumber = p.PeriodNumber,
+        timein = p.TimeIn,
+        timeout = p.TimeOut,
+        timeinvideosec = p.TimeInVideoSec,
+        timeoutvideosec = p.TimeOutVideoSec
+    }));
 }

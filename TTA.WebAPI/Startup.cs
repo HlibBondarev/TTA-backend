@@ -170,8 +170,9 @@ public static class Startup
                 }
             });
 
-        // Registering the handler with Scoped lifetime (to resolve IAccessService correctly)
+        // Registering the handlers with Scoped lifetime (to resolve IAccessService correctly)
         builder.Services.AddScoped<IAuthorizationHandler, ScopePermissionHandler>();
+        builder.Services.AddScoped<IAuthorizationHandler, StudioSnapshotAccessHandler>();
 
         // Reference the assembly via the stable Placeholder class
         var businessLogicAssembly = typeof(BusinessLogicPlaceholder).Assembly;
@@ -205,6 +206,16 @@ public static class Startup
             {
                 policy.RequireAuthenticatedUser();
                 policy.Requirements.Add(new ScopePermissionRequirement(AppRole.FullControl, TargetScope.Team));
+            })
+            .AddPolicy(AuthorizationPolicies.GlobalAdmin, policy =>
+            {
+                policy.RequireAuthenticatedUser();
+                policy.Requirements.Add(new ScopePermissionRequirement(AppRole.FullControl, TargetScope.Global));
+            })
+            .AddPolicy(AuthorizationPolicies.StudioSnapshot, policy =>
+            {
+                // The handler authenticates the internal API key itself, so the user keeps coming from the default scheme
+                policy.Requirements.Add(new StudioSnapshotAccessRequirement());
             })
             .AddPolicy(InternalApiKeyConstants.PolicyName, policy =>
             {
