@@ -233,7 +233,9 @@ def test_neutral_profile_has_no_side_rules() -> None:
 # ------------------------------------------------------------------ lineup matcher gates
 
 
-@pytest.mark.parametrize(("name", "is_positive"), [("Shot on Goal", True), ("Goal", True)])
+@pytest.mark.parametrize(
+    ("name", "is_positive"), [("Shot on Goal", True), ("Goal", True), ("Shot Blocked", False)]
+)
 def test_shot_class_event_is_never_auto_confirmed(name: str, is_positive: bool) -> None:
     outcome = _resolve(_candidate(name, is_positive))
 
@@ -241,6 +243,29 @@ def test_shot_class_event_is_never_auto_confirmed(name: str, is_positive: bool) 
     assert outcome.needs_review is True
     assert outcome.review_reasons == [REVIEW_SHOT_ACTOR_AMBIGUOUS]
     assert outcome.gate_outcomes[REVIEW_SHOT_ACTOR_AMBIGUOUS] is True
+
+
+@pytest.mark.parametrize("has_ball_evidence", [False, True, None])
+def test_blocked_shot_is_gated_as_a_shot_although_it_is_not_seeded_as_one(
+    has_ball_evidence: bool | None,
+) -> None:
+    candidate = _candidate("Shot Blocked", False)
+    evidence = ActorEvidence(GOOD_SCORE, TeamClass.TRACKED, has_ball_evidence=has_ball_evidence)
+
+    outcome = _resolve(candidate, evidence)
+
+    assert candidate.definition.is_shot is False
+    assert outcome.match_lineup_id is None
+    assert outcome.review_reasons == [REVIEW_SHOT_ACTOR_AMBIGUOUS]
+    assert outcome.gate_outcomes[REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS] is False
+    # Not a ball action either: the ball-evidence gate stays out of it.
+    assert REVIEW_BALL_EVIDENCE_MISSING not in outcome.gate_outcomes
+
+
+def test_neutral_profile_has_no_shot_actions() -> None:
+    outcomes = evaluate_gates(_candidate("Shot Blocked", False), DefaultProfile(), None)
+
+    assert outcomes[REVIEW_SHOT_ACTOR_AMBIGUOUS] is False
 
 
 def test_shot_gate_keeps_the_ranked_candidates() -> None:
@@ -266,8 +291,8 @@ def test_conflicting_event_nearby_blocks_auto_confirm() -> None:
 
 
 def test_goal_side_gate_runs_without_actor_evidence() -> None:
-    # Every field event with a water polo side rule is shot-class, so on real data the side
-    # gate is a subset of the shot gate; it is still evaluated and reported on its own.
+    # Every field event with a water polo side rule is a shot or a non-possession event, so on real
+    # data another gate already blocks it; the side gate is still evaluated and reported on its own.
     candidate = _oriented("Goal", "left_goal", "left")
 
     outcomes = evaluate_gates(candidate, PROFILE, None)
@@ -413,7 +438,14 @@ def test_non_possession_actor_is_ambiguous(name: str, is_positive: bool) -> None
 
 @pytest.mark.parametrize(
     ("name", "is_positive"),
-    [("Sprint Won", True), ("Steal", True), ("Turnover", False), ("Goal", True), ("Save", True)],
+    [
+        ("Sprint Won", True),
+        ("Steal", True),
+        ("Turnover", False),
+        ("Goal", True),
+        ("Shot Blocked", False),
+        ("Save", True),
+    ],
 )
 def test_possession_and_goalkeeper_actors_are_not_ambiguous(name: str, is_positive: bool) -> None:
     assert non_possession_actor_ambiguous(_candidate(name, is_positive), PROFILE) is False

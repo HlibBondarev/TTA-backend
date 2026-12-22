@@ -24,7 +24,7 @@ from video_analyzer.pass2.cap_resolver import (
 )
 from video_analyzer.pipeline.orchestrator import VideoAnalysisOrchestrator
 from video_analyzer.verifier.base import BaseEventVerifier
-from video_analyzer.verifier.gemini_verifier import GeminiClipVerifier
+from video_analyzer.verifier.gemini_verifier import FastVerifierConfig, GeminiClipVerifier
 
 
 def build_fallback_cap_resolver(settings: Settings) -> BaseCapResolver | None:
@@ -41,13 +41,9 @@ def build_fallback_cap_resolver(settings: Settings) -> BaseCapResolver | None:
 
 
 def build_verifier(settings: Settings, ffmpeg_client: FFmpegClient) -> BaseEventVerifier | None:
-    """Return the clip verifier, or None when ``VERIFIER_ENABLED`` is false.
-
-    The fast tier is wired only when ``GEMINI_VERIFIER_FAST_MODEL`` names a second model.
-    """
+    """Return the clip verifier, or None when ``VERIFIER_ENABLED`` is false."""
     if not settings.verifier_enabled:
         return None
-    fast_model = settings.resolved_verifier_fast_model
     return GeminiClipVerifier(
         api_key=settings.gemini_api_key,
         ffmpeg_client=ffmpeg_client,
@@ -58,15 +54,19 @@ def build_verifier(settings: Settings, ffmpeg_client: FFmpegClient) -> BaseEvent
         max_candidates=settings.verifier_max_candidates,
         batch_size=settings.verifier_batch_size,
         max_concurrency=settings.verifier_max_concurrency,
-        fast_model_name=fast_model,
-        fast_thinking_level=(
-            None if fast_model is None else settings.gemini_verifier_fast_thinking_level
-        ),
-        fast_resilience=(
-            None
-            if fast_model is None
-            else GeminiResilience.from_settings(settings, VERIFIER_FAST_SLOT)
-        ),
+        fast_tier=_fast_verifier_config(settings),
+    )
+
+
+def _fast_verifier_config(settings: Settings) -> FastVerifierConfig | None:
+    """The fast verifier tier, or None unless ``GEMINI_VERIFIER_FAST_MODEL`` is a second model."""
+    fast_model = settings.resolved_verifier_fast_model
+    if fast_model is None:
+        return None
+    return FastVerifierConfig(
+        model_name=fast_model,
+        thinking_level=settings.gemini_verifier_fast_thinking_level,
+        resilience=GeminiResilience.from_settings(settings, VERIFIER_FAST_SLOT),
     )
 
 

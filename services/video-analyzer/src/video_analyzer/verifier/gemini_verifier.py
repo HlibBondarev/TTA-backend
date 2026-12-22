@@ -89,6 +89,21 @@ _TIME_DECIMALS: int = 3
 
 
 @dataclass(frozen=True, slots=True)
+class FastVerifierConfig:
+    """Optional fast tier of :class:`GeminiClipVerifier`.
+
+    Attributes:
+        model_name: Fast model; blank or the same model as the verifier's keeps a single tier.
+        thinking_level: Thinking level of the fast model; ``None`` omits the field.
+        resilience: Pacer and circuit breaker of the fast tier; ``None`` builds a default one.
+    """
+
+    model_name: str
+    thinking_level: str | None = None
+    resilience: GeminiResilience | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class _VerifierTier:
     """One verifier model with its own thinking level, pacer and circuit breaker."""
 
@@ -188,7 +203,7 @@ class GeminiClipVerifier(BaseEventVerifier):
     breaker, exhausted budget, API or clip errors, missing verdicts) fails open: the candidate is
     kept and flagged for review as ``UNVERIFIED``.
 
-    With a second model in ``fast_model_name`` the verifier is tiered: anchors and non-goal,
+    With a second model in ``fast_tier`` the verifier is tiered: anchors and non-goal,
     non-conflicting events go to the fast model, while goals, label conflicts and goal
     back-tracking stay on ``model_name``. Each call holds clips of one tier only.
     """
@@ -206,9 +221,7 @@ class GeminiClipVerifier(BaseEventVerifier):
         batch_size: int = 4,
         max_concurrency: int = 2,
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
-        fast_model_name: str | None = None,
-        fast_thinking_level: str | None = None,
-        fast_resilience: GeminiResilience | None = None,
+        fast_tier: FastVerifierConfig | None = None,
     ) -> None:
         self._api_key = api_key.strip()
         self._ffmpeg = ffmpeg_client
@@ -217,9 +230,7 @@ class GeminiClipVerifier(BaseEventVerifier):
         self._client = client
         self._thinking_level = thinking_level
         self._resilience = resilience or GeminiResilience(VERIFIER_SLOT, model_name)
-        self._fast_tier = self._build_fast_tier(
-            distinct_fast_model(fast_model_name, model_name), fast_thinking_level, fast_resilience
-        )
+        self._fast_tier = self._build_fast_tier(fast_tier, model_name)
         self._max_candidates = max(1, max_candidates)
         self._batch_size = max(1, batch_size)
         self._max_concurrency = max(1, max_concurrency)
@@ -232,13 +243,13 @@ class GeminiClipVerifier(BaseEventVerifier):
 
     @staticmethod
     def _build_fast_tier(
-        model_name: str | None, thinking_level: str | None, resilience: GeminiResilience | None
+        config: FastVerifierConfig | None, strong_model_name: str
     ) -> _VerifierTier | None:
         """The fast tier, or ``None`` when no second model is configured."""
-        if model_name is None:
+        if config is None or distinct_fast_model(config.model_name, strong_model_name) is None:
             return None
-        guard = resilience or GeminiResilience(VERIFIER_FAST_SLOT, model_name)
-        return _VerifierTier(model_name, thinking_level, guard)
+        guard = config.resilience or GeminiResilience(VERIFIER_FAST_SLOT, config.model_name)
+        return _VerifierTier(config.model_name, config.thinking_level, guard)
 
     # ------------------------------------------------------------------ public API
 
@@ -258,23 +269,33 @@ class GeminiClipVerifier(BaseEventVerifier):
         max_candidates: int | None = None,
         duration_sec: float | None = None,
     ) -> VerificationResult:
+        """Verify the candidates; see :meth:`BaseEventVerifier.verify`.
+
+        Every strong-tier batch finishes before the first fast-tier batch starts, so within one
+        call goals and label conflicts have first claim on the remaining job budget. The priority
+        does not reach across calls: ``VerificationStage`` verifies the anchors in an earlier call
+        on purpose, because they establish the period orientation the events are judged with.
+        """
         limit = self._max_candidates if max_candidates is None else max(1, max_candidates)
         items = build_items(context.profile, events, anchors, duration_sec)
         selected, skipped = select_items(items, limit)
         competing = self._competing_labels(conflict_groups)
-        batches = self._tier_batches(selected, context.profile, conflict_groups)
+        tiers = self._tier_batches(selected, context.profile, conflict_groups)
 
         def run_batch(batch: _TierBatch) -> _BatchOutcome:
             return self._verify_batch(
                 context, batch, mezzanine_path, work_dir, competing, cancel_event
             )
 
-        outcomes = ordered_parallel_map(
-            run_batch,
-            batches,
-            self._max_concurrency,
-            before_task=lambda: self._raise_if_cancelled(cancel_event),
-        )
+        outcomes: list[_BatchOutcome] = []
+        for batches in tiers:
+            # One map per tier: it returns only when all of the tier's batches are done.
+            outcomes += ordered_parallel_map(
+                run_batch,
+                batches,
+                self._max_concurrency,
+                before_task=lambda: self._raise_if_cancelled(cancel_event),
+            )
         verdicts: dict[int, VerifierVerdict] = {}
         warnings: list[str] = []
         usages: list[GeminiTokenUsage | None] = []
@@ -288,7 +309,12 @@ class GeminiClipVerifier(BaseEventVerifier):
                 f"{limit}; they stay UNVERIFIED."
             )
         # Skipped items are in no batch, so they have no model.
-        models = {item.item_id: batch.tier.model_name for batch in batches for item in batch.items}
+        models = {
+            item.item_id: batch.tier.model_name
+            for batches in tiers
+            for batch in batches
+            for item in batch.items
+        }
         return self._apply(context, items, verdicts, conflict_groups, usages, warnings, models)
 
     def backtrack_goals(
@@ -433,22 +459,23 @@ class GeminiClipVerifier(BaseEventVerifier):
         selected: Sequence[ClipItem],
         profile: SportProfile,
         conflict_groups: Sequence[LabelConflictGroup],
-    ) -> list[_TierBatch]:
-        """Batch the items per tier, keeping their relative order inside each tier.
+    ) -> list[list[_TierBatch]]:
+        """The batches of each tier, strong tier first, with the items in their relative order.
 
-        Strong batches come first, so goals and label conflicts are judged before the shared job
-        budget can run out. Without a fast tier every item goes to the strong one.
+        :meth:`verify` completes one tier before it starts the next, which gives the strong tier
+        first claim on the shared job budget within that call. Without a fast tier every item goes
+        to the strong one.
         """
         assignments = [(self._strong_tier, list(selected))]
         if self._fast_tier is not None:
             strong_items, fast_items = split_by_tier(selected, profile, conflict_groups)
             assignments = [(self._strong_tier, strong_items), (self._fast_tier, fast_items)]
         budget_blocked = threading.Event()
-        batches: list[_TierBatch] = []
+        tiers: list[list[_TierBatch]] = []
         for tier, items in assignments:
             stop = _StopSignal(budget_blocked=budget_blocked)
-            batches.extend(_TierBatch(chunk, tier, stop) for chunk in self._chunked(items))
-        return batches
+            tiers.append([_TierBatch(chunk, tier, stop) for chunk in self._chunked(items)])
+        return tiers
 
     @staticmethod
     def _competing_labels(groups: Sequence[LabelConflictGroup]) -> dict[int, tuple[str, ...]]:

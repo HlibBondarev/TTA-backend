@@ -146,7 +146,10 @@ def split_by_tier(
     strong: list[ClipItem] = []
     fast: list[ClipItem] = []
     for item in items:
-        (strong if requires_strong_verifier(item, profile, conflict_ids) else fast).append(item)
+        if requires_strong_verifier(item, profile, conflict_ids):
+            strong.append(item)
+        else:
+            fast.append(item)
     return strong, fast
 
 

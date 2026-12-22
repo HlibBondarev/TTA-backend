@@ -26,7 +26,7 @@ DEFAULT_GEMINI_PASS2_MODEL: str = "gemini-3.8-flash"
 DEFAULT_GEMINI_PASS2_THINKING_LEVEL: str = "LOW"
 # Fast verifier tier: routine anchors and non-goal, non-conflicting events, at a third of the
 # gemini-4-hydrogen input price and a much higher rate limit.
-DEFAULT_GEMINI_VERIFIER_FAST_MODEL: str = "gemini-3.8-flash"
+DEFAULT_GEMINI_VERIFIER_FAST_MODEL: str = DEFAULT_GEMINI_PASS2_MODEL
 _FLASH_LITE_MODEL: str = "gemini-3.5-flash-lite"
 
 ThinkingLevelName = Literal["MINIMAL", "LOW", "MEDIUM", "HIGH"]
@@ -43,7 +43,7 @@ _DEFAULT_HTTPS_PORT: int = 443
 DEFAULT_GEMINI_MODEL_PRICING_USD_PER_1M: dict[str, dict[str, float]] = {
     "gemini-4-hydrogen": {"input": 1.50, "output": 7.50},
     "gemini-4-neon": {"input": 3.00, "output": 15.00},
-    "gemini-3.8-flash": {"input": 0.50, "output": 3.00},
+    DEFAULT_GEMINI_PASS2_MODEL: {"input": 0.50, "output": 3.00},
     "gemini-3.6-flash": {"input": 0.30, "output": 2.50},
     "gemini-3.5-flash-lite": {"input": 0.30, "output": 2.50},
 }

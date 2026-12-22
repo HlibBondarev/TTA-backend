@@ -899,6 +899,17 @@ class SportProfile(ABC):
         return frozenset()
 
     @property
+    def shot_action_event_ids(self) -> frozenset[EventDefinitionId]:
+        """Ids of events in which a player shoots the ball but the seed has no ``isShot`` (#265).
+
+        Pass 2 treats them like the ``isShot`` definitions in three places: the actor-review gate
+        that keeps every shot in review, the ball-release time refinement and the shot weights of
+        the actor matching. Everything else, including the draft's ``isShot`` flag, keeps following
+        the seed.
+        """
+        return frozenset()
+
+    @property
     def pass2_guardrails(self) -> Pass2GuardrailSpec:
         """Thresholds of the Pass 2 domain guardrails (#207)."""
         return DEFAULT_PASS2_GUARDRAIL_SPEC
@@ -1189,6 +1200,10 @@ class SportProfile(ABC):
         """Return True for a field event whose actor neither holds nor wins the ball (#235)."""
         return event_definition_id in self.non_possession_actor_event_ids
 
+    def is_shot_action_event(self, event_definition_id: EventDefinitionId) -> bool:
+        """Return True for a shot that the seed does not flag ``isShot`` (#265)."""
+        return event_definition_id in self.shot_action_event_ids
+
     def is_field_only_event(self, event_definition_id: EventDefinitionId) -> bool:
         """Return True when the event can never be performed by a goalkeeper."""
         return event_definition_id in self.field_only_event_ids
@@ -1329,6 +1344,8 @@ class WaterPoloProfile(SportProfile):
     _SHOT_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
         {wp.GOAL, wp.SHOT_ON_GOAL, wp.MISSED_SHOT, wp.GOAL_CONCEDED, wp.OWN_GOAL}
     )
+    # The shooter of a blocked shot held and released the ball, so Pass 2 handles it as a shot.
+    _SHOT_ACTION_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.SHOT_BLOCKED})
     # Goalkeepers never contest the period-start swim-off.
     _FIELD_ONLY_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.SPRINT_WON, wp.SPRINT_LOST})
     # Whoever wins the swim-off makes the first ball touch that starts the period clock.
@@ -1809,6 +1826,10 @@ class WaterPoloProfile(SportProfile):
     @property
     def shot_event_ids(self) -> frozenset[EventDefinitionId]:
         return self._SHOT_EVENT_IDS
+
+    @property
+    def shot_action_event_ids(self) -> frozenset[EventDefinitionId]:
+        return self._SHOT_ACTION_EVENT_IDS
 
     @property
     def goalkeeper_exclusion_lookback_sec(self) -> float:

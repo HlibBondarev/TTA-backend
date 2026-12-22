@@ -176,9 +176,17 @@ def test_every_goal_side_counterpart_rule_is_mutual_and_flips_the_goal() -> None
             assert mirrored.expected_goal != rule.expected_goal
 
 
-def test_shot_blocked_stays_outside_the_is_shot_definitions() -> None:
+def test_shot_blocked_is_a_shot_action_outside_every_other_actor_set() -> None:
+    profile = WaterPoloProfile()
+
+    assert profile.is_shot_action_event(wp.SHOT_BLOCKED)
     # The database seeds Shot Blocked with isShot = false.
-    assert wp.SHOT_BLOCKED not in WaterPoloProfile().shot_event_ids
+    assert wp.SHOT_BLOCKED not in profile.shot_event_ids
+    assert not profile.is_ball_action_event(wp.SHOT_BLOCKED)
+    assert not profile.is_non_possession_actor_event(wp.SHOT_BLOCKED)
+    # The blocker of a Field Block does not shoot.
+    assert not profile.is_shot_action_event(wp.FIELD_BLOCK)
+    assert DefaultProfile().shot_action_event_ids == frozenset()
 
 
 # ---------------------------------------------------------------------- Pass 1 prompt rules

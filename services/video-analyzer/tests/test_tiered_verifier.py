@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
@@ -33,7 +34,7 @@ from video_analyzer.pipeline.factory import build_verifier
 from video_analyzer.pipeline.verification_stage import VerificationJob, VerificationStage
 from video_analyzer.schemas.draft import TimeAnchorType
 from video_analyzer.sport import AnalysisContext, WaterPoloProfile
-from video_analyzer.verifier import GeminiClipVerifier
+from video_analyzer.verifier import FastVerifierConfig, GeminiClipVerifier
 from video_analyzer.verifier.clip_budget import (
     OUTPUT_TOKENS_PER_CALL,
     PROMPT_TOKENS_PER_CALL,
@@ -91,7 +92,7 @@ class _CountingResilience(GeminiResilience):
 def _tiered(
     models: _TieredModels, ffmpeg: FakeFFmpeg | None = None, **kwargs: Any
 ) -> GeminiClipVerifier:
-    kwargs.setdefault("fast_model_name", FAST)
+    kwargs.setdefault("fast_tier", FastVerifierConfig(FAST))
     kwargs.setdefault("max_concurrency", 1)
     return GeminiClipVerifier(
         api_key="test-key",
@@ -179,9 +180,8 @@ def test_routine_items_use_the_fast_tier_and_goals_and_conflicts_the_strong_one(
     verifier = _tiered(
         models,
         resilience=strong,
-        fast_resilience=fast,
         thinking_level="MEDIUM",
-        fast_thinking_level="LOW",
+        fast_tier=FastVerifierConfig(FAST, thinking_level="LOW", resilience=fast),
         batch_size=4,
     )
     conflict = _conflict(sample_context)
@@ -234,8 +234,9 @@ def test_malformed_answers_are_retried_on_the_same_tier_and_every_call_is_tagged
             return response
 
     models = _Malformed()
-    verifier = _tiered(models, fast_resilience=_CountingResilience("fast", FAST), max_attempts=2)
-    verifier._fast_tier.resilience.backoff_delay = lambda attempt: 0.0  # type: ignore[union-attr]
+    fast = _CountingResilience("fast", FAST)
+    fast.backoff_delay = lambda attempt: 0.0  # type: ignore[method-assign]
+    verifier = _tiered(models, fast_tier=FastVerifierConfig(FAST, resilience=fast), max_attempts=2)
 
     result = _run(
         verifier, sample_context, [_event(sample_context, "Steal", 50.0)], tmp_path=tmp_path
@@ -253,7 +254,8 @@ def test_a_missing_or_equal_fast_model_keeps_the_single_model_batches(
     sample_context: AnalysisContext, tmp_path: Path, fast_model: str | None
 ) -> None:
     models = _TieredModels()
-    verifier = _tiered(models, fast_model_name=fast_model, batch_size=4)
+    fast_tier = None if fast_model is None else FastVerifierConfig(fast_model)
+    verifier = _tiered(models, fast_tier=fast_tier, batch_size=4)
     events = [_event(sample_context, "Steal", 50.0), _event(sample_context, "Goal", 120.0)]
 
     result = _run(verifier, sample_context, events, tmp_path=tmp_path)
@@ -282,7 +284,11 @@ def test_goal_backtracking_always_uses_the_strong_tier(
     models = _TieredModels(_backtrack_responder(code))
     strong, fast = _CountingResilience("verifier", STRONG), _CountingResilience("fast", FAST)
     verifier = _tiered(
-        models, resilience=strong, fast_resilience=fast, thinking_level="LOW", batch_size=1
+        models,
+        resilience=strong,
+        fast_tier=FastVerifierConfig(FAST, resilience=fast),
+        thinking_level="LOW",
+        batch_size=1,
     )
     goals = [
         _event(sample_context, "Goal", time_sec, positive=False) for time_sec in (100.0, 200.0)
@@ -354,7 +360,7 @@ def test_the_job_call_budget_is_shared_by_both_tiers(
         models,
         batch_size=1,
         resilience=_CountingResilience("verifier", STRONG),
-        fast_resilience=_CountingResilience("verifier_fast", FAST),
+        fast_tier=FastVerifierConfig(FAST, resilience=_CountingResilience("verifier_fast", FAST)),
     )
 
     with job_scope(GeminiJobScope(max_calls=3)):
@@ -362,6 +368,111 @@ def test_the_job_call_budget_is_shared_by_both_tiers(
 
     assert models.models == [STRONG, STRONG, FAST]
     assert sum(r.status == VerdictStatus.MISSING for r in result.verdicts) == 2
+
+
+# ------------------------------------------------------------------ strong tier before fast tier
+
+_FAST_HEAD_START_SEC = 0.5
+_BARRIER_TIMEOUT_SEC = 10.0
+
+
+class _SlowStrongResilience(_CountingResilience):
+    """Strong guard held up before it reserves budget, as by its pacer.
+
+    It gives a concurrently dispatched fast batch every chance to take the last job call: it goes
+    on only once a fast call is over, or after a head start in which none was made.
+    """
+
+    def __init__(self, fast_called: threading.Event) -> None:
+        super().__init__("verifier", STRONG)
+        self._fast_called = fast_called
+        self.overtaken = False
+
+    def call(self, *args, **kwargs):
+        self.overtaken = self._fast_called.wait(_FAST_HEAD_START_SEC) or self.overtaken
+        return super().call(*args, **kwargs)
+
+
+class _SignallingResilience(_CountingResilience):
+    """Fast guard that reports when a call through it is over."""
+
+    def __init__(self, called: threading.Event) -> None:
+        super().__init__("verifier_fast", FAST)
+        self._called = called
+
+    def call(self, *args, **kwargs):
+        try:
+            return super().call(*args, **kwargs)
+        finally:
+            self._called.set()
+
+
+@pytest.mark.parametrize("max_concurrency", [2, 4])
+def test_a_slow_strong_batch_gets_the_last_job_call_before_any_fast_batch(
+    sample_context: AnalysisContext, tmp_path: Path, max_concurrency: int
+) -> None:
+    models = _TieredModels()
+    fast_called = threading.Event()
+    strong, fast = _SlowStrongResilience(fast_called), _SignallingResilience(fast_called)
+    verifier = _tiered(
+        models,
+        resilience=strong,
+        fast_tier=FastVerifierConfig(FAST, resilience=fast),
+        max_concurrency=max_concurrency,
+    )
+    events = [_event(sample_context, "Steal", 50.0), _event(sample_context, "Goal", 120.0)]
+
+    with job_scope(GeminiJobScope(max_calls=1)):
+        result = _run(verifier, sample_context, events, tmp_path=tmp_path)
+
+    assert strong.overtaken is False, "no fast batch ran while the strong one was pending"
+    assert models.models == [STRONG]
+    statuses = {record.model_name: record.status for record in result.verdicts}
+    assert statuses == {STRONG: VerdictStatus.VERDICT, FAST: VerdictStatus.MISSING}
+
+
+@pytest.mark.parametrize("reason", [BreakerReason.API_ERROR, BreakerReason.QUOTA_EXHAUSTED])
+def test_a_strong_slot_breaker_lets_the_fast_tier_run_afterwards(
+    sample_context: AnalysisContext, tmp_path: Path, reason: BreakerReason
+) -> None:
+    models = _TieredModels(failures={STRONG: _blocked("verifier", reason)})
+    events = [
+        *(_event(sample_context, "Goal", 100.0 * n) for n in range(1, 4)),
+        *(_event(sample_context, "Steal", 1000.0 + 100.0 * n) for n in range(3)),
+    ]
+
+    result = _run(
+        _tiered(models, batch_size=1, max_concurrency=2), sample_context, events, tmp_path=tmp_path
+    )
+
+    assert models.models[-3:] == [FAST, FAST, FAST]
+    assert set(models.models[:-3]) == {STRONG}, "every strong call precedes the fast ones"
+    judged = {r.model_name for r in result.verdicts if r.status == VerdictStatus.VERDICT}
+    assert judged == {FAST}
+
+
+@pytest.mark.parametrize("name", ["Goal", "Steal"])
+def test_the_batches_of_one_tier_still_run_concurrently(
+    sample_context: AnalysisContext, tmp_path: Path, name: str
+) -> None:
+    barrier = threading.Barrier(2)
+
+    class _Meeting(_TieredModels):
+        def generate_content(self, model, contents, config):
+            # Passes only when both batches are in flight together; otherwise it breaks.
+            barrier.wait(_BARRIER_TIMEOUT_SEC)
+            return super().generate_content(model, contents, config)
+
+    events = [_event(sample_context, name, time_sec) for time_sec in (100.0, 200.0)]
+
+    result = _run(
+        _tiered(_Meeting(), batch_size=1, max_concurrency=2),
+        sample_context,
+        events,
+        tmp_path=tmp_path,
+    )
+
+    assert [record.status for record in result.verdicts] == [VerdictStatus.VERDICT] * 2
 
 
 # ------------------------------------------------------------------ debug artifact
@@ -478,7 +589,8 @@ def test_the_fast_slot_runs_on_its_own_pacer_at_its_own_rate() -> None:
     fast = GeminiResilience.from_settings(settings, "verifier_fast")
 
     assert fast.model == FAST
-    assert fast._pacer is not None and strong._pacer is not None
+    assert fast._pacer is not None
+    assert strong._pacer is not None
     assert fast._pacer._interval_sec == pytest.approx(0.5)
     assert strong._pacer is pass1._pacer
     assert strong._pacer._interval_sec == pytest.approx(6.0)
@@ -594,7 +706,8 @@ def test_the_estimate_without_a_fast_tier_matches_the_single_model_estimate(
     assert _estimate(events, anchors, groups, fast=fast) == single
     tiered = _estimate(events, anchors, groups)
     assert tiered.clip_sec == single.clip_sec
-    assert tiered.cost_usd is not None and single.cost_usd is not None
+    assert tiered.cost_usd is not None
+    assert single.cost_usd is not None
     assert tiered.cost_usd < single.cost_usd
     assert tiered.backtrack == single.backtrack, "back-tracking stays on the strong model"
 
