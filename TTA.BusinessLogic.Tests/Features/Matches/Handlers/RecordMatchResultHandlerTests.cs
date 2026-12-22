@@ -103,4 +103,34 @@ public class RecordMatchResultHandlerTests
 
         _matchRepositoryMock.Verify(r => r.UpsertMatchAsync(It.IsAny<Match>(), It.IsAny<CancellationToken>()), Times.Never);
     }
+
+    /// <summary>
+    /// Verifies that the review video location is replaced when provided and preserved when omitted.
+    /// </summary>
+    /// <param name="requestedUrl">The location supplied by the client.</param>
+    /// <param name="expectedUrl">The location expected to be persisted.</param>
+    [Theory]
+    [InlineData("https://video.example/new.mp4", "https://video.example/new.mp4")]
+    [InlineData(null, "https://video.example/stored.mp4")]
+    public async Task Handle_ShouldKeepStoredReviewVideoUrl_OnlyWhenCommandOmitsIt(string? requestedUrl, string expectedUrl)
+    {
+        // Arrange
+        var match = new Match { Id = Guid.NewGuid(), ReviewVideoUrl = "https://video.example/stored.mp4" };
+
+        _matchRepositoryMock
+            .Setup(r => r.GetByIdAsync(match.Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(match);
+
+        _matchRepositoryMock
+            .Setup(r => r.UpsertMatchAsync(It.IsAny<Match>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((Match m, CancellationToken _) => m);
+
+        // Act
+        await _handler.Handle(new RecordMatchResultCommand(match.Id, 1, 0, null, requestedUrl), CancellationToken.None);
+
+        // Assert
+        _matchRepositoryMock.Verify(
+            r => r.UpsertMatchAsync(It.Is<Match>(m => m.ReviewVideoUrl == expectedUrl), It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
 }

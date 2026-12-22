@@ -26,6 +26,8 @@ namespace TTA.DataAccess.Repository.Projections;
 /// <param name="PlayerNumber">The jersey number of the player, if applicable.</param>
 /// <param name="TeamId">The unique identifier of the team the player belongs to.</param>
 /// <param name="TeamName">The display name of the team.</param>
+/// <param name="IsNormalizedTimeLocked">Indicates whether <paramref name="NormalizedMatchTime"/> is authoritative (taken from the official protocol) and is never overwritten by match time normalization.</param>
+/// <param name="VideoTimeSec">The optional offset of the event in real ("dirty") seconds on the match review video.</param>
 public record GameEventProjection(
     Guid Id,
     Guid MatchLineupId,
@@ -46,5 +48,7 @@ public record GameEventProjection(
     string? PlayerName,
     int? PlayerNumber,
     Guid? TeamId,
-    string? TeamName
+    string? TeamName,
+    bool IsNormalizedTimeLocked = false,
+    double? VideoTimeSec = null
 );

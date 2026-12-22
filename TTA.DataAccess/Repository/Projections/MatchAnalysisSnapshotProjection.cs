@@ -44,6 +44,7 @@ public record MatchAnalysisSnapshotProjection(
 /// <param name="FieldLength">The physical field length in meters.</param>
 /// <param name="FieldWidth">The physical field width in meters.</param>
 /// <param name="MaxPersonalFouls">The optional personal fouls disqualification limit.</param>
+/// <param name="ReviewVideoUrl">The optional location of the match review video.</param>
 public record MatchAnalysisContextProjection(
     Guid MatchId,
     Guid TournamentId,
@@ -73,7 +74,8 @@ public record MatchAnalysisContextProjection(
     string? ShotMap,
     decimal FieldLength,
     decimal FieldWidth,
-    int? MaxPersonalFouls);
+    int? MaxPersonalFouls,
+    string? ReviewVideoUrl = null);
 
 /// <summary>
 /// Projection of a single tracked-team lineup entry with position details.

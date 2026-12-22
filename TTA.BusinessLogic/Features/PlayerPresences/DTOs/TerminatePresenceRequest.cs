@@ -8,10 +8,12 @@ namespace TTA.BusinessLogic.Features.PlayerPresences.DTOs;
 /// <param name="PeriodNumber">The specific match period sequence number that has ended.</param>
 /// <param name="PlayerLineupIds">The explicit collection of match lineup identifiers whose presence sessions are being closed.</param>
 /// <param name="TimeOut">The client-side UTC timestamp marking when play ended.</param>
+/// <param name="TimeOutVideoSec">The optional offset in seconds on the match review video at which all listed players left the field.</param>
 public record TerminatePresenceRequest(
     int PeriodNumber,
     IEnumerable<Guid> PlayerLineupIds,
-    DateTime TimeOut);
+    DateTime TimeOut,
+    double? TimeOutVideoSec = null);
 
 /// <summary>
 /// Provides mapping extension methods for transforming termination requests into domain commands.
@@ -30,7 +32,8 @@ public static class TerminatePresenceRequestExtensions
             MatchId: matchId,
             PeriodNumber: request.PeriodNumber,
             PlayerLineupIds: request.PlayerLineupIds,
-            TimeOut: request.TimeOut
+            TimeOut: request.TimeOut,
+            TimeOutVideoSec: request.TimeOutVideoSec
         );
     }
 }

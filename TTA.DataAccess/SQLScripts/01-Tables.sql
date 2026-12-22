@@ -175,7 +175,9 @@ CREATE TABLE matches (
     createdat TIMESTAMPTZ NOT NULL,
     -- Creator of a JIT Quick Match (NULL for scheduled matches). Grants write access to that Quick Match only;
     -- reset to NULL when the user is deleted, which leaves the match manageable by Global Admins only (fail closed).
-    createdbyuserid VARCHAR(64) NULL REFERENCES public.users(id) ON DELETE SET NULL
+    createdbyuserid VARCHAR(64) NULL REFERENCES public.users(id) ON DELETE SET NULL,
+    -- Location of the stitched review video. All *videosec / videotimesec columns are offsets on its timeline
+    reviewvideourl TEXT NULL
 );
 
 -- Supports creator-scoped Quick Match lookups and the users(id) foreign key
@@ -320,8 +322,12 @@ CREATE TABLE timeanchors (
     periodnumber INT NOT NULL,
     type INT NOT NULL, -- Maps to TimeAnchorType Enum
     timestamp TIMESTAMPTZ NOT NULL,
+    -- Dirty offset of the anchor in seconds on the review video (matches.reviewvideourl)
+    videotimesec DOUBLE PRECISION NULL,
     -- 0:PeriodStart, 1:PeriodEnd, 2:StoppageStart, 3:StoppageEnd
-    CONSTRAINT chk_timeanchors_type CHECK (type BETWEEN 0 AND 3)
+    CONSTRAINT chk_timeanchors_type CHECK (type BETWEEN 0 AND 3),
+    CONSTRAINT chk_timeanchors_videotimesec_non_negative
+        CHECK (videotimesec IS NULL OR videotimesec >= 0)
 );
 
 -- Composite index for team-scoped anchor timelines (per match, team and period, ordered by time)
@@ -341,6 +347,20 @@ CREATE TABLE gameevents (
     shotlocationx NUMERIC(5,2) NULL,
     shotlocationy NUMERIC(5,2) NULL,
     createdat TIMESTAMPTZ NOT NULL,
+    -- TRUE when normalizedmatchtime is authoritative (taken from the official protocol):
+    -- normalize_match_events_time never overwrites it and uses it as a clean-time control knot
+    isnormalizedtimelocked BOOLEAN NOT NULL DEFAULT FALSE,
+    -- Dirty offset of the event in seconds on the review video (matches.reviewvideourl)
+    videotimesec DOUBLE PRECISION NULL,
+
+    CONSTRAINT chk_gameevents_videotimesec_non_negative
+        CHECK (videotimesec IS NULL OR videotimesec >= 0),
+
+    CONSTRAINT chk_gameevents_normalized_time_non_negative
+        CHECK (normalizedmatchtime IS NULL OR normalizedmatchtime >= INTERVAL '0 seconds'),
+
+    CONSTRAINT chk_gameevents_locked_requires_normalized_time
+        CHECK (NOT isnormalizedtimelocked OR normalizedmatchtime IS NOT NULL),
 
     CONSTRAINT fk_gameevents_matchlineup
         FOREIGN KEY (matchlineupid)
@@ -354,9 +374,21 @@ CREATE TABLE playerpresences (
     periodnumber INT NOT NULL,
     timein TIMESTAMPTZ NOT NULL,
     timeout TIMESTAMPTZ NULL,
+    -- Dirty entry and exit offsets in seconds on the review video (matches.reviewvideourl)
+    timeinvideosec DOUBLE PRECISION NULL,
+    timeoutvideosec DOUBLE PRECISION NULL,
 
     CONSTRAINT chk_playerpresences_timeout_after_timein 
         CHECK (timeout IS NULL OR timeout >= timein),
+
+    CONSTRAINT chk_playerpresences_timeinvideosec_non_negative
+        CHECK (timeinvideosec IS NULL OR timeinvideosec >= 0),
+
+    CONSTRAINT chk_playerpresences_timeoutvideosec_non_negative
+        CHECK (timeoutvideosec IS NULL OR timeoutvideosec >= 0),
+
+    CONSTRAINT chk_playerpresences_timeoutvideosec_after_timeinvideosec
+        CHECK (timeinvideosec IS NULL OR timeoutvideosec IS NULL OR timeoutvideosec >= timeinvideosec),
 
     CONSTRAINT fk_playerpresences_matchlineup
         FOREIGN KEY (matchlineupid)

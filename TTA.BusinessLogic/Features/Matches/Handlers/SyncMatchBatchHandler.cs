@@ -1,6 +1,7 @@
 ﻿using MediatR;
 using Microsoft.Extensions.Logging;
 using Npgsql;
+using TTA.BusinessLogic.Features.GameEvents.Commands;
 using TTA.BusinessLogic.Features.Matches.Commands;
 using TTA.BusinessLogic.Features.Matches.DTOs;
 using TTA.BusinessLogic.Features.TimeAnchors;
@@ -45,7 +46,7 @@ public class SyncMatchBatchHandler(
             throw new NotFoundException($"Match with ID {matchId} was not found.");
         }
 
-        var events = request.Request.Events.Select(e => e.ToModel());
+        var events = request.Request.Events.ToModel();
         var anchors = request.Request.Anchors.ToModel(matchId);
         TimeAnchorTeamScopeGuard.EnsureTeamsParticipate(match, anchors);
         var presences = request.Request.Presences.Select(p => p.ToModel());

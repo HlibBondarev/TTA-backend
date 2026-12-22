@@ -61,6 +61,7 @@ public class TerminatePeriodPresenceHandler(
                 request.PeriodNumber,
                 request.TimeOut,
                 request.PlayerLineupIds,
+                request.TimeOutVideoSec,
                 cancellationToken);
         }
         catch (PostgresException ex) when (ex.SqlState == "P0001") // Custom PL/pgSQL exception for business rules

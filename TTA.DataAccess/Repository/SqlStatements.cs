@@ -298,7 +298,7 @@ public static class SqlStatements
         /// </summary>
         public const string UpsertMatch = @"
             SELECT * FROM public.upsert_match(
-                @Id, @TournamentId, @HomeTeamId, @GuestTeamId, @ScheduledAt, @MatchNumber, @Venue, @Temperature, @HomeScore, @GuestScore, @CreatedAt
+                @Id, @TournamentId, @HomeTeamId, @GuestTeamId, @ScheduledAt, @MatchNumber, @Venue, @Temperature, @HomeScore, @GuestScore, @CreatedAt, @ReviewVideoUrl
             )";
 
         /// <summary>
@@ -622,7 +622,9 @@ public static class SqlStatements
                 @MatchLineupId, 
                 @PeriodNumber, 
                 @TimeIn, 
-                @TimeOut
+                @TimeOut,
+                @TimeInVideoSec,
+                @TimeOutVideoSec
             );";
 
         /// <summary>
@@ -633,16 +635,17 @@ public static class SqlStatements
 
         /// <summary>
         /// Invokes the storage function to bulk insert explicit client presence IDs and lineup IDs for period start.
+        /// <c>@p_time_in_video_sec</c> is the optional review video offset shared by all inserted presences.
         /// The function rejects lineup IDs outside the match with ERRCODE P0001.
         /// </summary>
         public const string InitializePeriodPresence =
-            "SELECT public.init_period_presence(@p_match_id, @p_period_number, @p_time_in, @p_ids, @p_lineup_ids);";
+            "SELECT public.init_period_presence(@p_match_id, @p_period_number, @p_time_in, @p_ids, @p_lineup_ids, @p_time_in_video_sec);";
 
         /// <summary>
-        /// Invokes the storage function to automatically set the timeout for active players when a period finishes.
+        /// Invokes the storage function to automatically set the timeout (and its optional review video offset) for active players when a period finishes.
         /// </summary>
         public const string CloseActivePresences =
-            "SELECT public.close_active_presences(@p_match_id, @p_period_number, @p_time_out, @p_lineup_ids);";
+            "SELECT public.close_active_presences(@p_match_id, @p_period_number, @p_time_out, @p_lineup_ids, @p_time_out_video_sec);";
 
         /// <summary>
         /// Invokes the storage function to calculate raw dirty play time by period for a specific team in a match.

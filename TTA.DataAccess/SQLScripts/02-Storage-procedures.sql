@@ -878,7 +878,9 @@ $$ LANGUAGE plpgsql;
 /***************************************************************************************************
  * Upserts a match record with referential integrity checks.
  * Validates tournament existence and ensures both teams are registered in the tournament's rosters.
+ * The signature gained p_review_video_url, so the previous overload is dropped first.
  ***************************************************************************************************/
+DROP FUNCTION IF EXISTS public.upsert_match(UUID, UUID, UUID, UUID, TIMESTAMPTZ, VARCHAR, VARCHAR, FLOAT, INT, INT, TIMESTAMPTZ);
 CREATE OR REPLACE FUNCTION public.upsert_match(
     p_id UUID,
     p_tournament_id UUID,
@@ -890,7 +892,8 @@ CREATE OR REPLACE FUNCTION public.upsert_match(
     p_temperature FLOAT,
     p_home_score INT,
     p_guest_score INT,
-    p_created_at TIMESTAMPTZ
+    p_created_at TIMESTAMPTZ,
+    p_review_video_url TEXT DEFAULT NULL
 )
 RETURNS SETOF public.matches AS $$
 BEGIN
@@ -911,11 +914,11 @@ BEGIN
     RETURN QUERY
     INSERT INTO public.matches (
         id, tournamentid, hometeamid, guestteamid, scheduledat, 
-        matchnumber, venue, temperature, homescore, guestscore, createdat
+        matchnumber, venue, temperature, homescore, guestscore, createdat, reviewvideourl
     )
     VALUES (
         p_id, p_tournament_id, p_home_team_id, p_guest_team_id, p_scheduled_at, 
-        p_match_number, p_venue, p_temperature, p_home_score, p_guest_score, p_created_at
+        p_match_number, p_venue, p_temperature, p_home_score, p_guest_score, p_created_at, p_review_video_url
     )
     ON CONFLICT (id) DO UPDATE SET
         tournamentid = EXCLUDED.tournamentid,
@@ -926,7 +929,8 @@ BEGIN
         venue = EXCLUDED.venue,
         temperature = EXCLUDED.temperature,
         homescore = EXCLUDED.homescore,
-        guestscore = EXCLUDED.guestscore
+        guestscore = EXCLUDED.guestscore,
+        reviewvideourl = EXCLUDED.reviewvideourl
         -- createdbyuserid is intentionally never updated: the Quick Match creator is immutable
     RETURNING *;
 END;
@@ -935,6 +939,7 @@ $$ LANGUAGE plpgsql;
 /********************************************************************************************
  * Retrieves all matches for a tournament with joined metadata (tournament name, team names).
  ********************************************************************************************/
+DROP FUNCTION IF EXISTS public.get_tournament_matches(UUID);
 CREATE OR REPLACE FUNCTION public.get_tournament_matches(p_tournament_id UUID)
 RETURNS TABLE (
     id UUID,
@@ -950,7 +955,8 @@ RETURNS TABLE (
     temperature DOUBLE PRECISION,
     homescore INT,
     guestscore INT,
-    createdat TIMESTAMPTZ
+    createdat TIMESTAMPTZ,
+    reviewvideourl TEXT
 ) AS $$
 BEGIN
     RETURN QUERY
@@ -958,7 +964,8 @@ BEGIN
         m.id, m.tournamentid, t.name as tournamentname,
         m.hometeamid, ht.name as hometeamname,
         m.guestteamid, gt.name as guestteamname,
-        m.scheduledat, m.matchnumber, m.venue, m.temperature, m.homescore, m.guestscore, m.createdat
+        m.scheduledat, m.matchnumber, m.venue, m.temperature, m.homescore, m.guestscore, m.createdat,
+        m.reviewvideourl
     FROM public.matches m
     INNER JOIN public.tournaments t ON m.tournamentid = t.id
     INNER JOIN public.teams ht ON m.hometeamid = ht.id
@@ -985,6 +992,7 @@ $$ LANGUAGE plpgsql;
 /************************************************************************************************
  * Retrieves a single match by its unique identifier with joined metadata (Team and Tournament names).
  ************************************************************************************************/
+DROP FUNCTION IF EXISTS public.get_match_with_details_by_id(UUID);
 CREATE OR REPLACE FUNCTION public.get_match_with_details_by_id(p_id UUID)
 RETURNS TABLE (
     id UUID,
@@ -1000,7 +1008,8 @@ RETURNS TABLE (
     temperature DOUBLE PRECISION,
     homescore INT,
     guestscore INT,
-    createdat TIMESTAMPTZ
+    createdat TIMESTAMPTZ,
+    reviewvideourl TEXT
 ) AS $$
 BEGIN
     RETURN QUERY
@@ -1008,7 +1017,8 @@ BEGIN
         m.id, m.tournamentid, t.name as tournamentname,
         m.hometeamid, ht.name as hometeamname,
         m.guestteamid, gt.name as guestteamname,
-        m.scheduledat, m.matchnumber, m.venue, m.temperature, m.homescore, m.guestscore, m.createdat
+        m.scheduledat, m.matchnumber, m.venue, m.temperature, m.homescore, m.guestscore, m.createdat,
+        m.reviewvideourl
     FROM public.matches m
     INNER JOIN public.tournaments t ON m.tournamentid = t.id
     INNER JOIN public.teams ht ON m.hometeamid = ht.id
@@ -1197,6 +1207,11 @@ $$ LANGUAGE plpgsql;
 /**********************************************************************************
  * Atomically ingests and upserts batch arrays of game events, time anchors, 
  * and player presences within a single transaction scope.
+ * Normalized time of an already stored event:
+ *   - a locked payload replaces the stored value and locks it;
+ *   - an unlocked payload with a normalized time replaces the stored value and unlocks it;
+ *   - an unlocked payload without a normalized time keeps both the stored value and its lock,
+ *     so a client that does not know about protocol locks can never release them.
  **********************************************************************************/
 CREATE OR REPLACE FUNCTION public.sync_match_batch(
     p_match_id UUID,
@@ -1301,7 +1316,9 @@ BEGIN
                 locationy,
                 shotlocationx,
                 shotlocationy,
-                createdat
+                createdat,
+                isnormalizedtimelocked,
+                videotimesec
             )
             SELECT 
                 x.id, 
@@ -1315,7 +1332,9 @@ BEGIN
                 x.locationy,
                 CASE WHEN ed.isshot THEN x.shotlocationx ELSE NULL END,
                 CASE WHEN ed.isshot THEN x.shotlocationy ELSE NULL END,
-                COALESCE(x.createdat, CURRENT_TIMESTAMP)
+                COALESCE(x.createdat, CURRENT_TIMESTAMP),
+                COALESCE(x.isnormalizedtimelocked, FALSE),
+                x.videotimesec
             FROM jsonb_to_recordset(p_events) AS x(
                 id UUID,
                 matchlineupid UUID,
@@ -1328,7 +1347,9 @@ BEGIN
                 locationy NUMERIC(5,2),
                 shotlocationx NUMERIC(5,2),
                 shotlocationy NUMERIC(5,2),
-                createdat TIMESTAMPTZ
+                createdat TIMESTAMPTZ,
+                isnormalizedtimelocked BOOLEAN,
+                videotimesec DOUBLE PRECISION
             )
             LEFT JOIN public.eventdefinitions ed ON x.eventdefinitionid = ed.id
             ON CONFLICT (id) DO UPDATE SET
@@ -1336,12 +1357,18 @@ BEGIN
                 eventdefinitionid = EXCLUDED.eventdefinitionid,
                 periodnumber = EXCLUDED.periodnumber,
                 eventtimestamp = EXCLUDED.eventtimestamp,
+                -- A locked payload always carries a normalized time (chk_gameevents_locked_requires_normalized_time)
                 normalizedmatchtime = COALESCE(EXCLUDED.normalizedmatchtime, public.gameevents.normalizedmatchtime),
+                isnormalizedtimelocked = CASE
+                    WHEN EXCLUDED.normalizedmatchtime IS NULL THEN public.gameevents.isnormalizedtimelocked
+                    ELSE EXCLUDED.isnormalizedtimelocked
+                END,
                 isleadtogoal = EXCLUDED.isleadtogoal,
                 locationx = EXCLUDED.locationx,
                 locationy = EXCLUDED.locationy,
                 shotlocationx = EXCLUDED.shotlocationx,
-                shotlocationy = EXCLUDED.shotlocationy
+                shotlocationy = EXCLUDED.shotlocationy,
+                videotimesec = EXCLUDED.videotimesec
             WHERE EXISTS (
                 SELECT 1 FROM public.matchlineups ml
                 WHERE ml.id = public.gameevents.matchlineupid AND ml.matchid = p_match_id
@@ -1364,7 +1391,8 @@ BEGIN
                 teamid,
                 periodnumber,
                 type,
-                timestamp
+                timestamp,
+                videotimesec
             )
             SELECT 
                 x.id, 
@@ -1372,19 +1400,22 @@ BEGIN
                 x.teamid, 
                 x.periodnumber, 
                 x.type, 
-                x.timestamp
+                x.timestamp,
+                x.videotimesec
             FROM jsonb_to_recordset(p_anchors) AS x(
                 id UUID,
                 matchid UUID,
                 teamid UUID,
                 periodnumber INT,
                 type INT,
-                timestamp TIMESTAMPTZ
+                timestamp TIMESTAMPTZ,
+                videotimesec DOUBLE PRECISION
             )
             ON CONFLICT (id) DO UPDATE SET
                 periodnumber = EXCLUDED.periodnumber,
                 type = EXCLUDED.type,
-                timestamp = EXCLUDED.timestamp
+                timestamp = EXCLUDED.timestamp,
+                videotimesec = EXCLUDED.videotimesec
             -- Forbid reassigning an existing anchor to another match or team perspective
             WHERE public.timeanchors.matchid = p_match_id
               AND public.timeanchors.teamid = EXCLUDED.teamid
@@ -1405,26 +1436,34 @@ BEGIN
                 matchlineupid,
                 periodnumber,
                 timein,
-                timeout
+                timeout,
+                timeinvideosec,
+                timeoutvideosec
             )
             SELECT 
                 x.id, 
                 x.matchlineupid, 
                 x.periodnumber, 
                 x.timein, 
-                x.timeout
+                x.timeout,
+                x.timeinvideosec,
+                x.timeoutvideosec
             FROM jsonb_to_recordset(p_presences) AS x(
                 id UUID,
                 matchlineupid UUID,
                 periodnumber INT,
                 timein TIMESTAMPTZ,
-                timeout TIMESTAMPTZ
+                timeout TIMESTAMPTZ,
+                timeinvideosec DOUBLE PRECISION,
+                timeoutvideosec DOUBLE PRECISION
             )
             ON CONFLICT (id) DO UPDATE SET
                 matchlineupid = EXCLUDED.matchlineupid,
                 periodnumber = EXCLUDED.periodnumber,
                 timein = EXCLUDED.timein,
-                timeout = EXCLUDED.timeout
+                timeout = EXCLUDED.timeout,
+                timeinvideosec = EXCLUDED.timeinvideosec,
+                timeoutvideosec = EXCLUDED.timeoutvideosec
             WHERE EXISTS (
                 SELECT 1 FROM public.matchlineups ml
                 WHERE ml.id = public.playerpresences.matchlineupid AND ml.matchid = p_match_id
@@ -1597,6 +1636,7 @@ END;$$ LANGUAGE plpgsql;
  * Returns zero rows when the match does not exist OR the tracked team (p_team_id)
  * is neither the home nor the guest team of the match.
  **********************************************************************************/
+DROP FUNCTION IF EXISTS public.get_match_analysis_context(UUID, UUID);
 CREATE OR REPLACE FUNCTION public.get_match_analysis_context(
     p_match_id UUID,
     p_team_id UUID
@@ -1630,7 +1670,8 @@ RETURNS TABLE (
     shotmap TEXT,
     fieldlength NUMERIC,
     fieldwidth NUMERIC,
-    maxpersonalfouls INT
+    maxpersonalfouls INT,
+    reviewvideourl TEXT
 ) AS $$
 BEGIN
     RETURN QUERY
@@ -1641,7 +1682,8 @@ BEGIN
         s.id, s.name, s.shortname,
         sc.id, sc.usescleantime, sc.periodscount, sc.perioddurationminutes, sc.fieldsize,
         sc.rosterlimit, sc.lineuplimit, sc.activeplayerslimit,
-        sc.playground, sc.shotmap, sc.fieldlength, sc.fieldwidth, sc.maxpersonalfouls
+        sc.playground, sc.shotmap, sc.fieldlength, sc.fieldwidth, sc.maxpersonalfouls,
+        m.reviewvideourl
     FROM public.matches m
     INNER JOIN public.tournaments t ON m.tournamentid = t.id
     INNER JOIN public.teams ht ON m.hometeamid = ht.id
@@ -2296,6 +2338,8 @@ $$ LANGUAGE plpgsql;
 /**********************************************************************************
  * Ingests a JSONB array of game events of a single match and performs set-based upsert operations.
  * Maps shotlocationx and shotlocationy properties alongside field coordinates.
+ * Persists the normalized time lock (isnormalizedtimelocked, FALSE when omitted) and the review video
+ * offset (videotimesec) exactly as provided, both on insert and on update.
  * Every event must reference a lineup of p_match_id, and an existing event can only be
  * updated while its current lineup belongs to p_match_id (no cross-match ID hijacking).
  * When p_team_id is provided (team-scoped routes), both the incoming lineups and the current
@@ -2359,7 +2403,9 @@ BEGIN
         locationy,
         shotlocationx,
         shotlocationy,
-        createdat
+        createdat,
+        isnormalizedtimelocked,
+        videotimesec
     )
     SELECT 
         x.id, 
@@ -2373,7 +2419,9 @@ BEGIN
         x.locationy,
         CASE WHEN ed.isshot THEN x.shotlocationx ELSE NULL END,
         CASE WHEN ed.isshot THEN x.shotlocationy ELSE NULL END,
-        COALESCE(x.createdat, CURRENT_TIMESTAMP)
+        COALESCE(x.createdat, CURRENT_TIMESTAMP),
+        COALESCE(x.isnormalizedtimelocked, FALSE),
+        x.videotimesec
     FROM jsonb_to_recordset(p_events) AS x(
         id UUID,
         matchlineupid UUID,
@@ -2386,7 +2434,9 @@ BEGIN
         locationy NUMERIC(5,2),
         shotlocationx NUMERIC(5,2),
         shotlocationy NUMERIC(5,2),
-        createdat TIMESTAMPTZ
+        createdat TIMESTAMPTZ,
+        isnormalizedtimelocked BOOLEAN,
+        videotimesec DOUBLE PRECISION
     )
     LEFT JOIN public.eventdefinitions ed ON x.eventdefinitionid = ed.id
     ON CONFLICT (id) DO UPDATE SET
@@ -2399,7 +2449,9 @@ BEGIN
         locationx = EXCLUDED.locationx,
         locationy = EXCLUDED.locationy,
         shotlocationx = EXCLUDED.shotlocationx,
-        shotlocationy = EXCLUDED.shotlocationy
+        shotlocationy = EXCLUDED.shotlocationy,
+        isnormalizedtimelocked = EXCLUDED.isnormalizedtimelocked,
+        videotimesec = EXCLUDED.videotimesec
     WHERE EXISTS (
         SELECT 1
         FROM public.matchlineups ml
@@ -2422,6 +2474,7 @@ END;$$ LANGUAGE plpgsql;
  * Retrieves a single game event record by its primary key.
  * Strictly returns columns defined in the public.gameevents table including coordinates.
  **********************************************************************************/
+DROP FUNCTION IF EXISTS public.get_game_event_by_id(UUID);
 CREATE OR REPLACE FUNCTION public.get_game_event_by_id(p_id UUID)
 RETURNS TABLE (
     id UUID,
@@ -2435,7 +2488,9 @@ RETURNS TABLE (
     locationy NUMERIC(5,2),
     shotlocationx NUMERIC(5,2),
     shotlocationy NUMERIC(5,2),
-    createdat TIMESTAMPTZ
+    createdat TIMESTAMPTZ,
+    isnormalizedtimelocked BOOLEAN,
+    videotimesec DOUBLE PRECISION
 ) AS $$
 BEGIN
     RETURN QUERY
@@ -2451,7 +2506,9 @@ BEGIN
         ge.locationy,
         ge.shotlocationx,
         ge.shotlocationy,
-        ge.createdat
+        ge.createdat,
+        ge.isnormalizedtimelocked,
+        ge.videotimesec
     FROM public.gameevents ge
     WHERE ge.id = p_id;
 END;$$ LANGUAGE plpgsql;
@@ -2481,7 +2538,9 @@ RETURNS TABLE (
     playername TEXT,
     playernumber INT,
     teamid UUID,
-    teamname VARCHAR
+    teamname VARCHAR,
+    isnormalizedtimelocked BOOLEAN,
+    videotimesec DOUBLE PRECISION
 ) AS $$
 BEGIN
     RETURN QUERY
@@ -2491,7 +2550,8 @@ BEGIN
         ge.periodnumber, ge.eventtimestamp, ge.normalizedmatchtime, ge.isleadtogoal,
         ge.locationx, ge.locationy, ge.shotlocationx, ge.shotlocationy,
         (p.firstname || ' ' || p.lastname) AS playername, ml.number AS playernumber,
-        pr.teamid, t.name AS teamname
+        pr.teamid, t.name AS teamname,
+        ge.isnormalizedtimelocked, ge.videotimesec
     FROM public.gameevents ge
     JOIN public.eventdefinitions ed ON ge.eventdefinitionid = ed.id
     LEFT JOIN public.matchlineups ml ON ge.matchlineupid = ml.id
@@ -2529,7 +2589,9 @@ RETURNS TABLE (
     playername TEXT,
     playernumber INT,
     teamid UUID,
-    teamname VARCHAR
+    teamname VARCHAR,
+    isnormalizedtimelocked BOOLEAN,
+    videotimesec DOUBLE PRECISION
 ) AS $$
 BEGIN
     RETURN QUERY
@@ -2553,7 +2615,9 @@ BEGIN
         (p.firstname || ' ' || p.lastname)::TEXT AS playername,
         ml.number AS playernumber,
         pr.teamid,
-        t.name AS teamname
+        t.name AS teamname,
+        ge.isnormalizedtimelocked,
+        ge.videotimesec
     FROM public.gameevents ge
     INNER JOIN public.eventdefinitions ed ON ge.eventdefinitionid = ed.id
     INNER JOIN public.matchlineups ml ON ge.matchlineupid = ml.id
@@ -2628,13 +2692,25 @@ RETURNS TABLE (
 $$ LANGUAGE sql STABLE;
 
 /**********************************************************************************
- * Computes the piecewise-linear time normalization coefficient (K) of every period
- * from the target team's active segments (public.get_team_period_active_segments)
- * and batch updates the normalized match time of all game events of that team:
- *   normalizedmatchtime = SUM(active seconds before the event) * K,
- *   K = (nominal period seconds) / (total active seconds of the period).
- * Raises P0001 when a period containing target team events has no target team
- * anchors or no valid active segment. The segments are materialized once into the
+ * Recomputes the normalized (clean, period-scoped) time of the target team's unlocked game
+ * events by monotonic piecewise-linear interpolation between the period boundaries and the
+ * protocol-locked events of the same team (isnormalizedtimelocked = TRUE).
+ *
+ * For a period with A > 0 active seconds (public.get_team_period_active_segments) and a
+ * nominal duration of N seconds, every event is placed at a in [0, A], the active seconds
+ * elapsed before it. The clean time is interpolated between adjacent knots (a, c):
+ *   - (0, 0) and (A, N) are the period boundaries;
+ *   - every locked event with 0 < a < A adds a knot whose clean time is clamped to [0, N];
+ *   - locked events sharing the same a (e.g., recorded during one stoppage) are averaged into
+ *     one knot, so an interval never has zero length;
+ *   - a running maximum over the knots keeps them non-decreasing, so a typo in the protocol
+ *     can never move the clean time backwards.
+ * A period without locked events therefore keeps the plain linear scale a * N / A.
+ *
+ * Locked events are never updated. A period that contains only locked events does not need
+ * anchors, and a team without unlocked events is a no-op. Raises P0001 when a period containing
+ * unlocked target team events has no target team anchors or no valid active segment. Other
+ * teams' events, anchors and locks are never read. The segments are materialized once into the
  * transaction-scoped temp table temp_normalization_segments (ON COMMIT DROP) so that
  * the validation and the update use the same snapshot.
  **********************************************************************************/
@@ -2645,6 +2721,7 @@ CREATE OR REPLACE FUNCTION public.normalize_match_events_time(
 RETURNS VOID AS $$
 DECLARE
     v_nominal_minutes INT;
+    v_nominal_seconds DOUBLE PRECISION;
     v_missing_period INT;
     v_inactive_period INT;
 BEGIN
@@ -2659,13 +2736,16 @@ BEGIN
         RAISE EXCEPTION 'Invalid sport configuration or nominal period duration for match %', p_match_id;
     END IF;
 
-    -- 2. Check that every period containing target team events has anchors for the target team
+    v_nominal_seconds := v_nominal_minutes * 60.0;
+
+    -- 2. Check that every period containing unlocked target team events has anchors for the target team
     SELECT ge.periodnumber INTO v_missing_period
     FROM public.gameevents ge
     INNER JOIN public.matchlineups ml ON ge.matchlineupid = ml.id
     INNER JOIN public.playerrosters pr ON ml.playerrosterid = pr.id
     WHERE ml.matchid = p_match_id
       AND pr.teamid = p_team_id
+      AND ge.isnormalizedtimelocked = FALSE
       AND NOT EXISTS (
           SELECT 1
           FROM public.timeanchors ta
@@ -2689,13 +2769,14 @@ BEGIN
     CREATE TEMP TABLE temp_normalization_segments ON COMMIT DROP AS
     SELECT * FROM public.get_team_period_active_segments(p_match_id, p_team_id);
 
-    -- 4. Ensure every period containing target team events has at least one valid active segment
+    -- 4. Ensure every period containing unlocked target team events has at least one valid active segment
     SELECT ge.periodnumber INTO v_inactive_period
     FROM public.gameevents ge
     INNER JOIN public.matchlineups ml ON ge.matchlineupid = ml.id
     INNER JOIN public.playerrosters pr ON ml.playerrosterid = pr.id
     WHERE ml.matchid = p_match_id
       AND pr.teamid = p_team_id
+      AND ge.isnormalizedtimelocked = FALSE
       AND NOT EXISTS (
           SELECT 1
           FROM temp_normalization_segments seg
@@ -2710,35 +2791,88 @@ BEGIN
             USING ERRCODE = 'P0001';
     END IF;
 
-    -- 5. Set-based update: scale the active seconds elapsed before each event by its period coefficient
-    WITH segments AS (
+    -- 5. Set-based update: interpolate the clean time of every unlocked event between the surrounding knots.
+    --    Active seconds are summed as NUMERIC and only then cast, so events of one stoppage share the exact same value.
+    WITH period_totals AS (
         SELECT
             seg.periodnumber AS period_number,
-            seg.segmentstart,
-            seg.segmentend,
-            SUM(EXTRACT(EPOCH FROM (seg.segmentend - seg.segmentstart)))
-                OVER (PARTITION BY seg.periodnumber)::DOUBLE PRECISION AS period_active_seconds
+            SUM(EXTRACT(EPOCH FROM (seg.segmentend - seg.segmentstart)))::DOUBLE PRECISION AS total_active_seconds
         FROM temp_normalization_segments seg
+        GROUP BY seg.periodnumber
     ),
-    event_clean_seconds AS (
+    team_events AS (
         SELECT
             ge.id AS event_id,
+            ge.periodnumber AS period_number,
+            ge.isnormalizedtimelocked AS is_locked,
+            EXTRACT(EPOCH FROM ge.normalizedmatchtime)::DOUBLE PRECISION AS stored_clean_seconds,
             SUM(
-                GREATEST(0, EXTRACT(EPOCH FROM (LEAST(ge.eventtimestamp, sg.segmentend) - sg.segmentstart)))::DOUBLE PRECISION
-                * (v_nominal_minutes * 60.0) / sg.period_active_seconds
-            ) AS clean_seconds
+                GREATEST(0, EXTRACT(EPOCH FROM (LEAST(ge.eventtimestamp, seg.segmentend) - seg.segmentstart)))
+            )::DOUBLE PRECISION AS active_seconds
         FROM public.gameevents ge
         INNER JOIN public.matchlineups ml ON ge.matchlineupid = ml.id
         INNER JOIN public.playerrosters pr ON ml.playerrosterid = pr.id
-        INNER JOIN segments sg ON sg.period_number = ge.periodnumber
+        INNER JOIN temp_normalization_segments seg ON seg.periodnumber = ge.periodnumber
         WHERE ml.matchid = p_match_id
           AND pr.teamid = p_team_id
         GROUP BY ge.id
+    ),
+    locked_knots AS (
+        SELECT
+            te.period_number,
+            te.active_seconds,
+            AVG(LEAST(GREATEST(te.stored_clean_seconds, 0), v_nominal_seconds)) AS clean_seconds
+        FROM team_events te
+        INNER JOIN period_totals pt ON pt.period_number = te.period_number
+        WHERE te.is_locked
+          AND te.active_seconds > 0
+          AND te.active_seconds < pt.total_active_seconds
+        GROUP BY te.period_number, te.active_seconds
+    ),
+    knots AS (
+        SELECT pt.period_number, 0::DOUBLE PRECISION AS active_seconds, 0::DOUBLE PRECISION AS clean_seconds
+        FROM period_totals pt
+        UNION ALL
+        SELECT
+            lk.period_number,
+            lk.active_seconds,
+            MAX(lk.clean_seconds) OVER (PARTITION BY lk.period_number ORDER BY lk.active_seconds ASC)
+        FROM locked_knots lk
+        UNION ALL
+        SELECT pt.period_number, pt.total_active_seconds, v_nominal_seconds
+        FROM period_totals pt
+    ),
+    intervals AS (
+        SELECT
+            k.period_number,
+            k.active_seconds AS active_start,
+            k.clean_seconds AS clean_start,
+            LEAD(k.active_seconds) OVER knot_window AS active_end,
+            LEAD(k.clean_seconds) OVER knot_window AS clean_end,
+            LEAD(k.active_seconds, 2) OVER knot_window IS NULL AS is_last_interval
+        FROM knots k
+        WINDOW knot_window AS (PARTITION BY k.period_number ORDER BY k.active_seconds ASC)
+    ),
+    interpolated_events AS (
+        SELECT
+            te.event_id,
+            -- Multiplying before dividing keeps a period without locked events equal to a * N / A
+            iv.clean_start
+                + (te.active_seconds - iv.active_start) * (iv.clean_end - iv.clean_start)
+                / (iv.active_end - iv.active_start) AS clean_seconds
+        FROM team_events te
+        INNER JOIN intervals iv
+                ON iv.period_number = te.period_number
+               AND te.active_seconds >= iv.active_start
+               AND (te.active_seconds < iv.active_end
+                    OR (iv.is_last_interval AND te.active_seconds = iv.active_end))
+        WHERE NOT te.is_locked
     )
     UPDATE public.gameevents target
-    SET normalizedmatchtime = ecs.clean_seconds * INTERVAL '1 second'
-    FROM event_clean_seconds ecs
-    WHERE target.id = ecs.event_id;
+    SET normalizedmatchtime = ie.clean_seconds * INTERVAL '1 second'
+    FROM interpolated_events ie
+    WHERE target.id = ie.event_id
+      AND target.isnormalizedtimelocked = FALSE;
 END;$$ LANGUAGE plpgsql;
 
 -- =============================================================
@@ -2796,7 +2930,8 @@ BEGIN
         teamid,
         periodnumber,
         type,
-        timestamp
+        timestamp,
+        videotimesec
     )
     SELECT 
         x.id, 
@@ -2804,19 +2939,22 @@ BEGIN
         x.teamid, 
         x.periodnumber, 
         x.type, 
-        x.timestamp
+        x.timestamp,
+        x.videotimesec
     FROM jsonb_to_recordset(p_anchors) AS x(
         id UUID,
         matchid UUID,
         teamid UUID,
         periodnumber INT,
         type INT,
-        timestamp TIMESTAMPTZ
+        timestamp TIMESTAMPTZ,
+        videotimesec DOUBLE PRECISION
     )
     ON CONFLICT (id) DO UPDATE SET
         periodnumber = EXCLUDED.periodnumber,
         type = EXCLUDED.type,
-        timestamp = EXCLUDED.timestamp
+        timestamp = EXCLUDED.timestamp,
+        videotimesec = EXCLUDED.videotimesec
     WHERE public.timeanchors.matchid = EXCLUDED.matchid
       AND public.timeanchors.teamid = EXCLUDED.teamid
     RETURNING *;
@@ -2904,23 +3042,32 @@ END;$$ LANGUAGE plpgsql;
  * Inserts a new player presence record or updates an existing one (e.g., setting timeout).
  * An existing presence can only be updated through its own lineup entry: reusing a presence ID
  * of another lineup (and therefore of another match) is rejected with ERRCODE P0001.
+ * The signature gained the review video offsets, so the previous overload is dropped first.
  **********************************************************************************/
+DROP FUNCTION IF EXISTS public.record_player_presence(UUID, UUID, INT, TIMESTAMPTZ, TIMESTAMPTZ);
 CREATE OR REPLACE FUNCTION public.record_player_presence(
     p_id UUID,
     p_match_lineup_id UUID,
     p_period_number INT,
     p_time_in TIMESTAMPTZ,
-    p_time_out TIMESTAMPTZ DEFAULT NULL
+    p_time_out TIMESTAMPTZ DEFAULT NULL,
+    p_time_in_video_sec DOUBLE PRECISION DEFAULT NULL,
+    p_time_out_video_sec DOUBLE PRECISION DEFAULT NULL
 )
 RETURNS SETOF public.playerpresences AS $$
 DECLARE
     v_affected_count INT := 0;
 BEGIN
     RETURN QUERY
-    INSERT INTO public.playerpresences (id, matchlineupid, periodnumber, timein, timeout)
-    VALUES (p_id, p_match_lineup_id, p_period_number, p_time_in, p_time_out)
+    INSERT INTO public.playerpresences (
+        id, matchlineupid, periodnumber, timein, timeout, timeinvideosec, timeoutvideosec
+    )
+    VALUES (
+        p_id, p_match_lineup_id, p_period_number, p_time_in, p_time_out, p_time_in_video_sec, p_time_out_video_sec
+    )
     ON CONFLICT (id) DO UPDATE
-    SET timeout = EXCLUDED.timeout
+    SET timeout = EXCLUDED.timeout,
+        timeoutvideosec = EXCLUDED.timeoutvideosec
     WHERE public.playerpresences.matchlineupid = EXCLUDED.matchlineupid
     RETURNING *;
 
@@ -2948,19 +3095,22 @@ BEGIN
 END;$$ LANGUAGE plpgsql;
 
 /**********************************************************************************
- * Bulk inserts presence records with client-generated IDs and TimeIn timestamp.
+ * Bulk inserts presence records with client-generated IDs, TimeIn timestamp and the optional
+ * TimeIn offset on the review video (shared by all inserted presences).
  * Deduplicates the input array by lineup ID to prevent duplicate active records.
  * Handles idempotency via ON CONFLICT (id) DO NOTHING.
  * Every lineup ID must belong to p_match_id; otherwise ERRCODE P0001 is raised and nothing is inserted.
- * The signature gained p_match_id, so the previous overload is dropped first.
+ * The signature gained p_match_id and then p_time_in_video_sec, so the previous overloads are dropped first.
  **********************************************************************************/
 DROP FUNCTION IF EXISTS public.init_period_presence(INT, TIMESTAMPTZ, UUID[], UUID[]);
+DROP FUNCTION IF EXISTS public.init_period_presence(UUID, INT, TIMESTAMPTZ, UUID[], UUID[]);
 CREATE OR REPLACE FUNCTION public.init_period_presence(
     p_match_id UUID,
     p_period_number INT,
     p_time_in TIMESTAMPTZ,
     p_ids UUID[],
-    p_lineup_ids UUID[]
+    p_lineup_ids UUID[],
+    p_time_in_video_sec DOUBLE PRECISION DEFAULT NULL
 )
 RETURNS VOID AS $$
 BEGIN
@@ -2977,8 +3127,8 @@ BEGIN
     END IF;
 
     -- 2. Bulk insert the starting presences
-    INSERT INTO public.playerpresences (id, matchlineupid, periodnumber, timein)
-    SELECT item.id, item.lineup_id, p_period_number, p_time_in
+    INSERT INTO public.playerpresences (id, matchlineupid, periodnumber, timein, timeinvideosec)
+    SELECT item.id, item.lineup_id, p_period_number, p_time_in, p_time_in_video_sec
     FROM (
         SELECT DISTINCT ON (lineup_id) id, lineup_id
         FROM unnest(p_ids, p_lineup_ids) AS t(id, lineup_id)
@@ -2989,13 +3139,17 @@ END;$$ LANGUAGE plpgsql;
 /**********************************************************************************
  * Automatically updates the timeout for all currently active players in a match period
  * when that specific period ends.
- * Validates that p_time_out is not earlier than timein for any selected active presence.
+ * Validates that p_time_out is not earlier than timein, and that p_time_out_video_sec is not earlier
+ * than timeinvideosec (when both are known), for any selected active presence (ERRCODE P0001).
+ * The signature gained p_time_out_video_sec, so the previous overload is dropped first.
  **********************************************************************************/
+DROP FUNCTION IF EXISTS public.close_active_presences(UUID, INT, TIMESTAMPTZ, UUID[]);
 CREATE OR REPLACE FUNCTION public.close_active_presences(
     p_match_id UUID,
     p_period_number INT,
     p_time_out TIMESTAMPTZ,
-    p_lineup_ids UUID[] DEFAULT NULL
+    p_lineup_ids UUID[] DEFAULT NULL,
+    p_time_out_video_sec DOUBLE PRECISION DEFAULT NULL
 )
 RETURNS VOID AS $$
 BEGIN
@@ -3015,9 +3169,26 @@ BEGIN
         USING ERRCODE = 'P0001';
     END IF;
 
-    -- 2. Execution: Bulk update active presences
+    -- 2. Validation: Ensure p_time_out_video_sec is not earlier than timeinvideosec (a NULL on either side never matches)
+    IF EXISTS (
+        SELECT 1
+        FROM public.playerpresences pp
+        JOIN public.matchlineups ml ON pp.matchlineupid = ml.id
+        WHERE ml.matchid = p_match_id
+          AND pp.periodnumber = p_period_number
+          AND pp.timeout IS NULL
+          AND (p_lineup_ids IS NULL OR CARDINALITY(p_lineup_ids) = 0 OR pp.matchlineupid = ANY(p_lineup_ids))
+          AND pp.timeinvideosec > p_time_out_video_sec
+    ) THEN
+        RAISE EXCEPTION 'TimeOut video offset (% s) cannot be earlier than TimeIn video offset for active player presences in period %.',
+            p_time_out_video_sec, p_period_number
+        USING ERRCODE = 'P0001';
+    END IF;
+
+    -- 3. Execution: Bulk update active presences
     UPDATE public.playerpresences pp
-    SET timeout = p_time_out
+    SET timeout = p_time_out,
+        timeoutvideosec = p_time_out_video_sec
     FROM public.matchlineups ml
     WHERE pp.matchlineupid = ml.id
       AND ml.matchid = p_match_id
@@ -3207,8 +3378,10 @@ $$ LANGUAGE plpgsql STABLE;
  *              entry across match periods with spatial event coordinates.
  *              Team events (eventdefinitions.isteamevent = TRUE, e.g., timeouts) of any sport
  *              are excluded from the personal action card. A player without personal events
- *              (including one with team events only) still yields one row with eventid = NULL.
+ *              (including one with team events only) still yields one row with eventid = NULL
+ *              (isnormalizedtimelocked and videotimesec are NULL in that row as well).
  **********************************************************************************/
+DROP FUNCTION IF EXISTS public.get_match_player_detailed_report(UUID, UUID);
 CREATE OR REPLACE FUNCTION public.get_match_player_detailed_report(
     p_match_id UUID,
     p_match_lineup_id UUID
@@ -3228,7 +3401,9 @@ RETURNS TABLE (
     locationx NUMERIC(5,2),
     locationy NUMERIC(5,2),
     shotlocationx NUMERIC(5,2),
-    shotlocationy NUMERIC(5,2)
+    shotlocationy NUMERIC(5,2),
+    isnormalizedtimelocked BOOLEAN,
+    videotimesec DOUBLE PRECISION
 ) AS $$
 BEGIN
     RETURN QUERY
@@ -3247,7 +3422,9 @@ BEGIN
         ge.locationx,
         ge.locationy,
         ge.shotlocationx,
-        ge.shotlocationy
+        ge.shotlocationy,
+        ge.isnormalizedtimelocked,
+        ge.videotimesec
     FROM public.matchlineups ml
     INNER JOIN public.playerrosters pr ON ml.playerrosterid = pr.id
     INNER JOIN public.players p ON pr.playerid = p.id
@@ -3358,6 +3535,7 @@ $$ LANGUAGE plpgsql;
 /**********************************************************************************
  * Retrieves all matches tracked by a specific user with detailed metadata.
  **********************************************************************************/
+DROP FUNCTION IF EXISTS public.get_user_catched_matches(VARCHAR);
 CREATE OR REPLACE FUNCTION public.get_user_catched_matches(
     p_user_id VARCHAR(64)
 )
@@ -3376,6 +3554,7 @@ RETURNS TABLE (
     homescore INT,
     guestscore INT,
     createdat TIMESTAMPTZ,
+    reviewvideourl TEXT,
     trackedteamid UUID
 ) AS $$
 BEGIN
@@ -3385,7 +3564,7 @@ BEGIN
         m.hometeamid, ht.name as hometeamname,
         m.guestteamid, gt.name as guestteamname,
         m.scheduledat, m.matchnumber, m.venue, m.temperature, m.homescore, m.guestscore, m.createdat,
-        utm.teamid as trackedteamid
+        m.reviewvideourl, utm.teamid as trackedteamid
     FROM public.usertrackedmatches utm
     INNER JOIN public.matches m ON utm.matchid = m.id
     INNER JOIN public.tournaments t ON m.tournamentid = t.id

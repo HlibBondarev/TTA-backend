@@ -13,13 +13,15 @@ namespace TTA.BusinessLogic.Features.PlayerPresences.Commands;
 /// <param name="PlayerInLineupId">The lineup identifier of the player entering the field.</param>
 /// <param name="IncomingPresenceId">The client-generated unique identifier for the incoming presence entity.</param>
 /// <param name="SubstitutionTime">The client-generated UTC timestamp marking when the substitution occurred.</param>
+/// <param name="SubstitutionVideoSec">The optional offset in seconds on the match review video at which the substitution occurred; it is applied to both the outgoing and the incoming player.</param>
 public record SubstitutePlayerCommand(
     Guid MatchId,
     int PeriodNumber,
     Guid PlayerOutLineupId,
     Guid PlayerInLineupId,
     Guid IncomingPresenceId,
-    DateTime SubstitutionTime) : IRequest<Guid>;
+    DateTime SubstitutionTime,
+    double? SubstitutionVideoSec = null) : IRequest<Guid>;
 
 /// <summary>
 /// Extensions for mapping SubstitutePlayerCommand to domain models.
@@ -27,7 +29,7 @@ public record SubstitutePlayerCommand(
 public static class SubstitutePlayerCommandExtensions
 {
     /// <summary>
-    /// Maps the substitution command to a new PlayerPresence entity for the incoming player using the client-supplied ID and timestamp.
+    /// Maps the substitution command to a new PlayerPresence entity for the incoming player using the client-supplied ID, timestamp and video offset.
     /// </summary>
     /// <param name="cmd">The command instance containing substitution parameters.</param>
     /// <returns>A new PlayerPresence entity configured for the incoming player.</returns>
@@ -37,6 +39,7 @@ public static class SubstitutePlayerCommandExtensions
         MatchLineupId = cmd.PlayerInLineupId,
         PeriodNumber = cmd.PeriodNumber,
         TimeIn = cmd.SubstitutionTime,
-        TimeOut = null
+        TimeOut = null,
+        TimeInVideoSec = cmd.SubstitutionVideoSec
     };
 }

@@ -1,4 +1,5 @@
 ﻿using FluentValidation;
+using TTA.BusinessLogic.Features.Common.Validators;
 using TTA.BusinessLogic.Features.PlayerPresences.DTOs;
 
 namespace TTA.BusinessLogic.Features.PlayerPresences.Validators;
@@ -29,5 +30,7 @@ public class SubstitutePlayerRequestValidator : AbstractValidator<SubstitutePlay
 
         RuleFor(x => x.SubstitutionTime)
             .NotEmpty().WithMessage("Substitution timestamp is required.");
+
+        RuleFor(x => x.SubstitutionVideoSec).ValidVideoTimecode("SubstitutionVideoSec");
     }
 }

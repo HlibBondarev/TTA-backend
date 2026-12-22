@@ -202,4 +202,46 @@ public class InitializePresenceRequestValidatorTests
         result.ShouldHaveValidationErrorFor(x => x.PresenceItems)
             .WithErrorMessage("Presence identifiers must be unique within the request.");
     }
+
+    /// <summary>
+    /// Verifies that negative and non-finite video timecodes are rejected.
+    /// </summary>
+    /// <param name="invalidSeconds">The invalid video timecode.</param>
+    [Theory]
+    [InlineData(-0.001)]
+    [InlineData(double.NaN)]
+    [InlineData(double.PositiveInfinity)]
+    [InlineData(double.NegativeInfinity)]
+    public void Validator_Should_HaveError_When_TimeInVideoSecIsInvalid(double invalidSeconds)
+    {
+        // Arrange
+        var request = new InitializePresenceRequest(1, DateTime.UtcNow, [new(Guid.NewGuid(), Guid.NewGuid())], invalidSeconds);
+
+        // Act
+        var result = _validator.TestValidate(request);
+
+        // Assert
+        result.ShouldHaveValidationErrorFor(x => x.TimeInVideoSec)
+            .WithErrorMessage("TimeInVideoSec must be a finite non-negative number of seconds.");
+    }
+
+    /// <summary>
+    /// Verifies that omitted, zero and positive video timecodes are accepted.
+    /// </summary>
+    /// <param name="validSeconds">The valid video timecode.</param>
+    [Theory]
+    [InlineData(null)]
+    [InlineData(0d)]
+    [InlineData(5400.125)]
+    public void Validator_Should_NotHaveError_When_TimeInVideoSecIsValidOrOmitted(double? validSeconds)
+    {
+        // Arrange
+        var request = new InitializePresenceRequest(1, DateTime.UtcNow, [new(Guid.NewGuid(), Guid.NewGuid())], validSeconds);
+
+        // Act
+        var result = _validator.TestValidate(request);
+
+        // Assert
+        result.ShouldNotHaveAnyValidationErrors();
+    }
 }

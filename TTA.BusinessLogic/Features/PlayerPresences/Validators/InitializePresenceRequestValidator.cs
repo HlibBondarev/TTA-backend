@@ -1,4 +1,5 @@
 ﻿using FluentValidation;
+using TTA.BusinessLogic.Features.Common.Validators;
 using TTA.BusinessLogic.Features.PlayerPresences.DTOs;
 
 namespace TTA.BusinessLogic.Features.PlayerPresences.Validators;
@@ -19,6 +20,8 @@ public class InitializePresenceRequestValidator : AbstractValidator<InitializePr
 
         RuleFor(x => x.TimeIn)
             .NotEmpty().WithMessage("TimeIn timestamp must be specified.");
+
+        RuleFor(x => x.TimeInVideoSec).ValidVideoTimecode("TimeInVideoSec");
 
         RuleFor(x => x.PresenceItems)
             .Cascade(CascadeMode.Stop)

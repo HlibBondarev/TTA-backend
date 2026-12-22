@@ -50,6 +50,7 @@ public class GetUserCatchedMatchesHandlerTests
                 HomeScore: 5,
                 GuestScore: 3,
                 CreatedAt: DateTime.UtcNow.AddHours(-1),
+                ReviewVideoUrl: "https://video.example/match-1.mp4",
                 TrackedTeamId: Guid.NewGuid()
             )
         };
@@ -83,6 +84,7 @@ public class GetUserCatchedMatchesHandlerTests
         response.GuestScore.Should().Be(proj.GuestScore);
         response.CreatedAt.Should().Be(proj.CreatedAt);
         response.TrackedTeamId.Should().Be(proj.TrackedTeamId);
+        response.ReviewVideoUrl.Should().Be(proj.ReviewVideoUrl);
 
         _matchRepositoryMock.Verify(r => r.GetCatchedMatchesByUserIdAsync(userId, It.IsAny<CancellationToken>()), Times.Once);
     }

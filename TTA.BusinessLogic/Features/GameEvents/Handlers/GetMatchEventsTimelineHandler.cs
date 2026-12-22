@@ -60,7 +60,9 @@ public class GetMatchEventsTimelineHandler(
                 PlayerName: e.PlayerName,
                 PlayerNumber: e.PlayerNumber,
                 TeamId: e.TeamId,
-                TeamName: e.TeamName
+                TeamName: e.TeamName,
+                IsNormalizedTimeLocked: e.IsNormalizedTimeLocked,
+                VideoTimeSec: e.VideoTimeSec
             )).ToList();
 
         _logger.LogInformation("Successfully retrieved {Count} events for Match {MatchId}.", response.Count, request.MatchId);

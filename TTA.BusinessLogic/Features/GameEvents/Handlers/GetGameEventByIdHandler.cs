@@ -59,7 +59,9 @@ public class GetGameEventByIdHandler(
             PlayerName: e.PlayerName,
             PlayerNumber: e.PlayerNumber,
             TeamId: e.TeamId,
-            TeamName: e.TeamName
+            TeamName: e.TeamName,
+            IsNormalizedTimeLocked: e.IsNormalizedTimeLocked,
+            VideoTimeSec: e.VideoTimeSec
         );
 
         _logger.LogInformation("Successfully retrieved details for GameEvent {Id}.", request.Id);

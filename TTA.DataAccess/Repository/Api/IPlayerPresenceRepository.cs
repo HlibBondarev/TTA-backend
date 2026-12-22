@@ -45,12 +45,14 @@ public interface IPlayerPresenceRepository : IEntityRepositoryBase<Guid, PlayerP
     /// <param name="periodNumber">The specific match period sequence number being initialized.</param>
     /// <param name="timeIn">The exact UTC timestamp marking when players entered the field.</param>
     /// <param name="presences">Collection of tuples containing client-generated presence IDs and match lineup IDs.</param>
+    /// <param name="timeInVideoSec">The optional offset (seconds) on the match review video at which all these players entered the field.</param>
     /// <param name="cancellationToken">A token to monitor for cancellation requests during the asynchronous operation.</param>
     Task InitializePeriodPresenceAsync(
         Guid matchId,
         int periodNumber,
         DateTime timeIn,
         IEnumerable<(Guid Id, Guid LineupId)> presences,
+        double? timeInVideoSec = null,
         CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -66,17 +68,20 @@ public interface IPlayerPresenceRepository : IEntityRepositoryBase<Guid, PlayerP
     Task<IEnumerable<PlayersDirtyTimeByPeriodProjection>> GetPlayersDirtyTimeByPeriodAsync(Guid matchId, Guid teamId, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Updates the timeout column for active presence records within the specified match, period, and lineup scope.
+    /// Updates the timeout columns for active presence records within the specified match, period, and lineup scope.
+    /// PostgreSQL ERRCODE P0001 is raised (and nothing is updated) when the exit timestamp or its video offset precedes the entry one.
     /// </summary>
     /// <param name="matchId">The unique database reference key for the target match.</param>
     /// <param name="periodNumber">The specific match period number that has just concluded.</param>
     /// <param name="timeOut">The exact UTC timestamp marking when the period ended, used to close open player sessions.</param>
     /// <param name="playerLineupIds">Optional collection of explicit match lineup IDs to filter targeted presence records.</param>
+    /// <param name="timeOutVideoSec">The optional offset (seconds) on the match review video at which these players left the field.</param>
     /// <param name="cancellationToken">A token to monitor for cancellation requests during the asynchronous operation.</param>
     Task CloseActivePresencesAsync(
         Guid matchId,
         int periodNumber,
         DateTime timeOut,
         IEnumerable<Guid>? playerLineupIds = null,
+        double? timeOutVideoSec = null,
         CancellationToken cancellationToken = default);
 }

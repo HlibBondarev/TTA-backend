@@ -183,4 +183,46 @@ public class CreateTimeAnchorRequestValidatorTests
         result.ShouldHaveValidationErrorFor(x => x.Timestamp)
             .WithErrorMessage("Timestamp cannot be in the future.");
     }
+
+    /// <summary>
+    /// Verifies that negative and non-finite video timecodes are rejected.
+    /// </summary>
+    /// <param name="invalidSeconds">The invalid video timecode.</param>
+    [Theory]
+    [InlineData(-0.001)]
+    [InlineData(double.NaN)]
+    [InlineData(double.PositiveInfinity)]
+    [InlineData(double.NegativeInfinity)]
+    public void Validator_Should_HaveError_When_VideoTimeSecIsInvalid(double invalidSeconds)
+    {
+        // Arrange
+        var request = new CreateTimeAnchorRequest(Guid.NewGuid(), Guid.NewGuid(), 1, TimeAnchorType.PeriodStart, DateTime.UtcNow, invalidSeconds);
+
+        // Act
+        var result = _validator.TestValidate(request);
+
+        // Assert
+        result.ShouldHaveValidationErrorFor(x => x.VideoTimeSec)
+            .WithErrorMessage("VideoTimeSec must be a finite non-negative number of seconds.");
+    }
+
+    /// <summary>
+    /// Verifies that omitted, zero and positive video timecodes are accepted.
+    /// </summary>
+    /// <param name="validSeconds">The valid video timecode.</param>
+    [Theory]
+    [InlineData(null)]
+    [InlineData(0d)]
+    [InlineData(5400.125)]
+    public void Validator_Should_NotHaveError_When_VideoTimeSecIsValidOrOmitted(double? validSeconds)
+    {
+        // Arrange
+        var request = new CreateTimeAnchorRequest(Guid.NewGuid(), Guid.NewGuid(), 1, TimeAnchorType.PeriodStart, DateTime.UtcNow, validSeconds);
+
+        // Act
+        var result = _validator.TestValidate(request);
+
+        // Assert
+        result.ShouldNotHaveAnyValidationErrors();
+    }
 }

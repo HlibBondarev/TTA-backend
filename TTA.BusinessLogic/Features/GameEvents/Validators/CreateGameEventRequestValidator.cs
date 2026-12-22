@@ -1,4 +1,5 @@
 ﻿using FluentValidation;
+using TTA.BusinessLogic.Features.Common.Validators;
 using TTA.BusinessLogic.Features.GameEvents.DTOs;
 
 namespace TTA.BusinessLogic.Features.GameEvents.Validators;
@@ -34,5 +35,9 @@ public class CreateGameEventRequestValidator : AbstractValidator<CreateGameEvent
         RuleFor(x => x.LocationY).ValidCoordinate("LocationY");
         RuleFor(x => x.ShotLocationX).ValidCoordinate("ShotLocationX");
         RuleFor(x => x.ShotLocationY).ValidCoordinate("ShotLocationY");
+
+        RuleFor(x => x.VideoTimeSec).ValidVideoTimecode("VideoTimeSec");
+        RuleFor(x => x.NormalizedMatchTime).ValidNormalizedMatchTime();
+        RuleFor(x => x.NormalizedMatchTime).RequiredWhenLocked(x => x.IsNormalizedTimeLocked);
     }
 }

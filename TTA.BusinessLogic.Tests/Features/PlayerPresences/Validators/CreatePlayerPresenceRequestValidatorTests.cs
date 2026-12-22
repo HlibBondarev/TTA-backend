@@ -135,4 +135,75 @@ public class CreatePlayerPresenceRequestValidatorTests
         result.ShouldHaveValidationErrorFor(x => x.TimeOut)
             .WithErrorMessage("TimeOut must be later than TimeIn.");
     }
+
+    /// <summary>
+    /// Verifies that negative and non-finite video timecodes are rejected on both ends of the presence.
+    /// </summary>
+    /// <param name="invalidSeconds">The invalid video timecode.</param>
+    [Theory]
+    [InlineData(-0.001)]
+    [InlineData(double.NaN)]
+    [InlineData(double.PositiveInfinity)]
+    [InlineData(double.NegativeInfinity)]
+    public void Validator_Should_HaveErrors_When_VideoTimecodesAreInvalid(double invalidSeconds)
+    {
+        // Arrange
+        var request = CreateVideoRequest(invalidSeconds, invalidSeconds);
+
+        // Act
+        var result = _validator.TestValidate(request);
+
+        // Assert
+        result.ShouldHaveValidationErrorFor(x => x.TimeInVideoSec);
+        result.ShouldHaveValidationErrorFor(x => x.TimeOutVideoSec);
+    }
+
+    /// <summary>
+    /// Verifies that leaving the field before entering it on the video is rejected.
+    /// </summary>
+    [Fact]
+    public void Validator_Should_HaveError_When_TimeOutVideoSecIsEarlierThanTimeInVideoSec()
+    {
+        // Arrange
+        var request = CreateVideoRequest(100, 99.9);
+
+        // Act
+        var result = _validator.TestValidate(request);
+
+        // Assert
+        result.ShouldHaveValidationErrorFor(x => x.TimeOutVideoSec)
+            .WithErrorMessage("TimeOutVideoSec cannot be earlier than TimeInVideoSec.");
+    }
+
+    /// <summary>
+    /// Verifies that each video timecode is optional on its own and that equal timecodes are accepted.
+    /// </summary>
+    /// <param name="timeInVideoSec">The video timecode of entering the field.</param>
+    /// <param name="timeOutVideoSec">The video timecode of leaving the field.</param>
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData(10d, null)]
+    [InlineData(null, 10d)]
+    [InlineData(10d, 10d)]
+    [InlineData(0d, 600.5)]
+    public void Validator_Should_NotHaveErrors_When_VideoTimecodesAreValidOrOmitted(double? timeInVideoSec, double? timeOutVideoSec)
+    {
+        // Arrange
+        var request = CreateVideoRequest(timeInVideoSec, timeOutVideoSec);
+
+        // Act
+        var result = _validator.TestValidate(request);
+
+        // Assert
+        result.ShouldNotHaveAnyValidationErrors();
+    }
+
+    /// <summary>
+    /// Creates an otherwise valid presence request with the given video timecodes.
+    /// </summary>
+    /// <param name="timeInVideoSec">The video timecode of entering the field.</param>
+    /// <param name="timeOutVideoSec">The video timecode of leaving the field.</param>
+    /// <returns>The presence request.</returns>
+    private static CreatePlayerPresenceRequest CreateVideoRequest(double? timeInVideoSec, double? timeOutVideoSec)
+        => new(Guid.NewGuid(), Guid.NewGuid(), 1, DateTime.UtcNow.AddMinutes(-5), DateTime.UtcNow, timeInVideoSec, timeOutVideoSec);
 }

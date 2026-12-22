@@ -41,4 +41,9 @@ public class TimeAnchor : IKeyedEntity<Guid>
     /// Stored and processed strictly in UTC.
     /// </summary>
     public DateTime Timestamp { get; set; }
+
+    /// <summary>
+    /// Gets or sets the optional offset of the anchor in real ("dirty") seconds on the match review video (<see cref="Match.ReviewVideoUrl"/>).
+    /// </summary>
+    public double? VideoTimeSec { get; set; }
 }

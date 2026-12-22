@@ -47,7 +47,8 @@ public class GetUserCatchedMatchesHandler(
             HomeScore: p.HomeScore,
             GuestScore: p.GuestScore,
             CreatedAt: p.CreatedAt,
-            TrackedTeamId: p.TrackedTeamId
+            TrackedTeamId: p.TrackedTeamId,
+            ReviewVideoUrl: p.ReviewVideoUrl
         ));
 
         _logger.LogInformation("Successfully retrieved {Count} catched matches for User {UserId}.",

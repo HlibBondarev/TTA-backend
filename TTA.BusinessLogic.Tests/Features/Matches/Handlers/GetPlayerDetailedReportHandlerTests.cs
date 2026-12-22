@@ -95,7 +95,9 @@ public class GetPlayerDetailedReportHandlerTests
                 LocationX: 5.25m,
                 LocationY: 8.00m,
                 ShotLocationX: 12.30m,
-                ShotLocationY: 45.60m
+                ShotLocationY: 45.60m,
+                IsNormalizedTimeLocked: true,
+                VideoTimeSec: 95.25
             )
         };
 
@@ -122,6 +124,10 @@ public class GetPlayerDetailedReportHandlerTests
         eventsList[0].LocationY.Should().Be(8.00m);
         eventsList[0].ShotLocationX.Should().Be(12.30m, "shot coordinates must be mapped for shot events");
         eventsList[0].ShotLocationY.Should().Be(45.60m, "shot coordinates must be mapped for shot events");
+        eventsList[0].IsNormalizedTimeLocked.Should().BeTrue();
+        eventsList[0].VideoTimeSec.Should().Be(95.25);
+        eventsList[1].IsNormalizedTimeLocked.Should().BeFalse("events without the lock flag are not protocol-locked");
+        eventsList[1].VideoTimeSec.Should().BeNull();
 
         eventsList[1].EventName.Should().Be("Yellow Card");
         eventsList[1].EventTimestamp.Should().Be(baseTimestamp.AddMinutes(15));

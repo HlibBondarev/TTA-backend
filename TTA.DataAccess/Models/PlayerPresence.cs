@@ -34,4 +34,16 @@ public class PlayerPresence : IKeyedEntity<Guid>
     /// Can be null if the player is currently on the field or the period hasn't ended.
     /// </summary>
     public DateTime? TimeOut { get; set; }
+
+    /// <summary>
+    /// Gets or sets the optional offset, in real ("dirty") seconds on the match review video (<see cref="Match.ReviewVideoUrl"/>),
+    /// at which the player entered the field.
+    /// </summary>
+    public double? TimeInVideoSec { get; set; }
+
+    /// <summary>
+    /// Gets or sets the optional offset, in real ("dirty") seconds on the match review video (<see cref="Match.ReviewVideoUrl"/>),
+    /// at which the player left the field. It is never earlier than <see cref="TimeInVideoSec"/>.
+    /// </summary>
+    public double? TimeOutVideoSec { get; set; }
 }

@@ -22,4 +22,10 @@ public class Match : IKeyedEntity<Guid>
     /// For Quick Matches it is the only non-admin identity allowed to modify the match.
     /// </summary>
     public string? CreatedByUserId { get; set; }
+
+    /// <summary>
+    /// Gets or sets the optional location of the stitched review video of the match.
+    /// All video offsets of the match timeline (events, time anchors and player presences) are seconds on this video.
+    /// </summary>
+    public string? ReviewVideoUrl { get; set; }
 }

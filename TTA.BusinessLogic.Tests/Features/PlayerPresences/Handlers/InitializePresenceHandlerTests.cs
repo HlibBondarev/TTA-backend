@@ -58,7 +58,7 @@ public class InitializePresenceHandlerTests
         };
         var expectedPresences = presenceItems.Select(x => (x.Id, x.MatchLineupId)).ToList();
         var timeIn = DateTime.UtcNow.AddMinutes(-10);
-        var command = new InitializePresenceCommand(Guid.NewGuid(), 1, timeIn, presenceItems);
+        var command = new InitializePresenceCommand(Guid.NewGuid(), 1, timeIn, presenceItems, TimeInVideoSec: 12.5);
 
         ArrangeMatch(command.MatchId);
         ArrangeMatchLineups(command.MatchId, presenceItems.Select(x => x.MatchLineupId).ToArray());
@@ -69,6 +69,7 @@ public class InitializePresenceHandlerTests
                 command.PeriodNumber,
                 command.TimeIn,
                 It.IsAny<IEnumerable<(Guid Id, Guid LineupId)>>(),
+                It.IsAny<double?>(),
                 It.IsAny<CancellationToken>()))
             .Returns(Task.CompletedTask);
 
@@ -84,6 +85,7 @@ public class InitializePresenceHandlerTests
             command.PeriodNumber,
             command.TimeIn,
             It.Is<IEnumerable<(Guid Id, Guid LineupId)>>(p => p.SequenceEqual(expectedPresences)),
+            command.TimeInVideoSec,
             It.IsAny<CancellationToken>()), Times.Once);
     }
 
@@ -225,6 +227,7 @@ public class InitializePresenceHandlerTests
                 command.PeriodNumber,
                 command.TimeIn,
                 It.IsAny<IEnumerable<(Guid Id, Guid LineupId)>>(),
+                It.IsAny<double?>(),
                 It.IsAny<CancellationToken>()))
             .ThrowsAsync(exception);
 
@@ -237,5 +240,6 @@ public class InitializePresenceHandlerTests
             It.IsAny<int>(),
             It.IsAny<DateTime>(),
             It.IsAny<IEnumerable<(Guid Id, Guid LineupId)>>(),
+            It.IsAny<double?>(),
             It.IsAny<CancellationToken>()), Times.Never);
 }

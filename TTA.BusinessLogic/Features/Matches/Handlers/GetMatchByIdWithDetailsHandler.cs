@@ -53,7 +53,8 @@ public class GetMatchByIdWithDetailsHandler(
             Temperature: row.temperature,
             HomeScore: row.homescore,
             GuestScore: row.guestscore,
-            CreatedAt: row.createdat
+            CreatedAt: row.createdat,
+            ReviewVideoUrl: row.reviewvideourl
         );
 
         _logger.LogInformation("Successfully retrieved details for match {MatchNumber} ({MatchId}).",

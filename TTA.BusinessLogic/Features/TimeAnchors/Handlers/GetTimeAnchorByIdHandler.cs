@@ -48,7 +48,8 @@ public class GetTimeAnchorByIdHandler(
             TeamId: anchor.TeamId,
             PeriodNumber: anchor.PeriodNumber,
             Type: anchor.Type,
-            Timestamp: anchor.Timestamp
+            Timestamp: anchor.Timestamp,
+            VideoTimeSec: anchor.VideoTimeSec
         );
 
         _logger.LogInformation("Successfully retrieved details for TimeAnchor {Id}.", request.Id);

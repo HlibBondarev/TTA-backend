@@ -49,6 +49,7 @@ public class GetMatchAnchorsHandlerTests
             CreateRawAnchor(Guid.NewGuid(), matchId, 1, TimeAnchorType.PeriodStart, DateTime.UtcNow.AddMinutes(-45)),
             CreateRawAnchor(Guid.NewGuid(), matchId, 1, TimeAnchorType.PeriodEnd, DateTime.UtcNow)
         };
+        rawAnchors[0].VideoTimeSec = 4.2;
 
         _timeAnchorRepositoryMock
             .Setup(r => r.GetMatchAnchorsAsync(matchId, null, It.IsAny<CancellationToken>()))
@@ -66,6 +67,8 @@ public class GetMatchAnchorsHandlerTests
         resultList[0].PeriodNumber.Should().Be(1);
         resultList[0].MatchId.Should().Be(matchId);
         resultList[0].TeamId.Should().Be(rawAnchors[0].TeamId);
+        resultList[0].VideoTimeSec.Should().Be(4.2);
+        resultList[1].VideoTimeSec.Should().BeNull();
 
         resultList[1].Type.Should().Be(TimeAnchorType.PeriodEnd);
         resultList[1].PeriodNumber.Should().Be(1);

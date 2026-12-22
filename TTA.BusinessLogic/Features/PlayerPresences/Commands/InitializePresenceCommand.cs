@@ -16,8 +16,10 @@ public record PlayerPresenceItem(Guid Id, Guid MatchLineupId);
 /// <param name="PeriodNumber">The relative match period sequence number being started.</param>
 /// <param name="TimeIn">The client-generated UTC timestamp marking when players entered the field.</param>
 /// <param name="PresenceItems">The distinct collection containing player presence items starting this period block.</param>
+/// <param name="TimeInVideoSec">The optional offset in seconds on the match review video at which all listed players entered the field.</param>
 public record InitializePresenceCommand(
     Guid MatchId,
     int PeriodNumber,
     DateTime TimeIn,
-    IEnumerable<PlayerPresenceItem> PresenceItems) : IRequest;
+    IEnumerable<PlayerPresenceItem> PresenceItems,
+    double? TimeInVideoSec = null) : IRequest;

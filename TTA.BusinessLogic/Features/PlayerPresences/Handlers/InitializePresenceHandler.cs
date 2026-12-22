@@ -56,6 +56,7 @@ public class InitializePresenceHandler(
                 request.PeriodNumber,
                 request.TimeIn,
                 request.PresenceItems.Select(x => (x.Id, x.MatchLineupId)),
+                request.TimeInVideoSec,
                 cancellationToken);
         }
         catch (PostgresException ex) when (ex.SqlState == "23503")

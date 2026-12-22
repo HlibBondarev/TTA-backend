@@ -59,6 +59,7 @@ public class GetTournamentMatchesHandlerTests
         result[0].TournamentName.Should().Be("Autumn Cup");
         result[0].HomeTeamName.Should().Be("Lions");
         result[0].GuestTeamName.Should().Be("Tigers");
+        result[0].ReviewVideoUrl.Should().Be($"https://video.example/{result[0].Id}.mp4");
 
         _matchRepositoryMock.Verify(r => r.GetByTournamentIdAsync(tournamentId, It.IsAny<CancellationToken>()), Times.Once);
     }
@@ -112,6 +113,7 @@ public class GetTournamentMatchesHandlerTests
         row.homescore = 0;
         row.guestscore = 0;
         row.createdat = DateTime.UtcNow;
+        row.reviewvideourl = $"https://video.example/{id}.mp4";
         return row;
     }
 

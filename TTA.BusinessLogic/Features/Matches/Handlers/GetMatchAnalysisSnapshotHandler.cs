@@ -61,7 +61,8 @@ public class GetMatchAnalysisSnapshotHandler(
         context.Venue,
         context.Temperature,
         context.HomeScore,
-        context.GuestScore);
+        context.GuestScore,
+        context.ReviewVideoUrl);
 
     private static MatchAnalysisTeamsResponse MapTeams(MatchAnalysisContextProjection context, Guid trackedTeamId)
     {

@@ -60,7 +60,9 @@ public class GetPlayerDetailedReportHandler(
                 LocationX: p.LocationX,
                 LocationY: p.LocationY,
                 ShotLocationX: p.ShotLocationX,
-                ShotLocationY: p.ShotLocationY
+                ShotLocationY: p.ShotLocationY,
+                IsNormalizedTimeLocked: p.IsNormalizedTimeLocked ?? false,
+                VideoTimeSec: p.VideoTimeSec
             ))
             .OrderBy(e => e.EventTimestamp)
             .ToList();

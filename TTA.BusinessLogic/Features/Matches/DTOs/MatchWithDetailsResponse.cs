@@ -19,6 +19,7 @@
 /// <param name="GuestScore">The number of goals/points scored by the guest team (optional).</param>
 /// <param name="CreatedAt">The timestamp when the match record was initially created.</param>
 /// <param name="TrackedTeamId">The unique identifier of the specific team tracked by the user for this match (optional).</param>
+/// <param name="ReviewVideoUrl">The optional location of the match review video.</param>
 public record MatchWithDetailsResponse(
     Guid Id,
     Guid TournamentId,
@@ -34,4 +35,5 @@ public record MatchWithDetailsResponse(
     int? HomeScore,
     int? GuestScore,
     DateTime CreatedAt,
-    Guid? TrackedTeamId = null);
+    Guid? TrackedTeamId = null,
+    string? ReviewVideoUrl = null);

@@ -24,8 +24,12 @@ public record CreateGameEventsCommand(
 public static class CreateGameEventsCommandExtensions
 {
     /// <summary>
-    /// Maps a request DTO to a domain entity preserving client-supplied Id, Timestamp, field coordinates, and shot coordinates.
+    /// Maps a request DTO to a domain entity preserving client-supplied Id, Timestamp (normalized to UTC), field coordinates,
+    /// shot coordinates, video timecode, and protocol-locked clean time.
+    /// Shared by direct event creation and offline batch synchronization.
     /// </summary>
+    /// <param name="req">The request DTO.</param>
+    /// <returns>A mapped <see cref="GameEvent"/> domain model.</returns>
     public static GameEvent ToModel(this CreateGameEventRequest req) => new()
     {
         Id = req.Id,
@@ -42,7 +46,10 @@ public static class CreateGameEventsCommandExtensions
         LocationY = req.LocationY,
         ShotLocationX = req.ShotLocationX,
         ShotLocationY = req.ShotLocationY,
-        CreatedAt = DateTime.UtcNow
+        CreatedAt = DateTime.UtcNow,
+        NormalizedMatchTime = req.NormalizedMatchTime,
+        IsNormalizedTimeLocked = req.IsNormalizedTimeLocked,
+        VideoTimeSec = req.VideoTimeSec
     };
 
     /// <summary>
