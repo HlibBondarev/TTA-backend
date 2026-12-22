@@ -44,30 +44,18 @@ public class GetMatchAnalysisSnapshotHandler(
         var context = snapshot.Context;
 
         return new MatchAnalysisSnapshotResponse(
-            MapMatch(context),
+            context.ToMatchResponse(),
             MapTeams(context, trackedTeamId),
-            new MatchAnalysisSportResponse(context.SportId, context.SportName, context.SportShortName),
-            MapConfiguration(context),
-            snapshot.Lineup.Select(MapLineupPlayer).ToList(),
-            snapshot.EventDefinitions.Select(MapEventDefinition).ToList());
+            context.ToSportResponse(),
+            context.ToSportConfigurationResponse(),
+            snapshot.Lineup.ToLineupResponse(),
+            snapshot.EventDefinitions.ToEventDefinitionsResponse());
     }
-
-    private static MatchAnalysisMatchResponse MapMatch(MatchAnalysisContextProjection context) => new(
-        context.MatchId,
-        context.TournamentId,
-        context.TournamentName,
-        context.ScheduledAt,
-        context.MatchNumber,
-        context.Venue,
-        context.Temperature,
-        context.HomeScore,
-        context.GuestScore,
-        context.ReviewVideoUrl);
 
     private static MatchAnalysisTeamsResponse MapTeams(MatchAnalysisContextProjection context, Guid trackedTeamId)
     {
-        var home = new MatchAnalysisTeamResponse(context.HomeTeamId, context.HomeTeamName);
-        var guest = new MatchAnalysisTeamResponse(context.GuestTeamId, context.GuestTeamName);
+        var home = context.ToHomeTeamResponse();
+        var guest = context.ToGuestTeamResponse();
         var isTrackedHome = context.HomeTeamId == trackedTeamId;
 
         return new MatchAnalysisTeamsResponse(
@@ -76,40 +64,4 @@ public class GetMatchAnalysisSnapshotHandler(
             Tracked: isTrackedHome ? home : guest,
             Opponent: isTrackedHome ? guest : home);
     }
-
-    private static MatchAnalysisSportConfigurationResponse MapConfiguration(MatchAnalysisContextProjection context) => new(
-        context.ConfigurationId,
-        context.UsesCleanTime,
-        context.PeriodsCount,
-        context.PeriodDurationMinutes,
-        context.FieldSize,
-        context.RosterLimit,
-        context.LineupLimit,
-        context.ActivePlayersLimit,
-        context.FieldLength,
-        context.FieldWidth,
-        context.MaxPersonalFouls,
-        context.Playground,
-        context.ShotMap);
-
-    private static MatchAnalysisLineupPlayerResponse MapLineupPlayer(MatchAnalysisLineupProjection player) => new(
-        player.Id,
-        player.PlayerRosterId,
-        player.FirstName,
-        player.LastName,
-        player.Number,
-        player.PositionId,
-        player.PositionName,
-        player.PositionShortName);
-
-    private static MatchAnalysisEventDefinitionResponse MapEventDefinition(MatchAnalysisEventDefinitionProjection definition) => new(
-        definition.Id,
-        definition.Name,
-        definition.ShortName,
-        definition.IsPositive,
-        definition.IsShot,
-        definition.Score,
-        definition.FoulImpact,
-        definition.PenaltyDurationSeconds,
-        definition.IsTeamEvent);
 }

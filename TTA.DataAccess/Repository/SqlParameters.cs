@@ -17,6 +17,9 @@ public static class SqlParameters
     /// <summary>Parameter name for the team identifier.</summary>
     public const string TeamId = "p_team_id";
 
+    /// <summary>Parameter name for the array of team identifiers.</summary>
+    public const string TeamIds = "p_team_ids";
+
     /// <summary>Parameter name for the JSONB array of time anchors.</summary>
     public const string Anchors = "p_anchors";
 
@@ -76,4 +79,19 @@ public static class SqlParameters
 
     /// <summary>Parameter name for the offset (seconds) on the review video at which players left the field.</summary>
     public const string TimeOutVideoSec = "p_time_out_video_sec";
+
+    /// <summary>Parameter name for the home team score.</summary>
+    public const string HomeScore = "p_home_score";
+
+    /// <summary>Parameter name for the guest team score.</summary>
+    public const string GuestScore = "p_guest_score";
+
+    /// <summary>Parameter name for the recorded match temperature.</summary>
+    public const string Temperature = "p_temperature";
+
+    /// <summary>Parameter name for the location of the match review video.</summary>
+    public const string ReviewVideoUrl = "p_review_video_url";
+
+    /// <summary>Parameter name for the flag that runs the match time normalization.</summary>
+    public const string NormalizeTime = "p_normalize_time";
 }

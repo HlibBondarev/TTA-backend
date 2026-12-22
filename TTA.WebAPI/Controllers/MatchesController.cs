@@ -33,6 +33,7 @@ namespace TTA.WebAPI.Controllers;
 /// Every match mutation (lineups, results, events, anchors, presences, normalization, sync) and <c>CatchMatch</c>
 /// require match management rights: the tournament owner for official tournaments, the match creator for JIT Quick Matches,
 /// or a Global Admin. Team-scoped policies (such as <c>TeamEditor</c>) do not grant match write access.
+/// <c>PublishMatchStudio</c> is stricter and requires a Global Admin.
 /// <c>UncatchMatch</c> and <c>AddUserToTrackedMatch</c> (Share) keep their tracking-based rules: a user may only remove
 /// their own tracking link, and only a user already tracking the match/team may share it.
 /// </remarks>
@@ -133,6 +134,49 @@ public class MatchesController(
         _logger.LogInformation("Retrieving analysis snapshot for team {TeamId} in match {MatchId}.", teamId, matchId);
 
         var query = new GetMatchAnalysisSnapshotQuery(matchId, teamId);
+        var validationResult = await validator.ValidateAsync(query, cancellationToken);
+        if (!validationResult.IsValid)
+        {
+            return BadRequest(validationResult.ToDictionary());
+        }
+
+        var result = await _mediator.Send(query, cancellationToken);
+
+        return Ok(result);
+    }
+
+    /// <summary>
+    /// Retrieves the sport-agnostic match studio snapshot covering both teams of a match: match context (including the review
+    /// video location), teams, sport, the actual sport configuration, both lineups and the system-level event definitions.
+    /// </summary>
+    /// <param name="matchId">The unique identifier of the match.</param>
+    /// <param name="validator">The validator for the snapshot query.</param>
+    /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
+    /// <returns>The match studio snapshot; the lineup of a team without lineup entries is an empty collection.</returns>
+    /// <response code="200">Returns the match studio snapshot.</response>
+    /// <response code="400">If the match identifier is empty.</response>
+    /// <response code="401">If the caller is not authenticated, or presents an invalid <c>X-Internal-Api-Key</c> header without a user token.</response>
+    /// <response code="403">If the authenticated user is not a Global Admin, or presents an invalid <c>X-Internal-Api-Key</c> header.</response>
+    /// <response code="404">If the match was not found.</response>
+    /// <remarks>
+    /// Accepts either the internal API key in the <c>X-Internal-Api-Key</c> header or the token of a Global Admin.
+    /// When the header is present it is the only credential considered: an invalid key is rejected even for a Global Admin.
+    /// </remarks>
+    [Authorize(Policy = AuthorizationPolicies.StudioSnapshot)]
+    [HttpGet("{matchId:guid}/studio-snapshot")]
+    [ProducesResponseType(typeof(MatchStudioSnapshotResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> GetMatchStudioSnapshot(
+        [FromRoute] Guid matchId,
+        [FromServices] IValidator<GetMatchStudioSnapshotQuery> validator,
+        CancellationToken cancellationToken)
+    {
+        _logger.LogInformation("Retrieving studio snapshot for match {MatchId}.", matchId);
+
+        var query = new GetMatchStudioSnapshotQuery(matchId);
         var validationResult = await validator.ValidateAsync(query, cancellationToken);
         if (!validationResult.IsValid)
         {
@@ -572,6 +616,54 @@ public class MatchesController(
         // 3. Transformation mapping conversion and mediator request dispatch routing execution
         var command = new SyncMatchBatchCommand(id, request);
         var result = await _mediator.Send(command, cancellationToken);
+
+        return Ok(result);
+    }
+
+    /// <summary>
+    /// Atomically publishes the reviewed match studio timeline of one or both teams: replaces their stored events, anchors and
+    /// presences, updates the match metadata and recalculates the clean time of the published teams.
+    /// </summary>
+    /// <param name="matchId">The unique identifier of the match.</param>
+    /// <param name="request">The published teams, their complete timeline and the optional match metadata.</param>
+    /// <param name="validator">The validator for the publish request.</param>
+    /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
+    /// <returns>The identifiers of the published entities and the match metadata stored after the publish.</returns>
+    /// <response code="200">Returns the publish summary.</response>
+    /// <response code="400">If the request payload is invalid.</response>
+    /// <response code="401">If the user is not authenticated (the internal API key does not grant access).</response>
+    /// <response code="403">If the user is not a Global Admin.</response>
+    /// <response code="404">If the match was not found.</response>
+    /// <response code="409">If a business rule or database integrity constraint is violated; the stored data is left unchanged.</response>
+    /// <remarks>
+    /// The operation is idempotent: publishing the same payload again produces the same stored timeline.
+    /// The timeline of a participating team that is not listed in <c>teamIds</c> is left untouched, and omitted scores,
+    /// temperature and review video location keep their stored values.
+    /// </remarks>
+    [Authorize(Policy = AuthorizationPolicies.GlobalAdmin)]
+    [HttpPost("{matchId:guid}/studio-publish")]
+    [ProducesResponseType(typeof(PublishMatchStudioResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ValidationProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    public async Task<IActionResult> PublishMatchStudio(
+        [FromRoute] Guid matchId,
+        [FromBody] PublishMatchStudioRequest request,
+        [FromServices] IValidator<PublishMatchStudioRequest> validator,
+        CancellationToken cancellationToken)
+    {
+        _logger.LogInformation("Received studio publish request for match {MatchId}.", matchId);
+
+        var validationResult = await validator.ValidateAsync(request, cancellationToken);
+        if (!validationResult.IsValid)
+        {
+            _logger.LogWarning("Validation failed for the studio publish request of match {MatchId}.", matchId);
+            return ValidationProblem(new ValidationProblemDetails(validationResult.ToDictionary()));
+        }
+
+        var result = await _mediator.Send(new PublishMatchStudioCommand(matchId, request), cancellationToken);
 
         return Ok(result);
     }

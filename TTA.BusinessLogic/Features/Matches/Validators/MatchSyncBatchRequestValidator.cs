@@ -1,8 +1,5 @@
 ﻿using FluentValidation;
-using TTA.BusinessLogic.Features.GameEvents.Validators;
 using TTA.BusinessLogic.Features.Matches.DTOs;
-using TTA.BusinessLogic.Features.PlayerPresences.Validators;
-using TTA.BusinessLogic.Features.TimeAnchors.Validators;
 
 namespace TTA.BusinessLogic.Features.Matches.Validators;
 
@@ -17,25 +14,6 @@ public class MatchSyncBatchRequestValidator : AbstractValidator<MatchSyncBatchRe
     /// </summary>
     public MatchSyncBatchRequestValidator()
     {
-        RuleFor(x => x.Events)
-            .NotNull().WithMessage("Events collection cannot be null.");
-
-        RuleFor(x => x.Anchors)
-            .NotNull().WithMessage("Anchors collection cannot be null.");
-
-        RuleFor(x => x.Presences)
-            .NotNull().WithMessage("Presences collection cannot be null.");
-
-        RuleForEach(x => x.Events)
-            .NotNull()
-            .SetValidator(new CreateGameEventRequestValidator());
-
-        RuleForEach(x => x.Anchors)
-            .NotNull()
-            .SetValidator(new CreateTimeAnchorRequestValidator());
-
-        RuleForEach(x => x.Presences)
-            .NotNull()
-            .SetValidator(new CreatePlayerPresenceRequestValidator());
+        this.AddTimelineRules(x => x.Events, x => x.Anchors, x => x.Presences);
     }
 }

@@ -57,6 +57,19 @@ public interface IMatchRepository : IEntityRepositoryBase<Guid, Match>
         CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Retrieves everything required to build a match studio snapshot: match context, sport, the actual sport configuration,
+    /// the lineups of both teams and the active system-level event definitions of the sport.
+    /// </summary>
+    /// <param name="matchId">The unique identifier of the match.</param>
+    /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
+    /// <returns>
+    /// The snapshot projection (with an empty lineup for every team without lineup entries); or <c>null</c> when the match does not exist.
+    /// </returns>
+    Task<MatchStudioSnapshotProjection?> GetMatchStudioSnapshotAsync(
+        Guid matchId,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Creates a quick match record using the client-generated match ID on top of the seeded quick match sandbox
     /// (teams, JIT tournament and rosters for the sport configuration), and automatically tracks the selected team
     /// for the user based on <paramref name="isGuestTeam"/>. No teams, tournaments or rosters are created.
@@ -151,5 +164,22 @@ public interface IMatchRepository : IEntityRepositoryBase<Guid, Match>
         IEnumerable<GameEvent> events,
         IEnumerable<TimeAnchor> anchors,
         IEnumerable<PlayerPresence> presences,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Atomically replaces the timeline of the published teams of a match, updates the match metadata and, when requested,
+    /// recalculates the clean time of those teams. Nothing is changed when any step fails.
+    /// </summary>
+    /// <param name="matchId">The unique identifier of the match.</param>
+    /// <param name="data">The published teams, their timeline and the optional match metadata.</param>
+    /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
+    /// <returns>The identifiers of the published entities and normalized teams, and the match metadata stored after the publish.</returns>
+    /// <exception cref="Npgsql.PostgresException">
+    /// Thrown with SQLSTATE <c>P0002</c> when the match does not exist, <c>P0001</c> when a business rule is violated, and
+    /// <c>23503</c> or <c>23514</c> when the payload violates a database constraint.
+    /// </exception>
+    Task<MatchStudioPublishProjection> PublishMatchStudioDataAsync(
+        Guid matchId,
+        MatchStudioPublishData data,
         CancellationToken cancellationToken = default);
 }
