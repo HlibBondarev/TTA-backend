@@ -314,6 +314,7 @@ class EventHint:
     pass1_confidence: float
     target_bbox_normalized: tuple[float, float, float, float] | None
     is_shot: bool
+    """``isShot`` definition, or a shot action of the profile such as ``Shot Blocked`` (#265)."""
     is_ball_action: bool
     is_goalkeeper_event: bool
     window: Pass2Window | None = None

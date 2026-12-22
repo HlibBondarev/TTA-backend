@@ -1,6 +1,7 @@
 """Shared Gemini resilience layer: pacing, classified retries, and circuit/budget breakers.
 
-One :class:`GeminiResilience` instance guards one model slot (Pass 1 or Pass 2):
+One :class:`GeminiResilience` instance guards one model slot (Pass 1, verifier, fast verifier or
+Pass 2):
 
 * a per-model RPM pacer spaces calls so the quota is not exceeded,
 * transient failures (500/502/503/504, timeouts) and short per-minute 429s are retried with
@@ -41,6 +42,9 @@ MAX_BACKOFF_SEC: float = 60.0
 # Operation labels used in retry / exhaustion logs to tell API surfaces apart.
 GENERATE_CONTENT_LABEL: str = "generate_content"
 FILES_UPLOAD_LABEL: str = "files.upload"
+# The two verifier tiers: separate slots, so a breaker opened by one model never stops the other.
+VERIFIER_SLOT: str = "verifier"
+VERIFIER_FAST_SLOT: str = "verifier_fast"
 _NOT_AVAILABLE: str = "none"
 _MAX_DETAIL_CHARS: int = 300
 _TRANSIENT_STATUS_CODES: frozenset[int] = frozenset({408, 500, 502, 503, 504})
@@ -467,15 +471,32 @@ class GeminiResilience:
 
     @classmethod
     def from_settings(cls, settings: Settings, slot: str) -> GeminiResilience:
-        """Build the resilience guard for ``slot`` (``pass1``, ``verifier`` or ``pass2``)."""
-        models = {
+        """Build the resilience guard for ``slot``.
+
+        Args:
+            settings: Supplies the slot's model, RPM, retry policy and pricing.
+            slot: ``pass1``, ``verifier``, ``verifier_fast`` or ``pass2``.
+
+        Raises:
+            ValueError: ``slot`` is unknown, or it is ``verifier_fast`` while no fast verifier
+                model is configured.
+        """
+        models: dict[str, tuple[str | None, int]] = {
             "pass1": (settings.gemini_pass1_model, settings.gemini_pass1_rpm),
-            "verifier": (settings.gemini_verifier_model, settings.gemini_pass1_rpm),
+            VERIFIER_SLOT: (settings.gemini_verifier_model, settings.gemini_pass1_rpm),
+            VERIFIER_FAST_SLOT: (
+                settings.gemini_verifier_fast_model,
+                settings.gemini_verifier_fast_rpm,
+            ),
             "pass2": (settings.gemini_pass2_model, settings.gemini_pass2_rpm),
         }
         if slot not in models:
             raise ValueError(f"Unknown Gemini slot '{slot}'. Expected one of {sorted(models)}.")
         model, rpm = models[slot]
+        if model is None:
+            raise ValueError(
+                f"Gemini slot '{slot}' has no model: GEMINI_VERIFIER_FAST_MODEL is not set."
+            )
         return cls(
             slot,
             model,

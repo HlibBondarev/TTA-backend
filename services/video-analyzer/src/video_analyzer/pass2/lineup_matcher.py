@@ -185,8 +185,11 @@ def _ambiguity_gates(
     Candidates stay ranked; these gates only stop the auto-confirmation. The ball-evidence
     gate of #207 needs actor evidence and runs only on ball-action events.
     """
+    event_id = candidate.definition.event_definition_id
     outcomes = {
-        REVIEW_SHOT_ACTOR_AMBIGUOUS: candidate.definition.is_shot,
+        REVIEW_SHOT_ACTOR_AMBIGUOUS: (
+            candidate.definition.is_shot or profile.is_shot_action_event(event_id)
+        ),
         REVIEW_CONFLICTING_EVENT_NEARBY: signals.conflicting_event_nearby,
         REVIEW_GOAL_SIDE_INCONSISTENT: goal_side_inconsistent(candidate, profile),
         REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS: non_possession_actor_ambiguous(candidate, profile),

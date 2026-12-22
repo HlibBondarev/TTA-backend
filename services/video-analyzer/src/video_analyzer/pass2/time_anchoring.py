@@ -41,7 +41,7 @@ def event_hint(
 
     Args:
         candidate: Pass 1 event candidate.
-        profile: Sport profile that knows the goalkeeper and possession events.
+        profile: Sport profile that knows the goalkeeper, possession and shot-action events.
         window: Role window of the event; ``None`` when the caller did not resolve one.
         actor_time_sec: Time the actor box was localized at, already checked to lie in the
             Pass 2 window (#213); ``None``: the box applies at the anchored time.
@@ -51,7 +51,7 @@ def event_hint(
         event_time_sec=candidate.video_time_sec,
         pass1_confidence=candidate.confidence,
         target_bbox_normalized=_normalized_box(candidate.actor_bbox_normalized),
-        is_shot=candidate.definition.is_shot,
+        is_shot=candidate.definition.is_shot or profile.is_shot_action_event(definition_id),
         is_ball_action=profile.is_ball_action_event(definition_id),
         is_goalkeeper_event=profile.is_goalkeeper_event(definition_id),
         window=window,

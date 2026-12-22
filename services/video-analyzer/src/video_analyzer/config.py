@@ -24,6 +24,9 @@ DEFAULT_GEMINI_MODEL: str = "gemini-4-hydrogen"
 DEFAULT_GEMINI_PASS2_MODEL: str = "gemini-3.8-flash"
 # gemini-3.8-flash rejects "MINIMAL" with HTTP 400, so "LOW" is its lowest valid thinking level.
 DEFAULT_GEMINI_PASS2_THINKING_LEVEL: str = "LOW"
+# Fast verifier tier: routine anchors and non-goal, non-conflicting events, at a third of the
+# gemini-4-hydrogen input price and a much higher rate limit.
+DEFAULT_GEMINI_VERIFIER_FAST_MODEL: str = DEFAULT_GEMINI_PASS2_MODEL
 _FLASH_LITE_MODEL: str = "gemini-3.5-flash-lite"
 
 ThinkingLevelName = Literal["MINIMAL", "LOW", "MEDIUM", "HIGH"]
@@ -40,7 +43,7 @@ _DEFAULT_HTTPS_PORT: int = 443
 DEFAULT_GEMINI_MODEL_PRICING_USD_PER_1M: dict[str, dict[str, float]] = {
     "gemini-4-hydrogen": {"input": 1.50, "output": 7.50},
     "gemini-4-neon": {"input": 3.00, "output": 15.00},
-    "gemini-3.8-flash": {"input": 0.50, "output": 3.00},
+    DEFAULT_GEMINI_PASS2_MODEL: {"input": 0.50, "output": 3.00},
     "gemini-3.6-flash": {"input": 0.30, "output": 2.50},
     "gemini-3.5-flash-lite": {"input": 0.30, "output": 2.50},
 }
@@ -84,12 +87,20 @@ class Settings(BaseSettings):
     # Three model slots. The verifier slot judges short clips cut around Pass 1 candidates.
     gemini_pass1_model: str = Field(default=DEFAULT_GEMINI_MODEL)
     gemini_verifier_model: str = Field(default=DEFAULT_GEMINI_MODEL)
+    # Optional fast verifier tier. Anchors and non-goal, non-conflicting events go to this model;
+    # goals, label conflicts and goal back-tracking stay on GEMINI_VERIFIER_MODEL. None (empty,
+    # none, null, unset, off) or the same model as GEMINI_VERIFIER_MODEL disables the tier.
+    gemini_verifier_fast_model: str | None = Field(default=DEFAULT_GEMINI_VERIFIER_FAST_MODEL)
     gemini_pass2_model: str = Field(default=DEFAULT_GEMINI_PASS2_MODEL)
     # Per-slot thinking level; unset (None) omits thinking_config from the request entirely,
     # which lets the model think with its (large) default budget. The verifier judges many short
     # clips per job, so it is capped at LOW by default (unset it explicitly to opt out).
     gemini_pass1_thinking_level: ThinkingLevelName | None = Field(default="LOW")
     gemini_verifier_thinking_level: ThinkingLevelName | None = Field(default="LOW")
+    # Fast verifier tier: same LOW default and gemini-3.5-flash-lite exception as Pass 2 below.
+    gemini_verifier_fast_thinking_level: ThinkingLevelName | None = Field(
+        default=DEFAULT_GEMINI_PASS2_THINKING_LEVEL
+    )
     # Pass 2 defaults to LOW because gemini-3.8-flash rejects MINIMAL. When the level is left
     # unset and the model is gemini-3.5-flash-lite (which rejects the field with HTTP 400), it
     # resolves to None; an explicitly configured value, including none/empty, is kept as is.
@@ -103,8 +114,10 @@ class Settings(BaseSettings):
 
     # Gemini resilience: per-model RPM pacing, retries, and per-job budget breaker.
     # Pass 1 and the verifier share one pacer (same model), so 10 RPM covers both: a full match
-    # keeps a steady request rate instead of bursting into per-minute 429s.
+    # keeps a steady request rate instead of bursting into per-minute 429s. The fast verifier
+    # tier runs on its own model's pacer and is never throttled by the Pass 1 rate.
     gemini_pass1_rpm: int = Field(default=10, ge=1)
+    gemini_verifier_fast_rpm: int = Field(default=120, ge=1)
     gemini_pass2_rpm: int = Field(default=120, ge=1)
     gemini_max_retries: int = Field(default=6, ge=0, le=10)
     gemini_retry_base_sec: float = Field(default=5.0, gt=0)
@@ -207,6 +220,7 @@ class Settings(BaseSettings):
     @field_validator(
         "gemini_pass1_thinking_level",
         "gemini_verifier_thinking_level",
+        "gemini_verifier_fast_thinking_level",
         "gemini_pass2_thinking_level",
         mode="before",
     )
@@ -217,6 +231,14 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             stripped = value.strip()
             return None if stripped.lower() in _UNSET_TEXT_VALUES else stripped.upper()
+        return value
+
+    @field_validator("gemini_verifier_fast_model", mode="before")
+    @classmethod
+    def _normalize_optional_model(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return None if stripped.lower() in _UNSET_TEXT_VALUES else stripped
         return value
 
     @field_validator(
@@ -298,6 +320,11 @@ class Settings(BaseSettings):
         return parse_gemini_model_pricing(self.gemini_model_pricing_usd_per_1m)
 
     @property
+    def resolved_verifier_fast_model(self) -> str | None:
+        """Return the fast verifier model, or ``None`` when the verifier uses a single model."""
+        return distinct_fast_model(self.gemini_verifier_fast_model, self.gemini_verifier_model)
+
+    @property
     def resolved_class_map(self) -> dict[str, str]:
         """Return the normalized class map dictionary."""
         if isinstance(self.detector_class_map, dict):
@@ -317,6 +344,15 @@ class Settings(BaseSettings):
         unset = "gemini_pass2_thinking_level" not in self.model_fields_set
         if unset and normalize_gemini_model_name(self.gemini_pass2_model) == _FLASH_LITE_MODEL:
             self.gemini_pass2_thinking_level = None
+        return self
+
+    @model_validator(mode="after")
+    def _omit_fast_verifier_thinking_for_flash_lite(self) -> Settings:
+        """Omit the unset fast-tier level when the fast model rejects the thinking field."""
+        unset = "gemini_verifier_fast_thinking_level" not in self.model_fields_set
+        fast_model = normalize_gemini_model_name(self.gemini_verifier_fast_model or "")
+        if unset and fast_model == _FLASH_LITE_MODEL:
+            self.gemini_verifier_fast_thinking_level = None
         return self
 
     @model_validator(mode="after")
@@ -458,6 +494,25 @@ def normalize_gemini_model_name(model_name: str) -> str:
     if normalized.startswith("models/"):
         normalized = normalized[len("models/") :].strip()
     return normalized
+
+
+def distinct_fast_model(fast_model_name: str | None, model_name: str) -> str | None:
+    """Return the fast-tier model when it really is a second model, else ``None``.
+
+    The settings, the clip verifier and the clip budget all decide here whether tiered
+    verification is active, so they can never disagree.
+
+    Args:
+        fast_model_name: Configured fast-tier model; ``None`` or blank disables the tier.
+        model_name: The strong model the fast one is compared with, after normalization.
+
+    Returns:
+        ``fast_model_name`` as configured, or ``None`` when it is missing or names the same model.
+    """
+    normalized = normalize_gemini_model_name(fast_model_name or "")
+    if not normalized or normalized == normalize_gemini_model_name(model_name):
+        return None
+    return fast_model_name
 
 
 def _default_gemini_pricing_table() -> dict[str, dict[str, float]]:

@@ -31,6 +31,39 @@ from video_analyzer.usage import aggregate_token_usage, extract_usage_metadata
 
 logger = logging.getLogger(__name__)
 _REQUIRED_PASS1_KEYS: frozenset[str] = frozenset({"period_events", "time_anchors"})
+_DEFAULT_VIDEO_MIME_TYPE: str = "video/mp4"
+
+
+def _build_video_content(types_module: Any, active_file: Any, fps: float | None) -> Any:
+    """Wrap an uploaded video in a ``Part`` that makes Gemini sample it at ``fps``.
+
+    A bare uploaded file is sampled at Gemini's own default of 1 fps, which drops most frames of
+    a 4 fps chunk.
+
+    Args:
+        types_module: The ``google.genai.types`` module.
+        active_file: The uploaded file, already ``ACTIVE``.
+        fps: Sampling rate to request; ``None`` or a non-positive value keeps Gemini's default.
+
+    Returns:
+        A ``Part`` with ``VideoMetadata(fps=fps)``, or ``active_file`` itself when no rate is
+        requested or the file has no URI to reference.
+    """
+    if fps is None or fps <= 0:
+        return active_file
+    file_uri = getattr(active_file, "uri", None)
+    if not isinstance(file_uri, str) or not file_uri.strip():
+        logger.warning(
+            "Uploaded Gemini file '%s' has no URI; Pass 1 cannot request %.2f fps sampling and "
+            "falls back to the Gemini default frame rate.",
+            getattr(active_file, "name", None),
+            fps,
+        )
+        return active_file
+    mime_type = getattr(active_file, "mime_type", None) or _DEFAULT_VIDEO_MIME_TYPE
+    part = types_module.Part.from_uri(file_uri=file_uri, mime_type=mime_type)
+    part.video_metadata = types_module.VideoMetadata(fps=fps)
+    return part
 
 
 def _build_pass1_response_schema(types_module: Any) -> Any:
@@ -169,6 +202,9 @@ class GeminiPass1Analyzer(BasePass1Analyzer):
 
     Every API request goes through a shared :class:`GeminiResilience` (RPM pacing, classified
     retries, circuit and budget breakers). Malformed model output is retried separately here.
+
+    Each chunk is sampled at its own frame rate (``VideoChunk.fps``); ``sample_fps`` is the rate
+    used for chunks that do not carry one.
     """
 
     def __init__(
@@ -180,6 +216,7 @@ class GeminiPass1Analyzer(BasePass1Analyzer):
         client: Any = None,
         thinking_level: str | None = None,
         resilience: GeminiResilience | None = None,
+        sample_fps: float | None = None,
     ) -> None:
         self._api_key = api_key.strip()
         self._model_name = model_name
@@ -188,6 +225,7 @@ class GeminiPass1Analyzer(BasePass1Analyzer):
         self._client = client
         self._thinking_level = thinking_level
         self._resilience = resilience or GeminiResilience("pass1", model_name)
+        self._sample_fps = sample_fps
 
     def analyze_chunk(self, context: AnalysisContext, chunk: VideoChunk) -> Pass1ChunkResult:
         return self.analyze_chunk_in_context(context, chunk, None)
@@ -205,6 +243,7 @@ class GeminiPass1Analyzer(BasePass1Analyzer):
 
         client = self._get_client()
         prompt = self._prompt_builder.build_chunk_prompt(context, chunk, chunk_context)
+        fps = chunk.fps if chunk.fps is not None else self._sample_fps
 
         uploaded_file = self._resilience.call(
             lambda: client.files.upload(file=str(chunk.path)),
@@ -216,7 +255,7 @@ class GeminiPass1Analyzer(BasePass1Analyzer):
             active_file = self._wait_until_active(client, uploaded_file)
             return self._generate_with_retry(
                 client=client,
-                uploaded_file=active_file,
+                video_content=_build_video_content(types, active_file, fps),
                 prompt=prompt,
                 config=build_generate_content_config(
                     types,
@@ -273,7 +312,7 @@ class GeminiPass1Analyzer(BasePass1Analyzer):
     def _generate_with_retry(
         self,
         client: Any,
-        uploaded_file: Any,
+        video_content: Any,
         prompt: str,
         config: Any,
         chunk_index: int,
@@ -286,7 +325,7 @@ class GeminiPass1Analyzer(BasePass1Analyzer):
                 response = self._resilience.call(
                     lambda: client.models.generate_content(
                         model=self._model_name,
-                        contents=[uploaded_file, prompt],
+                        contents=[video_content, prompt],
                         config=config,
                     ),
                     label=GENERATE_CONTENT_LABEL,

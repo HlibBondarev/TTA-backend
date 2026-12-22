@@ -40,8 +40,8 @@ MIN_KEYFRAME_INTERVAL_SEC: int = 1
 MAX_KEYFRAME_INTERVAL_SEC: int = 5
 MIN_TAIL_FRACTION: float = 0.5
 PASS1_MEZZANINE_FILENAME: str = "pass1_mezzanine.mp4"
-# Default mezzanine frame rate: verification clips cut from the mezzanine keep 4 real fps, while
-# Gemini still samples Pass 1 chunks at its own default rate (so Pass 1 token cost is unchanged).
+# Default mezzanine frame rate. Pass 1 chunks carry it as ``VideoChunk.fps``, so Gemini samples them
+# at the mezzanine rate instead of its 1 fps default; verification clips keep the same 4 real fps.
 DEFAULT_MEZZANINE_FPS: float = 4.0
 VERIFICATION_CLIP_PRESET: str = "ultrafast"
 VERIFICATION_CLIP_CRF: str = "28"
@@ -113,12 +113,17 @@ class VideoProbeResult:
 
 @dataclass(frozen=True, slots=True)
 class VideoChunk:
-    """A compressed, downscaled Pass 1 video chunk with timeline offsets."""
+    """A compressed, downscaled Pass 1 video chunk with timeline offsets.
+
+    ``fps`` is the real frame rate of the chunk, at which Gemini should sample it; ``None`` when it
+    is unknown.
+    """
 
     index: int
     start_sec: float
     end_sec: float
     path: Path
+    fps: float | None = None
 
 
 @dataclass(slots=True)
@@ -636,7 +641,8 @@ class FFmpegClient:
         stays on disk at :meth:`mezzanine_path` so the verifier can cut accurate clips from it.
 
         Args:
-            mezzanine_fps: Frame rate of the mezzanine (independent of Gemini's own sampling).
+            mezzanine_fps: Frame rate of the mezzanine; every returned chunk carries it as
+                ``VideoChunk.fps`` so Pass 1 is sampled at the same rate.
             timings: Optional dict that receives ``pass1Mezzanine`` and ``pass1ChunkSlicing``
                 elapsed seconds.
         """
@@ -662,7 +668,7 @@ class FFmpegClient:
         )
         t_slicing = time.monotonic()
         chunks, recut_count = self._slice_chunks_counting_recuts(
-            mezzanine_path, windows, output_dir, cancel_event
+            mezzanine_path, windows, output_dir, cancel_event, fps=mezzanine_fps
         )
         if recut_count:
             self._evict_drifting_encoder(encoder, recut_count)
@@ -805,8 +811,12 @@ class FFmpegClient:
         windows: list[tuple[float, float]],
         output_dir: Path,
         cancel_event: threading.Event | None,
+        fps: float | None = None,
     ) -> tuple[list[VideoChunk], int]:
-        """Implement :meth:`slice_chunks` and also return how many chunks were re-cut."""
+        """Implement :meth:`slice_chunks` and also return how many chunks were re-cut.
+
+        ``fps`` is the mezzanine frame rate recorded on every chunk (``None``: unknown).
+        """
         output_dir.mkdir(parents=True, exist_ok=True)
         keyframes = self._probe_keyframe_times(mezzanine_path, cancel_event)
         chunks: list[VideoChunk] = []
@@ -828,7 +838,9 @@ class FFmpegClient:
                 start_sec = window_start_sec
                 recut_count += 1
             chunks.append(
-                VideoChunk(index=idx, start_sec=start_sec, end_sec=end_sec, path=chunk_path)
+                VideoChunk(
+                    index=idx, start_sec=start_sec, end_sec=end_sec, path=chunk_path, fps=fps
+                )
             )
         return chunks, recut_count
 

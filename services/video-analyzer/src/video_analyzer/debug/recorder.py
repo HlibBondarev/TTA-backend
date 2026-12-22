@@ -511,6 +511,7 @@ class ReplayRecorder:
             final_label=record.final_label,
             final_event_definition_id=record.final_event_definition_id,
             final_video_time_sec=record.final_video_time_sec,
+            model_name=record.model_name,
             survived=record.survived,
         )
 

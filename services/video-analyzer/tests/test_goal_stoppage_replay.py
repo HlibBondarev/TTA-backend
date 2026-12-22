@@ -276,6 +276,33 @@ def test_clip_budget_counts_dropped_candidates_and_deducts_pass1_spend() -> None
     assert estimate.fits(remaining)
 
 
+def test_clip_budget_prices_a_tiered_draft_per_tier() -> None:
+    legacy = _draft()
+    tiered = copy.deepcopy(legacy)
+    tiered["modelMetadata"]["verifierFastModel"] = "gemini-3.8-flash"
+
+    single, _ = replay_clip_budget(legacy, PROFILE)
+    split, _ = replay_clip_budget(tiered, PROFILE)
+
+    # Single: 5 events -> 2 calls, 6 anchors -> 2 calls. Tiered: the 3 goals and the dropped event
+    # (longest window: a goal) -> 1 strong call; the steal -> 1 and the anchors -> 2 fast calls.
+    assert (single.call_count, split.call_count) == (4, 4)
+    assert split.clip_sec == single.clip_sec
+    assert split.prompt_tokens == single.prompt_tokens
+    assert split.backtrack == single.backtrack, "back-tracking stays on the strong model"
+    assert single.cost_usd is not None
+    assert split.cost_usd is not None
+    assert split.cost_usd < single.cost_usd
+
+
+@pytest.mark.parametrize("fast_model", [None, "", 7, "gemini-4-hydrogen"])
+def test_clip_budget_stays_single_tier_without_a_second_model(fast_model: object) -> None:
+    draft = _draft()
+    draft["modelMetadata"]["verifierFastModel"] = fast_model
+
+    assert replay_clip_budget(draft, PROFILE) == replay_clip_budget(_draft(), PROFILE)
+
+
 # ------------------------------------------------------------------ CLI
 
 

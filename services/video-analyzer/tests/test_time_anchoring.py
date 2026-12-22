@@ -79,13 +79,17 @@ def _shot_ball(release_time: float = RELEASE_TIME) -> list[FrameDetection]:
     return balls
 
 
-def _shot_candidate(context: AnalysisContext | None = None, name: str = "Shot on Goal"):
+def _shot_candidate(
+    context: AnalysisContext | None = None, name: str = "Shot on Goal", is_positive: bool = True
+):
     context = context or make_context()
-    return context, make_candidate(context, name, bbox=list(HINT), time_sec=PASS1_TIME)
+    return context, make_candidate(context, name, is_positive, bbox=list(HINT), time_sec=PASS1_TIME)
 
 
-def _shot_hint(window: Pass2Window | None = SHOT_WINDOW, name: str = "Shot on Goal"):
-    context, candidate = _shot_candidate(name=name)
+def _shot_hint(
+    window: Pass2Window | None = SHOT_WINDOW, name: str = "Shot on Goal", is_positive: bool = True
+):
+    context, candidate = _shot_candidate(name=name, is_positive=is_positive)
     return event_hint(candidate, context.profile, window)
 
 
@@ -94,7 +98,14 @@ def _shot_hint(window: Pass2Window | None = SHOT_WINDOW, name: str = "Shot on Go
 
 @pytest.mark.parametrize(
     "definition_id",
-    [wp.SHOT_ON_GOAL, wp.MISSED_SHOT, wp.GOAL, wp.GOAL_CONCEDED, wp.OWN_GOAL],
+    [
+        wp.SHOT_ON_GOAL,
+        wp.MISSED_SHOT,
+        wp.SHOT_BLOCKED,
+        wp.GOAL,
+        wp.GOAL_CONCEDED,
+        wp.OWN_GOAL,
+    ],
 )
 def test_shot_class_events_and_goals_use_the_asymmetric_role_window(definition_id) -> None:
     default = Pass2Window.symmetric(DEFAULT_HALF_SEC)
@@ -134,6 +145,28 @@ def test_anchoring_finds_the_release_inside_the_role_window() -> None:
     assert anchor.refined_time_sec == pytest.approx(RELEASE_TIME)
     assert anchor.pass1_time_sec == PASS1_TIME
     assert anchor.window == SHOT_WINDOW
+
+
+def test_a_blocked_shot_is_anchored_at_its_release_like_any_other_shot() -> None:
+    context, candidate = _shot_candidate(name="Shot Blocked", is_positive=False)
+    hint = event_hint(candidate, context.profile, SHOT_WINDOW)
+
+    anchor = anchor_event_time(hint, _shot_ball(), FRAME_W, FRAME_H)
+
+    assert candidate.definition.is_shot is False, "the seeded flag stays as it is"
+    assert hint.is_shot is True, "the actor matching uses the shot weights"
+    assert hint.is_ball_action is False
+    assert hint.refines_time is True
+    assert anchor.source == TIME_SOURCE_BALL_RELEASE
+    assert anchor.refined_time_sec == pytest.approx(RELEASE_TIME)
+
+
+def test_a_profile_without_shot_actions_keeps_the_pass1_time_of_a_blocked_shot() -> None:
+    _, candidate = _shot_candidate(name="Shot Blocked", is_positive=False)
+
+    hint = event_hint(candidate, DefaultProfile(), SHOT_WINDOW)
+
+    assert hint.refines_time is False
 
 
 def test_symmetric_window_misses_a_release_before_its_start() -> None:

@@ -237,6 +237,9 @@ class VerdictArtifactRecord(CamelCaseModel):
     final_label: str | None = None
     final_event_definition_id: UUID | None = None
     final_video_time_sec: float | None = None
+    # Verifier model the item was routed to; ``None`` for a skipped item, absent in artifacts
+    # written before the tiered verifier (#265).
+    model_name: str | None = None
     survived: bool
 
 

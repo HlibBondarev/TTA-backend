@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from itertools import permutations
 from pathlib import Path
 
 import pytest
@@ -310,11 +311,36 @@ def test_water_polo_rules_are_keyed_by_system_definition_ids() -> None:
     assert rules is not None
 
     assert rules.window_sec(wp.SAVE, wp.SAVE, same_conflict_group=False) == 1.5
-    assert rules.window_sec(wp.MISSED_SHOT, wp.SHOT_ON_GOAL, same_conflict_group=False) == 1.5
+    shots = (wp.SHOT_ON_GOAL, wp.MISSED_SHOT, wp.SHOT_BLOCKED)
+    for first, second in permutations(shots, 2):
+        assert rules.window_sec(first, second, same_conflict_group=False) == 1.5
+    assert rules.window_sec(wp.SHOT_BLOCKED, wp.FIELD_BLOCK, same_conflict_group=True) is None
+    assert rules.window_sec(wp.SHOT_BLOCKED, wp.GOAL, same_conflict_group=True) is None
     assert rules.window_sec(wp.STEAL, wp.SAVE, same_conflict_group=False) is None
     assert rules.window_sec(wp.STEAL, wp.SAVE, same_conflict_group=True) == 0.5
     assert rules.window_sec(wp.ASSIST, wp.GOAL, same_conflict_group=True) is None
     assert rules.longest_window_sec == 1.5
+
+
+@pytest.mark.parametrize(("other", "positive"), [("Shot on Goal", True), ("Missed Shot", False)])
+def test_a_blocked_shot_re_detected_as_another_shot_outcome_collapses(
+    other: str, positive: bool
+) -> None:
+    blocked = _event("Shot Blocked", 100.0, positive=False, zone="right_goal", confidence=0.9)
+    duplicate = _event(other, 101.0, positive=positive, zone="right_goal", confidence=0.7)
+
+    assert _kept([blocked, duplicate]) == [blocked]
+
+
+def test_one_shot_detected_with_all_three_outcomes_keeps_only_the_best() -> None:
+    shot = _event("Shot on Goal", 100.0, confidence=0.7)
+    blocked = _event("Shot Blocked", 100.5, positive=False, confidence=0.9)
+    missed = _event("Missed Shot", 101.0, positive=False, confidence=0.8)
+
+    result = suppress_duplicates([shot, blocked, missed], [], PROFILE)
+
+    assert result.events == [blocked]
+    assert [item.kept for item in result.suppressed] == [blocked, blocked]
 
 
 # ------------------------------------------------------------------ verification stage

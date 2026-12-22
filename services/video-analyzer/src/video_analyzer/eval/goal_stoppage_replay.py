@@ -645,6 +645,9 @@ def replay_clip_budget(
     event's definition is not recorded, so it is given the longest event clip window of the
     profile (a conservative upper bound).
 
+    A draft that names a ``verifierFastModel`` is priced per verifier tier. It does not record the
+    label-conflict groups, so their members count as routine (fast tier) unless they are goals.
+
     Without ``settings`` the default settings are used (not the run's configuration), so the
     result is a default-settings scenario, labeled as such in the replay reports.
 
@@ -669,6 +672,7 @@ def replay_clip_budget(
         model_name=model,
         pricing_table=settings.resolved_gemini_model_pricing,
         duration_sec=duration or None,
+        fast_model_name=_verifier_fast_model(draft),
     )
     if limits.max_cost_usd is None:
         return estimate, None
@@ -727,6 +731,15 @@ def _cascaded_anchors(draft: dict[str, Any]) -> list[Pass1AnchorCandidate]:
 
 
 def _verifier_model(draft: dict[str, Any]) -> str | None:
+    return _metadata_model(draft, "verifierModel")
+
+
+def _verifier_fast_model(draft: dict[str, Any]) -> str | None:
+    """Fast verifier tier of the draft; ``None`` for a single model or a draft older than #265."""
+    return _metadata_model(draft, "verifierFastModel")
+
+
+def _metadata_model(draft: dict[str, Any], key: str) -> str | None:
     metadata = draft.get("modelMetadata")
-    model = metadata.get("verifierModel") if isinstance(metadata, dict) else None
+    model = metadata.get(key) if isinstance(metadata, dict) else None
     return model if isinstance(model, str) and model else None

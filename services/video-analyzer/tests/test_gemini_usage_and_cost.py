@@ -37,9 +37,11 @@ _FIXED_PRICING: dict[str, dict[str, float]] = {
 _ENV_KEYS_AFFECTING_DEFAULTS: tuple[str, ...] = (
     "GEMINI_PASS1_MODEL",
     "GEMINI_VERIFIER_MODEL",
+    "GEMINI_VERIFIER_FAST_MODEL",
     "GEMINI_PASS2_MODEL",
     "GEMINI_PASS1_THINKING_LEVEL",
     "GEMINI_VERIFIER_THINKING_LEVEL",
+    "GEMINI_VERIFIER_FAST_THINKING_LEVEL",
     "GEMINI_PASS2_THINKING_LEVEL",
     "GEMINI_MODEL_PRICING_USD_PER_1M",
     "GEMINI_MAX_CALLS_PER_JOB",
@@ -635,3 +637,112 @@ def test_optional_counters_still_sum_when_every_call_reported_metadata() -> None
 
     assert total.thoughts_tokens == 20  # a call that omits thoughts is not a blind call
     assert total.cached_content_tokens is None
+
+
+# ------------------------------------------------------------------ several models per stage (#265)
+
+_TIER_PRICING: dict[str, dict[str, float]] = {
+    "gemini-4-hydrogen": {"input": 1.50, "output": 7.50},
+    "gemini-3.8-flash": {"input": 0.50, "output": 3.00},
+}
+
+
+def _tagged(
+    model_name: str | None, prompt: int | None = 1_000_000, output: int = 100_000
+) -> GeminiTokenUsage:
+    return GeminiTokenUsage(
+        call_count=1,
+        prompt_tokens=prompt,
+        candidates_tokens=output,
+        thoughts_tokens=0,
+        total_tokens=None if prompt is None else prompt + output,
+        model_name=model_name,
+    )
+
+
+def _verifier_diagnostics(
+    usages: list[GeminiTokenUsage], pricing: dict[str, dict[str, float]] | None = None
+):
+    return build_gemini_usage_diagnostics(
+        pass1_model="gemini-4-hydrogen",
+        pass1_usages=[_tagged(None)],
+        pass2_model="gemini-3.8-flash",
+        pass2_usages=[],
+        pricing_table=pricing or _TIER_PRICING,
+        verifier_model="gemini-4-hydrogen",
+        verifier_usages=(usage for usage in usages),
+    )
+
+
+def test_verifier_cost_sums_each_model_at_its_own_rates() -> None:
+    usages = [
+        _tagged("gemini-4-hydrogen"),
+        _tagged("models/Gemini-3.8-Flash"),
+        _tagged("gemini-3.8-flash", prompt=2_000_000, output=200_000),
+    ]
+
+    diagnostics = _verifier_diagnostics(usages)
+
+    verifier = diagnostics.verifier
+    assert verifier.model == "gemini-4-hydrogen"
+    assert (verifier.usage.call_count, verifier.usage.prompt_tokens) == (3, 4_000_000)
+    assert verifier.estimated_cost is not None
+    # strong: $1.50 + $0.75; fast: 3M x $0.50 + 0.3M x $3.00 = $1.50 + $0.90
+    assert verifier.estimated_cost.input_cost_usd == pytest.approx(3.0)
+    assert verifier.estimated_cost.output_cost_usd == pytest.approx(1.65)
+    assert verifier.estimated_cost.total_cost_usd == pytest.approx(4.65)
+    assert diagnostics.estimated_cost is not None
+    assert diagnostics.estimated_cost.total_cost_usd == pytest.approx(4.65 + 2.25)
+    assert diagnostics.total.call_count == 4
+
+
+def test_a_verifier_that_only_used_the_fast_model_is_priced_at_the_fast_rates() -> None:
+    diagnostics = _verifier_diagnostics([_tagged("gemini-3.8-flash")])
+
+    assert diagnostics.verifier.model == "gemini-4-hydrogen"
+    assert diagnostics.verifier.estimated_cost is not None
+    assert diagnostics.verifier.estimated_cost.total_cost_usd == pytest.approx(0.8)
+
+
+def test_tagging_every_usage_with_the_stage_model_changes_nothing() -> None:
+    untagged = _verifier_diagnostics([_tagged(None), _tagged(None)])
+    tagged = _verifier_diagnostics([_tagged(None), _tagged("models/gemini-4-hydrogen")])
+
+    assert tagged == untagged
+
+
+def test_an_unpriced_tier_makes_the_cost_unavailable_and_is_named() -> None:
+    pricing = {"gemini-4-hydrogen": _TIER_PRICING["gemini-4-hydrogen"]}
+
+    diagnostics = _verifier_diagnostics(
+        [_tagged("gemini-4-hydrogen"), _tagged("gemini-3.8-flash")], pricing
+    )
+
+    for estimate in (diagnostics.verifier.estimated_cost, diagnostics.estimated_cost):
+        assert estimate is not None
+        assert estimate.pricing_configured is False
+        assert estimate.total_cost_usd is None
+        assert estimate.note is not None
+        assert "model(s): gemini-3.8-flash." in estimate.note
+
+
+def test_incomplete_metadata_of_one_tier_makes_the_cost_unavailable() -> None:
+    diagnostics = _verifier_diagnostics(
+        [_tagged("gemini-4-hydrogen"), _tagged("gemini-3.8-flash", prompt=None)]
+    )
+
+    estimate = diagnostics.verifier.estimated_cost
+    assert estimate is not None
+    assert estimate.pricing_configured is True
+    assert estimate.total_cost_usd is None
+    assert estimate.note is not None
+    assert "incomplete token usage metadata" in estimate.note
+
+
+def test_the_usage_model_name_stays_out_of_the_wire_format() -> None:
+    usage = _tagged("gemini-3.8-flash")
+
+    assert "modelName" not in usage.model_dump(by_alias=True)
+    assert "model_name" not in usage.model_dump()
+    schema = GeminiTokenUsage.model_json_schema(mode="serialization", by_alias=True)
+    assert "modelName" not in schema["properties"]

@@ -31,6 +31,10 @@ _DEFINITIONS = {
     "SOG": ("Shot on Goal", True),
     "ASV": ("Save", True),
     "MS": ("Missed Shot", False),
+    "FB": ("Field Block", True),
+    "SB": ("Shot Blocked", False),
+    "PE": ("Penalty Earned", True),
+    "PC": ("Penalty Committed", False),
     "ST": ("Steal", True),
 }
 FIRST_HALF_LEFT = resolve_match_orientation(ends_swap_after_period=2, hint="left")
@@ -70,6 +74,14 @@ def _code(event: Pass1EventCandidate) -> str:
         ("GC", "right_goal", 2, "G"),  # conceded goal at the attacked goal
         ("ASV", "left_goal", 3, "SOG"),  # second half: the ends are swapped
         ("G", "right_goal", 4, "GC"),
+        ("FB", "right_goal", 1, "SB"),  # block at the attacked goal: our shot was blocked
+        ("SB", "left_goal", 2, "FB"),  # blocked shot at the defended goal: we blocked it
+        ("FB", "left_goal", 3, "SB"),
+        ("SB", "right_attack_zone", 4, "FB"),
+        ("PE", "left_goal", 1, "PC"),  # penalty at the defended goal: we committed it
+        ("PC", "right_goal", 2, "PE"),  # penalty at the attacked goal: we earned it
+        ("PE", "right_goal", 3, "PC"),
+        ("PC", "left_goal", 4, "PE"),
     ],
 )
 def test_contradicting_events_are_relabelled_to_their_counterpart(
@@ -93,6 +105,10 @@ def test_contradicting_events_are_relabelled_to_their_counterpart(
         ("G", "left_attack", 3),
         ("GC", "right_goal", 4),
         ("MS", "left_goal", 4),
+        ("FB", "left_goal", 1),
+        ("SB", "right_goal", 2),
+        ("PE", "left_goal", 3),
+        ("PC", "right_goal", 4),
         ("ST", "left_goal", 1),  # not side-dependent
     ],
 )
@@ -137,6 +153,34 @@ def test_actor_changing_relabel_clears_the_actor_box(context: AnalysisContext) -
 
     assert event.actor_bbox_normalized is None
     assert event.cap_color_hint == "red"  # the tracked goalkeeper concedes
+
+
+@pytest.mark.parametrize(
+    ("code", "zone"),
+    [("FB", "right_goal"), ("SB", "left_goal"), ("PE", "left_goal"), ("PC", "right_goal")],
+)
+def test_block_and_penalty_repairs_clear_the_other_teams_actor(
+    context: AnalysisContext, code: str, zone: str
+) -> None:
+    event = _event(context, code, zone)
+    event.cap_color_hint = "blue"
+    event.actor_time_sec = 19.5
+
+    _repairer(context).repair([event], FIRST_HALF_LEFT)
+
+    assert event.actor_bbox_normalized is None
+    assert event.actor_time_sec is None
+    assert event.cap_color_hint == "white"  # the tracked field player is the actor now
+
+
+@pytest.mark.parametrize("code", ["FB", "SB", "PE", "PC"])
+def test_blocks_and_penalties_are_flagged_while_the_orientation_is_unresolved(
+    context: AnalysisContext, code: str
+) -> None:
+    event = _event(context, code, "left_goal")
+
+    assert flag_side_dependent_events([event], context.profile) == 1
+    assert ORIENTATION_UNRESOLVED in event.review_reasons
 
 
 def test_missing_counterpart_flags_instead_of_relabelling(context: AnalysisContext) -> None:

@@ -9,7 +9,11 @@ from video_analyzer.config import Settings
 from video_analyzer.detectors.base import BaseObjectDetector
 from video_analyzer.detectors.counting import CountingDetector
 from video_analyzer.detectors.factory import DetectorFactory
-from video_analyzer.gemini.resilience import GeminiResilience
+from video_analyzer.gemini.resilience import (
+    VERIFIER_FAST_SLOT,
+    VERIFIER_SLOT,
+    GeminiResilience,
+)
 from video_analyzer.media.ffmpeg_client import FFmpegClient
 from video_analyzer.pass1.gemini_client import BasePass1Analyzer, GeminiPass1Analyzer
 from video_analyzer.pass2.cap_resolver import (
@@ -20,7 +24,7 @@ from video_analyzer.pass2.cap_resolver import (
 )
 from video_analyzer.pipeline.orchestrator import VideoAnalysisOrchestrator
 from video_analyzer.verifier.base import BaseEventVerifier
-from video_analyzer.verifier.gemini_verifier import GeminiClipVerifier
+from video_analyzer.verifier.gemini_verifier import FastVerifierConfig, GeminiClipVerifier
 
 
 def build_fallback_cap_resolver(settings: Settings) -> BaseCapResolver | None:
@@ -46,10 +50,23 @@ def build_verifier(settings: Settings, ffmpeg_client: FFmpegClient) -> BaseEvent
         model_name=settings.gemini_verifier_model,
         timeout_sec=settings.gemini_request_timeout_sec,
         thinking_level=settings.gemini_verifier_thinking_level,
-        resilience=GeminiResilience.from_settings(settings, "verifier"),
+        resilience=GeminiResilience.from_settings(settings, VERIFIER_SLOT),
         max_candidates=settings.verifier_max_candidates,
         batch_size=settings.verifier_batch_size,
         max_concurrency=settings.verifier_max_concurrency,
+        fast_tier=_fast_verifier_config(settings),
+    )
+
+
+def _fast_verifier_config(settings: Settings) -> FastVerifierConfig | None:
+    """The fast verifier tier, or None unless ``GEMINI_VERIFIER_FAST_MODEL`` is a second model."""
+    fast_model = settings.resolved_verifier_fast_model
+    if fast_model is None:
+        return None
+    return FastVerifierConfig(
+        model_name=fast_model,
+        thinking_level=settings.gemini_verifier_fast_thinking_level,
+        resilience=GeminiResilience.from_settings(settings, VERIFIER_FAST_SLOT),
     )
 
 
