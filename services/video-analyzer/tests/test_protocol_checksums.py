@@ -10,6 +10,7 @@ import pytest
 from tests.protocol_support import (
     CLEAN_ROWS,
     Row,
+    lineup_id,
     player,
     sheet_payload,
     studio_payload,
@@ -461,6 +462,88 @@ def test_circled_last_exclusion_of_a_fouled_out_player_is_accepted() -> None:
     assert validate_sheet(sheet).report.issues == []
 
 
+DISMISSED = (1, "7:00", "blue", 7, "В"), (1, "5:00", "blue", 7, "ВЗ")
+
+
+@pytest.mark.parametrize(
+    ("rows", "marks"),
+    [
+        (DISMISSED, ["X", "X", "X"]),
+        (DISMISSED[1:], ["X", "X", "X"]),
+        (((1, "5:00", "blue", 7, "БЗ"),), ["X", "X", "X"]),
+        (((1, "5:00", "blue", 7, "ЧК"),), ["X", "X", "CIRCLED_X"]),
+        (((1, "5:00", "blue", 7, "ВЗ"), (1, "5:00", "blue", 7, "П")), ["П", "X", "X"]),
+    ],
+)
+def test_boxes_padded_after_a_disqualification_are_accepted(
+    rows: tuple[Row, ...], marks: list[str]
+) -> None:
+    sheet = sheet_payload(rows)
+    player(sheet, "blue", 7)["foul_marks"] = marks
+
+    result = validate_sheet(sheet)
+
+    assert "PLAYER_FOUL_COUNT_MISMATCH" not in _codes(result)
+    assert "PLAYER_FOUL_TYPE_MISMATCH" not in _codes(result)
+    assert FOULS not in _failed(result)
+    assert result.unplaced_roster_hints == []
+
+
+@pytest.mark.parametrize(
+    ("rows", "marks"),
+    [
+        # The roster has a penalty foul the timeline misses, and the other way round.
+        (DISMISSED, ["X", "П", "X"]),
+        (((1, "5:00", "blue", 7, "П"), (1, "4:00", "blue", 7, "ВЗ")), ["X", "X", "X"]),
+        (DISMISSED, ["X", "X", "UNKNOWN"]),
+    ],
+)
+def test_padded_boxes_with_other_penalties_are_a_type_warning(
+    rows: tuple[Row, ...], marks: list[str]
+) -> None:
+    sheet = sheet_payload(rows)
+    player(sheet, "blue", 7)["foul_marks"] = marks
+
+    result = validate_sheet(sheet)
+
+    issue = _find(result, "PLAYER_FOUL_TYPE_MISMATCH")[0]
+    assert (issue.severity, issue.row_indexes) == ("warning", [0, 1])
+    assert "PLAYER_FOUL_COUNT_MISMATCH" not in _codes(result)
+    # The surplus is no accepted padding, so it is still worth looking for.
+    assert len(result.unplaced_roster_hints) == 1
+
+
+@pytest.mark.parametrize(
+    ("rows", "marks"),
+    [
+        # Nobody was disqualified, so three marks need three rows.
+        (((1, "7:00", "blue", 7, "В"), (1, "5:00", "blue", 7, "В")), ["X", "X", "X"]),
+        # Not filled up to the limit of three.
+        (DISMISSED[1:], ["X", "X"]),
+        # More marks than boxes.
+        (DISMISSED, ["X", "X", "X", "X"]),
+        # Fewer marks than rows are never padding.
+        (DISMISSED, ["X"]),
+    ],
+)
+def test_other_foul_counts_are_still_an_error(rows: tuple[Row, ...], marks: list[str]) -> None:
+    sheet = sheet_payload(rows)
+    player(sheet, "blue", 7)["foul_marks"] = marks
+
+    assert _codes(validate_sheet(sheet)) == ["PLAYER_FOUL_COUNT_MISMATCH"]
+
+
+def test_padding_needs_a_foul_limit() -> None:
+    configuration = studio_payload()["sportConfiguration"] | {"maxPersonalFouls": None}
+    sheet = sheet_payload(DISMISSED)
+    player(sheet, "blue", 7)["foul_marks"] = ["X", "X", "X"]
+
+    result = validate_sheet(sheet, studio_snapshot(sportConfiguration=configuration))
+
+    assert _codes(result) == ["PLAYER_FOUL_COUNT_MISMATCH"]
+    assert [hint.count for hint in result.unplaced_roster_hints] == [1]
+
+
 def test_fouls_above_the_maximum_are_a_warning() -> None:
     clocks = ("7:00", "6:00", "5:00", "4:00")
     result = validate_sheet(sheet_payload(tuple((1, c, "blue", 7, "В") for c in clocks)))
@@ -504,6 +587,144 @@ def test_disqualification_with_a_penalty_at_the_same_clock_is_one_incident() -> 
     )
 
     assert validate_sheet(sheet_payload(rows)).report.issues == []
+
+
+# --------------------------------------------------------------------- unplaced roster hints
+
+
+@pytest.mark.parametrize(
+    ("cap", "marks", "kind", "count"),
+    [
+        # Blue #14 has no foul row, blue #7 has В + ВЗ.
+        (14, ["X"], "exclusion", 1),
+        (14, ["X", "X"], "exclusion", 2),
+        (14, ["П"], "penalty", 1),
+        (14, ["CIRCLED_X"], "disqualification", 1),
+        (14, ["ВЗ", "ЧК"], "disqualification", 2),
+        (14, ["X", "П"], "foul", 2),
+        (14, ["UNKNOWN"], "foul", 1),
+        (7, ["X", "П", "ВЗ", "X"], "foul", 2),
+        (7, ["X", "X", "X", "ВЗ"], "exclusion", 2),
+        # Blue #10 has one П row, which takes the first of the two П marks.
+        (10, ["П", "П"], "penalty", 1),
+        (10, ["П", "X"], "exclusion", 1),
+    ],
+)
+def test_surplus_roster_marks_become_a_hint_next_to_the_count_error(
+    cap: int, marks: list[str], kind: str, count: int
+) -> None:
+    sheet = sheet_payload()
+    player(sheet, "blue", cap)["foul_marks"] = marks
+
+    result = validate_sheet(sheet)
+
+    assert _codes(result) == ["PLAYER_FOUL_COUNT_MISMATCH"]
+    hint = result.unplaced_roster_hints[0]
+    assert len(result.unplaced_roster_hints) == 1
+    assert (hint.team_side, hint.cap_color, hint.cap_number) == ("guest", "blue", cap)
+    assert hint.match_lineup_id == lineup_id(2, cap)
+    assert (hint.kind, hint.count) == (kind, count)
+    assert hint.reason.startswith(f"Blue #{cap}: {count} foul mark(s)")
+
+
+def test_hints_follow_the_cap_color_mapping_and_need_no_lineup() -> None:
+    sheet = sheet_payload()
+    player(sheet, "white", 14)["foul_marks"] = ["X"]
+    player(sheet, "blue", 14)["foul_marks"] = ["П"]
+
+    result = validate_sheet(sheet, studio_snapshot(homeLineup=[]), hint="blue")
+
+    assert [
+        (h.cap_color, h.team_side, h.match_lineup_id) for h in result.unplaced_roster_hints
+    ] == [("white", "guest", lineup_id(2, 14)), ("blue", "home", None)]
+
+
+def test_clean_sheet_and_missing_marks_give_no_hint() -> None:
+    sheet = sheet_payload()
+    assert validate_sheet(sheet).unplaced_roster_hints == []
+
+    player(sheet, "blue", 7)["foul_marks"] = []
+    result = validate_sheet(sheet)
+    assert _codes(result) == ["PLAYER_FOUL_COUNT_MISMATCH"]
+    assert result.unplaced_roster_hints == []
+
+
+def test_duplicate_roster_cap_gives_no_hint() -> None:
+    sheet = sheet_payload()
+    sheet["rosters"]["blue"]["players"].append({"cap_number": 14, "foul_marks": ["X"]})
+
+    result = validate_sheet(sheet)
+
+    assert _codes(result) == ["DUPLICATE_ROSTER_CAP", "DUPLICATE_ROSTER_CAP"]
+    assert result.unplaced_roster_hints == []
+
+
+@pytest.mark.parametrize("cap", [0, -1])
+def test_misread_roster_cap_is_reported_without_a_hint(cap: int) -> None:
+    sheet = sheet_payload()
+    sheet["rosters"]["blue"]["players"].append({"cap_number": cap, "foul_marks": ["X"]})
+
+    result = validate_sheet(sheet)
+
+    assert _codes(result) == ["PLAYER_FOUL_COUNT_MISMATCH"]
+    assert result.unplaced_roster_hints == []
+
+
+# --------------------------------------------------------------------- suggested action code
+
+PENALTY_ROW: Row = (1, "5:00", "white", 6, "П")
+UNREADABLE_ROW: Row = (1, "5:00", "blue", 8, "UNKNOWN")
+
+
+@pytest.mark.parametrize("score", [None, "", " "])
+def test_unreadable_code_after_an_opposing_penalty_suggests_a_missed_penalty(
+    score: str | None,
+) -> None:
+    sheet = sheet_payload((PENALTY_ROW, UNREADABLE_ROW))
+    sheet["events"][1]["running_score"] = score
+
+    result = validate_sheet(sheet)
+
+    penalty, event = result.events
+    assert event.suggested_action_code == "НР"
+    # The suggestion changes nothing else: the row stays unknown, wrong and in review.
+    assert (event.action_code, event.mapped_event_definition_id) == ("UNKNOWN", None)
+    assert (event.issue_codes, event.needs_review) == (["UNKNOWN_ACTION_CODE"], True)
+    assert result.report.is_valid is False
+    assert penalty.suggested_action_code is None
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        # Same team, another clock, another period, no penalty before it, a row in between.
+        (PENALTY_ROW, (1, "5:00", "white", 8, "UNKNOWN")),
+        (PENALTY_ROW, (1, "4:58", "blue", 8, "UNKNOWN")),
+        (PENALTY_ROW, (2, "5:00", "blue", 8, "UNKNOWN")),
+        ((1, "5:00", "white", 6, "В"), UNREADABLE_ROW),
+        (UNREADABLE_ROW,),
+        (PENALTY_ROW, (1, "5:00", "white", 4, "В"), UNREADABLE_ROW),
+        # Unknown colors and unreadable clocks prove nothing.
+        (PENALTY_ROW, (1, "5:00", None, 8, "UNKNOWN")),
+        ((1, "5:00", None, 6, "П"), UNREADABLE_ROW),
+        ((1, "?", "white", 6, "П"), (1, "?", "blue", 8, "UNKNOWN")),
+        # A readable code needs no suggestion.
+        (PENALTY_ROW, (1, "5:00", "blue", 8, "НР")),
+        (PENALTY_ROW, (1, "5:00", "blue", 8, "В")),
+    ],
+)
+def test_no_code_is_suggested_without_the_full_penalty_pattern(rows: tuple[Row, ...]) -> None:
+    result = validate_sheet(sheet_payload(rows))
+
+    assert [event.suggested_action_code for event in result.events] == [None] * len(rows)
+
+
+@pytest.mark.parametrize("score", ["0-0", "0-1", "~"])
+def test_no_code_is_suggested_for_a_row_with_a_score(score: str) -> None:
+    sheet = sheet_payload((PENALTY_ROW, UNREADABLE_ROW))
+    sheet["events"][1]["running_score"] = score
+
+    assert validate_sheet(sheet).events[1].suggested_action_code is None
 
 
 # --------------------------------------------------------------------- structural checks

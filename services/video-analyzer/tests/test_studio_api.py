@@ -15,6 +15,8 @@ from tests.protocol_support import (
     image_base64,
     image_bytes,
     lineup_id,
+    player,
+    sheet_payload,
     studio_payload,
 )
 from tests.test_orchestrator_and_api import _build_mock_orchestrator
@@ -75,6 +77,7 @@ def test_happy_path_returns_the_validated_protocol_in_camel_case(client: TestCli
         "rosters",
         "events",
         "validation",
+        "unplacedRosterHints",
         "geminiUsage",
     }
     assert payload["matchId"] == studio_payload()["match"]["id"]
@@ -98,6 +101,7 @@ def test_happy_path_returns_the_validated_protocol_in_camel_case(client: TestCli
         "clockSeconds": 430,
         "normalizedMatchTimeSec": 50,
         "actionCode": "Г",
+        "suggestedActionCode": None,
         "mappedEventDefinitionId": str(wp.GOAL),
         "isTeamEvent": False,
         "isDisqualification": False,
@@ -111,7 +115,38 @@ def test_happy_path_returns_the_validated_protocol_in_camel_case(client: TestCli
         "issueCodes": [],
         "needsReview": False,
     }
+    assert payload["unplacedRosterHints"] == []
     assert payload["geminiUsage"]["usage"]["totalTokens"] == 1234
+
+
+def test_roster_foul_without_a_row_is_returned_as_a_structured_hint(tmp_path: Path) -> None:
+    sheet = sheet_payload()
+    player(sheet, "blue", 14)["foul_marks"] = ["X"]
+    app = create_app(
+        settings=Settings(_env_file=None, internal_api_key=API_KEY),
+        orchestrator=_build_mock_orchestrator(work_dir=tmp_path),
+        protocol_parser=FakeProtocolParser(sheet),
+    )
+    with TestClient(app, headers={INTERNAL_API_KEY_HEADER: API_KEY}) as client:
+        payload = client.post(URL, json=_body()).json()
+
+    assert payload["unplacedRosterHints"] == [
+        {
+            "teamSide": "guest",
+            "capColor": "blue",
+            "capNumber": 14,
+            "matchLineupId": str(lineup_id(2, 14)),
+            "kind": "exclusion",
+            "count": 1,
+            "reason": (
+                "Blue #14: 1 foul mark(s) of the roster have no timeline row "
+                "(timeline none, roster 1 X)."
+            ),
+        }
+    ]
+    assert [issue["code"] for issue in payload["validation"]["issues"]] == [
+        "PLAYER_FOUL_COUNT_MISMATCH"
+    ]
 
 
 def test_hint_and_data_uri_are_honored(client: TestClient, parser: FakeProtocolParser) -> None:

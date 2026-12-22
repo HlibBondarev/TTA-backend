@@ -112,7 +112,7 @@ BEGIN
       AND id IN ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f83', '6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f84')
       AND issoftdeleted = FALSE;
 
-    -- Waterpolo Event Definitions (11 Positive, 14 Negative)
+    -- Waterpolo Event Definitions (11 Positive, 15 Negative)
     INSERT INTO eventdefinitions (id, sportid, ownerid, name, shortname, ispositive, isshot, score, defaultposition, foulimpact, penaltydurationseconds, isteamevent, issoftdeleted, createdat) VALUES 
     -- Positive Actions (1..11)
     ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f57', wp_sport_id, NULL, 'Goal', 'G', true, true, 1, 1, 0, NULL, false, false, NOW()),
@@ -126,7 +126,7 @@ BEGIN
     ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f62', wp_sport_id, NULL, 'Sprint Won', 'SW', true, false, 0, 9, 0, NULL, false, false, NOW()),
     ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f63', wp_sport_id, NULL, 'Penalty Earned', 'PE', true, false, 0, 10, 0, NULL, false, false, NOW()),
     ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f85', wp_sport_id, NULL, 'Timeout', 'TA', true, false, 0, 11, 0, NULL, true, false, NOW()),
-    -- Negative Actions (1..14)
+    -- Negative Actions (1..15)
     ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f72', wp_sport_id, NULL, 'Goal', 'GC', false, true, 1, 1, 0, NULL, false, false, NOW()),
     ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f70', wp_sport_id, NULL, 'Missed Shot', 'MS', false, true, 0, 2, 0, NULL, false, false, NOW()),
     ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f64', wp_sport_id, NULL, 'Turnover', 'TO', false, false, 0, 3, 0, NULL, false, false, NOW()),
@@ -140,7 +140,8 @@ BEGIN
     ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f78', wp_sport_id, NULL, 'Sprint Lost', 'SL', false, false, 0, 11, 0, NULL, false, false, NOW()),
     ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f79', wp_sport_id, NULL, 'Penalty Committed', 'PC', false, false, 0, 12, 1, NULL, false, false, NOW()),
     ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f80', wp_sport_id, NULL, 'Red Card', 'RC', false, false, 0, 13, 2, NULL, false, false, NOW()),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f82', wp_sport_id, NULL, 'Own Goal', 'OG', false, true, 1, 14, 0, NULL, false, false, NOW())
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f82', wp_sport_id, NULL, 'Own Goal', 'OG', false, true, 1, 14, 0, NULL, false, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f86', wp_sport_id, NULL, 'Penalty Missed', 'PM', false, true, 0, 15, 0, NULL, false, false, NOW())
     ON CONFLICT (id) DO UPDATE SET
         name = EXCLUDED.name,
         shortname = EXCLUDED.shortname,

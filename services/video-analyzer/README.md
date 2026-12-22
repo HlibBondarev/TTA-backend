@@ -127,6 +127,8 @@ Invoke-RestMethod http://localhost:8000/health
 
 Reads a photo or scan of the handwritten FWP Ukraine score sheet (`ПРОТОКОЛ ГРИ`) with one Gemini Vision request, then checks the reading with deterministic Python rules. The result is a draft for a person to correct: mistakes on the sheet or in the reading never fail the request, they are listed in `validation` and mark the affected rows with `needsReview`.
 
+A landscape image at least 600 px wide is sent together with three zoomed crops in the same request: the left roster, the right roster and the lower center of the chronological table (#275). They make thin tally strokes and cramped bottom rows readable. The EXIF rotation of phone photos is applied before cropping. Smaller and portrait images are sent alone.
+
 `POST /v1/studio/protocol/parse` (synchronous, JSON body, `X-Internal-Api-Key` header):
 
 | Field | Meaning |
@@ -145,7 +147,7 @@ tta-video-analyzer parse-protocol --image .\protocol.jpg --snapshot .\studio_sna
 tta-video-analyzer parse-protocol --image .\protocol.jpg --match-id "<matchId>" --api-base-url "http://127.0.0.1:5000" --home-cap-color white
 ```
 
-It prints the cap colors, scores, checksums, issues and rows to review. Exit codes: `0` the protocol was read (also when checksums fail), `1` Gemini failed, `2` unusable input.
+It prints the cap colors, scores, checksums, issues, rows to review and unplaced roster hints. Exit codes: `0` the protocol was read (also when checksums fail), `1` Gemini failed, `2` unusable input.
 
 The four checksums (`validation.checksums`):
 
@@ -154,9 +156,16 @@ The four checksums (`validation.checksums`):
 | `clock_monotonic` | The clock counts down within each period, stays between `0:00` and the period duration, and periods never go back. Only the rows that break the order are flagged. |
 | `running_score_continuity` | Every goal raises the running score (always White-Blue) by one for the scoring team, and the period and final totals agree with the `РЕЗУЛЬТАТ` table. |
 | `player_goal_tallies` | Goals per player and period agree with the roster table. |
-| `player_foul_counts` | Personal fouls per player agree with the roster marks. A different total is an error, a different type (`X` / `П`) a warning. |
+| `player_foul_counts` | Personal fouls per player agree with the roster marks. A different total is an error, a different type (`X` / `П`) a warning. The boxes of a disqualified player (`ВЗ`, `БЗ`, `ЧК`) may be padded with marks up to `maxPersonalFouls` when the penalty fouls agree. If the penalty counts differ in such a filled row (`XXX`), the checksum reports a `PLAYER_FOUL_TYPE_MISMATCH` warning instead of a count error and keeps the surplus as an unplaced roster hint. |
 
 Other checks cover missing action codes, caps or colors, penalties without an outcome, actions after a disqualification, timeouts and caps missing from the lineup. A cap on several roster rows (`DUPLICATE_ROSTER_CAP`) fails both roster checksums. `validation.isValid` is `true` when there are no errors; warnings do not change it.
+
+Two fields help the reviewer with mistakes of the secretary. Neither changes the timeline or `validation`:
+
+- `unplacedRosterHints` lists players with more foul marks on the roster than foul rows on the timeline: `teamSide`, `capColor`, `capNumber`, `matchLineupId`, `kind` (`exclusion`, `penalty`, `disqualification`, or `foul` for mixed or illegible marks), `count` and `reason`. Such a foul has no period and no clock, so it never becomes an event. Duplicate roster caps and accepted padding give no hint.
+- `events[].suggestedActionCode` is `НР` for a row with an unreadable code and no score that directly follows a `П` row of the other team at the same clock. `actionCode` stays `UNKNOWN`, and the row keeps its error and `needsReview`.
+
+`НР` rows map to the system event `Penalty Missed` (`PM`).
 
 ---
 
@@ -311,7 +320,7 @@ Teams change ends at half-time (water polo: `endsSwapAfterPeriod = 2`), so the a
 2. Sprint line-up detection: the frames at +3/+5/+7 s after every `PeriodStart` are read from the local mezzanine by accurate seek (ffmpeg, no API call); tracked versus opponent cap-color pixel mass in the left and right water strips gives a score per period, and the periods are combined under the swap rule, weighted by score.
 3. Per-chunk Pass 1 directions break a line-up tie only; they never decide alone (a label vote picks the wrong side on v3).
 
-The verifier prompt states the resolved defended and attacked goal for each event's period, and the Pass 2 goalkeeper side gate uses it. After verification, period segmentation and the dead-time filter (which judges the verified labels, since its grace depends on the event type), an event whose absolute `poolZoneHint` (`left_goal`, `right_attack_zone`) contradicts the orientation is repaired: `Save` <-> `Shot on Goal`, `Goal` <-> `Goal` conceded, `Field Block` <-> `Shot Blocked`, `Penalty Earned` <-> `Penalty Committed` (#265), and a `Missed Shot` at the tracked team's own goal is dropped. Opposite-polarity goal twins within 1 s keep the twin consistent with the orientation. Each repair is listed in `diagnostics.orientation.repairs` and the repaired event carries `ORIENTATION_POLARITY_REPAIRED`. Without a resolved orientation, the draft warns `ORIENTATION_UNRESOLVED`, side-dependent logic keeps the Pass 1 behaviour and side-dependent events with an absolute zone are flagged for review.
+The verifier prompt states the resolved defended and attacked goal for each event's period, and the Pass 2 goalkeeper side gate uses it. After verification, period segmentation and the dead-time filter (which judges the verified labels, since its grace depends on the event type), an event whose absolute `poolZoneHint` (`left_goal`, `right_attack_zone`) contradicts the orientation is repaired: `Save` <-> `Shot on Goal`, `Goal` <-> `Goal` conceded, `Field Block` <-> `Shot Blocked`, `Penalty Earned` <-> `Penalty Committed` (#265), and a `Missed Shot` or `Penalty Missed` (#275) at the tracked team's own goal is dropped. Opposite-polarity goal twins within 1 s keep the twin consistent with the orientation. Each repair is listed in `diagnostics.orientation.repairs` and the repaired event carries `ORIENTATION_POLARITY_REPAIRED`. Without a resolved orientation, the draft warns `ORIENTATION_UNRESOLVED`, side-dependent logic keeps the Pass 1 behaviour and side-dependent events with an absolute zone are flagged for review.
 
 `replay-orientation` re-applies the orientation to an existing draft, fully offline:
 
@@ -328,7 +337,7 @@ Pass `--snapshot <MatchSnapshot.json>` to take relabel targets from the full sna
 
 The clip verifier runs in two phases: the anchors first, then (after a period segmentation of the verified anchors) the events with the resolved side of their own period.
 
-* **Relabel over drop.** The prompt asks for `relabel` whenever an allowed confusable counterpart fits the clip, and a `drop` that still names an allowed target is applied as that relabel. Confusable sets (UUID-keyed): `Shot on Goal` <-> `Shot Blocked` <-> `Missed Shot`, `Steal` <-> `Save`, `Goal` <-> `Goal` conceded, `Sprint Won` <-> `Sprint Lost`.
+* **Relabel over drop.** The prompt asks for `relabel` whenever an allowed confusable counterpart fits the clip, and a `drop` that still names an allowed target is applied as that relabel. Confusable sets (UUID-keyed): `Shot on Goal` <-> `Shot Blocked` <-> `Missed Shot` <-> `Penalty Missed`, `Steal` <-> `Save`, `Goal` <-> `Goal` conceded, `Sprint Won` <-> `Sprint Lost`.
 * **Per-role clip windows** (sport profile constants): goals t-3..t+12 s (the centre restart is visible), Steal / Save / Turnover / Bad Pass / Ball Under / Counter-attack Stopped / Sprint Won / Sprint Lost t-3..t+4 s, other events t-3..t+2 s; `PeriodStart` t-2..t+12 s, `StoppageStart` t-2..t+8 s (#211: the verifier sees whether play continues), `StoppageEnd` t-3..t+15 s, other anchors t-2..t+3 s. The logged clip budget lists the extra seconds of each anchor type against the generic window (`Anchor window deltas: StoppageStart N x +5.0s = ...`).
 * **Anchor re-timing.** A `StoppageEnd` or `PeriodStart` may get a `retime` verdict with a forward `retime_offset_sec`: at most 30 s, inside the clip and 0.5 s before the next anchor. An out-of-bounds retime keeps the anchor at its time, unverified and flagged (`VERIFIER_RETIME_REJECTED`). Stoppage ends of pairs shorter than 15 s (`STOPPAGE_END_POSSIBLY_EARLY`) are always sent, even above `VERIFIER_MAX_CANDIDATES`.
 * **Stoppage clock rule (#211).** The game clock stops only on a referee whistle for a goal, a team timeout, a penalty award, a technical delay (injury, lost cap, goal or equipment fix, referee review) or the end of a period. Free throws, corner throws, goal throws and exclusions never stop it. The rule is the profile's `StoppageClockRule`, rendered into both the Pass 1 and the verifier prompts. Those prompts also tell the real restart whistle (the ball put back in play) apart from call-back, substitution-hurry and premature whistles, and list the penalty and timeout cues. Every `StoppageStart` carries a `stoppage_reason` from one enum (`goal`, `timeout`, `penalty`, `technical`, `period_end`, `exclusion`, `free_throw`, `corner_throw`, `goal_throw`, `other_whistle`). A `StoppageStart` whose Pass 1 reason never stops the clock is ignored before pairing (`STOPPAGE_REASON_NOT_CLOCK_STOPPING`). One whose verifier reason never stops the clock is dropped even on a `keep` verdict, and its orphaned `StoppageEnd` is pruned. A kept start takes the verified reason. A missing reason (results from before #211) changes nothing.
@@ -376,7 +385,7 @@ The live-play contradiction is replayed only from saved verifier verdicts: witho
 Pass 1 deduplication merges only cross-chunk events with the same label and matching hints. Two cases therefore reach the draft twice: the same action seen twice in one chunk, and an action reported once with a relative zone (`opponent_goal_area`) and once with an absolute one (`right_goal_area`). A step after the goal-stoppage cross-check, and before goal back-tracking and goal linking, removes these duplicates:
 
 * **Same definition.** Two verified events of the same definition within 1.5 s are one action, across or within chunks.
-* **Shot outcomes.** `Shot on Goal` / `Shot Blocked` / `Missed Shot` within 1.5 s collapse to the better verdict.
+* **Shot outcomes.** `Shot on Goal` / `Shot Blocked` / `Missed Shot` / `Penalty Missed` within 1.5 s collapse to the better verdict.
 * **Save / Steal guard.** A goalkeeper `Save` and a field player's `Steal` of the rebound about 1 s later are two real actions. The pair collapses only when both events are in the same Pass 1 label-conflict group and at most 0.5 s apart. No other pair of different definitions is ever merged.
 * **Zones.** Relative zones are resolved through the side the tracked team defends in the event's period: `opponent_goal_*` is the attacked goal and `tracked_goal_*` the defended one. Events at different goals never merge. A relative zone whose side is unresolved matches only the same relative zone.
 
@@ -506,7 +515,7 @@ Known limits, left as follow-ups: a short gentle pass is below `MIN_RELEASE_SPEE
 
 Pass 1 times shots and goals 1.5-2.0 s late, at the impact, rebound or save rather than the ball release.
 
-- **Role windows.** The sport profile gives event definitions a Pass 2 window `Pass2Window(before_sec, after_sec)`, keyed by definition like the verifier `ClipWindow`s. In water polo, Shot on Goal, Shot Blocked, Missed Shot, Goal (scored and conceded) and Own Goal use `[t - 4.0 s, t + 1.5 s]`; every other event keeps `+-pass2WindowHalfSec`. Each role window logs the frames it extracted and the delta to the default window.
+- **Role windows.** The sport profile gives event definitions a Pass 2 window `Pass2Window(before_sec, after_sec)`, keyed by definition like the verifier `ClipWindow`s. In water polo, Shot on Goal, Shot Blocked, Missed Shot, Penalty Missed, Goal (scored and conceded) and Own Goal use `[t - 4.0 s, t + 1.5 s]`; every other event keeps `+-pass2WindowHalfSec`. Each role window logs the frames it extracted and the delta to the default window.
 - **Time anchoring.** Before actor matching, `pass2/time_anchoring.py` searches the role window for the ball release, using only the kept ball detections and the Pass 1 hint (the same `refine_event_time` the #183 re-ranking and the replay use). The anchored time re-centres the single-frame matcher's nearest frame and time penalty, its ball sub-window (`[t - 1.0 s, t + 0.5 s]`), the crop selection window and the debug overlay. Without a detectable release everything stays on the Pass 1 time. Ball samples that imply more than `MAX_BALL_SPEED` (1 frame diagonal per second) are detection jumps: they are never linked into a motion segment, so a spike can no longer be taken for the release. `PASS2_TIME_ANCHORING` (on by default) is independent of `PASS2_REFINED_ACTOR_MATCHING`. The draft's event times are unchanged.
 - **Full-window team classification.** Each tracklet is classified once from all its observations in the window (a cap colour cannot change within it), so the class no longer depends on the event time. The single-frame matcher and `frameEvidence` share that one result. Every frame is decoded at most once per window. The vote shares (`trackedShare`, `opponentShare`) are recorded, and a split vote (tracked share 0.3-0.7 over at least two observations) adds `TEAM_VOTE_MIXED` to the candidate's `team.diagnostics`, the track's `diagnostics` in `frameEvidence` and `matchedTracklet.teamDiagnostics`. It is a debug hint of a tracker ID switch, never a decision.
 - **Debug output.** `frameEvidence` records `pass2Window`, `pass1TimeSec`, `anchoredTimeSec` and `timeSource` (`BALL_RELEASE` or `PASS1`). These are optional keys of the version 2 block.

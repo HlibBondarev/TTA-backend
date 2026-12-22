@@ -105,6 +105,7 @@ def _shot_hint(
         wp.GOAL,
         wp.GOAL_CONCEDED,
         wp.OWN_GOAL,
+        wp.PENALTY_MISSED,
     ],
 )
 def test_shot_class_events_and_goals_use_the_asymmetric_role_window(definition_id) -> None:

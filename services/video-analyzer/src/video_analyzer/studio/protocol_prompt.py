@@ -12,6 +12,18 @@ Water Polo Federation (printed title: ПРОТОКОЛ ГРИ). The photo may be
 The match has {periods} regular periods of {minutes}:00 minutes. The game clock counts DOWN from \
 {minutes}:00 to 0:00 in every period.
 
+INPUT IMAGES
+- Image 1 is the full score sheet. It is authoritative for the layout: which table, side, block, \
+row and column a mark belongs to.
+- When additional zoomed images are attached, they show parts of the SAME sheet in more detail:
+  Image 2 zooms the LEFT (White) roster and the bottom-left result and timeout box.
+  Image 3 zooms the RIGHT (Blue) roster and the bottom-right timeout box.
+  Image 4 zooms the lower center of the chronological table.
+- Use the zoomed images to read thin tally marks and cramped bottom rows. Their edges cut through \
+neighbouring tables and rows: take the position of every row from Image 1.
+- Never duplicate rows across images: a row, mark or player visible in several images is one and \
+the same and is returned once.
+
 GENERAL RULES
 - Transcribe exactly what is written, even when it looks like a mistake of the secretary (clock \
 times that jump, a wrong score, a missing code). Never correct, reorder, merge or invent anything: \
@@ -32,8 +44,17 @@ roster (Сині шапочки). Keep the original spelling and alphabet.
 - `foul_marks` (Фоли): one item per personal foul mark, left to right: "X" = exclusion, "П" = \
 penalty, "CIRCLED_X" = an X inside a circle (disqualification), "ВЗ", "БЗ" or "ЧК" when these \
 letters are written, "UNKNOWN" for an illegible mark. Empty list when there is no mark.
+- Disqualified players (ВЗ, БЗ or a 3rd foul) are marked in different ways. The secretary may draw \
+one large oval around all 3 boxes of the player's Фоли row, not only around a single X, or pad the \
+remaining boxes with X up to XXX. When a large oval wraps the entire Фоли row around fewer than 3 \
+marks, return the last mark, and only the last one, as "CIRCLED_X": two X marks inside an oval are \
+["X", "CIRCLED_X"]. Return padded X marks as they are written.
 - `goals_by_period` (Голи по періодах): exactly {periods} integers for the columns 1 to {periods}, \
 each the number of tally marks in the cell. A blank cell is 0; null only when it is illegible.
+- Secretaries write thin vertical tally strokes (|) VERY CLOSE (2-4 px) to the left vertical \
+gridline of the narrow columns 1 to {periods}, to leave space for more goals. Inspect the left \
+inside edge of every cell on the zoomed roster images. A stroke hugging the left border is a goal \
+of THAT cell: never mistake it for the gridline and never shift it to an adjacent period.
 - `total_goals_by_period` (ВСЬОГО): the team's written goal totals per period, exactly {periods} \
 values, null for blank cells. Copy them, do not add the tallies up yourself.
 
@@ -45,6 +66,12 @@ start with `period_number` 1 and add 1 after every separator. A period may conti
 bottom of the left block to the top of the right block.
 - Include EVERY handwritten row, also cramped rows squeezed in at or below the bottom border. \
 Skip only completely empty rows.
+- Several cramped lines may share one printed cell or continue below the bottom border. Separate \
+them carefully, one event per handwritten line, and never invent a missing row.
+- In cramped rows check the color letter (Б or С) and the digits that are easily confused (3 and \
+5, 1 and 4, 2 and 4) against the same writer's other letters and digits. The countdown of the \
+neighbouring rows may only decide between two readings of an unclear digit, never change a clear \
+one.
 - `clock` (Час): countdown time formatted as "M:SS".
 - `cap_number` (Гравець): 1 to 15. A timeout has a dot (•) instead of a number: use null.
 - `cap_color` (Колір): "white" for Б, "blue" for С.
@@ -66,9 +93,17 @@ Blue, whichever team scored. Format "W-B", for example "1-0", "0-1" or "18-11". 
 4. RESULT TABLE (РЕЗУЛЬТАТ, bottom left) -> `score_summary.white` and `score_summary.blue`
 - `goals_by_period`: exactly {periods} values for the columns 1 to {periods}, null when blank.
 - `shootout_goals`: column п, null when blank or crossed out. `total_goals`: column ЗАГ.
-- `timeout_periods` (ТАЙМ-АУТ): the period number of every marked checkbox of the team, repeated \
-when a period has two marks. If the sheet has a second ТАЙМ-АУТ box at the bottom right, combine \
-both without counting the same timeout twice. Empty list when nothing is marked.
+- `timeout_periods` (ТАЙМ-АУТ): the period number of every timeout marked in the team's OWN box. \
+There are two boxes, one per team:
+  The BOTTOM-LEFT ТАЙМ-АУТ box (below the White roster, right side of РЕЗУЛЬТАТ) belongs to White: \
+`score_summary.white.timeout_periods`.
+  The BOTTOM-RIGHT ТАЙМ-АУТ box (below the Blue roster, right side of ПІДПИСИ) belongs to Blue: \
+`score_summary.blue.timeout_periods`.
+  The row 1 2 3 4 is the period header, not a mark. The marks (X) are written in the squares \
+directly underneath. When a team takes two timeouts in the same period, the second X may be \
+written directly BELOW THE BOTTOM BORDER of the box, under that period column: repeat the period \
+number, for example [4, 4].
+  Empty list when nothing is marked.
 - Copy the written numbers, do not calculate them.
 """
 

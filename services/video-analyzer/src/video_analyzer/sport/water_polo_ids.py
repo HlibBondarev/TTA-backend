@@ -32,7 +32,7 @@ SPRINT_WON = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f62")
 PENALTY_EARNED = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f63")
 TIMEOUT = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f85")
 
-# Negative system event definitions (14).
+# Negative system event definitions (15).
 GOAL_CONCEDED = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f72")
 TURNOVER = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f64")
 BAD_PASS = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f65")
@@ -47,6 +47,7 @@ SPRINT_LOST = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f78")
 PENALTY_COMMITTED = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f79")
 RED_CARD = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f80")
 OWN_GOAL = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f82")
+PENALTY_MISSED = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f86")
 
 POSITIVE_EVENT_DEFINITION_IDS: frozenset[EventDefinitionId] = frozenset(
     {
@@ -79,12 +80,13 @@ NEGATIVE_EVENT_DEFINITION_IDS: frozenset[EventDefinitionId] = frozenset(
         PENALTY_COMMITTED,
         RED_CARD,
         OWN_GOAL,
+        PENALTY_MISSED,
     }
 )
 SYSTEM_EVENT_DEFINITION_IDS: frozenset[EventDefinitionId] = (
     POSITIVE_EVENT_DEFINITION_IDS | NEGATIVE_EVENT_DEFINITION_IDS
 )
-"""Allowlist of the 25 water polo system event definitions."""
+"""Allowlist of the 26 water polo system event definitions."""
 
 GOAL_ROLE_EVENT_DEFINITION_IDS: frozenset[EventDefinitionId] = frozenset({GOAL, GOAL_CONCEDED})
 """Scored and conceded goals: never flagged ``isLeadToGoal`` (they are what a cause leads to)."""

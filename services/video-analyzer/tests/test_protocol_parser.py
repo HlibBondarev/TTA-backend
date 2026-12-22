@@ -8,17 +8,19 @@ import logging
 from io import BytesIO
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
-from PIL import Image
+from PIL import ExifTags, Image, ImageFile, ImageOps
 
 from tests.protocol_support import (
     image_base64,
     image_bytes,
     sheet_payload,
     studio_payload,
+    two_color_image,
 )
 from video_analyzer.config import Settings
 from video_analyzer.gemini.resilience import (
@@ -29,6 +31,7 @@ from video_analyzer.gemini.resilience import (
 from video_analyzer.studio import protocol_image
 from video_analyzer.studio.protocol_image import (
     ProtocolImageError,
+    build_protocol_detail_crops,
     decode_protocol_image,
     verify_protocol_image,
 )
@@ -167,6 +170,126 @@ def test_production_size_limit_is_15_mib() -> None:
     assert protocol_image.MAX_PROTOCOL_IMAGE_BYTES == 15 * 1024 * 1024
 
 
+# --------------------------------------------------------------------- detail crops
+
+RED = (255, 0, 0)
+BLUE = (0, 0, 255)
+BLACK = (0, 0, 0)
+WHITE = (255, 255, 255)
+SHEET_SIZE = (1000, 700)
+# Left roster, right roster, lower center: the fractions of the sheet in pixels.
+SHEET_CROP_SIZES = [(390, 455), (400, 455), (320, 329)]
+
+
+def _open_crops(data: bytes) -> list[Image.Image]:
+    crops = build_protocol_detail_crops(verify_protocol_image(data))
+    assert {crop.mime_type for crop in crops} <= {"image/jpeg"}
+    return [Image.open(BytesIO(crop.data)) for crop in crops]
+
+
+def _assert_color(image: Image.Image, position: tuple[int, int], color: tuple[int, ...]) -> None:
+    # JPEG does not keep colors exactly.
+    assert image.getpixel(position) == pytest.approx(color, abs=6)
+
+
+@pytest.mark.parametrize("image_format", ["JPEG", "PNG", "WEBP"])
+def test_landscape_sheet_yields_left_right_and_lower_center_crops(image_format: str) -> None:
+    left, right, center = _open_crops(two_color_image(SHEET_SIZE, image_format))
+
+    assert [crop.size for crop in (left, right, center)] == SHEET_CROP_SIZES
+    assert {crop.format for crop in (left, right, center)} == {"JPEG"}
+    _assert_color(left, (380, 10), RED)
+    _assert_color(right, (10, 10), BLUE)
+    # The center crop spans the middle of the sheet, at x = 500 - 330.
+    _assert_color(center, (150, 10), RED)
+    _assert_color(center, (190, 10), BLUE)
+
+
+def test_crops_of_a_rotated_phone_photo_are_upright() -> None:
+    data = two_color_image(SHEET_SIZE, is_rotated_photo=True)
+
+    # The pixels are stored as a portrait image; only the EXIF tag makes the sheet landscape.
+    assert Image.open(BytesIO(data)).size == (700, 1000)
+    left, right, center = _open_crops(data)
+    assert [crop.size for crop in (left, right, center)] == SHEET_CROP_SIZES
+    _assert_color(left, (200, 200), RED)
+    _assert_color(right, (200, 200), BLUE)
+    assert ExifTags.Base.Orientation not in left.getexif()
+
+
+def test_photo_that_is_portrait_only_after_the_rotation_is_not_cropped() -> None:
+    data = two_color_image((700, 1000), is_rotated_photo=True)
+
+    assert Image.open(BytesIO(data)).size == (1000, 700)
+    assert _open_crops(data) == []
+
+
+@pytest.mark.parametrize(
+    ("size", "crop_count"),
+    [((64, 48), 0), ((599, 400), 0), ((600, 400), 3), ((800, 800), 0), ((800, 1200), 0)],
+)
+def test_small_square_and_portrait_images_are_not_cropped(
+    size: tuple[int, int], crop_count: int
+) -> None:
+    assert len(_open_crops(two_color_image(size))) == crop_count
+
+
+@pytest.mark.parametrize(
+    ("stored_size", "orientation"),
+    [((700, 1000), 1), ((700, 1000), 3), *(((1000, 700), turned) for turned in (5, 6, 7, 8))],
+)
+def test_upright_portrait_photo_is_rejected_without_decoding_its_pixels(
+    stored_size: tuple[int, int], orientation: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exif = Image.Exif()
+    exif[ExifTags.Base.Orientation] = orientation
+    buffer = BytesIO()
+    Image.new("RGB", stored_size).save(buffer, format="JPEG", exif=exif)
+    photo = verify_protocol_image(buffer.getvalue())
+    decode, transpose = Mock(), Mock()
+    monkeypatch.setattr(ImageFile.ImageFile, "load", decode)
+    monkeypatch.setattr(ImageOps, "exif_transpose", transpose)
+
+    assert build_protocol_detail_crops(photo) == []
+
+    decode.assert_not_called()
+    transpose.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("mode", "transparent", "ink", "png_options"),
+    [
+        ("RGBA", (0, 0, 0, 0), (0, 0, 0, 255), {}),
+        ("LA", (0, 0), (0, 255), {}),
+        ("P", 0, 1, {"transparency": 0}),
+    ],
+)
+def test_black_ink_on_a_transparent_black_background_stays_readable(
+    mode: str, transparent: Any, ink: Any, png_options: dict[str, int]
+) -> None:
+    sheet = Image.new(mode, SHEET_SIZE, transparent)
+    sheet.paste(ink, (100, 400, 200, 500))
+    buffer = BytesIO()
+    sheet.save(buffer, format="PNG", **png_options)
+
+    left, right, center = _open_crops(buffer.getvalue())
+
+    # The left crop starts at y = 238, so the mark spans y = 162..262 in it.
+    _assert_color(left, (150, 212), BLACK)
+    for crop in (left, right, center):
+        _assert_color(crop, (10, 10), WHITE)
+
+
+@pytest.mark.parametrize("mode", ["RGBA", "P", "L", "1"])
+def test_images_of_other_color_modes_are_cropped_as_rgb(mode: str) -> None:
+    buffer = BytesIO()
+    Image.new(mode, SHEET_SIZE).save(buffer, format="PNG")
+
+    crops = _open_crops(buffer.getvalue())
+
+    assert [crop.mode for crop in crops] == ["RGB"] * len(SHEET_CROP_SIZES)
+
+
 # --------------------------------------------------------------------- Gemini request
 
 
@@ -191,6 +314,24 @@ def test_parse_sends_one_structured_vision_request_and_validates_the_result() ->
     assert config.response_schema == build_protocol_response_schema(genai_types)
     assert config.thinking_config.thinking_level == genai_types.ThinkingLevel.LOW
     assert config.automatic_function_calling.disable is True
+
+
+def test_landscape_sheet_and_its_crops_travel_in_one_request() -> None:
+    client = FakeGeminiClient()
+    data = two_color_image(SHEET_SIZE, "PNG")
+    request = _request("PNG", imageBase64=base64.b64encode(data).decode("ascii"))
+
+    _parser(client).parse(request)
+
+    assert len(client.calls) == 1
+    *image_parts, prompt = client.calls[0]["contents"]
+    crops = build_protocol_detail_crops(verify_protocol_image(data))
+    # The full sheet comes first and unchanged; the prompt describes the crops in this order.
+    assert [part.inline_data.data for part in image_parts] == [data, *(c.data for c in crops)]
+    assert [part.inline_data.mime_type for part in image_parts] == ["image/png"] + 3 * [
+        "image/jpeg"
+    ]
+    assert prompt == build_protocol_prompt(4, 8)
 
 
 def test_usage_and_cost_include_thinking_tokens() -> None:
@@ -348,8 +489,30 @@ def test_response_schema_has_no_defaults_and_matches_the_raw_models() -> None:
         '"UNKNOWN" = the cell is blank or illegible',
         "has a dot (•)",
         "РЕЗУЛЬТАТ",
-        "second ТАЙМ-АУТ box at the bottom right",
         "CIRCLED_X",
+        # Input images
+        "Image 1 is the full score sheet. It is authoritative for the layout",
+        "Image 2 zooms the LEFT (White) roster",
+        "Image 3 zooms the RIGHT (Blue) roster",
+        "Image 4 zooms the lower center of the chronological table",
+        "Never duplicate rows across images",
+        # Thin tallies, ovals and cramped rows
+        "thin vertical tally strokes (|) VERY CLOSE (2-4 px) to the left vertical gridline",
+        "never shift it to an adjacent period",
+        "one large oval around all 3 boxes of the player's Фоли row",
+        '["X", "CIRCLED_X"]',
+        "up to XXX",
+        "check the color letter (Б or С)",
+        "3 and 5, 1 and 4, 2 and 4",
+        "never invent a missing row",
+        # Timeout boxes
+        "BOTTOM-LEFT ТАЙМ-АУТ box (below the White roster, right side of РЕЗУЛЬТАТ) belongs to "
+        "White: `score_summary.white.timeout_periods`",
+        "BOTTOM-RIGHT ТАЙМ-АУТ box (below the Blue roster, right side of ПІДПИСИ) belongs to "
+        "Blue: `score_summary.blue.timeout_periods`",
+        "1 2 3 4 is the period header",
+        "BELOW THE BOTTOM BORDER",
+        "[4, 4]",
     ],
 )
 def test_prompt_explains_the_sheet(fragment: str) -> None:

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import ast
+import json
 import re
 from pathlib import Path
 from uuid import UUID
 
 import pytest
 
+from tests.support import SAMPLE_SNAPSHOT_PATH
 from video_analyzer.sport import water_polo_ids as wp
 from video_analyzer.sport.ids import EventDefinitionId, PositionId
 from video_analyzer.sport.profile import WaterPoloProfile
@@ -22,6 +24,12 @@ _POSITION_PATTERN = re.compile(r"\('([0-9a-f-]{36})',\s*wp_sport_id,\s*'([^']*)'
 _EVENT_PATTERN = re.compile(
     r"\('([0-9a-f-]{36})',\s*wp_sport_id,\s*NULL,\s*'([^']*)',\s*'([^']*)',\s*(true|false),"
 )
+_EVENT_ROW_PATTERN = re.compile(r"\('([0-9a-f-]{36})',\s*wp_sport_id,\s*NULL,\s*(.+), NOW\(\)\)")
+_SEED_COLUMNS = (
+    *("name", "shortName", "isPositive", "isShot", "score", "defaultPosition"),
+    *("foulImpact", "penaltyDurationSeconds", "isTeamEvent", "isSoftDeleted"),
+)
+_SQL_LITERALS = {"true": True, "false": False, "NULL": None}
 
 # Module constant -> seed ``shortname`` (unique within the water polo seed).
 _EVENT_CONSTANT_SHORT_NAMES: dict[str, str] = {
@@ -50,6 +58,7 @@ _EVENT_CONSTANT_SHORT_NAMES: dict[str, str] = {
     "PENALTY_COMMITTED": "PC",
     "RED_CARD": "RC",
     "OWN_GOAL": "OG",
+    "PENALTY_MISSED": "PM",
 }
 
 
@@ -64,6 +73,22 @@ def _seed_events() -> dict[str, tuple[UUID, bool]]:
     events = {short: (UUID(raw_id), polarity == "true") for raw_id, _, short, polarity in rows}
     assert len(events) == len(rows), "Seed short names must be unique per sport."
     return events
+
+
+def _sql_value(text: str) -> object:
+    if text in _SQL_LITERALS:
+        return _SQL_LITERALS[text]
+    return text.strip("'") if text.startswith("'") else int(text)
+
+
+def _seed_rows() -> dict[str, dict[str, object]]:
+    """Map seed event id -> all seeded columns, named like the .NET snapshot fields."""
+    return {
+        event_id: dict(
+            zip(_SEED_COLUMNS, map(_sql_value, columns.split(", ")), strict=True), id=event_id
+        )
+        for event_id, columns in _EVENT_ROW_PATTERN.findall(_seed_text())
+    }
 
 
 def _seed_position_ids_by_short_name() -> dict[str, UUID]:
@@ -86,7 +111,7 @@ def test_seed_event_allowlist_matches_the_water_polo_profile() -> None:
     negative = {event_id for event_id, is_positive in events.values() if not is_positive}
 
     assert len(positive) == 11
-    assert len(negative) == 14
+    assert len(negative) == 15
     assert wp.POSITIVE_EVENT_DEFINITION_IDS == positive
     assert wp.NEGATIVE_EVENT_DEFINITION_IDS == negative
     assert WaterPoloProfile().system_event_definition_ids == positive | negative
@@ -97,6 +122,39 @@ def test_seed_role_event_ids_match_their_named_constants(constant: str, short_na
     seed_id, _ = _seed_events()[short_name]
 
     assert getattr(wp, constant) == seed_id
+
+
+def test_sample_snapshot_carries_the_seeded_definitions_field_by_field() -> None:
+    snapshot = json.loads(SAMPLE_SNAPSHOT_PATH.read_text(encoding="utf-8"))["eventDefinitions"]
+    seeded = _seed_rows()
+
+    assert len(snapshot) == len(seeded) == len(wp.SYSTEM_EVENT_DEFINITION_IDS)
+    for definition in snapshot:
+        row = seeded[definition["id"]]
+        assert definition == {field: row[field] for field in definition}
+
+
+def test_shot_event_ids_are_the_seeded_shot_definitions() -> None:
+    shots = {UUID(event_id) for event_id, row in _seed_rows().items() if row["isShot"]}
+
+    assert WaterPoloProfile().shot_event_ids == shots
+
+
+def test_penalty_missed_is_seeded_as_an_unscored_shot_without_a_foul() -> None:
+    assert _seed_rows()[str(wp.PENALTY_MISSED)] == {
+        "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f86",
+        "name": "Penalty Missed",
+        "shortName": "PM",
+        "isPositive": False,
+        "isShot": True,
+        "score": 0,
+        "defaultPosition": 15,
+        "foulImpact": 0,
+        "penaltyDurationSeconds": None,
+        "isTeamEvent": False,
+        "isSoftDeleted": False,
+    }
+    assert WaterPoloProfile().event_polarity(wp.PENALTY_MISSED) is False
 
 
 def test_every_role_id_is_a_system_event_definition() -> None:

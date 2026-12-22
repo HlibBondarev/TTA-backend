@@ -120,6 +120,11 @@ Every implementation PR follows the repository rules and workflows in [`.agents/
   3. Per-player per-period goal tallies against roster goal columns.
   4. Per-player foul counts (`В` [Exclusion], `П` [Penalty]) against roster `X`/`П` foul marks.
 
+#### PR 3.1b — `Penalty Missed`, Multi-Crop OCR & Secretary-Error Hints (`#275`)
+- Add the default negative system event **`Penalty Missed` (`PM`, `isShot = true`, `score = 0`, `foulImpact = 0`)** and map protocol `НР` rows to it.
+- Send three zoomed crops (left roster, right roster, lower center timeline) with the full sheet in the same single Gemini Vision request, and clarify the `ТАЙМ-АУТ` boxes, thin `|` tallies, `Фоли` ovals and cramped rows in the prompt.
+- Return roster fouls without a timeline row as `unplacedRosterHints` for the video alignment of PR 3.3, accept `XXX` padding of disqualified players, and suggest `НР` (`suggestedActionCode`) for an unreadable row after an opposing `П`.
+
 #### PR 3.2 — Multi-Clip Period Stitcher, Disk Project Store & `6.2K Loupe`
 - Persist local project state on disk (`studio_project.json` inside the match workspace folder) so work survives restarts.
 - Accept period-mapped video files (including multi-part or truncated period clips) and build a unified `match_review_1080p.mp4` (`H.264`, served with HTTP Range streaming) plus a `SegmentMap` mapping stitched `videoTimeSec` back to native source `.MOV` files and offsets.
