@@ -156,7 +156,7 @@ The four checksums (`validation.checksums`):
 | `clock_monotonic` | The clock counts down within each period, stays between `0:00` and the period duration, and periods never go back. Only the rows that break the order are flagged. |
 | `running_score_continuity` | Every goal raises the running score (always White-Blue) by one for the scoring team, and the period and final totals agree with the `РЕЗУЛЬТАТ` table. |
 | `player_goal_tallies` | Goals per player and period agree with the roster table. |
-| `player_foul_counts` | Personal fouls per player agree with the roster marks. A different total is an error, a different type (`X` / `П`) a warning. The boxes of a disqualified player (`ВЗ`, `БЗ`, `ЧК`) may be padded with marks up to `maxPersonalFouls` when the penalty fouls agree. |
+| `player_foul_counts` | Personal fouls per player agree with the roster marks. A different total is an error, a different type (`X` / `П`) a warning. The boxes of a disqualified player (`ВЗ`, `БЗ`, `ЧК`) may be padded with marks up to `maxPersonalFouls` when the penalty fouls agree. If the penalty counts differ in such a filled row (`XXX`), the checksum reports a `PLAYER_FOUL_TYPE_MISMATCH` warning instead of a count error and keeps the surplus as an unplaced roster hint. |
 
 Other checks cover missing action codes, caps or colors, penalties without an outcome, actions after a disqualification, timeouts and caps missing from the lineup. A cap on several roster rows (`DUPLICATE_ROSTER_CAP`) fails both roster checksums. `validation.isValid` is `true` when there are no errors; warnings do not change it.
 

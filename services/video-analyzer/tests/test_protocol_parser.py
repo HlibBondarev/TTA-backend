@@ -8,11 +8,12 @@ import logging
 from io import BytesIO
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
-from PIL import ExifTags, Image
+from PIL import ExifTags, Image, ImageFile, ImageOps
 
 from tests.protocol_support import (
     image_base64,
@@ -173,6 +174,8 @@ def test_production_size_limit_is_15_mib() -> None:
 
 RED = (255, 0, 0)
 BLUE = (0, 0, 255)
+BLACK = (0, 0, 0)
+WHITE = (255, 255, 255)
 SHEET_SIZE = (1000, 700)
 # Left roster, right roster, lower center: the fractions of the sheet in pixels.
 SHEET_CROP_SIZES = [(390, 455), (400, 455), (320, 329)]
@@ -229,6 +232,52 @@ def test_small_square_and_portrait_images_are_not_cropped(
     size: tuple[int, int], crop_count: int
 ) -> None:
     assert len(_open_crops(two_color_image(size))) == crop_count
+
+
+@pytest.mark.parametrize(
+    ("stored_size", "orientation"),
+    [((700, 1000), 1), ((700, 1000), 3), *(((1000, 700), turned) for turned in (5, 6, 7, 8))],
+)
+def test_upright_portrait_photo_is_rejected_without_decoding_its_pixels(
+    stored_size: tuple[int, int], orientation: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exif = Image.Exif()
+    exif[ExifTags.Base.Orientation] = orientation
+    buffer = BytesIO()
+    Image.new("RGB", stored_size).save(buffer, format="JPEG", exif=exif)
+    photo = verify_protocol_image(buffer.getvalue())
+    decode, transpose = Mock(), Mock()
+    monkeypatch.setattr(ImageFile.ImageFile, "load", decode)
+    monkeypatch.setattr(ImageOps, "exif_transpose", transpose)
+
+    assert build_protocol_detail_crops(photo) == []
+
+    decode.assert_not_called()
+    transpose.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("mode", "transparent", "ink", "png_options"),
+    [
+        ("RGBA", (0, 0, 0, 0), (0, 0, 0, 255), {}),
+        ("LA", (0, 0), (0, 255), {}),
+        ("P", 0, 1, {"transparency": 0}),
+    ],
+)
+def test_black_ink_on_a_transparent_black_background_stays_readable(
+    mode: str, transparent: Any, ink: Any, png_options: dict[str, int]
+) -> None:
+    sheet = Image.new(mode, SHEET_SIZE, transparent)
+    sheet.paste(ink, (100, 400, 200, 500))
+    buffer = BytesIO()
+    sheet.save(buffer, format="PNG", **png_options)
+
+    left, right, center = _open_crops(buffer.getvalue())
+
+    # The left crop starts at y = 238, so the mark spans y = 162..262 in it.
+    _assert_color(left, (150, 212), BLACK)
+    for crop in (left, right, center):
+        _assert_color(crop, (10, 10), WHITE)
 
 
 @pytest.mark.parametrize("mode", ["RGBA", "P", "L", "1"])

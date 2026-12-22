@@ -42,6 +42,12 @@ _MIN_CROPPABLE_WIDTH_PX = 600
 _DETAIL_CROP_QUALITY = 92
 _DETAIL_CROP_FORMAT = "JPEG"
 _DETAIL_CROP_COLOR_MODE = "RGB"
+_TRANSPARENT_COLOR_MODE = "RGBA"
+_ALPHA_CHANNEL = "A"
+_WHITE_BACKGROUND_RGB = (255, 255, 255)
+_EXIF_ORIENTATION_TAG = 274
+# These orientations turn the stored pixels by 90 degrees.
+_SIDEWAYS_EXIF_ORIENTATIONS = frozenset({5, 6, 7, 8})
 _LEFT_ROSTER_BOX: FractionBox = (0.00, 0.34, 0.39, 0.99)
 _RIGHT_ROSTER_BOX: FractionBox = (0.60, 0.34, 1.00, 0.99)
 _LOWER_TIMELINE_BOX: FractionBox = (0.33, 0.48, 0.65, 0.95)
@@ -154,12 +160,32 @@ def build_protocol_detail_crops(image: ProtocolImage) -> list[ProtocolImage]:
         table, in this order. Empty for a small or non-landscape image.
     """
     with Image.open(BytesIO(image.data), formats=_PILLOW_DECODERS) as source:
-        upright = ImageOps.exif_transpose(source)
-        width, height = upright.size
+        width, height = _upright_size(source)
         if width < _MIN_CROPPABLE_WIDTH_PX or width <= height:
             return []
-        sheet = upright.convert(_DETAIL_CROP_COLOR_MODE)
+        sheet = _flatten(ImageOps.exif_transpose(source))
     return [_crop_detail(sheet, box) for box in _DETAIL_CROP_BOXES]
+
+
+def _upright_size(source: Image.Image) -> tuple[int, int]:
+    """Size after the EXIF rotation, read from the metadata.
+
+    Pillow decodes the pixels here only for a PNG without EXIF data ahead of them.
+    """
+    width, height = source.size
+    if source.getexif().get(_EXIF_ORIENTATION_TAG) in _SIDEWAYS_EXIF_ORIENTATIONS:
+        return height, width
+    return width, height
+
+
+def _flatten(upright: Image.Image) -> Image.Image:
+    """Convert to RGB; transparent areas become white, so black ink on them stays readable."""
+    if not upright.has_transparency_data:
+        return upright.convert(_DETAIL_CROP_COLOR_MODE)
+    rgba = upright.convert(_TRANSPARENT_COLOR_MODE)
+    sheet = Image.new(_DETAIL_CROP_COLOR_MODE, rgba.size, _WHITE_BACKGROUND_RGB)
+    sheet.paste(rgba, mask=rgba.getchannel(_ALPHA_CHANNEL))
+    return sheet
 
 
 def _crop_detail(sheet: Image.Image, box: FractionBox) -> ProtocolImage:
