@@ -37,7 +37,8 @@ public static class CreateTimeAnchorsCommandExtensions
         {
             DateTimeKind.Unspecified => DateTime.SpecifyKind(req.Timestamp, DateTimeKind.Utc),
             _ => req.Timestamp.ToUniversalTime()
-        }
+        },
+        VideoTimeSec = req.VideoTimeSec
     };
 
     /// <summary>

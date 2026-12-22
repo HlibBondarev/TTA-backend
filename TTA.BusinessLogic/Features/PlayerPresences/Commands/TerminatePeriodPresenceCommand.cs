@@ -9,8 +9,10 @@ namespace TTA.BusinessLogic.Features.PlayerPresences.Commands;
 /// <param name="PeriodNumber">The relative match period sequence number being terminated.</param>
 /// <param name="PlayerLineupIds">The explicit collection of match lineup identifiers to target for presence termination.</param>
 /// <param name="TimeOut">The client-generated UTC timestamp marking when players left the field.</param>
+/// <param name="TimeOutVideoSec">The optional offset in seconds on the match review video at which all listed players left the field.</param>
 public record TerminatePeriodPresenceCommand(
     Guid MatchId,
     int PeriodNumber,
     IEnumerable<Guid> PlayerLineupIds,
-    DateTime TimeOut) : IRequest;
+    DateTime TimeOut,
+    double? TimeOutVideoSec = null) : IRequest;

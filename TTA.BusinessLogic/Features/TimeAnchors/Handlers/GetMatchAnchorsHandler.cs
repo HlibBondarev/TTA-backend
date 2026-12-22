@@ -41,7 +41,8 @@ public class GetMatchAnchorsHandler(
                 TeamId: a.TeamId,
                 PeriodNumber: a.PeriodNumber,
                 Type: a.Type,
-                Timestamp: a.Timestamp
+                Timestamp: a.Timestamp,
+                VideoTimeSec: a.VideoTimeSec
             )).ToList();
 
         _logger.LogInformation("Successfully retrieved {Count} time anchors for Match {MatchId}.", response.Count, request.MatchId);

@@ -89,7 +89,9 @@ public class GetGameEventByIdHandlerTests
             PlayerName: "John Doe",
             PlayerNumber: 10,
             TeamId: Guid.NewGuid(),
-            TeamName: "Warriors"
+            TeamName: "Warriors",
+            IsNormalizedTimeLocked: true,
+            VideoTimeSec: 1021.4
         );
 
         _gameEventRepositoryMock
@@ -101,6 +103,8 @@ public class GetGameEventByIdHandlerTests
 
         // Assert
         result.Should().NotBeNull();
+        result.IsNormalizedTimeLocked.Should().BeTrue();
+        result.VideoTimeSec.Should().Be(1021.4);
         result.Id.Should().Be(eventId);
         result.EventName.Should().Be("Goal");
         result.Score.Should().Be(1);

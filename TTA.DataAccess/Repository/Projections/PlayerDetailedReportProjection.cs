@@ -18,6 +18,8 @@
 /// <param name="LocationY">The optional position along the field width on a 0.00 to 100.00 percentage scale (0 = left sideline, 100 = right sideline, facing the direction of attack).</param>
 /// <param name="ShotLocationX">The optional horizontal position across the full shot map SVG canvas on a 0.00 to 100.00 percentage scale, left (0) to right (100).</param>
 /// <param name="ShotLocationY">The optional vertical position across the full shot map SVG canvas on a 0.00 to 100.00 percentage scale, measured bottom-up (0 = bottom baseline such as the water surface, 100 = top edge above the crossbar).</param>
+/// <param name="IsNormalizedTimeLocked">Indicates whether <paramref name="NormalizedMatchTime"/> is authoritative (taken from the official protocol) and is never overwritten by match time normalization; null when the row has no event.</param>
+/// <param name="VideoTimeSec">The optional offset of the event in real ("dirty") seconds on the match review video, if present.</param>
 public record PlayerDetailedReportProjection(
     Guid MatchLineupId,
     string FirstName,
@@ -33,5 +35,7 @@ public record PlayerDetailedReportProjection(
     decimal? LocationX,
     decimal? LocationY,
     decimal? ShotLocationX,
-    decimal? ShotLocationY
+    decimal? ShotLocationY,
+    bool? IsNormalizedTimeLocked = null,
+    double? VideoTimeSec = null
 );

@@ -29,6 +29,7 @@ public record MatchAnalysisSnapshotResponse(
 /// <param name="Temperature">The optional recorded temperature.</param>
 /// <param name="HomeScore">The optional home team score.</param>
 /// <param name="GuestScore">The optional guest team score.</param>
+/// <param name="ReviewVideoUrl">The optional location of the match review video.</param>
 public record MatchAnalysisMatchResponse(
     Guid Id,
     Guid TournamentId,
@@ -38,7 +39,8 @@ public record MatchAnalysisMatchResponse(
     string? Venue,
     double? Temperature,
     int? HomeScore,
-    int? GuestScore);
+    int? GuestScore,
+    string? ReviewVideoUrl = null);
 
 /// <summary>
 /// Participating teams of a match analysis snapshot.

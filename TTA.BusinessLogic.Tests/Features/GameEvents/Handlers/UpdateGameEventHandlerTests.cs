@@ -399,4 +399,79 @@ public class UpdateGameEventHandlerTests
         => _gameEventRepositoryMock.Verify(
             r => r.UpsertAsync(It.IsAny<Guid>(), It.IsAny<IEnumerable<GameEvent>>(), It.IsAny<Guid?>(), It.IsAny<CancellationToken>()),
             Times.Never);
+
+    /// <summary>
+    /// Verifies that an update that omits the video timecode, the clean time and its lock keeps the stored values,
+    /// so clients that do not know these fields never erase protocol data.
+    /// </summary>
+    [Fact]
+    public async Task Handle_Should_PreserveVideoTimecodeAndLock_When_CommandOmitsThem()
+    {
+        // Arrange
+        var command = CreateCommand();
+        var existingEvent = ArrangeLockedEvent(command);
+
+        // Act
+        await _handler.Handle(command, CancellationToken.None);
+
+        // Assert
+        existingEvent.VideoTimeSec.Should().Be(100.5);
+        existingEvent.NormalizedMatchTime.Should().Be(TimeSpan.FromSeconds(90));
+        existingEvent.IsNormalizedTimeLocked.Should().BeTrue();
+        VerifyUpsertedOnce(command.MatchId, existingEvent);
+    }
+
+    /// <summary>
+    /// Verifies that provided video timecode, clean time and lock values replace the stored ones, including an explicit unlock.
+    /// </summary>
+    [Fact]
+    public async Task Handle_Should_ReplaceVideoTimecodeAndLock_When_CommandProvidesThem()
+    {
+        // Arrange
+        var command = CreateCommand() with
+        {
+            VideoTimeSec = 0,
+            NormalizedMatchTime = TimeSpan.Zero,
+            IsNormalizedTimeLocked = false
+        };
+        var existingEvent = ArrangeLockedEvent(command);
+
+        // Act
+        await _handler.Handle(command, CancellationToken.None);
+
+        // Assert
+        existingEvent.VideoTimeSec.Should().Be(0);
+        existingEvent.NormalizedMatchTime.Should().Be(TimeSpan.Zero);
+        existingEvent.IsNormalizedTimeLocked.Should().BeFalse();
+        VerifyUpsertedOnce(command.MatchId, existingEvent);
+    }
+
+    /// <summary>
+    /// Arranges a valid update of a stored protocol-locked event that has a video timecode.
+    /// </summary>
+    /// <param name="command">The update command.</param>
+    /// <returns>The arranged existing event.</returns>
+    private GameEvent ArrangeLockedEvent(UpdateGameEventCommand command)
+    {
+        var existingEvent = ArrangeExistingEvent(command, command.MatchLineupId);
+        existingEvent.VideoTimeSec = 100.5;
+        existingEvent.NormalizedMatchTime = TimeSpan.FromSeconds(90);
+        existingEvent.IsNormalizedTimeLocked = true;
+        ArrangeMatchLineups(command.MatchId, (command.MatchLineupId, Guid.NewGuid()));
+        ArrangeUpsertReturns(command.MatchId, existingEvent);
+
+        return existingEvent;
+    }
+
+    /// <summary>
+    /// Verifies that exactly the given event was persisted once within the match scope.
+    /// </summary>
+    /// <param name="matchId">The target match identifier.</param>
+    /// <param name="gameEvent">The expected persisted event.</param>
+    private void VerifyUpsertedOnce(Guid matchId, GameEvent gameEvent)
+        => _gameEventRepositoryMock.Verify(r => r.UpsertAsync(
+            matchId,
+            It.Is<IEnumerable<GameEvent>>(events => ReferenceEquals(events.Single(), gameEvent)),
+            It.IsAny<Guid?>(),
+            It.IsAny<CancellationToken>()), Times.Once);
 }

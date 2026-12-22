@@ -336,4 +336,52 @@ public class SyncMatchBatchHandlerTests
             It.IsAny<IEnumerable<PlayerPresence>>(),
             cts.Token), Times.Once);
     }
+
+    /// <summary>
+    /// Verifies that video timecodes and protocol-locked clean time of all batch items reach the repository.
+    /// </summary>
+    [Fact]
+    public async Task Handle_Should_MapVideoTimecodesAndLockedTime_When_BatchCarriesThem()
+    {
+        // Arrange
+        var match = new Match { Id = Guid.NewGuid(), HomeTeamId = HomeTeamId, GuestTeamId = GuestTeamId };
+        var now = DateTime.UtcNow;
+        var batchRequest = new MatchSyncBatchRequest(
+            Events:
+            [
+                new CreateGameEventRequest(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 1, now, false,
+                    VideoTimeSec: 70.5, NormalizedMatchTime: TimeSpan.FromSeconds(55), IsNormalizedTimeLocked: true)
+            ],
+            Anchors: [new CreateTimeAnchorRequest(Guid.NewGuid(), HomeTeamId, 1, TimeAnchorType.PeriodStart, now, VideoTimeSec: 3.5)],
+            Presences: [new CreatePlayerPresenceRequest(Guid.NewGuid(), Guid.NewGuid(), 1, now, null, TimeInVideoSec: 3.5, TimeOutVideoSec: 90)]);
+
+        _matchRepositoryMock
+            .Setup(r => r.GetByIdAsync(match.Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(match);
+
+        _matchRepositoryMock
+            .Setup(r => r.SyncMatchBatchAsync(
+                match.Id,
+                It.IsAny<IEnumerable<GameEvent>>(),
+                It.IsAny<IEnumerable<TimeAnchor>>(),
+                It.IsAny<IEnumerable<PlayerPresence>>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new MatchSyncBatchProjection([], [], []));
+
+        // Act
+        await _handler.Handle(new SyncMatchBatchCommand(match.Id, batchRequest), CancellationToken.None);
+
+        // Assert
+        _matchRepositoryMock.Verify(r => r.SyncMatchBatchAsync(
+            match.Id,
+            It.Is<IEnumerable<GameEvent>>(events =>
+                events.Single().VideoTimeSec == 70.5 &&
+                events.Single().NormalizedMatchTime == TimeSpan.FromSeconds(55) &&
+                events.Single().IsNormalizedTimeLocked),
+            It.Is<IEnumerable<TimeAnchor>>(anchors => anchors.Single().VideoTimeSec == 3.5),
+            It.Is<IEnumerable<PlayerPresence>>(presences =>
+                presences.Single().TimeInVideoSec == 3.5 &&
+                presences.Single().TimeOutVideoSec == 90),
+            It.IsAny<CancellationToken>()), Times.Once);
+    }
 }

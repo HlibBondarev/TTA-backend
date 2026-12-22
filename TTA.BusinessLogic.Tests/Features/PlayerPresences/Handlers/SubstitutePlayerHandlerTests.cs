@@ -480,4 +480,41 @@ public class SubstitutePlayerHandlerTests
             It.IsAny<PlayerPresence>(),
             It.IsAny<PlayerPresence>(),
             It.IsAny<CancellationToken>()), Times.Never);
+
+    /// <summary>
+    /// Verifies that the video offset of the substitution closes the outgoing presence and opens the incoming one.
+    /// </summary>
+    /// <param name="videoSec">The video offset supplied by the client, or <c>null</c> when it is omitted.</param>
+    [Theory]
+    [InlineData(312.75)]
+    [InlineData(null)]
+    public async Task Handle_Should_ApplyVideoOffsetToBothPlayers_When_SubstitutionIsRecorded(double? videoSec)
+    {
+        // Arrange
+        var command = CreateCommand() with { SubstitutionVideoSec = videoSec };
+        ArrangeMatch(command.MatchId);
+
+        _playerPresenceRepositoryMock
+            .Setup(r => r.GetMatchPresenceAsync(command.MatchId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(
+            [
+                new PlayerPresence
+                {
+                    Id = Guid.NewGuid(),
+                    MatchLineupId = command.PlayerOutLineupId,
+                    PeriodNumber = command.PeriodNumber,
+                    TimeIn = command.SubstitutionTime.AddMinutes(-10),
+                    TimeInVideoSec = 5
+                }
+            ]);
+
+        // Act
+        await _handler.Handle(command, CancellationToken.None);
+
+        // Assert
+        _playerPresenceRepositoryMock.Verify(r => r.RecordSubstitutionAsync(
+            It.Is<PlayerPresence>(p => p.TimeInVideoSec == 5 && p.TimeOutVideoSec == videoSec),
+            It.Is<PlayerPresence>(p => p.TimeInVideoSec == videoSec && p.TimeOutVideoSec == null),
+            It.IsAny<CancellationToken>()), Times.Once);
+    }
 }

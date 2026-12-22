@@ -70,4 +70,10 @@ public static class SqlParameters
 
     /// <summary>Parameter name for the team-level event flag.</summary>
     public const string IsTeamEvent = "p_is_team_event";
+
+    /// <summary>Parameter name for the offset (seconds) on the review video at which players entered the field.</summary>
+    public const string TimeInVideoSec = "p_time_in_video_sec";
+
+    /// <summary>Parameter name for the offset (seconds) on the review video at which players left the field.</summary>
+    public const string TimeOutVideoSec = "p_time_out_video_sec";
 }

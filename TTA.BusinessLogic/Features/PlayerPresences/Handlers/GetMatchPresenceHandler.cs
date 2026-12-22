@@ -51,7 +51,9 @@ public class GetMatchPresenceHandler(
             MatchLineupId: p.MatchLineupId,
             PeriodNumber: p.PeriodNumber,
             TimeIn: p.TimeIn,
-            TimeOut: p.TimeOut
+            TimeOut: p.TimeOut,
+            TimeInVideoSec: p.TimeInVideoSec,
+            TimeOutVideoSec: p.TimeOutVideoSec
         )).ToList();
 
         _logger.LogInformation("Successfully retrieved {Count} presence records for Match {MatchId}.", response.Count, request.MatchId);

@@ -21,12 +21,14 @@ public record PlayerDetailedMatchReportResponse(
 /// <param name="IsPositive">Indicates whether the event is positive or negative.</param>
 /// <param name="PeriodNumber">The period number during which the event occurred.</param>
 /// <param name="EventTimestamp">The absolute UTC timestamp of the event.</param>
-/// <param name="NormalizedMatchTime">The elapsed clean time from the start of the event's <paramref name="PeriodNumber"/> (period-scoped, not match-scoped): 00:00:00 up to the configured period duration, computed server-side from the team's period time anchors.</param>
+/// <param name="NormalizedMatchTime">The elapsed clean time from the start of the event's <paramref name="PeriodNumber"/> (period-scoped, not match-scoped): 00:00:00 up to the configured period duration, computed server-side from the team's period time anchors, or taken from the official protocol when <paramref name="IsNormalizedTimeLocked"/> is <c>true</c>.</param>
 /// <param name="IsLeadToGoal">Indicates whether the event led to a goal.</param>
 /// <param name="LocationX">The optional position along the field length on a 0.00 to 100.00 percentage scale (0 = own goal line, 100 = opponent goal line, i.e. the direction of attack).</param>
 /// <param name="LocationY">The optional position along the field width on a 0.00 to 100.00 percentage scale (0 = left sideline, 100 = right sideline, facing the direction of attack).</param>
 /// <param name="ShotLocationX">The optional horizontal position across the full shot map SVG canvas on a 0.00 to 100.00 percentage scale, left (0) to right (100).</param>
 /// <param name="ShotLocationY">The optional vertical position across the full shot map SVG canvas on a 0.00 to 100.00 percentage scale, measured bottom-up (0 = bottom baseline such as the water surface, 100 = top edge above the crossbar).</param>
+/// <param name="IsNormalizedTimeLocked">Indicates whether <paramref name="NormalizedMatchTime"/> is authoritative (taken from the official protocol) and is never overwritten by match time normalization.</param>
+/// <param name="VideoTimeSec">The optional offset of the event in real ("dirty") seconds on the match review video.</param>
 public record PlayerDetailedEventResponse(
     string EventName,
     bool IsPositive,
@@ -37,5 +39,7 @@ public record PlayerDetailedEventResponse(
     decimal? LocationX,
     decimal? LocationY,
     decimal? ShotLocationX,
-    decimal? ShotLocationY
+    decimal? ShotLocationY,
+    bool IsNormalizedTimeLocked = false,
+    double? VideoTimeSec = null
 );

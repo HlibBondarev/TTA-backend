@@ -11,10 +11,12 @@ namespace TTA.BusinessLogic.Features.TimeAnchors.DTOs;
 /// <param name="PeriodNumber">The match period number when the anchor was created.</param>
 /// <param name="Type">The specific type of the time anchor (e.g., PeriodStart).</param>
 /// <param name="Timestamp">The UTC date and time when the anchor occurred.</param>
+/// <param name="VideoTimeSec">The optional offset of the anchor in real ("dirty") seconds on the match review video.</param>
 public record TimeAnchorResponse(
     Guid Id,
     Guid MatchId,
     Guid TeamId,
     int PeriodNumber,
     TimeAnchorType Type,
-    DateTime Timestamp);
+    DateTime Timestamp,
+    double? VideoTimeSec = null);

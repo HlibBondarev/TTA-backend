@@ -8,9 +8,13 @@
 /// <param name="PeriodNumber">The period number during which the presence interval occurred.</param>
 /// <param name="TimeIn">The client-side UTC timestamp when the player entered the field.</param>
 /// <param name="TimeOut">The client-side UTC timestamp when the player left the field (null if active at recording time).</param>
+/// <param name="TimeInVideoSec">The optional offset in seconds on the match review video at which the player entered the field.</param>
+/// <param name="TimeOutVideoSec">The optional offset in seconds on the match review video at which the player left the field.</param>
 public record CreatePlayerPresenceRequest(
     Guid Id,
     Guid MatchLineupId,
     int PeriodNumber,
     DateTime TimeIn,
-    DateTime? TimeOut);
+    DateTime? TimeOut,
+    double? TimeInVideoSec = null,
+    double? TimeOutVideoSec = null);

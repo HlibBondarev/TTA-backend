@@ -1,5 +1,4 @@
 ﻿using MediatR;
-using TTA.BusinessLogic.Features.GameEvents.DTOs;
 using TTA.BusinessLogic.Features.Matches.DTOs;
 using TTA.BusinessLogic.Features.PlayerPresences.DTOs;
 using TTA.DataAccess.Models;
@@ -17,33 +16,12 @@ public record SyncMatchBatchCommand(
 
 /// <summary>
 /// Extension methods for mapping DTOs to domain models during batch sync.
-/// Time anchor requests are mapped by the shared
+/// Game event and time anchor requests are mapped by the shared
+/// <see cref="TTA.BusinessLogic.Features.GameEvents.Commands.CreateGameEventsCommandExtensions"/> and
 /// <see cref="TTA.BusinessLogic.Features.TimeAnchors.Commands.CreateTimeAnchorsCommandExtensions"/> extensions.
 /// </summary>
 public static class SyncMatchBatchCommandExtensions
 {
-    /// <summary>
-    /// Maps a <see cref="CreateGameEventRequest"/> to a <see cref="GameEvent"/> domain model with UTC normalization, spatial coordinates, and shot coordinates.
-    /// </summary>
-    public static GameEvent ToModel(this CreateGameEventRequest req) => new()
-    {
-        Id = req.Id,
-        MatchLineupId = req.MatchLineupId,
-        EventDefinitionId = req.EventDefinitionId,
-        PeriodNumber = req.PeriodNumber,
-        EventTimestamp = req.EventTimestamp.Kind switch
-        {
-            DateTimeKind.Unspecified => DateTime.SpecifyKind(req.EventTimestamp, DateTimeKind.Utc),
-            _ => req.EventTimestamp.ToUniversalTime()
-        },
-        IsLeadToGoal = req.IsLeadToGoal,
-        LocationX = req.LocationX,
-        LocationY = req.LocationY,
-        ShotLocationX = req.ShotLocationX,
-        ShotLocationY = req.ShotLocationY,
-        CreatedAt = DateTime.UtcNow
-    };
-
     /// <summary>
     /// Maps a <see cref="CreatePlayerPresenceRequest"/> to a <see cref="PlayerPresence"/> domain model with UTC normalization.
     /// </summary>
@@ -63,6 +41,8 @@ public static class SyncMatchBatchCommandExtensions
                 DateTimeKind.Unspecified => DateTime.SpecifyKind(req.TimeOut.Value, DateTimeKind.Utc),
                 _ => req.TimeOut.Value.ToUniversalTime()
             }
-            : null
+            : null,
+        TimeInVideoSec = req.TimeInVideoSec,
+        TimeOutVideoSec = req.TimeOutVideoSec
     };
 }

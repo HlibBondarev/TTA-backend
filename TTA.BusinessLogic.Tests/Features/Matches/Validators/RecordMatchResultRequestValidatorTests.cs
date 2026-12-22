@@ -67,4 +67,52 @@ public class RecordMatchResultRequestValidatorTests
         result.ShouldHaveValidationErrorFor(x => x.Temperature)
             .WithErrorMessage("Temperature must be between -50 and 60 degrees Celsius.");
     }
+
+    /// <summary>
+    /// Verifies that an empty or whitespace review video location is rejected.
+    /// </summary>
+    /// <param name="invalidUrl">The invalid location.</param>
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void Should_Have_Error_When_ReviewVideoUrl_Is_Blank(string invalidUrl)
+    {
+        // Arrange
+        var request = new RecordMatchResultRequest(1, 1, null, invalidUrl);
+
+        // Act
+        var result = _validator.TestValidate(request);
+
+        // Assert
+        result.ShouldHaveValidationErrorFor(x => x.ReviewVideoUrl)
+            .WithErrorMessage("Review video URL cannot be empty or whitespace.");
+    }
+
+    /// <summary>
+    /// Verifies the boundary of the maximum review video location length.
+    /// </summary>
+    /// <param name="length">The length of the location.</param>
+    /// <param name="isValid">Whether the location is expected to be accepted.</param>
+    [Theory]
+    [InlineData(2048, true)]
+    [InlineData(2049, false)]
+    public void Should_Limit_ReviewVideoUrl_Length(int length, bool isValid)
+    {
+        // Arrange
+        var request = new RecordMatchResultRequest(1, 1, null, new string('a', length));
+
+        // Act
+        var result = _validator.TestValidate(request);
+
+        // Assert
+        if (isValid)
+        {
+            result.ShouldNotHaveValidationErrorFor(x => x.ReviewVideoUrl);
+        }
+        else
+        {
+            result.ShouldHaveValidationErrorFor(x => x.ReviewVideoUrl)
+                .WithErrorMessage("Review video URL cannot exceed 2048 characters.");
+        }
+    }
 }

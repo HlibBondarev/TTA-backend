@@ -27,7 +27,8 @@ public class TimeAnchorRepository(IDbConnectionFactory connectionFactory)
             teamid = e.TeamId,
             periodnumber = e.PeriodNumber,
             type = (int)e.Type,
-            timestamp = e.Timestamp
+            timestamp = e.Timestamp,
+            videotimesec = e.VideoTimeSec
         }));
 
         var parameters = new DynamicParameters();

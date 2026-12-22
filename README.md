@@ -24,7 +24,7 @@
 *   **SportConfiguration:** `Id`, `SportId`, `UsesCleanTime` (bool), `PeriodsCount`, `PeriodDurationMinutes`, `FieldSize`, `RosterLimit`, `LineupLimit`.
 *   **Tournament:** `Id`, `SportId`, `ConfigurationId`, `CityId`, `OwnerId` (User FK), `Name`, `StartDate`, `EndDate`, `CreatedAt`.
     *   *Logic:* One user can own a tournament; dates must be sequential.
-*   **Match:** `Id`, `TournamentId`, `HomeTeamId`, `GuestTeamId`, `ScheduledAt`, `MatchNumber`, `Venue`, `Temperature`, `HomeScore`, `GuestScore`, `CreatedAt`.
+*   **Match:** `Id`, `TournamentId`, `HomeTeamId`, `GuestTeamId`, `ScheduledAt`, `MatchNumber`, `Venue`, `Temperature`, `HomeScore`, `GuestScore`, `CreatedAt`, `ReviewVideoUrl` (nullable location of the review video).
     *   *Integrity:* Both teams **must** have a registered roster in the tournament to create a match.
 
 ### 4. Players & Rosters
@@ -37,9 +37,9 @@
 
 ### 5. TTA Engine (Technical & Tactical Actions)
 *   **EventDefinition:** `Id`, `SportId`, `Name`, `ShortName`, `IsPositive` (bool), `CreatedAt`.
-*   **GameEvent:** `Id`, `MatchLineupId`, `EventDefinitionId`, `PeriodNumber`, `EventTimestamp` (Real Time), `NormalizedMatchTime` (Interval, period-scoped; see Section 8), `IsLeadToGoal` (bool), `LocationX`/`LocationY`/`ShotLocationX`/`ShotLocationY` (nullable percentages; see Section 8.1), `CreatedAt`.
-*   **PlayerPresence:** `Id`, `MatchLineupId`, `PeriodNumber`, `TimeIn`, `TimeOut`.
-*   **TimeAnchor:** `Id`, `MatchId`, `PeriodNumber`, `Type` (Enum: 0:PeriodStart, 1:PeriodEnd, 2:StoppageStart, 3:StoppageEnd), `Timestamp`.
+*   **GameEvent:** `Id`, `MatchLineupId`, `EventDefinitionId`, `PeriodNumber`, `EventTimestamp` (Real Time), `NormalizedMatchTime` (Interval, period-scoped; see Section 8), `IsLeadToGoal` (bool), `LocationX`/`LocationY`/`ShotLocationX`/`ShotLocationY` (nullable percentages; see Section 8.1), `CreatedAt`, `IsNormalizedTimeLocked` (bool; see Section 8), `VideoTimeSec` (nullable seconds on the review video).
+*   **PlayerPresence:** `Id`, `MatchLineupId`, `PeriodNumber`, `TimeIn`, `TimeOut`, `TimeInVideoSec`/`TimeOutVideoSec` (nullable seconds on the review video).
+*   **TimeAnchor:** `Id`, `MatchId`, `PeriodNumber`, `Type` (Enum: 0:PeriodStart, 1:PeriodEnd, 2:StoppageStart, 3:StoppageEnd), `Timestamp`, `VideoTimeSec` (nullable seconds on the review video).
 
 ### 6. Architectural Chain & Data Access
 *   **Flow:** DB (PostgreSQL) ➔ Functions/Procedures (SQL) ➔ Repository (Dapper) ➔ MediatR Handlers ➔ Controller (API).
@@ -66,7 +66,8 @@ The system calculates "Clean Time" by processing segments between TimeAnchors:
 *   **Calculate Effective Real Duration:** Sum of all active segments' real-world durations.
 *   **Coefficient Per Period:** $SportConfiguration.PeriodDurationMinutes / TotalEffectiveRealDuration$.
 *   **Normalized Time Formula:** $NormalizedTime = AccumulatedCleanTimeFromPriorSegments + (CurrentEventTimestamp - CurrentSegmentStart) * PeriodCoefficient$.
-*   **Period-Scoped `NormalizedMatchTime`:** `GameEvent.NormalizedMatchTime` is the elapsed clean play time from the start of the event's own `PeriodNumber` (`00:00:00` up to `SportConfiguration.PeriodDurationMinutes`), **not** from the start of the match. `public.normalize_match_events_time` resets the accumulator in every period and computes it piecewise-linearly from that team's period `TimeAnchor` segments; clients never send it. Consumers display it per period (e.g., `00:00` to `08:00` for water polo) and must combine it with `PeriodNumber` to order events across a match.
+*   **Period-Scoped `NormalizedMatchTime`:** `GameEvent.NormalizedMatchTime` is the elapsed clean play time from the start of the event's own `PeriodNumber` (`00:00:00` up to `SportConfiguration.PeriodDurationMinutes`), **not** from the start of the match. `public.normalize_match_events_time` resets the accumulator in every period and computes it piecewise-linearly from that team's period `TimeAnchor` segments; live-tracking clients never send it (protocol imports do, see the next item). Consumers display it per period (e.g., `00:00` to `08:00` for water polo) and must combine it with `PeriodNumber` to order events across a match.
+*   **Protocol-Locked Clean Time:** An event with `IsNormalizedTimeLocked = true` carries authoritative clean time from the official protocol. Normalization never overwrites it and interpolates the team's unlocked events monotonically between the period boundaries and its locked events. A period with only locked events does not need anchors.
 *   **Player Presence:** Playing time is scaled using the same coefficient, automatically excluding "Dead Time" (Stoppages).
 *   **Single Segment Contract:** `public.get_team_period_active_segments` (SQL) and `TimeNormalizationService` (.NET) share one team-scoped definition of an active segment: opening anchor in {PeriodStart, StoppageEnd}, closing anchor in {StoppageStart, PeriodEnd}, positive duration; anchors sharing a timestamp are ordered closing types first.
 *   **Presence Time (`presence/calculate`):** `dirtyTimeInMatch` is the overlap between presence intervals and active segments (stoppages excluded); `cleanTimeInMatch` scales it by each period's coefficient, so a full presence equals the nominal duration. An open presence (no time-out) is capped at the period's PeriodEnd anchor, or at the current time while the period is open. Periods without active segments fall back to raw elapsed time.

@@ -45,7 +45,8 @@ public class GetTournamentMatchesHandler(
             Temperature: row.temperature,
             HomeScore: row.homescore,
             GuestScore: row.guestscore,
-            CreatedAt: row.createdat
+            CreatedAt: row.createdat,
+            ReviewVideoUrl: row.reviewvideourl
         )).ToList();
 
         _logger.LogInformation("Successfully retrieved {Count} matches for tournament {TournamentId}.",

@@ -86,6 +86,7 @@ public class SubstitutePlayerHandler(
         {
             // 5 & 6. Atomically update the outgoing player's record and insert the incoming player's record using client timestamp and ID
             activeOutgoingPresence.TimeOut = request.SubstitutionTime;
+            activeOutgoingPresence.TimeOutVideoSec = request.SubstitutionVideoSec;
             var incomingPresence = request.ToModel();
 
             await _playerPresenceRepository.RecordSubstitutionAsync(activeOutgoingPresence, incomingPresence, cancellationToken);

@@ -21,6 +21,9 @@ namespace TTA.BusinessLogic.Features.GameEvents.Commands;
 /// The optional team perspective (from a team-scoped route). When set, both the event's current lineup entry
 /// and the new lineup entry must belong to this team.
 /// </param>
+/// <param name="VideoTimeSec">The updated offset in seconds on the match review video, or <c>null</c> to keep the stored value.</param>
+/// <param name="NormalizedMatchTime">The updated period-scoped clean time, or <c>null</c> to keep the stored value.</param>
+/// <param name="IsNormalizedTimeLocked">The updated clean time lock, or <c>null</c> to keep the stored state.</param>
 public record UpdateGameEventCommand(
     Guid Id,
     Guid MatchId,
@@ -32,7 +35,10 @@ public record UpdateGameEventCommand(
     decimal? LocationY = null,
     decimal? ShotLocationX = null,
     decimal? ShotLocationY = null,
-    Guid? TeamId = null) : IRequest<Guid>;
+    Guid? TeamId = null,
+    double? VideoTimeSec = null,
+    TimeSpan? NormalizedMatchTime = null,
+    bool? IsNormalizedTimeLocked = null) : IRequest<Guid>;
 
 /// <summary>
 /// Extensions for mapping UpdateGameEventCommand to domain models.
@@ -41,6 +47,7 @@ public static class UpdateGameEventCommandExtensions
 {
     /// <summary>
     /// Updates an existing GameEvent entity with data from the command.
+    /// The video timecode, the clean time and its lock keep their stored values when the command omits them.
     /// </summary>
     /// <param name="cmd">The command instance.</param>
     /// <param name="model">The existing model to update.</param>
@@ -55,6 +62,9 @@ public static class UpdateGameEventCommandExtensions
         model.LocationY = cmd.LocationY;
         model.ShotLocationX = cmd.ShotLocationX;
         model.ShotLocationY = cmd.ShotLocationY;
+        model.VideoTimeSec = cmd.VideoTimeSec ?? model.VideoTimeSec;
+        model.NormalizedMatchTime = cmd.NormalizedMatchTime ?? model.NormalizedMatchTime;
+        model.IsNormalizedTimeLocked = cmd.IsNormalizedTimeLocked ?? model.IsNormalizedTimeLocked;
 
         return model;
     }

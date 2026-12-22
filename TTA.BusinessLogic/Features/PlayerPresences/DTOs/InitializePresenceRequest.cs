@@ -14,10 +14,12 @@ public record PlayerPresenceItemDto(Guid Id, Guid MatchLineupId);
 /// <param name="PeriodNumber">The specific match period number being started.</param>
 /// <param name="TimeIn">The client-side UTC timestamp marking when players entered the field.</param>
 /// <param name="PresenceItems">The collection of explicit presence items containing client IDs and lineup IDs.</param>
+/// <param name="TimeInVideoSec">The optional offset in seconds on the match review video at which all listed players entered the field.</param>
 public record InitializePresenceRequest(
     int PeriodNumber,
     DateTime TimeIn,
-    IEnumerable<PlayerPresenceItemDto> PresenceItems);
+    IEnumerable<PlayerPresenceItemDto> PresenceItems,
+    double? TimeInVideoSec = null);
 
 /// <summary>
 /// Provides mapping extension methods for transforming initialization requests into domain commands.
@@ -36,7 +38,8 @@ public static class InitializePresenceRequestExtensions
             MatchId: matchId,
             PeriodNumber: request.PeriodNumber,
             TimeIn: request.TimeIn,
-            PresenceItems: request.PresenceItems.Select(x => new PlayerPresenceItem(x.Id, x.MatchLineupId))
+            PresenceItems: request.PresenceItems.Select(x => new PlayerPresenceItem(x.Id, x.MatchLineupId)),
+            TimeInVideoSec: request.TimeInVideoSec
         );
     }
 }

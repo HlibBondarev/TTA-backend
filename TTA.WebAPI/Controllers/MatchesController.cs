@@ -280,11 +280,12 @@ public class MatchesController(
     }
 
     /// <summary>
-    /// Records the score and conditions for an existing match.
+    /// Records the score and conditions for an existing match, and optionally the location of its review video
+    /// (the stored location is kept when the request omits it).
     /// Access is allowed for the tournament owner, the Quick Match creator or a Global Admin.
     /// </summary>
     /// <param name="id">The unique identifier of the match.</param>
-    /// <param name="request">The request containing scores and weather conditions.</param>
+    /// <param name="request">The request containing scores, weather conditions and the optional review video location.</param>
     /// <param name="validator">The validator for the record result request.</param>
     /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
     /// <returns>The unique identifier of the updated match.</returns>
@@ -939,6 +940,7 @@ public class MatchesController(
 
     /// <summary>
     /// Triggers batch event time normalization for a match in the context of a specific team.
+    /// Events with protocol-locked clean time are never changed; the remaining events are interpolated around them.
     /// Requires match management rights (tournament owner, Quick Match creator or Global Admin).
     /// </summary>
     /// <param name="matchId">The unique identifier of the match.</param>

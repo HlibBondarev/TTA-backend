@@ -337,4 +337,117 @@ public class CreateGameEventRequestValidatorTests
                 .WithErrorMessage("ShotLocationY cannot have more than 2 decimal places.");
         }
     }
+
+    /// <summary>
+    /// Verifies that negative and non-finite video timecodes are rejected.
+    /// </summary>
+    /// <param name="invalidSeconds">The invalid video timecode.</param>
+    [Theory]
+    [InlineData(-0.001)]
+    [InlineData(double.NaN)]
+    [InlineData(double.PositiveInfinity)]
+    [InlineData(double.NegativeInfinity)]
+    public void Validator_Should_HaveError_When_VideoTimeSecIsInvalid(double invalidSeconds)
+    {
+        // Arrange
+        var request = CreateValidRequest() with { VideoTimeSec = invalidSeconds };
+
+        // Act
+        var result = _validator.TestValidate(request);
+
+        // Assert
+        result.ShouldHaveValidationErrorFor(x => x.VideoTimeSec)
+            .WithErrorMessage("VideoTimeSec must be a finite non-negative number of seconds.");
+    }
+
+    /// <summary>
+    /// Verifies that omitted, zero and positive video timecodes are accepted.
+    /// </summary>
+    /// <param name="validSeconds">The valid video timecode.</param>
+    [Theory]
+    [InlineData(null)]
+    [InlineData(0d)]
+    [InlineData(5400.125)]
+    public void Validator_Should_NotHaveError_When_VideoTimeSecIsValidOrOmitted(double? validSeconds)
+    {
+        // Arrange
+        var request = CreateValidRequest() with { VideoTimeSec = validSeconds };
+
+        // Act
+        var result = _validator.TestValidate(request);
+
+        // Assert
+        result.ShouldNotHaveAnyValidationErrors();
+    }
+
+    /// <summary>
+    /// Verifies that a clean time outside the range from zero (inclusive) to 24 hours (exclusive) is rejected.
+    /// </summary>
+    /// <param name="invalidSeconds">The invalid clean time in seconds.</param>
+    /// <param name="expectedMessage">The expected validation message.</param>
+    [Theory]
+    [InlineData(-1, "NormalizedMatchTime cannot be negative.")]
+    [InlineData(86400, "NormalizedMatchTime must be shorter than 24 hours.")]
+    public void Validator_Should_HaveError_When_NormalizedMatchTimeIsOutOfRange(int invalidSeconds, string expectedMessage)
+    {
+        // Arrange
+        var request = CreateValidRequest() with { NormalizedMatchTime = TimeSpan.FromSeconds(invalidSeconds) };
+
+        // Act
+        var result = _validator.TestValidate(request);
+
+        // Assert
+        result.ShouldHaveValidationErrorFor(x => x.NormalizedMatchTime)
+            .WithErrorMessage(expectedMessage);
+    }
+
+    /// <summary>
+    /// Verifies that the clean time cannot be locked without being provided.
+    /// </summary>
+    [Fact]
+    public void Validator_Should_HaveError_When_LockedWithoutNormalizedMatchTime()
+    {
+        // Arrange
+        var request = CreateValidRequest() with { IsNormalizedTimeLocked = true };
+
+        // Act
+        var result = _validator.TestValidate(request);
+
+        // Assert
+        result.ShouldHaveValidationErrorFor(x => x.NormalizedMatchTime)
+            .WithErrorMessage("NormalizedMatchTime is required when IsNormalizedTimeLocked is true.");
+    }
+
+    /// <summary>
+    /// Verifies that a locked clean time at the period start and an unlocked event without clean time are both accepted.
+    /// </summary>
+    /// <param name="isLocked">Whether the clean time is locked.</param>
+    /// <param name="seconds">The clean time in seconds, or <c>null</c> when it is omitted.</param>
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(true, 480)]
+    [InlineData(false, null)]
+    [InlineData(false, 480)]
+    public void Validator_Should_NotHaveErrors_When_LockStateIsConsistent(bool isLocked, int? seconds)
+    {
+        // Arrange
+        var request = CreateValidRequest() with
+        {
+            IsNormalizedTimeLocked = isLocked,
+            NormalizedMatchTime = seconds is { } value ? TimeSpan.FromSeconds(value) : null
+        };
+
+        // Act
+        var result = _validator.TestValidate(request);
+
+        // Assert
+        result.ShouldNotHaveAnyValidationErrors();
+    }
+
+    /// <summary>
+    /// Creates a valid request without video timecode and clean time.
+    /// </summary>
+    /// <returns>The valid request.</returns>
+    private static CreateGameEventRequest CreateValidRequest()
+        => new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 1, DateTime.UtcNow.AddMinutes(-10), false);
 }

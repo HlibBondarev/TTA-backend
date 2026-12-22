@@ -42,7 +42,8 @@ public class TerminatePeriodPresenceHandlerTests
             MatchId: matchId,
             PeriodNumber: 1,
             PlayerLineupIds: new[] { lineupId1, lineupId2 },
-            TimeOut: DateTime.UtcNow);
+            TimeOut: DateTime.UtcNow,
+            TimeOutVideoSec: 480.75);
 
         var match = new Match { Id = matchId };
         var validLineups = new List<MatchLineupProjection>
@@ -68,6 +69,7 @@ public class TerminatePeriodPresenceHandlerTests
             command.PeriodNumber,
             command.TimeOut,
             command.PlayerLineupIds,
+            command.TimeOutVideoSec,
             It.IsAny<CancellationToken>()),
             Times.Once);
     }
@@ -94,7 +96,7 @@ public class TerminatePeriodPresenceHandlerTests
             .WithMessage($"Match with ID {command.MatchId} was not found.");
 
         _playerPresenceRepositoryMock.Verify(r => r.CloseActivePresencesAsync(
-            It.IsAny<Guid>(), It.IsAny<int>(), It.IsAny<DateTime>(), It.IsAny<IEnumerable<Guid>>(), It.IsAny<CancellationToken>()),
+            It.IsAny<Guid>(), It.IsAny<int>(), It.IsAny<DateTime>(), It.IsAny<IEnumerable<Guid>>(), It.IsAny<double?>(), It.IsAny<CancellationToken>()),
             Times.Never);
     }
 
@@ -134,7 +136,7 @@ public class TerminatePeriodPresenceHandlerTests
             .WithMessage($"One or more specified player lineup IDs do not belong to Match {matchId}.");
 
         _playerPresenceRepositoryMock.Verify(r => r.CloseActivePresencesAsync(
-            It.IsAny<Guid>(), It.IsAny<int>(), It.IsAny<DateTime>(), It.IsAny<IEnumerable<Guid>>(), It.IsAny<CancellationToken>()),
+            It.IsAny<Guid>(), It.IsAny<int>(), It.IsAny<DateTime>(), It.IsAny<IEnumerable<Guid>>(), It.IsAny<double?>(), It.IsAny<CancellationToken>()),
             Times.Never);
     }
 
@@ -168,7 +170,7 @@ public class TerminatePeriodPresenceHandlerTests
 
         _playerPresenceRepositoryMock
             .Setup(r => r.CloseActivePresencesAsync(
-                command.MatchId, command.PeriodNumber, command.TimeOut, command.PlayerLineupIds, It.IsAny<CancellationToken>()))
+                command.MatchId, command.PeriodNumber, command.TimeOut, command.PlayerLineupIds, It.IsAny<double?>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(pgException);
 
         // Act

@@ -53,6 +53,8 @@ public class GetMatchPresenceHandlerTests
             CreateRawPresence(Guid.NewGuid(), 1, DateTime.UtcNow.AddMinutes(-20), DateTime.UtcNow.AddMinutes(-10)),
             CreateRawPresence(Guid.NewGuid(), 2, DateTime.UtcNow.AddMinutes(-5), null)
         };
+        rawPresences[0].TimeInVideoSec = 10.5;
+        rawPresences[0].TimeOutVideoSec = 620.25;
 
         _matchRepositoryMock
             .Setup(r => r.GetByIdAsync(query.MatchId, It.IsAny<CancellationToken>()))
@@ -73,6 +75,10 @@ public class GetMatchPresenceHandlerTests
 
         // Validate mapping for the first record
         responseList[0].Id.Should().Be(rawPresences[0].Id);
+        responseList[0].TimeInVideoSec.Should().Be(10.5);
+        responseList[0].TimeOutVideoSec.Should().Be(620.25);
+        responseList[1].TimeInVideoSec.Should().BeNull();
+        responseList[1].TimeOutVideoSec.Should().BeNull();
         responseList[0].MatchLineupId.Should().Be(rawPresences[0].MatchLineupId);
         responseList[0].PeriodNumber.Should().Be(rawPresences[0].PeriodNumber);
         responseList[0].TimeIn.Should().Be(rawPresences[0].TimeIn);

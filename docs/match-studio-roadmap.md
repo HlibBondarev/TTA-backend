@@ -38,7 +38,7 @@ Every implementation PR follows the repository rules and workflows in [`.agents/
 
 ### 2.3 Clean Time vs. Dirty Video Time Contract
 - In official water polo, the game clock stops on every referee whistle. In TTA, `TimeAnchors` track **dirty (real/video) time** only on major stoppages (`Goal`, `Penalty`, `Timeout`, technical referee pause), and `normalize_match_events_time` converts dirty timestamps into period-scoped clean `NormalizedMatchTime`.
-- **Protocol-locked clean time:** Events imported from the confirmed paper protocol already carry authoritative clean time (`PeriodDuration - ProtocolClock`). Their `NormalizedMatchTime` is stored directly without an extra `protocolclockseconds` column and **must not be recalculated or overwritten** by `normalize_match_events_time`. Non-protocol events are interpolated monotonically between surrounding anchors and locked protocol events.
+- **Protocol-locked clean time:** Events imported from the confirmed paper protocol already carry authoritative clean time (`PeriodDuration - ProtocolClock`). Their `NormalizedMatchTime` is stored directly without an extra `protocolclockseconds` column, is flagged by `gameevents.isnormalizedtimelocked = TRUE`, and **must not be recalculated or overwritten** by `normalize_match_events_time`. Non-protocol events are interpolated monotonically between surrounding anchors and locked protocol events.
 - **Video timecodes:** `videotimesec` (`gameevents`, `timeanchors`) and `timeinvideosec` / `timeoutvideosec` (`playerpresences`) store strictly **dirty video file seconds** relative to the stitched `match_review_1080p.mp4` timeline.
 
 ### 2.4 Unidentifiable Players Policy
@@ -94,11 +94,11 @@ Every implementation PR follows the repository rules and workflows in [`.agents/
 #### PR 2.2 — Video Timecodes in PostgreSQL & Protocol-Locked Clean Time
 - Update [`01-Tables.sql`](../TTA.DataAccess/SQLScripts/01-Tables.sql) (without adding an extra video metadata table):
   - `public.matches`: add `reviewvideourl TEXT NULL`
-  - `public.gameevents`: add `videotimesec DOUBLE PRECISION NULL`
+  - `public.gameevents`: add `isnormalizedtimelocked BOOLEAN NOT NULL DEFAULT FALSE` (marks protocol-locked clean time) and `videotimesec DOUBLE PRECISION NULL`
   - `public.timeanchors`: add `videotimesec DOUBLE PRECISION NULL`
   - `public.playerpresences`: add `timeinvideosec DOUBLE PRECISION NULL` and `timeoutvideosec DOUBLE PRECISION NULL`
 - Propagate these nullable fields through [`02-Storage-procedures.sql`](../TTA.DataAccess/SQLScripts/02-Storage-procedures.sql), `SqlStatements` / `SqlParameters`, Dapper repositories, MediatR commands/queries, DTOs (`sync-batch`, event CRUD), and all report responses (timeline, player detailed report, field and shot spatial maps).
-- Update `normalize_match_events_time` in [`02-Storage-procedures.sql`](../TTA.DataAccess/SQLScripts/02-Storage-procedures.sql) so pre-populated protocol `NormalizedMatchTime` values remain locked while remaining open-play events are interpolated monotonically between surrounding anchors and locked protocol events.
+- Update `normalize_match_events_time` in [`02-Storage-procedures.sql`](../TTA.DataAccess/SQLScripts/02-Storage-procedures.sql) so protocol `NormalizedMatchTime` values flagged by `isnormalizedtimelocked` remain locked while remaining open-play events are interpolated monotonically between surrounding anchors and locked protocol events.
 
 #### PR 2.3 — Dual-Team Studio Snapshot & Atomic Match Publish
 - Add `GET /api/matches/{matchId}/studio-snapshot` (authorized for `Global Admin` or `X-Internal-Api-Key`) returning both teams' lineups (`homeLineup`, `guestLineup`), sport/pool configuration, and system `EventDefinitions`.

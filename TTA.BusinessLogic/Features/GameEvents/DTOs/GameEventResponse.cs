@@ -16,7 +16,7 @@ namespace TTA.BusinessLogic.Features.GameEvents.DTOs;
 /// <param name="PenaltyDurationSeconds">The temporary team shorthanded penalty duration in clean match seconds, or null when no timed team penalty applies (or when combined with <see cref="FoulImpact.DisqualificationNoSub"/>, indicating the team remains shorthanded until match end).</param>
 /// <param name="PeriodNumber">The match period when the event occurred.</param>
 /// <param name="EventTimestamp">The UTC timestamp of the event.</param>
-/// <param name="NormalizedMatchTime">The elapsed clean time from the start of the event's <paramref name="PeriodNumber"/> (period-scoped, not match-scoped): 00:00:00 up to the configured period duration, computed server-side from the team's period time anchors.</param>
+/// <param name="NormalizedMatchTime">The elapsed clean time from the start of the event's <paramref name="PeriodNumber"/> (period-scoped, not match-scoped): 00:00:00 up to the configured period duration, computed server-side from the team's period time anchors, or taken from the official protocol when <paramref name="IsNormalizedTimeLocked"/> is <c>true</c>.</param>
 /// <param name="IsLeadToGoal">Indicates if the event was a direct lead to a goal.</param>
 /// <param name="LocationX">The optional position along the field length on a 0.00 to 100.00 percentage scale (0 = own goal line, 100 = opponent goal line, i.e. the direction of attack).</param>
 /// <param name="LocationY">The optional position along the field width on a 0.00 to 100.00 percentage scale (0 = left sideline, 100 = right sideline, facing the direction of attack).</param>
@@ -26,6 +26,8 @@ namespace TTA.BusinessLogic.Features.GameEvents.DTOs;
 /// <param name="PlayerNumber">The jersey number of the player from the match lineup.</param>
 /// <param name="TeamId">The unique identifier of the team associated with the event.</param>
 /// <param name="TeamName">The name of the team associated with the event.</param>
+/// <param name="IsNormalizedTimeLocked">Indicates whether <paramref name="NormalizedMatchTime"/> is authoritative (taken from the official protocol) and is never overwritten by match time normalization.</param>
+/// <param name="VideoTimeSec">The optional offset of the event in real ("dirty") seconds on the match review video.</param>
 public record GameEventResponse(
     Guid Id,
     Guid MatchLineupId,
@@ -46,4 +48,6 @@ public record GameEventResponse(
     string? PlayerName,
     int? PlayerNumber,
     Guid? TeamId,
-    string? TeamName);
+    string? TeamName,
+    bool IsNormalizedTimeLocked = false,
+    double? VideoTimeSec = null);

@@ -1,4 +1,5 @@
 ﻿using FluentValidation;
+using TTA.BusinessLogic.Features.Common.Validators;
 using TTA.BusinessLogic.Features.TimeAnchors.DTOs;
 
 namespace TTA.BusinessLogic.Features.TimeAnchors.Validators;
@@ -34,5 +35,7 @@ public class CreateTimeAnchorRequestValidator : AbstractValidator<CreateTimeAnch
             .WithMessage("Timestamp is required.")
             .LessThanOrEqualTo(_ => DateTime.UtcNow.AddMinutes(5))
             .WithMessage("Timestamp cannot be in the future.");
+
+        RuleFor(x => x.VideoTimeSec).ValidVideoTimecode("VideoTimeSec");
     }
 }

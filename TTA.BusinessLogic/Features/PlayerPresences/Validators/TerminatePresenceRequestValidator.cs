@@ -1,4 +1,5 @@
 ﻿using FluentValidation;
+using TTA.BusinessLogic.Features.Common.Validators;
 using TTA.BusinessLogic.Features.PlayerPresences.DTOs;
 
 namespace TTA.BusinessLogic.Features.PlayerPresences.Validators;
@@ -32,5 +33,7 @@ public class TerminatePresenceRequestValidator : AbstractValidator<TerminatePres
             .WithMessage("TimeOut timestamp is required.")
             .LessThanOrEqualTo(_ => DateTime.UtcNow.AddMinutes(5))
             .WithMessage("TimeOut timestamp cannot be in the future.");
+
+        RuleFor(x => x.TimeOutVideoSec).ValidVideoTimecode("TimeOutVideoSec");
     }
 }

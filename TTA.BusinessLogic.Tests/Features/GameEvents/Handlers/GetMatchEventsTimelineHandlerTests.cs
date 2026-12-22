@@ -1,6 +1,7 @@
 ﻿using FluentAssertions;
 using Microsoft.Extensions.Logging;
 using Moq;
+using TTA.BusinessLogic.Features.GameEvents.DTOs;
 using TTA.BusinessLogic.Features.GameEvents.Handlers;
 using TTA.BusinessLogic.Features.GameEvents.Queries;
 using TTA.DataAccess.Enums;
@@ -428,5 +429,28 @@ public class GetMatchEventsTimelineHandlerTests
             TeamId: Guid.NewGuid(),
             TeamName: "Team Name"
         );
+    }
+
+    /// <summary>
+    /// Verifies that the protocol lock and the video timecode of each event are mapped into the timeline.
+    /// </summary>
+    [Fact]
+    public async Task Handle_Should_MapLockAndVideoTimecode_When_EventsCarryThem()
+    {
+        // Arrange
+        var matchId = Guid.NewGuid();
+        var lockedEvent = CreateRawEvent(Guid.NewGuid(), "Goal", 1) with { IsNormalizedTimeLocked = true, VideoTimeSec = 75.5 };
+        var liveEvent = CreateRawEvent(Guid.NewGuid(), "Steal", 1);
+
+        _gameEventRepositoryMock
+            .Setup(r => r.GetMatchEventsAsync(matchId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([lockedEvent, liveEvent]);
+
+        // Act
+        var result = (await _handler.Handle(new GetMatchEventsTimelineQuery(matchId), CancellationToken.None)).ToList();
+
+        // Assert
+        result.Single(e => e.Id == lockedEvent.Id).Should().Match<GameEventResponse>(e => e.IsNormalizedTimeLocked && e.VideoTimeSec == 75.5);
+        result.Single(e => e.Id == liveEvent.Id).Should().Match<GameEventResponse>(e => !e.IsNormalizedTimeLocked && e.VideoTimeSec == null);
     }
 }

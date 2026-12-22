@@ -9,6 +9,8 @@ namespace TTA.BusinessLogic.Features.Matches.Validators;
 /// </summary>
 public class RecordMatchResultRequestValidator : AbstractValidator<RecordMatchResultRequest>
 {
+    private const int ReviewVideoUrlMaxLength = 2048;
+
     /// <summary>
     /// Initializes validation rules for match result recording.
     /// </summary>
@@ -23,5 +25,10 @@ public class RecordMatchResultRequestValidator : AbstractValidator<RecordMatchRe
         RuleFor(x => x.Temperature)
             .InclusiveBetween(-50, 60).When(x => x.Temperature.HasValue)
             .WithMessage("Temperature must be between -50 and 60 degrees Celsius.");
+
+        RuleFor(x => x.ReviewVideoUrl)
+            .NotEmpty().WithMessage("Review video URL cannot be empty or whitespace.")
+            .MaximumLength(ReviewVideoUrlMaxLength).WithMessage($"Review video URL cannot exceed {ReviewVideoUrlMaxLength} characters.")
+            .When(x => x.ReviewVideoUrl is not null);
     }
 }

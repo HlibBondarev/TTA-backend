@@ -38,7 +38,9 @@ public class GameEventRepository(IDbConnectionFactory connectionFactory)
             locationy = e.LocationY,
             shotlocationx = e.ShotLocationX,
             shotlocationy = e.ShotLocationY,
-            createdat = e.CreatedAt
+            createdat = e.CreatedAt,
+            isnormalizedtimelocked = e.IsNormalizedTimeLocked,
+            videotimesec = e.VideoTimeSec
         }));
 
         var parameters = new DynamicParameters();

@@ -9,10 +9,12 @@ namespace TTA.BusinessLogic.Features.Matches.DTOs;
 /// <param name="HomeScore">The number of goals/points scored by the home team.</param>
 /// <param name="GuestScore">The number of goals/points scored by the guest team.</param>
 /// <param name="Temperature">The recorded ambient temperature during the match (optional).</param>
+/// <param name="ReviewVideoUrl">The location of the match review video (up to 2048 characters), or <c>null</c> to keep the stored one.</param>
 public record RecordMatchResultRequest(
     int HomeScore,
     int GuestScore,
-    double? Temperature);
+    double? Temperature,
+    string? ReviewVideoUrl = null);
 
 /// <summary>
 /// Extension methods for mapping match-related requests to commands.
@@ -31,6 +33,7 @@ public static class MatchMappingExtensions
             MatchId: matchId,
             HomeScore: request.HomeScore,
             GuestScore: request.GuestScore,
-            Temperature: request.Temperature);
+            Temperature: request.Temperature,
+            ReviewVideoUrl: request.ReviewVideoUrl);
     }
 }

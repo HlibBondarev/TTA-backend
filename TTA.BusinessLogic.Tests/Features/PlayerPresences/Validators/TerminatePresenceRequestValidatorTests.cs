@@ -101,4 +101,46 @@ public class TerminatePresenceRequestValidatorTests
         result.ShouldHaveValidationErrorFor(x => x.TimeOut)
             .WithErrorMessage("TimeOut timestamp cannot be in the future.");
     }
+
+    /// <summary>
+    /// Verifies that negative and non-finite video timecodes are rejected.
+    /// </summary>
+    /// <param name="invalidSeconds">The invalid video timecode.</param>
+    [Theory]
+    [InlineData(-0.001)]
+    [InlineData(double.NaN)]
+    [InlineData(double.PositiveInfinity)]
+    [InlineData(double.NegativeInfinity)]
+    public void Validator_Should_HaveError_When_TimeOutVideoSecIsInvalid(double invalidSeconds)
+    {
+        // Arrange
+        var request = new TerminatePresenceRequest(1, [Guid.NewGuid()], DateTime.UtcNow, invalidSeconds);
+
+        // Act
+        var result = _validator.TestValidate(request);
+
+        // Assert
+        result.ShouldHaveValidationErrorFor(x => x.TimeOutVideoSec)
+            .WithErrorMessage("TimeOutVideoSec must be a finite non-negative number of seconds.");
+    }
+
+    /// <summary>
+    /// Verifies that omitted, zero and positive video timecodes are accepted.
+    /// </summary>
+    /// <param name="validSeconds">The valid video timecode.</param>
+    [Theory]
+    [InlineData(null)]
+    [InlineData(0d)]
+    [InlineData(5400.125)]
+    public void Validator_Should_NotHaveError_When_TimeOutVideoSecIsValidOrOmitted(double? validSeconds)
+    {
+        // Arrange
+        var request = new TerminatePresenceRequest(1, [Guid.NewGuid()], DateTime.UtcNow, validSeconds);
+
+        // Act
+        var result = _validator.TestValidate(request);
+
+        // Assert
+        result.ShouldNotHaveAnyValidationErrors();
+    }
 }

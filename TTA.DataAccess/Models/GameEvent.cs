@@ -37,7 +37,8 @@ public class GameEvent : IKeyedEntity<Guid>
     /// </summary>
     /// <remarks>
     /// The value ranges from <c>00:00:00</c> up to <c>SportConfiguration.PeriodDurationMinutes</c> and restarts in every period.
-    /// It is computed piecewise-linearly from the team's period <c>TimeAnchor</c> segments by <c>public.normalize_match_events_time</c>.
+    /// Unless <see cref="IsNormalizedTimeLocked"/> is set, it is computed piecewise-linearly from the team's period <c>TimeAnchor</c> segments
+    /// and the team's locked events by <c>public.normalize_match_events_time</c>.
     /// </remarks>
     public TimeSpan? NormalizedMatchTime { get; set; }
 
@@ -84,4 +85,18 @@ public class GameEvent : IKeyedEntity<Guid>
     /// Gets or sets the creation timestamp of the record.
     /// </summary>
     public DateTime CreatedAt { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether <see cref="NormalizedMatchTime"/> is authoritative (taken from the official match protocol).
+    /// </summary>
+    /// <remarks>
+    /// Match time normalization never overwrites a locked value and uses it as a control point for the surrounding unlocked events.
+    /// A locked event always has a <see cref="NormalizedMatchTime"/>.
+    /// </remarks>
+    public bool IsNormalizedTimeLocked { get; set; }
+
+    /// <summary>
+    /// Gets or sets the optional offset of the event in real ("dirty") seconds on the match review video (<see cref="Match.ReviewVideoUrl"/>).
+    /// </summary>
+    public double? VideoTimeSec { get; set; }
 }

@@ -53,7 +53,8 @@ public class GetTimeAnchorByIdHandlerTests
             TeamId = Guid.NewGuid(),
             PeriodNumber = 2,
             Type = TimeAnchorType.StoppageStart,
-            Timestamp = DateTime.UtcNow
+            Timestamp = DateTime.UtcNow,
+            VideoTimeSec = 33.3
         };
 
         _timeAnchorRepositoryMock
@@ -64,6 +65,7 @@ public class GetTimeAnchorByIdHandlerTests
         var result = await _handler.Handle(query, CancellationToken.None);
 
         // Assert
+        result.VideoTimeSec.Should().Be(33.3);
         result.Should().NotBeNull();
         result.Id.Should().Be(anchorId);
         result.MatchId.Should().Be(existingAnchor.MatchId);

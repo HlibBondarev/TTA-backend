@@ -1,4 +1,5 @@
 ﻿using Dapper;
+using System.Data;
 using TTA.DataAccess.Models;
 using TTA.DataAccess.Repository.Api;
 using TTA.DataAccess.Repository.Base;
@@ -79,6 +80,7 @@ public class PlayerPresenceRepository(IDbConnectionFactory connectionFactory)
         int periodNumber,
         DateTime timeIn,
         IEnumerable<(Guid Id, Guid LineupId)> presences,
+        double? timeInVideoSec = null,
         CancellationToken cancellationToken = default)
     {
         var presenceList = presences.ToList();
@@ -89,6 +91,7 @@ public class PlayerPresenceRepository(IDbConnectionFactory connectionFactory)
         parameters.Add("p_time_in", timeIn);
         parameters.Add("p_ids", presenceList.Select(x => x.Id).ToArray());
         parameters.Add("p_lineup_ids", presenceList.Select(x => x.LineupId).ToArray());
+        parameters.Add(SqlParameters.TimeInVideoSec, timeInVideoSec, DbType.Double);
 
         using var connection = await OpenConnectionAsync(cancellationToken);
         await connection.ExecuteAsync(new CommandDefinition(
@@ -117,6 +120,7 @@ public class PlayerPresenceRepository(IDbConnectionFactory connectionFactory)
         int periodNumber,
         DateTime timeOut,
         IEnumerable<Guid>? playerLineupIds = null,
+        double? timeOutVideoSec = null,
         CancellationToken cancellationToken = default)
     {
         var parameters = new DynamicParameters();
@@ -124,6 +128,7 @@ public class PlayerPresenceRepository(IDbConnectionFactory connectionFactory)
         parameters.Add("p_period_number", periodNumber);
         parameters.Add("p_time_out", timeOut);
         parameters.Add("p_lineup_ids", playerLineupIds?.ToArray());
+        parameters.Add(SqlParameters.TimeOutVideoSec, timeOutVideoSec, DbType.Double);
 
         using var connection = await OpenConnectionAsync(cancellationToken);
         await connection.ExecuteAsync(new CommandDefinition(

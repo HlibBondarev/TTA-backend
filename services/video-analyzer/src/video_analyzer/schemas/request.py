@@ -70,6 +70,7 @@ class MatchInfoSnapshot(CamelCaseModel):
     temperature: float | None = None
     home_score: int | None = None
     guest_score: int | None = None
+    review_video_url: str | None = None
 
 
 class TeamRef(CamelCaseModel):

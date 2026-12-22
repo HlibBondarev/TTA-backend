@@ -194,4 +194,22 @@ public class GetMatchAnalysisSnapshotHandlerTests
 
         return new MatchAnalysisSnapshotProjection(context, lineup, definitions);
     }
+
+    /// <summary>
+    /// Verifies that the review video location of the match is mapped into the snapshot response.
+    /// </summary>
+    [Fact]
+    public async Task Handle_ShouldMapReviewVideoUrl_WhenMatchHasReviewVideo()
+    {
+        // Arrange
+        const string reviewVideoUrl = "https://video.example/snapshot.mp4";
+        var projection = BuildProjection(0, 0);
+        SetupRepository(_homeTeamId, projection with { Context = projection.Context with { ReviewVideoUrl = reviewVideoUrl } });
+
+        // Act
+        var result = await _handler.Handle(new GetMatchAnalysisSnapshotQuery(_matchId, _homeTeamId), CancellationToken.None);
+
+        // Assert
+        result.Match.ReviewVideoUrl.Should().Be(reviewVideoUrl);
+    }
 }

@@ -53,6 +53,7 @@ public class GetMatchByIdWithDetailsHandlerTests
         dynamicMatch.homescore = 2;
         dynamicMatch.guestscore = 1;
         dynamicMatch.createdat = DateTime.UtcNow;
+        dynamicMatch.reviewvideourl = "https://video.example/match-777.mp4";
 
         _matchRepositoryMock
             .Setup(r => r.GetMatchByIdWithDetailsAsync(matchId, It.IsAny<CancellationToken>()))
@@ -68,6 +69,7 @@ public class GetMatchByIdWithDetailsHandlerTests
         result.HomeTeamName.Should().Be("Warriors");
         result.GuestTeamName.Should().Be("Titans");
         result.HomeScore.Should().Be(2);
+        result.ReviewVideoUrl.Should().Be("https://video.example/match-777.mp4");
 
         _matchRepositoryMock.Verify(r => r.GetMatchByIdWithDetailsAsync(matchId, It.IsAny<CancellationToken>()), Times.Once);
     }

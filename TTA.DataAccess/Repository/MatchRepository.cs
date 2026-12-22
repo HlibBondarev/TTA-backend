@@ -243,7 +243,9 @@ public class MatchRepository(IDbConnectionFactory connectionFactory)
             locationy = e.LocationY,
             shotlocationx = e.ShotLocationX,
             shotlocationy = e.ShotLocationY,
-            createdat = e.CreatedAt
+            createdat = e.CreatedAt,
+            isnormalizedtimelocked = e.IsNormalizedTimeLocked,
+            videotimesec = e.VideoTimeSec
         }));
 
         var anchorsJson = JsonSerializer.Serialize(anchorsList.Select(a => new
@@ -253,7 +255,8 @@ public class MatchRepository(IDbConnectionFactory connectionFactory)
             teamid = a.TeamId,
             periodnumber = a.PeriodNumber,
             type = (int)a.Type,
-            timestamp = a.Timestamp
+            timestamp = a.Timestamp,
+            videotimesec = a.VideoTimeSec
         }));
 
         var presencesJson = JsonSerializer.Serialize(presencesList.Select(p => new
@@ -262,7 +265,9 @@ public class MatchRepository(IDbConnectionFactory connectionFactory)
             matchlineupid = p.MatchLineupId,
             periodnumber = p.PeriodNumber,
             timein = p.TimeIn,
-            timeout = p.TimeOut
+            timeout = p.TimeOut,
+            timeinvideosec = p.TimeInVideoSec,
+            timeoutvideosec = p.TimeOutVideoSec
         }));
 
         var parameters = new DynamicParameters();

@@ -366,4 +366,46 @@ public class CreateGameEventsHandlerTests
             It.IsAny<CancellationToken>()),
             Times.Once);
     }
+
+    /// <summary>
+    /// Verifies that the video timecode and the protocol-locked clean time are mapped to the domain model.
+    /// </summary>
+    [Fact]
+    public void ToModel_ShouldMapVideoTimecodeAndLockedTime_WhenProvided()
+    {
+        // Arrange
+        var (_, request) = CreateCommand();
+        var lockedRequest = request with
+        {
+            VideoTimeSec = 61.25,
+            NormalizedMatchTime = TimeSpan.FromSeconds(42),
+            IsNormalizedTimeLocked = true
+        };
+
+        // Act
+        var model = lockedRequest.ToModel();
+
+        // Assert
+        model.VideoTimeSec.Should().Be(61.25);
+        model.NormalizedMatchTime.Should().Be(TimeSpan.FromSeconds(42));
+        model.IsNormalizedTimeLocked.Should().BeTrue();
+    }
+
+    /// <summary>
+    /// Verifies that a request of a live-tracking client, which omits the new fields, maps to an unlocked event without video data.
+    /// </summary>
+    [Fact]
+    public void ToModel_ShouldKeepEventUnlocked_WhenNewFieldsAreOmitted()
+    {
+        // Arrange
+        var (_, request) = CreateCommand();
+
+        // Act
+        var model = request.ToModel();
+
+        // Assert
+        model.VideoTimeSec.Should().BeNull();
+        model.NormalizedMatchTime.Should().BeNull();
+        model.IsNormalizedTimeLocked.Should().BeFalse();
+    }
 }

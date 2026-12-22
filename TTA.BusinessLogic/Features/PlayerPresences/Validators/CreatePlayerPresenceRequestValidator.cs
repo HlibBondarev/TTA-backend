@@ -1,4 +1,5 @@
 ﻿using FluentValidation;
+using TTA.BusinessLogic.Features.Common.Validators;
 using TTA.BusinessLogic.Features.PlayerPresences.DTOs;
 
 namespace TTA.BusinessLogic.Features.PlayerPresences.Validators;
@@ -31,5 +32,13 @@ public class CreatePlayerPresenceRequestValidator : AbstractValidator<CreatePlay
             .GreaterThan(x => x.TimeIn)
             .When(x => x.TimeOut.HasValue)
             .WithMessage("TimeOut must be later than TimeIn.");
+
+        RuleFor(x => x.TimeInVideoSec).ValidVideoTimecode("TimeInVideoSec");
+        RuleFor(x => x.TimeOutVideoSec).ValidVideoTimecode("TimeOutVideoSec");
+
+        RuleFor(x => x.TimeOutVideoSec)
+            .GreaterThanOrEqualTo(x => x.TimeInVideoSec)
+            .When(x => x.TimeInVideoSec.HasValue && x.TimeOutVideoSec.HasValue)
+            .WithMessage("TimeOutVideoSec cannot be earlier than TimeInVideoSec.");
     }
 }
