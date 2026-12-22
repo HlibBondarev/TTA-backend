@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using Moq;
 using Npgsql;
 using TTA.BusinessLogic.Features.EventDefinitions.Commands;
+using TTA.BusinessLogic.Features.EventDefinitions.DTOs;
 using TTA.BusinessLogic.Features.EventDefinitions.Handlers;
 using TTA.Common.Exceptions;
 using TTA.DataAccess.Enums;
@@ -393,7 +394,7 @@ public class CreateCustomEventDefinitionHandlerTests
     public void ToCommand_ShouldPreserveFoulImpactAndPenaltyDuration()
     {
         // Arrange
-        var request = new TTA.BusinessLogic.Features.EventDefinitions.DTOs.CreateCustomEventDefinitionRequest(
+        var request = new CreateCustomEventDefinitionRequest(
             Guid.NewGuid(), "Custom", "C", false,
             FoulImpact: FoulImpact.DisqualificationNoSub, PenaltyDurationSeconds: 300);
 
@@ -405,5 +406,75 @@ public class CreateCustomEventDefinitionHandlerTests
         command.PenaltyDurationSeconds.Should().Be(300);
         new CreateCustomEventDefinitionCommand(Guid.NewGuid(), Guid.NewGuid(), "u", "n", "s", true)
             .FoulImpact.Should().Be(FoulImpact.None);
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="CreateCustomEventDefinitionHandler.Handle"/> passes <c>IsTeamEvent</c> from the command
+    /// to the repository entity and maps the repository-returned value into the response DTO independently.
+    /// </summary>
+    /// <param name="requested">The team event flag sent by the client.</param>
+    /// <param name="persisted">The team event flag returned by the repository.</param>
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task Handle_ShouldMapIsTeamEvent_ToEntityAndResponse(bool requested, bool persisted)
+    {
+        // Arrange
+        var command = new CreateCustomEventDefinitionCommand(
+            Id: Guid.NewGuid(),
+            SportId: Guid.NewGuid(),
+            OwnerId: "auth0|user123",
+            Name: "Coach Challenge",
+            ShortName: "CCH",
+            IsPositive: true,
+            IsTeamEvent: requested);
+
+        EventDefinition? captured = null;
+        _repositoryMock
+            .Setup(r => r.UpsertCustomAsync(It.IsAny<EventDefinition>(), It.IsAny<CancellationToken>()))
+            .Callback<EventDefinition, CancellationToken>((e, _) => captured = e)
+            .ReturnsAsync(new EventDefinition
+            {
+                Id = command.Id,
+                SportId = command.SportId,
+                OwnerId = command.OwnerId,
+                Name = command.Name,
+                ShortName = command.ShortName,
+                IsPositive = command.IsPositive,
+                IsTeamEvent = persisted
+            });
+
+        // Act
+        var result = await _handler.Handle(command, CancellationToken.None);
+
+        // Assert
+        captured.Should().NotBeNull();
+        captured!.IsTeamEvent.Should().Be(requested);
+        result.IsTeamEvent.Should().Be(persisted);
+    }
+
+    /// <summary>
+    /// Verifies that the request-to-command mapping preserves <c>IsTeamEvent</c>, and that both the request and
+    /// the command default to <c>false</c> so that existing clients keep working unchanged.
+    /// </summary>
+    [Fact]
+    public void ToCommand_ShouldPreserveIsTeamEvent_AndDefaultToFalse()
+    {
+        // Arrange
+        var defaultRequest = new CreateCustomEventDefinitionRequest(Guid.NewGuid(), "Custom", "C", true);
+        var teamRequest = defaultRequest with { IsTeamEvent = true };
+
+        // Act
+        var defaultCommand = defaultRequest.ToCommand(Guid.NewGuid(), "auth0|user123");
+        var teamCommand = teamRequest.ToCommand(Guid.NewGuid(), "auth0|user123");
+
+        // Assert
+        defaultRequest.IsTeamEvent.Should().BeFalse();
+        defaultCommand.IsTeamEvent.Should().BeFalse();
+        teamCommand.IsTeamEvent.Should().BeTrue();
+        new CreateCustomEventDefinitionCommand(Guid.NewGuid(), Guid.NewGuid(), "u", "n", "s", true)
+            .IsTeamEvent.Should().BeFalse();
     }
 }

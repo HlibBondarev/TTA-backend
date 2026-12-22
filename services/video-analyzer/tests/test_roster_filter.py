@@ -73,7 +73,7 @@ def test_exclusion_class_events_keep_the_whole_lineup_because_a_goalkeeper_can_b
     snapshot = load_sample_snapshot()
     whole = sorted(entry.number for entry in snapshot.lineup)
 
-    for event_id in (wp.EXCLUSION, wp.RED_CARD_18S, wp.RED_CARD_4MIN):
+    for event_id in (wp.EXCLUSION, wp.RED_CARD):
         assert _allowed(snapshot, event_id) == whole
 
 

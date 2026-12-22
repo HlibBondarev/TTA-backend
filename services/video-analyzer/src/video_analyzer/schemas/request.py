@@ -124,6 +124,8 @@ class EventDefinitionSnapshot(CamelCaseModel):
     score: int = Field(default=0, ge=0)
     foul_impact: FoulImpact = FoulImpact.NONE
     penalty_duration_seconds: int | None = Field(default=None, ge=1)
+    # Team-level event (e.g. a timeout); older snapshots omit the field.
+    is_team_event: bool = False
 
     @field_validator("foul_impact", mode="before")
     @classmethod

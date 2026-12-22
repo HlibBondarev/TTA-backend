@@ -20,7 +20,8 @@ class EventDefinition:
 
     ``event_definition_id`` is the canonical identity (the .NET ``eventDefinitions[].id``);
     ``prompt_code`` is an internal identifier shown to the VLM and never part of the .NET
-    contract.
+    contract. ``is_team_event`` marks a team-level event (e.g. a timeout) that .NET keeps on the
+    timeline but excludes from individual player statistics.
     """
 
     prompt_code: str
@@ -32,6 +33,7 @@ class EventDefinition:
     score: int
     foul_impact: FoulImpact
     penalty_duration_seconds: int | None
+    is_team_event: bool = False
 
 
 def _short_code(short_name: str) -> str:
@@ -75,6 +77,7 @@ def build_event_catalog(
             score=item.score,
             foul_impact=item.foul_impact,
             penalty_duration_seconds=item.penalty_duration_seconds,
+            is_team_event=item.is_team_event,
         )
         for item in definitions
     ]

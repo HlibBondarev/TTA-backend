@@ -131,6 +131,7 @@ public record MatchAnalysisLineupPlayerResponse(
 /// <param name="Score">The score value awarded by the event.</param>
 /// <param name="FoulImpact">The foul impact level.</param>
 /// <param name="PenaltyDurationSeconds">The optional penalty duration in seconds.</param>
+/// <param name="IsTeamEvent">Whether the event is a team-level event (e.g., a timeout) that is excluded from individual player statistics.</param>
 public record MatchAnalysisEventDefinitionResponse(
     Guid Id,
     string Name,
@@ -139,4 +140,5 @@ public record MatchAnalysisEventDefinitionResponse(
     bool IsShot,
     int Score,
     int FoulImpact,
-    int? PenaltyDurationSeconds);
+    int? PenaltyDurationSeconds,
+    bool IsTeamEvent);

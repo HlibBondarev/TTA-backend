@@ -298,6 +298,7 @@ public class SportsControllerTests(DatabaseFixture fixture, ITestOutputHelper ou
         result.Score.Should().Be(2);
         result.FoulImpact.Should().Be(FoulImpact.None);
         result.PenaltyDurationSeconds.Should().BeNull();
+        result.IsTeamEvent.Should().BeFalse();
         result.IsCustom.Should().BeTrue();
         result.IsEnabled.Should().BeFalse();
 

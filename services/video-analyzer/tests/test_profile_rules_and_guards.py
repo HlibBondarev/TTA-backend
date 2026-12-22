@@ -471,9 +471,8 @@ def test_water_polo_non_possession_actor_events() -> None:
             wp.PENALTY_COMMITTED,
             wp.PENALTY_EARNED,
             wp.OFFENSIVE_FOUL,
-            wp.RED_CARD_18S,
-            wp.RED_CARD_4MIN,
-            wp.RED_CARD_PENALTY,
+            wp.RED_CARD,
+            wp.TIMEOUT,
         }
     )
     assert profile.is_non_possession_actor_event(wp.SPRINT_LOST)

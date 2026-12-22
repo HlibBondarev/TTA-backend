@@ -67,4 +67,7 @@ public static class SqlParameters
 
     /// <summary>Parameter name for the penalty duration in seconds.</summary>
     public const string PenaltyDurationSeconds = "p_penaltydurationseconds";
+
+    /// <summary>Parameter name for the team-level event flag.</summary>
+    public const string IsTeamEvent = "p_is_team_event";
 }

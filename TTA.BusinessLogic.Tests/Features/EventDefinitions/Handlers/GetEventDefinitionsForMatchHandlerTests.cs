@@ -63,6 +63,7 @@ public class GetEventDefinitionsForMatchHandlerTests
                 Score: 1,
                 FoulImpact: FoulImpact.None,
                 PenaltyDurationSeconds: null,
+                IsTeamEvent: false,
                 IsCustom: false,
                 IsEnabled: true,
                 SortOrder: 1
@@ -77,6 +78,7 @@ public class GetEventDefinitionsForMatchHandlerTests
                 Score: 0,
                 FoulImpact: FoulImpact.None,
                 PenaltyDurationSeconds: null,
+                IsTeamEvent: false,
                 IsCustom: true,
                 IsEnabled: false,
                 SortOrder: 2
@@ -142,11 +144,11 @@ public class GetEventDefinitionsForMatchHandlerTests
 
         var nonShotProjection = new UserEventDefinitionProjection(
             Id: Guid.NewGuid(), SportId: sportId, Name: "Exclusion", ShortName: "E",
-            IsPositive: false, IsShot: false, Score: 0, FoulImpact: FoulImpact.None, PenaltyDurationSeconds: null, IsCustom: false, IsEnabled: true, SortOrder: 1);
+            IsPositive: false, IsShot: false, Score: 0, FoulImpact: FoulImpact.None, PenaltyDurationSeconds: null, IsTeamEvent: false, IsCustom: false, IsEnabled: true, SortOrder: 1);
 
         var shotProjection = new UserEventDefinitionProjection(
             Id: Guid.NewGuid(), SportId: sportId, Name: "Shot on Target", ShortName: "SOT",
-            IsPositive: true, IsShot: true, Score: 0, FoulImpact: FoulImpact.None, PenaltyDurationSeconds: null, IsCustom: false, IsEnabled: true, SortOrder: 2);
+            IsPositive: true, IsShot: true, Score: 0, FoulImpact: FoulImpact.None, PenaltyDurationSeconds: null, IsTeamEvent: false, IsCustom: false, IsEnabled: true, SortOrder: 2);
 
         _eventDefinitionRepositoryMock
             .Setup(r => r.GetMatchEventDefinitionsAsync(matchId, null, It.IsAny<CancellationToken>()))
@@ -190,6 +192,7 @@ public class GetEventDefinitionsForMatchHandlerTests
                 Score: 1,
                 FoulImpact: FoulImpact.None,
                 PenaltyDurationSeconds: null,
+                IsTeamEvent: false,
                 IsCustom: false,
                 IsEnabled: true,
                 SortOrder: 1
@@ -204,6 +207,7 @@ public class GetEventDefinitionsForMatchHandlerTests
                 Score: 0,
                 FoulImpact: FoulImpact.PersonalFoul,
                 PenaltyDurationSeconds: 18,
+                IsTeamEvent: false,
                 IsCustom: false,
                 IsEnabled: true,
                 SortOrder: 2
@@ -323,5 +327,36 @@ public class GetEventDefinitionsForMatchHandlerTests
         // Assert
         _matchRepositoryMock.Verify(r => r.GetByIdAsync(matchId, cancellationToken), Times.Once);
         _eventDefinitionRepositoryMock.Verify(r => r.GetMatchEventDefinitionsAsync(matchId, null, cancellationToken), Times.Once);
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="GetEventDefinitionsForMatchHandler.Handle"/> maps <c>IsTeamEvent</c>
+    /// from repository projections into response DTOs for both team-level and player-level events.
+    /// </summary>
+    [Fact]
+    public async Task Handle_ShouldMapIsTeamEvent_ForTeamAndPlayerDefinitions()
+    {
+        // Arrange
+        var matchId = Guid.NewGuid();
+        var sportId = Guid.NewGuid();
+        var projections = new List<UserEventDefinitionProjection>
+        {
+            new(Guid.NewGuid(), sportId, "Timeout", "TA", true, false, 0, FoulImpact.None, null, true, false, true, 1),
+            new(Guid.NewGuid(), sportId, "Steal", "ST", true, false, 0, FoulImpact.None, null, false, false, true, 2)
+        };
+
+        _matchRepositoryMock
+            .Setup(r => r.GetByIdAsync(matchId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Match { Id = matchId });
+        _eventDefinitionRepositoryMock
+            .Setup(r => r.GetMatchEventDefinitionsAsync(matchId, null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(projections);
+
+        // Act
+        var result = (await _handler.Handle(new GetEventDefinitionsForMatchQuery(matchId, null), CancellationToken.None)).ToList();
+
+        // Assert
+        result.Select(r => r.IsTeamEvent).Should().Equal(true, false);
+        result.Should().OnlyContain(r => !r.IsCustom && r.IsEnabled);
     }
 }

@@ -30,11 +30,9 @@ _WATER_POLO_LIVE_PLAY_CONTRADICTION_CONFIDENCE: float = 0.8
 # World Aquatics: teams change ends at half-time, i.e. after period 2.
 _WATER_POLO_ENDS_SWAP_AFTER_PERIOD: int = 2
 # isLeadToGoal windows in active play time (#178). The disciplinary window absorbs foul-call
-# delays, the 5 m penalty setup and Pass 1 timestamp jitter; a 4-minute red card keeps its
-# numerical advantage for the whole penalty time.
+# delays, the 5 m penalty setup and Pass 1 timestamp jitter.
 _WATER_POLO_LIVE_PLAY_LEAD_SEC: float = 12.0
 _WATER_POLO_DISCIPLINARY_LEAD_SEC: float = 25.0
-_WATER_POLO_LONG_DISCIPLINARY_LEAD_SEC: float = 240.0
 # An excluded player sits out 20 s of active play; a goalkeeper excluded that recently is not
 # the one guarding the goal, so its conceded goals and saves go to review (#180).
 _WATER_POLO_EXCLUSION_LOOKBACK_SEC: float = 20.0
@@ -556,7 +554,6 @@ class DuplicateSuppressionRules:
 
 LIVE_PLAY_CAUSE: str = "live_play"
 DISCIPLINARY_CAUSE: str = "disciplinary"
-LONG_DISCIPLINARY_CAUSE: str = "disciplinary_long"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1312,7 +1309,7 @@ class WaterPoloProfile(SportProfile):
         {wp.GOAL_CONCEDED, wp.SAVE}
     )
     _GOALKEEPER_EXCLUSION_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
-        {wp.EXCLUSION, wp.RED_CARD_18S, wp.RED_CARD_4MIN}
+        {wp.EXCLUSION, wp.RED_CARD}
     )
     _CONCEDED_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.GOAL_CONCEDED})
     # Possession events whose actor holds or releases the ball (#183 event-time refinement).
@@ -1320,9 +1317,10 @@ class WaterPoloProfile(SportProfile):
         {wp.GOAL, wp.KEY_PASS, wp.ASSIST, wp.TURNOVER, wp.BAD_PASS}
     )
     # Field events whose actor neither holds nor wins the ball (#235): the beaten sprinter or
-    # defender, the blocker and both sides of a foul. Sprint Won and Steal stay out because their
-    # actor takes the ball. Ball Under is in neither set: its actor holds the ball, but adding it
-    # to the ball actions would also move its Pass 2 time to a ball release it does not have.
+    # defender, the blocker, both sides of a foul and the team-level Timeout, which has no actor in
+    # play at all. Sprint Won and Steal stay out because their actor takes the ball. Ball Under is
+    # in neither set: its actor holds the ball, but adding it to the ball actions would also move
+    # its Pass 2 time to a ball release it does not have.
     _NON_POSSESSION_ACTOR_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
         {
             wp.SPRINT_LOST,
@@ -1333,9 +1331,8 @@ class WaterPoloProfile(SportProfile):
             wp.PENALTY_COMMITTED,
             wp.PENALTY_EARNED,
             wp.OFFENSIVE_FOUL,
-            wp.RED_CARD_18S,
-            wp.RED_CARD_4MIN,
-            wp.RED_CARD_PENALTY,
+            wp.RED_CARD,
+            wp.TIMEOUT,
         }
     )
     # An assist is a pass to the scorer: its actor is never the scorer of the linked goal (#207).
@@ -1377,9 +1374,7 @@ class WaterPoloProfile(SportProfile):
     _DISCIPLINARY_WINDOW = LeadToGoalWindow(
         DISCIPLINARY_CAUSE, _WATER_POLO_DISCIPLINARY_LEAD_SEC, stoppage_allowed=True
     )
-    _LONG_DISCIPLINARY_WINDOW = LeadToGoalWindow(
-        LONG_DISCIPLINARY_CAUSE, _WATER_POLO_LONG_DISCIPLINARY_LEAD_SEC, stoppage_allowed=True
-    )
+    # Timeout is deliberately absent: it never causes a goal and must not shadow the Exclusion.
     _LEAD_TO_GOAL_WINDOWS: Mapping[EventDefinitionId, LeadToGoalWindow] = {
         wp.PLAYER_BEATEN: _LIVE_PLAY_WINDOW,
         wp.TURNOVER: _LIVE_PLAY_WINDOW,
@@ -1393,9 +1388,7 @@ class WaterPoloProfile(SportProfile):
         wp.EXCLUSION_EARNED: _DISCIPLINARY_WINDOW,
         wp.PENALTY_COMMITTED: _DISCIPLINARY_WINDOW,
         wp.PENALTY_EARNED: _DISCIPLINARY_WINDOW,
-        wp.RED_CARD_18S: _DISCIPLINARY_WINDOW,
-        wp.RED_CARD_PENALTY: _DISCIPLINARY_WINDOW,
-        wp.RED_CARD_4MIN: _LONG_DISCIPLINARY_WINDOW,
+        wp.RED_CARD: _DISCIPLINARY_WINDOW,
     }
     _CONFUSABLE_SETS: tuple[frozenset[EventDefinitionId], ...] = (
         frozenset({wp.SHOT_ON_GOAL, wp.MISSED_SHOT, wp.SHOT_BLOCKED}),

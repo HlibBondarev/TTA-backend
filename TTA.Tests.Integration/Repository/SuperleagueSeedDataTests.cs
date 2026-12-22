@@ -21,7 +21,7 @@ public class SuperleagueSeedDataTests(DatabaseFixture fixture) : BaseIntegration
     private const int RosterSize = 15;
     private const int GroupBTeamCount = 3;
     private const int MatchCount = 3;
-    private const int SystemEventDefinitionCount = 26;
+    private const int SystemEventDefinitionCount = 25;
 
     private static readonly Guid WaterpoloSportId = Guid.Parse("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f5f");
     private static readonly Guid StandardConfigId = Guid.Parse("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f70");

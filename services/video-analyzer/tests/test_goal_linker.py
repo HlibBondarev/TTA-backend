@@ -19,7 +19,6 @@ from video_analyzer.sport.ids import EventDefinitionId
 from video_analyzer.sport.profile import (
     DISCIPLINARY_CAUSE,
     LIVE_PLAY_CAUSE,
-    LONG_DISCIPLINARY_CAUSE,
     DefaultProfile,
     WaterPoloProfile,
 )
@@ -41,8 +40,7 @@ DISCIPLINARY_POSITIVE = (wp.EXCLUSION_EARNED, wp.PENALTY_EARNED)
 DISCIPLINARY_NEGATIVE = (
     wp.EXCLUSION,
     wp.PENALTY_COMMITTED,
-    wp.RED_CARD_18S,
-    wp.RED_CARD_PENALTY,
+    wp.RED_CARD,
 )
 
 
@@ -128,15 +126,15 @@ def test_disciplinary_cause_links_within_25_seconds(
     assert result.links[0].cause_class == DISCIPLINARY_CAUSE
 
 
-def test_long_red_card_links_within_240_seconds_across_stoppages() -> None:
-    events = [_event(wp.RED_CARD_4MIN, 100.0), _event(wp.GOAL_CONCEDED, 400.0)]
-    anchors = _stoppage(150.0, 210.0)
+def test_red_card_links_in_active_time_across_a_stoppage() -> None:
+    events = [_event(wp.RED_CARD, 100.0), _event(wp.GOAL_CONCEDED, 185.0)]
+    anchors = _stoppage(105.0, 165.0)
 
     result = _link(events, anchors)
 
     assert result.cause_indices() == frozenset({0})
-    assert result.links[0].cause_class == LONG_DISCIPLINARY_CAUSE
-    assert result.links[0].active_sec == pytest.approx(240.0)
+    assert result.links[0].cause_class == DISCIPLINARY_CAUSE
+    assert result.links[0].active_sec == pytest.approx(25.0)
 
 
 def test_non_cause_definitions_are_never_linked() -> None:
@@ -156,7 +154,7 @@ def test_non_cause_definitions_are_never_linked() -> None:
     [
         (wp.STEAL, wp.GOAL, 12.0),
         (wp.EXCLUSION, wp.GOAL_CONCEDED, 25.0),
-        (wp.RED_CARD_4MIN, wp.GOAL_CONCEDED, 240.0),
+        (wp.RED_CARD, wp.GOAL_CONCEDED, 25.0),
     ],
 )
 def test_window_boundary_is_inclusive(
@@ -172,7 +170,7 @@ def test_window_boundary_is_inclusive(
     [
         (wp.STEAL, wp.GOAL, 12.0),
         (wp.EXCLUSION, wp.GOAL_CONCEDED, 25.0),
-        (wp.RED_CARD_4MIN, wp.GOAL_CONCEDED, 240.0),
+        (wp.RED_CARD, wp.GOAL_CONCEDED, 25.0),
     ],
 )
 def test_cause_just_outside_its_window_is_not_linked(
@@ -220,6 +218,28 @@ def test_exclusion_timeout_goal_links_in_active_time() -> None:
 
     assert result.cause_indices() == frozenset({0})
     assert result.links[0].active_sec == pytest.approx(20.0)
+
+
+@pytest.mark.parametrize(
+    ("cause_id", "goal_id"),
+    [(wp.EXCLUSION_EARNED, wp.GOAL), (wp.EXCLUSION, wp.GOAL_CONCEDED)],
+)
+def test_timeout_event_never_takes_the_link_from_the_exclusion(
+    cause_id: EventDefinitionId, goal_id: EventDefinitionId
+) -> None:
+    events = [_event(cause_id, 100.0), _event(wp.TIMEOUT, 110.0), _event(goal_id, 180.0)]
+
+    result = _link(events, _stoppage(110.0, 170.0))
+
+    assert result.cause_indices() == frozenset({0})
+    assert result.links[0].cause_class == DISCIPLINARY_CAUSE
+
+
+def test_timeout_event_alone_never_causes_a_goal() -> None:
+    result = _link([_event(wp.TIMEOUT, 100.0), _event(wp.GOAL, 105.0)])
+
+    assert result.links == []
+    assert result.decisions[0].outcome == GoalLinkOutcome.NO_CANDIDATE
 
 
 def test_goals_own_stoppage_half_a_second_before_it_does_not_block_the_link() -> None:
@@ -392,7 +412,7 @@ def test_profile_tables_cover_the_issue_definitions() -> None:
         *LIVE_PLAY_NEGATIVE,
         *DISCIPLINARY_POSITIVE,
         *DISCIPLINARY_NEGATIVE,
-        wp.RED_CARD_4MIN,
     }
+    assert wp.TIMEOUT not in windows
     assert WaterPoloProfile().goal_event_ids == {wp.GOAL, wp.GOAL_CONCEDED}
     assert windows.keys().isdisjoint(WaterPoloProfile().goal_event_ids)

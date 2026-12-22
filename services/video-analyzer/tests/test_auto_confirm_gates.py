@@ -428,6 +428,8 @@ NON_POSSESSION_EVENTS = [
     ("Exclusion", False),
     ("Exclusion Earned", True),
     ("Offensive Foul", False),
+    ("Red Card", False),
+    ("Timeout", True),
 ]
 
 
@@ -494,6 +496,17 @@ def test_sprint_lost_stays_in_review_with_its_ranked_candidates(
     assert outcome.gate_outcomes[REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS] is True
     assert [c.cap_number for c in outcome.candidate_lineup_ids] == [10, 12]
     assert outcome.cap_confidence == 0.95
+
+
+@pytest.mark.parametrize(("name", "is_positive"), [("Red Card", False), ("Timeout", True)])
+def test_red_card_and_timeout_are_never_auto_confirmed(name: str, is_positive: bool) -> None:
+    evidence = ActorEvidence(GOOD_SCORE, TeamClass.TRACKED, has_ball_evidence=True)
+
+    outcome = _resolve(_candidate(name, is_positive), evidence)
+
+    assert outcome.match_lineup_id is None
+    assert outcome.needs_review is True
+    assert outcome.review_reasons == [REVIEW_NON_POSSESSION_ACTOR_AMBIGUOUS]
 
 
 def test_sprint_won_without_ball_evidence_still_auto_confirms() -> None:

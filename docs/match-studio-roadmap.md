@@ -87,7 +87,8 @@ Every implementation PR follows the repository rules and workflows in [`.agents/
 #### PR 2.1 — System Event Catalog Update (`Red Card` & `Timeout`)
 - **Single `Red Card` definition:** In [`03-Infrastructure-and-Seed.sql`](../TTA.DataAccess/SQLScripts/03-Infrastructure-and-Seed.sql), replace `Red Card (18s)`, `Red Card (4 Min)`, and `Red Card (Penalty)` with a single negative system event: **`Red Card` (`RC`, `isPositive = false`, `foulImpact = 2`, `penaltyDurationSeconds = NULL`)**. A red card accompanied by a penalty is recorded as two events (`Red Card` + `Penalty Committed`).
 - **New default `Timeout` (`TA`) event:** Add `Timeout` (`TA`, `isPositive = true`, `isShot = false`, `score = 0`, `foulImpact = 0`) to the default system event catalog.
-- **Clean individual player metrics:** Exclude `Timeout (TA)` from individual player `+TTA` counters and personal action cards in SQL team/player summary report routines while retaining it on the match timeline as a team timeout.
+- **Sport-agnostic team-event flag:** Add `eventdefinitions.isteamevent BOOLEAN NOT NULL DEFAULT FALSE` in [`01-Tables.sql`](../TTA.DataAccess/SQLScripts/01-Tables.sql) and propagate it as `isTeamEvent` through the `.NET` DTOs and analysis snapshot and through `video-analyzer`. `Timeout (TA)` is the only water polo system definition with `isteamevent = TRUE`; custom definitions of any sport can set it on creation (default `false`).
+- **Clean individual player metrics:** The SQL team/player report routines exclude every event with `isteamevent = TRUE` from individual player counters and personal action cards while retaining it on the match timeline.
 - Sync UUID constants across [`water_polo_ids.py`](../services/video-analyzer/src/video_analyzer/sport/water_polo_ids.py), [`profile.py`](../services/video-analyzer/src/video_analyzer/sport/profile.py), and [`waterpolo_default_snapshot.json`](../services/video-analyzer/sample_snapshots/waterpolo_default_snapshot.json) (`test_seed_drift`).
 
 #### PR 2.2 — Video Timecodes in PostgreSQL & Protocol-Locked Clean Time
@@ -150,6 +151,7 @@ Every implementation PR follows the repository rules and workflows in [`.agents/
 #### PR 4.3 — Final Dual-Team TTA Review with `6.2K Loupe` & Publish (Steps 4–5)
 - **Left pane:** `1080p` player with highlighted actor bounding box, interactive **`6.2K Loupe`** (on-demand native zoom on any paused region + cap crop filmstrip), and embedded `InteractivePlayground` and `InteractiveShotMap`.
 - **Right pane:** Unified chronological timeline for both teams (`TimeAnchors`, `Substitutions`, `TTAs`). Selecting any row seeks video to `videoTimeSec - 2s`; 1-click player attribution restricted to active players in the water; `Delete` removes unidentifiable non-protocol events; 1-click manual TTA creation at the current frame; **"Publish Match to TTA"** commits atomically to `.NET`.
+- **Team events:** expose a `Team Event` (`isTeamEvent`) toggle in custom event definition creation and render `isTeamEvent` badges cleanly on match timelines.
 
 #### Milestone 1 — End-to-End Validation
 - Process all 3 real December Super League matches (`Match-1`, `Match-2`, `Match-3`) together with their 3 paper protocol scans end-to-end through `Match Studio`, verify both teams' generated reports, and measure actual analyst turnaround time per match.

@@ -1244,8 +1244,8 @@ public class EventDefinitionRepositoryTests : BaseIntegrationTest
 
     /// <summary>
     /// Verifies that calling <c>public.upsert_custom_event_definition</c> directly with only its original
-    /// eight arguments defaults <c>foulimpact</c> to <c>0</c> (<see cref="FoulImpact.None"/>) and
-    /// <c>penaltydurationseconds</c> to <c>NULL</c>.
+    /// eight arguments defaults <c>foulimpact</c> to <c>0</c> (<see cref="FoulImpact.None"/>),
+    /// <c>penaltydurationseconds</c> to <c>NULL</c> and <c>isteamevent</c> to <c>FALSE</c>.
     /// </summary>
     [Fact]
     public async Task UpsertCustomEventDefinition_ShouldDefaultFoulColumns_WhenCalledWithOriginalEightArguments()
@@ -1282,6 +1282,7 @@ public class EventDefinitionRepositoryTests : BaseIntegrationTest
         // Assert
         created.FoulImpact.Should().Be(FoulImpact.None);
         created.PenaltyDurationSeconds.Should().BeNull();
+        created.IsTeamEvent.Should().BeFalse();
     }
 
     /// <summary>
@@ -1490,6 +1491,111 @@ public class EventDefinitionRepositoryTests : BaseIntegrationTest
         var fromAvailable = availableDefinitions.Should().ContainSingle(d => d.Id == definition.Id).Subject;
         fromAvailable.FoulImpact.Should().Be(FoulImpact.DisqualificationWithSub);
         fromAvailable.PenaltyDurationSeconds.Should().Be(18);
+    }
+
+    #endregion
+
+    #region Team Event Tests
+
+    private static EventDefinition BuildTeamEventDefinition(Guid sportId, string userId, bool isTeamEvent, Guid? id = null) => new()
+    {
+        Id = id ?? Guid.NewGuid(),
+        SportId = sportId,
+        OwnerId = userId,
+        Name = "Coach Challenge",
+        ShortName = "CCH",
+        IsPositive = true,
+        IsTeamEvent = isTeamEvent,
+        CreatedAt = DateTime.UtcNow
+    };
+
+    /// <summary>
+    /// Verifies that <see cref="EventDefinitionRepository.UpsertCustomAsync"/> persists and returns <c>IsTeamEvent</c>,
+    /// and that re-posting the same definition is idempotent.
+    /// </summary>
+    /// <param name="isTeamEvent">The team event flag of the custom definition.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task UpsertCustomAsync_ShouldPersistIsTeamEvent(bool isTeamEvent)
+    {
+        // Arrange
+        var (_, sportId, userId, _) = await SeedFullEnvironmentAsync(createSystemDefs: false);
+        var definition = BuildTeamEventDefinition(sportId, userId, isTeamEvent);
+
+        // Act
+        var created = await _repository.UpsertCustomAsync(definition);
+        var rePosted = await _repository.UpsertCustomAsync(definition);
+
+        // Assert
+        created!.IsTeamEvent.Should().Be(isTeamEvent);
+        rePosted!.IsTeamEvent.Should().Be(isTeamEvent);
+
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        var stored = await conn.QuerySingleAsync<bool>(
+            "SELECT isteamevent FROM public.eventdefinitions WHERE id = @id", new { id = definition.Id });
+        stored.Should().Be(isTeamEvent);
+    }
+
+    /// <summary>
+    /// Verifies that <c>IsTeamEvent</c> is an immutable attribute of an existing custom definition in both directions.
+    /// </summary>
+    /// <param name="initialValue">The team event flag the definition was created with.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task UpsertCustomAsync_ShouldThrowException_WhenFlippingIsTeamEventOfExistingDefinition(bool initialValue)
+    {
+        // Arrange
+        var (_, sportId, userId, _) = await SeedFullEnvironmentAsync(createSystemDefs: false);
+        var id = Guid.NewGuid();
+        await _repository.UpsertCustomAsync(BuildTeamEventDefinition(sportId, userId, initialValue, id));
+
+        // Act
+        Func<Task> act = async () => await _repository.UpsertCustomAsync(
+            BuildTeamEventDefinition(sportId, userId, !initialValue, id));
+
+        // Assert
+        await act.Should().ThrowAsync<Npgsql.PostgresException>()
+            .Where(ex => ex.SqlState == "P0001")
+            .WithMessage("*Modifying existing custom event definition attributes is prohibited.*");
+    }
+
+    /// <summary>
+    /// Verifies that <c>IsTeamEvent</c> is projected by the available-definitions query and by both match hydration
+    /// branches (system defaults and user preset).
+    /// </summary>
+    [Fact]
+    public async Task GetMatchEventDefinitionsAndAvailableForUser_ShouldProjectIsTeamEvent()
+    {
+        // Arrange
+        var (matchId, sportId, userId, playerDefinitionIds) = await SeedFullEnvironmentAsync(createSystemDefs: true);
+        var timeoutId = Guid.NewGuid();
+        var customTeamEvent = BuildTeamEventDefinition(sportId, userId, isTeamEvent: true);
+        await _repository.UpsertCustomAsync(customTeamEvent);
+
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        await conn.ExecuteAsync(@"
+            INSERT INTO public.eventdefinitions (id, sportid, ownerid, name, shortname, ispositive, isteamevent, createdat)
+            VALUES (@timeoutId, @sportId, NULL, 'Timeout', 'TA', true, true, NOW())",
+            new { timeoutId, sportId });
+
+        // Act
+        var available = await _repository.GetAvailableForUserAsync(userId, sportId);
+        var systemDefaults = await _repository.GetMatchEventDefinitionsAsync(matchId);
+
+        await conn.ExecuteAsync(@"
+            INSERT INTO public.usereventpresets (userid, eventdefinitionid, sortorder, createdat)
+            VALUES (@userId, @teamEventId, 0, NOW()), (@userId, @playerEventId, 1, NOW())",
+            new { userId, teamEventId = customTeamEvent.Id, playerEventId = playerDefinitionIds[0] });
+        var preset = await _repository.GetMatchEventDefinitionsAsync(matchId, userId);
+
+        // Assert
+        available.Where(d => d.IsTeamEvent).Select(d => d.Id).Should().BeEquivalentTo([timeoutId, customTeamEvent.Id]);
+        available.Where(d => !d.IsTeamEvent).Select(d => d.Id).Should().BeEquivalentTo(playerDefinitionIds);
+        systemDefaults.Where(d => d.IsTeamEvent).Select(d => d.Id).Should().Equal(timeoutId);
+        systemDefaults.Where(d => !d.IsTeamEvent).Select(d => d.Id).Should().BeEquivalentTo(playerDefinitionIds);
+        preset.Select(d => (d.Id, d.IsTeamEvent)).Should().Equal((customTeamEvent.Id, true), (playerDefinitionIds[0], false));
     }
 
     #endregion

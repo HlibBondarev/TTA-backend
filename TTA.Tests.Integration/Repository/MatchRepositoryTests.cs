@@ -1186,6 +1186,216 @@ public class MatchRepositoryTests : BaseIntegrationTest
         playerSummary.TotalPositiveActions.Should().Be(2);
     }
 
+    /// <summary>
+    /// Verifies that <see cref="MatchRepository.GetTeamSummaryReportAsync"/> ignores system and custom team events in every
+    /// counter (even goal-leading or scoring ones) while keeping the player's personal actions and play percentage.
+    /// </summary>
+    /// <param name="isCustom">Whether the team event is a user-owned definition instead of a system one.</param>
+    /// <param name="isPositive">The polarity of the team event.</param>
+    /// <param name="score">The score value of the team event.</param>
+    /// <param name="isLeadToGoal">Whether the recorded team event is flagged as goal-leading.</param>
+    /// <returns>A task representing the asynchronous test operation.</returns>
+    [Theory]
+    [InlineData(false, true, 0, false)]
+    [InlineData(false, true, 0, true)]
+    [InlineData(true, true, 5, true)]
+    [InlineData(true, false, 3, true)]
+    public async Task GetTeamSummaryReportAsync_ShouldExcludeTeamEvents_FromPlayerCounters(
+        bool isCustom, bool isPositive, int score, bool isLeadToGoal)
+    {
+        // Arrange
+        var scenario = await SeedTeamEventScenarioAsync(
+            new ReportEventSeed(isCustom, isPositive, score, isLeadToGoal), includePersonalEvents: true);
+
+        // Act
+        var report = await _repository.GetTeamSummaryReportAsync(scenario.MatchId, scenario.TeamId, CancellationToken.None);
+
+        // Assert
+        var player = report.Should().ContainSingle(r => r.MatchLineupId == scenario.LineupId).Subject;
+        player.Scores.Should().Be(1);
+        player.TotalPositiveActions.Should().Be(1);
+        player.TotalNegativeActions.Should().Be(1);
+        player.PositiveGoalLeadingActions.Should().Be(1);
+        player.NegativeGoalLeadingActions.Should().Be(1);
+        player.PlayPercentage.Should().Be(50.0);
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="MatchRepository.GetTeamSummaryReportAsync"/> still returns a player whose only recorded event
+    /// is a team event, with zero counters and an unaffected play percentage.
+    /// </summary>
+    /// <param name="isCustom">Whether the team event is a user-owned definition instead of a system one.</param>
+    /// <returns>A task representing the asynchronous test operation.</returns>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetTeamSummaryReportAsync_ShouldKeepPlayerRowWithZeroCounters_WhenOnlyTeamEventsExist(bool isCustom)
+    {
+        // Arrange
+        var scenario = await SeedTeamEventScenarioAsync(
+            new ReportEventSeed(isCustom, IsPositive: true, Score: 1, IsLeadToGoal: true), includePersonalEvents: false);
+
+        // Act
+        var report = await _repository.GetTeamSummaryReportAsync(scenario.MatchId, scenario.TeamId, CancellationToken.None);
+
+        // Assert
+        var player = report.Should().ContainSingle(r => r.MatchLineupId == scenario.LineupId).Subject;
+        player.Scores.Should().Be(0);
+        player.TotalPositiveActions.Should().Be(0);
+        player.TotalNegativeActions.Should().Be(0);
+        player.PositiveGoalLeadingActions.Should().Be(0);
+        player.NegativeGoalLeadingActions.Should().Be(0);
+        player.PlayPercentage.Should().Be(50.0);
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="MatchRepository.GetPlayerDetailedReportAsync"/> returns only personal events when the
+    /// player's lineup entry also carries a team event.
+    /// </summary>
+    /// <param name="isCustom">Whether the team event is a user-owned definition instead of a system one.</param>
+    /// <returns>A task representing the asynchronous test operation.</returns>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetPlayerDetailedReportAsync_ShouldExcludeTeamEvents(bool isCustom)
+    {
+        // Arrange
+        var scenario = await SeedTeamEventScenarioAsync(
+            new ReportEventSeed(isCustom, IsPositive: true, Score: 0, IsLeadToGoal: false), includePersonalEvents: true);
+
+        // Act
+        var report = await _repository.GetPlayerDetailedReportAsync(scenario.MatchId, scenario.LineupId, CancellationToken.None);
+
+        // Assert
+        report.Select(r => r.EventName).Should().Equal("Goal", "Bad Pass");
+        report.Select(r => r.EventId).Should().NotContain(scenario.TeamEventId);
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="MatchRepository.GetPlayerDetailedReportAsync"/> returns a single player metadata row without
+    /// event data when the player's only recorded event is a team event (an empty result would surface as HTTP 404).
+    /// </summary>
+    /// <param name="isCustom">Whether the team event is a user-owned definition instead of a system one.</param>
+    /// <returns>A task representing the asynchronous test operation.</returns>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetPlayerDetailedReportAsync_ShouldReturnMetadataRow_WhenOnlyTeamEventsExist(bool isCustom)
+    {
+        // Arrange
+        var scenario = await SeedTeamEventScenarioAsync(
+            new ReportEventSeed(isCustom, IsPositive: true, Score: 0, IsLeadToGoal: false), includePersonalEvents: false);
+
+        // Act
+        var report = await _repository.GetPlayerDetailedReportAsync(scenario.MatchId, scenario.LineupId, CancellationToken.None);
+
+        // Assert
+        var row = report.Should().ContainSingle().Subject;
+        row.MatchLineupId.Should().Be(scenario.LineupId);
+        row.FirstName.Should().Be("F");
+        row.LastName.Should().Be("L");
+        row.EventId.Should().BeNull();
+        row.EventName.Should().BeNull();
+        row.IsPositive.Should().BeNull();
+        row.EventTimestamp.Should().BeNull();
+    }
+
+    /// <summary>
+    /// Verifies that <see cref="GameEventRepository.GetMatchEventsAsync"/> keeps team events on the match timeline
+    /// next to personal events, although the player reports exclude them.
+    /// </summary>
+    /// <returns>A task representing the asynchronous test operation.</returns>
+    [Fact]
+    public async Task GetMatchEventsAsync_ShouldKeepTeamEventsOnTimeline()
+    {
+        // Arrange
+        var scenario = await SeedTeamEventScenarioAsync(
+            new ReportEventSeed(IsCustom: false, IsPositive: true, Score: 0, IsLeadToGoal: false), includePersonalEvents: true);
+        var gameEventRepository = new GameEventRepository(Fixture.ConnectionFactory);
+
+        // Act
+        var timeline = await gameEventRepository.GetMatchEventsAsync(scenario.MatchId, CancellationToken.None);
+
+        // Assert
+        timeline.Select(e => e.EventName).Should().Equal("Goal", "Bad Pass", "Timeout");
+        timeline.Should().ContainSingle(e => e.Id == scenario.TeamEventId).Which.TeamId.Should().Be(scenario.TeamId);
+    }
+
+    private sealed record ReportEventSeed(bool IsCustom, bool IsPositive, int Score, bool IsLeadToGoal);
+
+    private sealed record TeamEventScenario(Guid MatchId, Guid TeamId, Guid LineupId, Guid TeamEventId);
+
+    /// <summary>
+    /// Seeds a match with one home player on the field for half of a 10-minute period and one team event attributed to that
+    /// player; optionally also a goal-leading <c>Goal</c> (score 1) and a goal-leading <c>Bad Pass</c> before the team event.
+    /// </summary>
+    /// <param name="teamEvent">The attributes of the team event.</param>
+    /// <param name="includePersonalEvents">Whether the player's two personal events are recorded.</param>
+    /// <returns>The identifiers of the seeded entities.</returns>
+    private async Task<TeamEventScenario> SeedTeamEventScenarioAsync(ReportEventSeed teamEvent, bool includePersonalEvents)
+    {
+        var context = await SeedMatchEnvironmentAsync();
+        var match = CreateMatchModel(context.TournamentId, context.HomeTeamId, context.GuestTeamId);
+        await _repository.UpsertMatchAsync(match, CancellationToken.None);
+
+        using var conn = (DbConnection)Fixture.ConnectionFactory.CreateConnection();
+        await conn.OpenAsync();
+
+        var start = new DateTime(2026, 8, 8, 14, 0, 0, DateTimeKind.Utc);
+        await InsertSummaryAnchorsAsync(conn, match.Id, context.HomeTeamId, 1,
+            (TTA.DataAccess.Enums.TimeAnchorType.PeriodStart, start),
+            (TTA.DataAccess.Enums.TimeAnchorType.PeriodEnd, start.AddMinutes(10)));
+        var lineupId = await SeedLineupWithPresenceAsync(
+            conn, context.TournamentId, match.Id, context.HomeTeamId, start, start.AddMinutes(5));
+
+        if (includePersonalEvents)
+        {
+            await InsertEventWithDefinitionAsync(conn, context.TournamentId, lineupId, start.AddMinutes(1), "Goal",
+                new ReportEventSeed(IsCustom: false, IsPositive: true, Score: 1, IsLeadToGoal: true), isTeamEvent: false);
+            await InsertEventWithDefinitionAsync(conn, context.TournamentId, lineupId, start.AddMinutes(2), "Bad Pass",
+                new ReportEventSeed(IsCustom: false, IsPositive: false, Score: 0, IsLeadToGoal: true), isTeamEvent: false);
+        }
+
+        var teamEventId = await InsertEventWithDefinitionAsync(
+            conn, context.TournamentId, lineupId, start.AddMinutes(3), "Timeout", teamEvent, isTeamEvent: true);
+
+        return new TeamEventScenario(match.Id, context.HomeTeamId, lineupId, teamEventId);
+    }
+
+    /// <summary>
+    /// Inserts an event definition for the tournament sport (owned by the tournament owner when custom) and one game event of it.
+    /// </summary>
+    /// <returns>The identifier of the created game event.</returns>
+    private static async Task<Guid> InsertEventWithDefinitionAsync(
+        DbConnection conn, Guid tournamentId, Guid lineupId, DateTime timestamp, string name, ReportEventSeed seed, bool isTeamEvent)
+    {
+        var definitionId = Guid.NewGuid();
+        var eventId = Guid.NewGuid();
+
+        await conn.ExecuteAsync(@"
+            INSERT INTO public.eventdefinitions (id, sportid, ownerid, name, shortname, ispositive, score, isteamevent, createdat)
+            SELECT @definitionId, sportid, CASE WHEN @IsCustom THEN ownerid END, @name, 'EVT', @IsPositive, @Score, @isTeamEvent, NOW()
+            FROM public.tournaments WHERE id = @tournamentId;
+            INSERT INTO public.gameevents (id, matchlineupid, eventdefinitionid, periodnumber, eventtimestamp, isleadtogoal, createdat)
+            VALUES (@eventId, @lineupId, @definitionId, 1, @timestamp, @IsLeadToGoal, NOW());",
+            new
+            {
+                definitionId,
+                eventId,
+                tournamentId,
+                lineupId,
+                timestamp,
+                name,
+                isTeamEvent,
+                seed.IsCustom,
+                seed.IsPositive,
+                seed.Score,
+                seed.IsLeadToGoal
+            });
+
+        return eventId;
+    }
+
     #endregion
 
     #region User Tracked Matches Tests

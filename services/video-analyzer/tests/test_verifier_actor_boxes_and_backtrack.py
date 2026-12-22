@@ -978,10 +978,9 @@ def test_eligible_lists_keep_every_cause_of_each_polarity(context: AnalysisConte
         wp.GOALKEEPER_ERROR,
         wp.EXCLUSION,
         wp.PENALTY_COMMITTED,
-        wp.RED_CARD_18S,
-        wp.RED_CARD_PENALTY,
-        wp.RED_CARD_4MIN,
+        wp.RED_CARD,
     } <= conceded_ids
+    assert wp.TIMEOUT not in scored_ids | conceded_ids
 
 
 @pytest.mark.parametrize("conceded", [False, True])

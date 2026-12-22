@@ -166,6 +166,20 @@ public class EventDefinitionTests
     }
 
     [Fact]
+    public void EventDefinition_IsTeamEvent_DefaultsToFalse()
+    {
+        var def = new EventDefinition();
+        Assert.False(def.IsTeamEvent);
+    }
+
+    [Fact]
+    public void EventDefinition_IsTeamEvent_CanBeSetToTrue()
+    {
+        var def = new EventDefinition { IsTeamEvent = true };
+        Assert.True(def.IsTeamEvent);
+    }
+
+    [Fact]
     public void EventDefinition_Score_DefaultsToZero()
     {
         var def = new EventDefinition();
