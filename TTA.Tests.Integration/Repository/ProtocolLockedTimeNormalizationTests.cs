@@ -226,10 +226,10 @@ public class ProtocolLockedTimeNormalizationTests(DatabaseFixture fixture) : Bas
     /// <summary>
     /// Asserts the persisted clean time of each event, in order, with a tolerance of one millisecond.
     /// </summary>
-    private async Task AssertCleanSecondsAsync(IReadOnlyList<GameEvent> events, params double[] expectedSeconds)
+    private async Task AssertCleanSecondsAsync(GameEvent[] events, params double[] expectedSeconds)
     {
         events.Should().HaveSameCount(expectedSeconds);
-        for (var i = 0; i < events.Count; i++)
+        for (var i = 0; i < events.Length; i++)
         {
             var persisted = await _events.GetByIdAsync(events[i].Id);
             persisted!.IsNormalizedTimeLocked.Should().BeFalse();

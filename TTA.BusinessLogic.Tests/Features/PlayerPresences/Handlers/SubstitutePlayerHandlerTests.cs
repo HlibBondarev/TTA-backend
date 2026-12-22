@@ -327,6 +327,54 @@ public class SubstitutePlayerHandlerTests
     }
 
     /// <summary>
+    /// Verifies that a replay with the same review video offset (absent on both sides, or equal within the 1 ms tolerance)
+    /// returns the existing presence identifier without recording anything.
+    /// </summary>
+    /// <param name="storedVideoSec">The offset stored with the committed substitution.</param>
+    /// <param name="submittedVideoSec">The offset submitted with the replay.</param>
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData(10.0, 10.0)]
+    [InlineData(10.0, 10.0004)]
+    public async Task Handle_Should_ReturnExistingPresenceId_When_ReplayHasMatchingVideoOffset(double? storedVideoSec, double? submittedVideoSec)
+    {
+        // Arrange
+        var command = ArrangeReplay(storedVideoSec, submittedVideoSec);
+
+        // Act
+        var result = await _handler.Handle(command, CancellationToken.None);
+
+        // Assert
+        result.Should().Be(command.IncomingPresenceId);
+        VerifySubstitutionNeverRecorded();
+    }
+
+    /// <summary>
+    /// Verifies that a replay whose review video offset differs from the stored one, or is present on one side only,
+    /// is rejected instead of silently keeping the stored offset.
+    /// </summary>
+    /// <param name="storedVideoSec">The offset stored with the committed substitution.</param>
+    /// <param name="submittedVideoSec">The offset submitted with the replay.</param>
+    [Theory]
+    [InlineData(10.0, 20.0)]
+    [InlineData(10.0, 10.002)]
+    [InlineData(10.0, null)]
+    [InlineData(null, 10.0)]
+    public async Task Handle_Should_Throw_ConflictException_When_ReplayHasMismatchedVideoOffset(double? storedVideoSec, double? submittedVideoSec)
+    {
+        // Arrange
+        var command = ArrangeReplay(storedVideoSec, submittedVideoSec);
+
+        // Act
+        var act = async () => await _handler.Handle(command, CancellationToken.None);
+
+        // Assert
+        await act.Should().ThrowAsync<ConflictException>()
+            .WithMessage($"IncomingPresenceId '{command.IncomingPresenceId}' has already been used with different substitution parameters.");
+        VerifySubstitutionNeverRecorded();
+    }
+
+    /// <summary>
     /// Verifies that a <see cref="ConflictException"/> is thrown when <see cref="SubstitutePlayerCommand.IncomingPresenceId"/>
     /// is reused with different substitution parameters.
     /// </summary>
@@ -447,6 +495,34 @@ public class SubstitutePlayerHandlerTests
 
         var teamId = Guid.NewGuid();
         ArrangeMatchLineups(command.MatchId, (command.PlayerOutLineupId, teamId), (command.PlayerInLineupId, teamId));
+
+        return command;
+    }
+
+    /// <summary>
+    /// Arranges a committed substitution and creates its replay, which is identical except for the review video offset.
+    /// </summary>
+    /// <param name="storedVideoSec">The offset stored with the committed substitution.</param>
+    /// <param name="submittedVideoSec">The offset submitted with the replay.</param>
+    /// <returns>The replayed command.</returns>
+    private SubstitutePlayerCommand ArrangeReplay(double? storedVideoSec, double? submittedVideoSec)
+    {
+        var command = CreateCommand() with { SubstitutionVideoSec = submittedVideoSec };
+        ArrangeMatch(command.MatchId);
+
+        _playerPresenceRepositoryMock
+            .Setup(r => r.GetMatchPresenceAsync(command.MatchId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(
+            [
+                new PlayerPresence
+                {
+                    Id = command.IncomingPresenceId,
+                    MatchLineupId = command.PlayerInLineupId,
+                    PeriodNumber = command.PeriodNumber,
+                    TimeIn = command.SubstitutionTime,
+                    TimeInVideoSec = storedVideoSec
+                }
+            ]);
 
         return command;
     }

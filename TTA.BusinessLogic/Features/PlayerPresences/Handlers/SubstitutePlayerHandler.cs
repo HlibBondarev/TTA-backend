@@ -26,6 +26,11 @@ public class SubstitutePlayerHandler(
     IMatchLineupRepository matchLineupRepository,
     ILogger<SubstitutePlayerHandler> logger) : IRequestHandler<SubstitutePlayerCommand, Guid>
 {
+    /// <summary>
+    /// Review video offsets that differ by less than this many seconds count as equal (JSON floating-point noise).
+    /// </summary>
+    private const double VideoOffsetToleranceSeconds = 0.001;
+
     private readonly IPlayerPresenceRepository _playerPresenceRepository = playerPresenceRepository;
     private readonly IMatchRepository _matchRepository = matchRepository;
     private readonly IMatchLineupRepository _matchLineupRepository = matchLineupRepository;
@@ -124,7 +129,8 @@ public class SubstitutePlayerHandler(
     {
         var isIdenticalReplay = existingPresence.MatchLineupId == request.PlayerInLineupId &&
                                 existingPresence.PeriodNumber == request.PeriodNumber &&
-                                Math.Abs((existingPresence.TimeIn - request.SubstitutionTime).TotalMilliseconds) < 500;
+                                Math.Abs((existingPresence.TimeIn - request.SubstitutionTime).TotalMilliseconds) < 500 &&
+                                IsSameVideoOffset(existingPresence.TimeInVideoSec, request.SubstitutionVideoSec);
 
         if (!isIdenticalReplay)
         {
@@ -134,6 +140,22 @@ public class SubstitutePlayerHandler(
 
         _logger.LogInformation("Idempotent replay detected for presence ID {IncomingPresenceId}. Returning existing presence ID.", request.IncomingPresenceId);
         return existingPresence.Id;
+    }
+
+    /// <summary>
+    /// Compares two optional review video offsets: both must be absent, or both present and equal within the tolerance.
+    /// </summary>
+    /// <param name="storedSeconds">The offset stored with the existing incoming presence.</param>
+    /// <param name="submittedSeconds">The offset submitted with the replayed substitution.</param>
+    /// <returns><c>true</c> when the offsets match; otherwise, <c>false</c>.</returns>
+    private static bool IsSameVideoOffset(double? storedSeconds, double? submittedSeconds)
+    {
+        if (storedSeconds is { } stored && submittedSeconds is { } submitted)
+        {
+            return Math.Abs(stored - submitted) < VideoOffsetToleranceSeconds;
+        }
+
+        return storedSeconds is null && submittedSeconds is null;
     }
 
     /// <summary>
