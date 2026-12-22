@@ -1,7 +1,7 @@
 """Shared Gemini resilience layer: pacing, classified retries, and circuit/budget breakers.
 
-One :class:`GeminiResilience` instance guards one model slot (Pass 1, verifier, fast verifier or
-Pass 2):
+One :class:`GeminiResilience` instance guards one model slot (Pass 1, verifier, fast verifier,
+Pass 2 or the protocol scanner):
 
 * a per-model RPM pacer spaces calls so the quota is not exceeded,
 * transient failures (500/502/503/504, timeouts) and short per-minute 429s are retried with
@@ -45,6 +45,8 @@ FILES_UPLOAD_LABEL: str = "files.upload"
 # The two verifier tiers: separate slots, so a breaker opened by one model never stops the other.
 VERIFIER_SLOT: str = "verifier"
 VERIFIER_FAST_SLOT: str = "verifier_fast"
+# Match Studio paper protocol scanner (one image per request).
+PROTOCOL_SLOT: str = "protocol"
 _NOT_AVAILABLE: str = "none"
 _MAX_DETAIL_CHARS: int = 300
 _TRANSIENT_STATUS_CODES: frozenset[int] = frozenset({408, 500, 502, 503, 504})
@@ -439,6 +441,24 @@ def job_scope(scope: GeminiJobScope) -> Iterator[GeminiJobScope]:
         _CURRENT_SCOPE.reset(token)
 
 
+def _protocol_rpm(settings: Settings) -> int:
+    """Requests per minute of the protocol slot, derived from the slots sharing its model.
+
+    :func:`shared_pacer` keeps the strictest rate ever requested for a model, so a protocol
+    request must not bring a lower rate of its own: it would slow Pass 2 or the fast verifier
+    down for the rest of the process. A model used by no other slot gets the Pass 1 rate.
+    """
+    target = normalize_model_name(settings.gemini_protocol_model)
+    slots = (
+        (settings.gemini_pass1_model, settings.gemini_pass1_rpm),
+        (settings.gemini_verifier_model, settings.gemini_pass1_rpm),
+        (settings.gemini_verifier_fast_model, settings.gemini_verifier_fast_rpm),
+        (settings.gemini_pass2_model, settings.gemini_pass2_rpm),
+    )
+    shared = [rpm for model, rpm in slots if normalize_model_name(model or "") == target]
+    return min(shared, default=settings.gemini_pass1_rpm)
+
+
 class GeminiResilience:
     """Wraps Gemini API calls of one model slot with pacing, retries, and breakers."""
 
@@ -475,7 +495,7 @@ class GeminiResilience:
 
         Args:
             settings: Supplies the slot's model, RPM, retry policy and pricing.
-            slot: ``pass1``, ``verifier``, ``verifier_fast`` or ``pass2``.
+            slot: ``pass1``, ``verifier``, ``verifier_fast``, ``pass2`` or ``protocol``.
 
         Raises:
             ValueError: ``slot`` is unknown, or it is ``verifier_fast`` while no fast verifier
@@ -489,6 +509,7 @@ class GeminiResilience:
                 settings.gemini_verifier_fast_rpm,
             ),
             "pass2": (settings.gemini_pass2_model, settings.gemini_pass2_rpm),
+            PROTOCOL_SLOT: (settings.gemini_protocol_model, _protocol_rpm(settings)),
         }
         if slot not in models:
             raise ValueError(f"Unknown Gemini slot '{slot}'. Expected one of {sorted(models)}.")

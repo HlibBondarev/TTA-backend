@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, Protocol
 
-from video_analyzer.schemas.request import LineupEntry, MatchSnapshot, RuntimeHints, TeamRef
+from video_analyzer.schemas.request import (
+    EventDefinitionSnapshot,
+    LineupEntry,
+    MatchSnapshot,
+    RuntimeHints,
+    SportSnapshot,
+    TeamRef,
+)
 from video_analyzer.sport.events import EventDefinition
 from video_analyzer.sport.profile import (
     SportProfile,
@@ -50,14 +58,30 @@ class AnalysisContext:
         return self.hints.tracked_cap_color_hint
 
 
-def ensure_system_snapshot(snapshot: MatchSnapshot) -> SportProfile:
+class SystemCatalogSnapshot(Protocol):
+    """The part of a snapshot that names its sport and system event catalog.
+
+    Satisfied by both the single-team ``MatchSnapshot`` and the dual-team
+    ``MatchStudioSnapshot``, so both go through the same catalog validation.
+    """
+
+    @property
+    def sport(self) -> SportSnapshot:
+        """Sport of the match."""
+
+    @property
+    def event_definitions(self) -> Sequence[EventDefinitionSnapshot]:
+        """Event definitions carried by the snapshot."""
+
+
+def ensure_system_snapshot(snapshot: SystemCatalogSnapshot) -> SportProfile:
     """Validate that the snapshot only references the system catalog of a supported sport.
 
     Defense in depth alongside .NET, which already serves system definitions only: the analyzer
     also accepts snapshots from API callers and local files.
 
     Args:
-        snapshot: Parsed match snapshot.
+        snapshot: Parsed analysis or studio match snapshot.
 
     Returns:
         The sport profile resolved from ``sport.id``.

@@ -54,7 +54,7 @@ Copy-Item .env.example .env
 # GEMINI_API_KEY, and ROBOFLOW_API_KEY
 ```
 
-Four Gemini model slots are configured independently: `GEMINI_PASS1_MODEL` (default `gemini-4-hydrogen`), `GEMINI_VERIFIER_MODEL` (default `gemini-4-hydrogen`, used by the clip verifier and sharing the Pass 1 model's rate limit pacer), `GEMINI_VERIFIER_FAST_MODEL` (default `gemini-3.8-flash`, the fast verifier tier on its own pacer; empty, `none` or the verifier model disables it) and `GEMINI_PASS2_MODEL` (default `gemini-3.8-flash`). Each completed draft includes aggregated Gemini token counters (`promptTokens`, `candidatesTokens`, `thoughtsTokens`, `cachedContentTokens`, `totalTokens`) and an estimated USD cost breakdown (`diagnostics.geminiUsage`); the verifier cost is the sum of both tiers, each at its own model's rates. `modelMetadata.verifierFastModel` names the fast model, or is `null` when the verifier uses one model or is off. You can override or extend per-1M-token USD pricing estimates via `GEMINI_MODEL_PRICING_USD_PER_1M` (JSON object or path to a JSON file).
+Five Gemini model slots are configured independently: `GEMINI_PASS1_MODEL` (default `gemini-4-hydrogen`), `GEMINI_VERIFIER_MODEL` (default `gemini-4-hydrogen`, used by the clip verifier and sharing the Pass 1 model's rate limit pacer), `GEMINI_VERIFIER_FAST_MODEL` (default `gemini-3.8-flash`, the fast verifier tier on its own pacer; empty, `none` or the verifier model disables it), `GEMINI_PASS2_MODEL` (default `gemini-3.8-flash`) and `GEMINI_PROTOCOL_MODEL` (default `gemini-4-hydrogen`, the [paper protocol scanner](#paper-protocol-scanner-273)). Each completed draft includes aggregated Gemini token counters (`promptTokens`, `candidatesTokens`, `thoughtsTokens`, `cachedContentTokens`, `totalTokens`) and an estimated USD cost breakdown (`diagnostics.geminiUsage`); the verifier cost is the sum of both tiers, each at its own model's rates. `modelMetadata.verifierFastModel` names the fast model, or is `null` when the verifier uses one model or is off. You can override or extend per-1M-token USD pricing estimates via `GEMINI_MODEL_PRICING_USD_PER_1M` (JSON object or path to a JSON file).
 
 ### Match Snapshot Contract
 
@@ -123,6 +123,41 @@ Verify health:
 Invoke-RestMethod http://localhost:8000/health
 ```
 
+### Paper Protocol Scanner (#273)
+
+Reads a photo or scan of the handwritten FWP Ukraine score sheet (`ПРОТОКОЛ ГРИ`) with one Gemini Vision request, then checks the reading with deterministic Python rules. The result is a draft for a person to correct: mistakes on the sheet or in the reading never fail the request, they are listed in `validation` and mark the affected rows with `needsReview`.
+
+`POST /v1/studio/protocol/parse` (synchronous, JSON body, `X-Internal-Api-Key` header):
+
+| Field | Meaning |
+|---|---|
+| `studioSnapshot` | The unchanged response of `GET api/matches/{matchId}/studio-snapshot`. Either lineup may be empty. |
+| `imageBase64` | JPEG, PNG or WebP as raw base64 or a `data:` URI, at most 15 MiB decoded. |
+| `imageMimeType` | Optional, default `image/jpeg`; taken from the `data:` URI when omitted. Must match the image content. |
+| `homeCapColorHint` | Optional `white` or `blue`. Without it the colors are detected from the team names, then the player names; if neither is conclusive, home is assumed white with a warning. |
+
+Status codes: `400` unusable image, `401` missing or wrong key, `422` invalid request or unsupported snapshot, `502` Gemini rejected the request or returned no usable reading, `503` Gemini is unavailable or not configured.
+
+The same scan from the terminal, with a saved snapshot or fetched by match id:
+
+```powershell
+tta-video-analyzer parse-protocol --image .\protocol.jpg --snapshot .\studio_snapshot.json --json-out .\output\protocol.json
+tta-video-analyzer parse-protocol --image .\protocol.jpg --match-id "<matchId>" --api-base-url "http://127.0.0.1:5000" --home-cap-color white
+```
+
+It prints the cap colors, scores, checksums, issues and rows to review. Exit codes: `0` the protocol was read (also when checksums fail), `1` Gemini failed, `2` unusable input.
+
+The four checksums (`validation.checksums`):
+
+| Checksum | Rule |
+|---|---|
+| `clock_monotonic` | The clock counts down within each period, stays between `0:00` and the period duration, and periods never go back. Only the rows that break the order are flagged. |
+| `running_score_continuity` | Every goal raises the running score (always White-Blue) by one for the scoring team, and the period and final totals agree with the `РЕЗУЛЬТАТ` table. |
+| `player_goal_tallies` | Goals per player and period agree with the roster table. |
+| `player_foul_counts` | Personal fouls per player agree with the roster marks. A different total is an error, a different type (`X` / `П`) a warning. |
+
+Other checks cover missing action codes, caps or colors, penalties without an outcome, actions after a disqualification, timeouts and caps missing from the lineup. `validation.isValid` is `true` when there are no errors; warnings do not change it.
+
 ---
 
 ## Performance, Resilience & Gemini Configuration
@@ -137,6 +172,8 @@ All values are environment variables (see `.env.example`). Defaults target a sin
 | `GEMINI_VERIFIER_THINKING_LEVEL` | `LOW` (unset = model default budget, ~10k thought tokens per batch) | same |
 | `GEMINI_VERIFIER_FAST_THINKING_LEVEL` | `LOW`; resolves to none when unset with `GEMINI_VERIFIER_FAST_MODEL=gemini-3.5-flash-lite` | same |
 | `GEMINI_PASS2_THINKING_LEVEL` | `LOW` (`gemini-3.8-flash` rejects `MINIMAL`); resolves to none when unset with `GEMINI_PASS2_MODEL=gemini-3.5-flash-lite`; an explicit value, including `none`, is kept | same |
+| `GEMINI_PROTOCOL_MODEL` (paper protocol scanner; uses the RPM of the slots with the same model, otherwise `GEMINI_PASS1_RPM`) | `gemini-4-hydrogen` | same |
+| `GEMINI_PROTOCOL_THINKING_LEVEL` | `LOW`; resolves to none when unset with `GEMINI_PROTOCOL_MODEL=gemini-3.5-flash-lite` | same |
 | `PASS2_CAP_OCR_PROMPT_MODE` | `strict` (null abstention instead of guessing; `default` restores the pre-#210 prompt) | same |
 | `GEMINI_PASS1_RPM` (shared by Pass 1 and the verifier) / `GEMINI_VERIFIER_FAST_RPM` / `GEMINI_PASS2_RPM` (one pacer per model: the lowest rate of the slots sharing a model applies) | `10` / `120` / `120` | `5` / `15` / `15` |
 | `GEMINI_MAX_RETRIES`, `GEMINI_RETRY_BASE_SEC` | `6`, `5.0` | same |

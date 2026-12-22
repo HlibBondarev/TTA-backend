@@ -1,9 +1,14 @@
-"""Loading the match snapshot from a local JSON file or the .NET ``analysis-snapshot`` endpoint."""
+"""Loading match snapshots from a local JSON file or the .NET snapshot endpoints.
+
+Two contracts are supported: the single-team ``analysis-snapshot`` and the dual-team
+``studio-snapshot``. Both share the URL validation, transport, redaction and catalog checks.
+"""
 
 from __future__ import annotations
 
 import json
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 from uuid import UUID
@@ -12,12 +17,13 @@ import httpx
 from pydantic import ValidationError
 
 from video_analyzer.config import INTERNAL_API_KEY_HEADER, is_loopback_host
-from video_analyzer.schemas.request import MatchSnapshot
+from video_analyzer.schemas.request import MatchSnapshot, MatchStudioSnapshot
 from video_analyzer.sport.context import ensure_system_snapshot
 from video_analyzer.sport.profile import UnsupportedSnapshotError
 
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
 _SNAPSHOT_PATH_TEMPLATE = "api/matches/{match_id}/teams/{team_id}/analysis-snapshot"
+_STUDIO_SNAPSHOT_PATH_TEMPLATE = "api/matches/{match_id}/studio-snapshot"
 _ERROR_DETAIL_MAX_CHARS = 200
 _REDACTED = "[REDACTED]"
 _SECURE_SCHEME = "https"
@@ -32,15 +38,43 @@ class SnapshotSourceError(Exception):
     """A snapshot could not be loaded; the message is safe to show to a CLI user."""
 
 
+@dataclass(frozen=True, slots=True)
+class _SnapshotContract[SnapshotT: (MatchSnapshot, MatchStudioSnapshot)]:
+    """One .NET snapshot endpoint: its public name and the model of its payload."""
+
+    name: str
+    model: type[SnapshotT]
+
+
+_ANALYSIS_CONTRACT = _SnapshotContract("analysis-snapshot", MatchSnapshot)
+_STUDIO_CONTRACT = _SnapshotContract("studio-snapshot", MatchStudioSnapshot)
+
+
 def load_snapshot_file(path: Path) -> MatchSnapshot:
     """Parse a snapshot JSON file (the saved response of the analysis-snapshot endpoint)."""
+    return _load_file(path, _ANALYSIS_CONTRACT)
+
+
+def load_studio_snapshot_file(path: Path) -> MatchStudioSnapshot:
+    """Parse a dual-team snapshot JSON file (a saved ``studio-snapshot`` response).
+
+    Raises:
+        SnapshotSourceError: When the file is unreadable, is not valid JSON, or does not hold
+            a system studio snapshot.
+    """
+    return _load_file(path, _STUDIO_CONTRACT)
+
+
+def _load_file[SnapshotT: (MatchSnapshot, MatchStudioSnapshot)](
+    path: Path, contract: _SnapshotContract[SnapshotT]
+) -> SnapshotT:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError) as exc:
         raise SnapshotSourceError(f"cannot read snapshot file {path}: {exc}") from exc
     except json.JSONDecodeError as exc:
         raise SnapshotSourceError(f"snapshot file {path} is not valid JSON: {exc}") from exc
-    return _validate_snapshot(raw, origin=str(path))
+    return _validate_snapshot(raw, contract, origin=str(path))
 
 
 def _normalize_base_url(base_url: str) -> str:
@@ -84,6 +118,13 @@ def build_snapshot_url(base_url: str, match_id: UUID | str, team_id: UUID | str)
     return f"{base}/{path}"
 
 
+def build_studio_snapshot_url(base_url: str, match_id: UUID | str) -> str:
+    """Build the validated studio-snapshot URL from a base URL and a match UUID."""
+    base = _normalize_base_url(base_url)
+    match_uuid = _normalize_uuid(match_id, "match id")
+    return f"{base}/{_STUDIO_SNAPSHOT_PATH_TEMPLATE.format(match_id=match_uuid)}"
+
+
 def fetch_snapshot(
     base_url: str,
     match_id: UUID | str,
@@ -113,7 +154,48 @@ def fetch_snapshot(
             the snapshot contract.
     """
     url = build_snapshot_url(base_url, match_id, team_id)
-    headers = _build_auth_headers(api_key)
+    return _fetch(url, _ANALYSIS_CONTRACT, timeout_sec, client, api_key, allow_insecure_http)
+
+
+def fetch_studio_snapshot(
+    base_url: str,
+    match_id: UUID | str,
+    timeout_sec: float = 30.0,
+    client: httpx.Client | None = None,
+    api_key: str | None = None,
+    allow_insecure_http: bool = False,
+) -> MatchStudioSnapshot:
+    """Fetch and validate ``GET api/matches/{matchId}/studio-snapshot``.
+
+    Applies the same safeguards as :func:`fetch_snapshot`: validated inputs, no redirects, the
+    internal API key only over HTTPS or to a loopback host, and no key in logs or errors.
+
+    Args:
+        base_url: TTA .NET API base URL.
+        match_id: Match to load.
+        timeout_sec: Request timeout.
+        client: Optional preconfigured client (used by tests with a mocked transport).
+        api_key: Internal API key sent as the ``X-Internal-Api-Key`` header.
+        allow_insecure_http: Explicit opt-in to send the key over plain HTTP to a
+            non-loopback host.
+
+    Raises:
+        SnapshotSourceError: See :func:`fetch_snapshot`.
+    """
+    url = build_studio_snapshot_url(base_url, match_id)
+    return _fetch(url, _STUDIO_CONTRACT, timeout_sec, client, api_key, allow_insecure_http)
+
+
+def _fetch[SnapshotT: (MatchSnapshot, MatchStudioSnapshot)](
+    url: str,
+    contract: _SnapshotContract[SnapshotT],
+    timeout_sec: float,
+    client: httpx.Client | None,
+    api_key: str | None,
+    allow_insecure_http: bool,
+) -> SnapshotT:
+    """Send one guarded GET request and validate its payload against ``contract``."""
+    headers = _build_auth_headers(api_key, contract.name)
     if headers:
         _ensure_secure_transport(url, allow_insecure_http)
     try:
@@ -128,23 +210,24 @@ def fetch_snapshot(
         raise SnapshotSourceError(f"request to the snapshot API failed: {exc}") from exc
 
     if response.status_code != httpx.codes.OK:
-        raise SnapshotSourceError(_describe_http_error(response, api_key))
+        raise SnapshotSourceError(_describe_http_error(response, api_key, contract.name))
     try:
         raw = response.json()
     except ValueError as exc:
         raise SnapshotSourceError(
             "snapshot API returned a response that is not valid JSON."
         ) from exc
-    return _validate_snapshot(raw, origin="snapshot API response")
+    return _validate_snapshot(raw, contract, origin="snapshot API response")
 
 
-def _build_auth_headers(api_key: str | None) -> dict[str, str]:
+def _build_auth_headers(api_key: str | None, contract_name: str) -> dict[str, str]:
     """Return the internal API key header, or no headers (with a warning) when unset."""
     key = (api_key or "").strip()
     if not key:
         logger.warning(
-            "INTERNAL_API_KEY is not configured; sending the analysis-snapshot request without "
-            "%s, which the API may reject.",
+            "INTERNAL_API_KEY is not configured; sending the %s request without %s, which the "
+            "API may reject.",
+            contract_name,
             INTERNAL_API_KEY_HEADER,
         )
         return {}
@@ -168,10 +251,10 @@ def _ensure_secure_transport(url: str, allow_insecure_http: bool) -> None:
     )
 
 
-def _describe_http_error(response: httpx.Response, api_key: str | None) -> str:
+def _describe_http_error(response: httpx.Response, api_key: str | None, contract_name: str) -> str:
     if response.status_code in _AUTH_REJECTED_STATUSES:
         return (
-            f"analysis-snapshot rejected the internal API key (HTTP {response.status_code}); "
+            f"{contract_name} rejected the internal API key (HTTP {response.status_code}); "
             "check INTERNAL_API_KEY."
         )
     detail = _redact(response.text, api_key).strip()[:_ERROR_DETAIL_MAX_CHARS]
@@ -185,12 +268,14 @@ def _redact(text: str, api_key: str | None) -> str:
     return text.replace(key, _REDACTED) if key else text
 
 
-def _validate_snapshot(raw: object, origin: str) -> MatchSnapshot:
+def _validate_snapshot[SnapshotT: (MatchSnapshot, MatchStudioSnapshot)](
+    raw: object, contract: _SnapshotContract[SnapshotT], origin: str
+) -> SnapshotT:
     try:
-        snapshot = MatchSnapshot.model_validate(raw)
+        snapshot = contract.model.model_validate(raw)
     except ValidationError as exc:
         raise SnapshotSourceError(
-            f"{origin} does not match the analysis-snapshot contract: "
+            f"{origin} does not match the {contract.name} contract: "
             f"{_summarize_validation_error(exc)}"
         ) from exc
     try:

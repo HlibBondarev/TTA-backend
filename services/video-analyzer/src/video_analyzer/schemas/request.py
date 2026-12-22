@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Literal
 from uuid import UUID
@@ -89,8 +90,15 @@ class TeamsSnapshot(CamelCaseModel):
     opponent: TeamRef
 
 
+class StudioTeamsSnapshot(CamelCaseModel):
+    """Participating teams of a dual-team studio snapshot (no tracked perspective)."""
+
+    home: TeamRef
+    guest: TeamRef
+
+
 class LineupEntry(CamelCaseModel):
-    """Tracked-team lineup entry from public.matchlineups (``id`` is the matchLineupId)."""
+    """Team lineup entry from public.matchlineups (``id`` is the matchLineupId)."""
 
     id: UUID
     player_roster_id: UUID
@@ -137,6 +145,13 @@ class EventDefinitionSnapshot(CamelCaseModel):
         return value
 
 
+def _require_unique_event_definitions(definitions: Sequence[EventDefinitionSnapshot]) -> None:
+    """Reject a snapshot catalog that lists one event definition id twice."""
+    definition_ids = [item.id for item in definitions]
+    if len(definition_ids) != len(set(definition_ids)):
+        raise ValueError("eventDefinitions must have unique id values.")
+
+
 class MatchSnapshot(CamelCaseModel):
     """Immutable database-backed match snapshot, identical to the .NET ``analysis-snapshot``.
 
@@ -153,9 +168,28 @@ class MatchSnapshot(CamelCaseModel):
 
     @model_validator(mode="after")
     def _validate_unique_event_definitions(self) -> MatchSnapshot:
-        definition_ids = [item.id for item in self.event_definitions]
-        if len(definition_ids) != len(set(definition_ids)):
-            raise ValueError("eventDefinitions must have unique id values.")
+        _require_unique_event_definitions(self.event_definitions)
+        return self
+
+
+class MatchStudioSnapshot(CamelCaseModel):
+    """Immutable dual-team match snapshot, identical to the .NET ``studio-snapshot``.
+
+    Either lineup may be empty: Match Studio also supports matches where only one team has a
+    lineup in TTA (single-team mode).
+    """
+
+    match: MatchInfoSnapshot
+    teams: StudioTeamsSnapshot
+    sport: SportSnapshot
+    sport_configuration: SportConfigurationSnapshot
+    home_lineup: list[LineupEntry] = Field(default_factory=list)
+    guest_lineup: list[LineupEntry] = Field(default_factory=list)
+    event_definitions: list[EventDefinitionSnapshot] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_unique_event_definitions(self) -> MatchStudioSnapshot:
+        _require_unique_event_definitions(self.event_definitions)
         return self
 
 
