@@ -12,18 +12,27 @@ from fastapi.responses import JSONResponse
 
 from video_analyzer import __version__
 from video_analyzer.api.job_store import JobSnapshot, JobStore
+from video_analyzer.api.studio_routes import build_studio_router
 from video_analyzer.config import INTERNAL_API_KEY_HEADER, Settings
 from video_analyzer.logging_utils import configure_safe_http_logging
 from video_analyzer.pipeline.factory import build_default_orchestrator
 from video_analyzer.pipeline.orchestrator import VideoAnalysisOrchestrator
 from video_analyzer.schemas.request import AnalyzeJobRequest
+from video_analyzer.studio.protocol_parser import BaseProtocolParser, build_protocol_parser
 
 
 def create_app(
     settings: Settings | None = None,
     orchestrator: VideoAnalysisOrchestrator | None = None,
+    protocol_parser: BaseProtocolParser | None = None,
 ) -> FastAPI:
-    """Create the FastAPI application with internal API key security."""
+    """Create the FastAPI application with internal API key security.
+
+    Args:
+        settings: Service settings; loaded from the environment when omitted.
+        orchestrator: Video analysis pipeline; built from ``settings`` when omitted.
+        protocol_parser: Match Studio protocol parser; built from ``settings`` when omitted.
+    """
     configure_safe_http_logging()
     active_settings = settings or Settings()
     internal_api_key = active_settings.require_internal_api_key()
@@ -121,6 +130,10 @@ def create_app(
             )
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
+    application.include_router(
+        build_studio_router(protocol_parser or build_protocol_parser(active_settings)),
+        dependencies=[Depends(verify_internal_api_key)],
+    )
     return application
 
 

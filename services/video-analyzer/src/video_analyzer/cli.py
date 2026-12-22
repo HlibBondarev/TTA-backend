@@ -29,6 +29,11 @@ from video_analyzer.cli_pass2 import (
     run_render_frame_evidence,
     run_replay_pass2,
 )
+from video_analyzer.cli_protocol import (
+    PARSE_PROTOCOL_COMMAND,
+    add_parse_protocol_parser,
+    run_parse_protocol,
+)
 from video_analyzer.config import Settings
 from video_analyzer.eval.actor_gate_replay import (
     PASS2_RECORD_GLOB,
@@ -367,6 +372,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_replay_goal_causes_parser(subparsers)
     add_pass2_parsers(subparsers, _parse_pool_roi)
     add_cap_ocr_parser(subparsers)
+    add_parse_protocol_parser(subparsers)
 
     return parser
 
@@ -834,6 +840,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "replay-pass2":
         return run_replay_pass2(args, settings, _format_gemini_usage_summary)
+
+    if args.command == PARSE_PROTOCOL_COMMAND:
+        return run_parse_protocol(args, settings)
 
     parser.print_help()
     return 1

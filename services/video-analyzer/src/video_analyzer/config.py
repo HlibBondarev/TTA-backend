@@ -84,7 +84,7 @@ class Settings(BaseSettings):
 
     # Gemini API
     gemini_api_key: str = Field(default="")
-    # Three model slots. The verifier slot judges short clips cut around Pass 1 candidates.
+    # Model slots. The verifier slot judges short clips cut around Pass 1 candidates.
     gemini_pass1_model: str = Field(default=DEFAULT_GEMINI_MODEL)
     gemini_verifier_model: str = Field(default=DEFAULT_GEMINI_MODEL)
     # Optional fast verifier tier. Anchors and non-goal, non-conflicting events go to this model;
@@ -107,6 +107,10 @@ class Settings(BaseSettings):
     gemini_pass2_thinking_level: ThinkingLevelName | None = Field(
         default=DEFAULT_GEMINI_PASS2_THINKING_LEVEL
     )
+    # Match Studio paper protocol scanner: one image per request, same gemini-3.5-flash-lite
+    # exception as Pass 2 above.
+    gemini_protocol_model: str = Field(default=DEFAULT_GEMINI_MODEL)
+    gemini_protocol_thinking_level: ThinkingLevelName | None = Field(default="LOW")
     gemini_request_timeout_sec: float = Field(default=180.0, gt=0)
     gemini_model_pricing_usd_per_1m: dict[str, dict[str, float]] | str = Field(
         default_factory=lambda: _default_gemini_pricing_table()
@@ -222,6 +226,7 @@ class Settings(BaseSettings):
         "gemini_verifier_thinking_level",
         "gemini_verifier_fast_thinking_level",
         "gemini_pass2_thinking_level",
+        "gemini_protocol_thinking_level",
         mode="before",
     )
     @classmethod
@@ -353,6 +358,14 @@ class Settings(BaseSettings):
         fast_model = normalize_gemini_model_name(self.gemini_verifier_fast_model or "")
         if unset and fast_model == _FLASH_LITE_MODEL:
             self.gemini_verifier_fast_thinking_level = None
+        return self
+
+    @model_validator(mode="after")
+    def _omit_protocol_thinking_for_flash_lite(self) -> Settings:
+        """Omit the unset protocol level when the protocol model rejects the thinking field."""
+        unset = "gemini_protocol_thinking_level" not in self.model_fields_set
+        if unset and normalize_gemini_model_name(self.gemini_protocol_model) == _FLASH_LITE_MODEL:
+            self.gemini_protocol_thinking_level = None
         return self
 
     @model_validator(mode="after")

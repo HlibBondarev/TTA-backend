@@ -1,7 +1,7 @@
 """Shared Gemini resilience layer: pacing, classified retries, and circuit/budget breakers.
 
-One :class:`GeminiResilience` instance guards one model slot (Pass 1, verifier, fast verifier or
-Pass 2):
+One :class:`GeminiResilience` instance guards one model slot (Pass 1, verifier, fast verifier,
+Pass 2 or the protocol scanner):
 
 * a per-model RPM pacer spaces calls so the quota is not exceeded,
 * transient failures (500/502/503/504, timeouts) and short per-minute 429s are retried with
@@ -23,7 +23,7 @@ import random
 import re
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -33,6 +33,7 @@ from typing import Any
 import httpx
 
 from video_analyzer.config import Settings, parse_gemini_model_pricing
+from video_analyzer.logging_utils import redact_secrets
 from video_analyzer.usage import estimate_call_cost_usd, extract_usage_metadata
 
 logger = logging.getLogger(__name__)
@@ -45,6 +46,8 @@ FILES_UPLOAD_LABEL: str = "files.upload"
 # The two verifier tiers: separate slots, so a breaker opened by one model never stops the other.
 VERIFIER_SLOT: str = "verifier"
 VERIFIER_FAST_SLOT: str = "verifier_fast"
+# Match Studio paper protocol scanner (one image per request).
+PROTOCOL_SLOT: str = "protocol"
 _NOT_AVAILABLE: str = "none"
 _MAX_DETAIL_CHARS: int = 300
 _TRANSIENT_STATUS_CODES: frozenset[int] = frozenset({408, 500, 502, 503, 504})
@@ -114,10 +117,18 @@ class FailureDiagnostics:
 
     @classmethod
     def describe(
-        cls, exc: BaseException, classification: ErrorClassification
+        cls,
+        exc: BaseException,
+        classification: ErrorClassification,
+        redacted_secrets: Collection[str] = (),
     ) -> FailureDiagnostics:
-        """Build diagnostics from ``exc`` and its classification (detail is whitespace-folded)."""
-        detail = " ".join(f"{type(exc).__name__}: {exc}".split())
+        """Build diagnostics from ``exc`` and its classification.
+
+        The detail is whitespace-folded, and secrets are removed before it is shortened: a cut
+        through the middle of a secret would leave a part that no longer matches.
+        """
+        text = redact_secrets(f"{type(exc).__name__}: {exc}", redacted_secrets)
+        detail = " ".join(text.split())
         return cls(
             kind=classification.kind,
             status_code=classification.status_code,
@@ -439,6 +450,29 @@ def job_scope(scope: GeminiJobScope) -> Iterator[GeminiJobScope]:
         _CURRENT_SCOPE.reset(token)
 
 
+def _protocol_rpm(settings: Settings) -> int:
+    """Requests per minute of the protocol slot, derived from the slots sharing its model.
+
+    :func:`shared_pacer` keeps the strictest rate ever requested for a model, so a protocol
+    request must not bring a lower rate of its own: it would slow Pass 2 or the fast verifier
+    down for the rest of the process. The verifier slots only count while the verifier is enabled,
+    because a disabled verifier never requests its rate. A model used by no other slot gets the
+    Pass 1 rate.
+    """
+    target = normalize_model_name(settings.gemini_protocol_model)
+    slots: list[tuple[str | None, int]] = [
+        (settings.gemini_pass1_model, settings.gemini_pass1_rpm),
+        (settings.gemini_pass2_model, settings.gemini_pass2_rpm),
+    ]
+    if settings.verifier_enabled:
+        slots += [
+            (settings.gemini_verifier_model, settings.gemini_pass1_rpm),
+            (settings.gemini_verifier_fast_model, settings.gemini_verifier_fast_rpm),
+        ]
+    shared = [rpm for model, rpm in slots if normalize_model_name(model or "") == target]
+    return min(shared, default=settings.gemini_pass1_rpm)
+
+
 class GeminiResilience:
     """Wraps Gemini API calls of one model slot with pacing, retries, and breakers."""
 
@@ -475,7 +509,7 @@ class GeminiResilience:
 
         Args:
             settings: Supplies the slot's model, RPM, retry policy and pricing.
-            slot: ``pass1``, ``verifier``, ``verifier_fast`` or ``pass2``.
+            slot: ``pass1``, ``verifier``, ``verifier_fast``, ``pass2`` or ``protocol``.
 
         Raises:
             ValueError: ``slot`` is unknown, or it is ``verifier_fast`` while no fast verifier
@@ -489,6 +523,7 @@ class GeminiResilience:
                 settings.gemini_verifier_fast_rpm,
             ),
             "pass2": (settings.gemini_pass2_model, settings.gemini_pass2_rpm),
+            PROTOCOL_SLOT: (settings.gemini_protocol_model, _protocol_rpm(settings)),
         }
         if slot not in models:
             raise ValueError(f"Unknown Gemini slot '{slot}'. Expected one of {sorted(models)}.")
@@ -524,6 +559,7 @@ class GeminiResilience:
         paced: bool = True,
         counted: bool = True,
         label: str = GENERATE_CONTENT_LABEL,
+        redacted_secrets: Collection[str] = (),
     ) -> T:
         """Run ``fn`` (one Gemini API request) under pacing, retry, and breaker policies.
 
@@ -532,6 +568,8 @@ class GeminiResilience:
             paced: Apply the per-model RPM pacer before each attempt.
             counted: Count each attempt (and the response cost) against the job budget.
             label: Operation name used in retry and exhaustion logs (e.g. ``files.upload``).
+            redacted_secrets: Values removed from upstream error text before it is logged, stored
+                in the breaker or raised.
 
         Returns:
             The value returned by ``fn``.
@@ -554,7 +592,9 @@ class GeminiResilience:
             try:
                 response = fn()
             except Exception as exc:
-                delay, diagnostics = self._delay_for_failure(exc, attempt, breaker, label)
+                delay, diagnostics = self._delay_for_failure(
+                    exc, attempt, breaker, label, redacted_secrets
+                )
                 logger.warning(
                     "Gemini %s %s call failed (status=%s, kind=%s, retryDelay=%s): %s; "
                     "retry %d/%d in %.1fs.",
@@ -597,6 +637,7 @@ class GeminiResilience:
         attempt: int,
         breaker: CircuitBreaker,
         label: str = GENERATE_CONTENT_LABEL,
+        redacted_secrets: Collection[str] = (),
     ) -> tuple[float, FailureDiagnostics]:
         """Return the backoff before the next attempt and the failure's diagnostics.
 
@@ -610,12 +651,13 @@ class GeminiResilience:
         if kind is GeminiErrorKind.UNKNOWN:
             raise exc
         if kind in (GeminiErrorKind.PERMANENT, GeminiErrorKind.QUOTA_EXHAUSTED):
-            self._trip_breaker_and_raise(exc, classification, breaker)
-        diagnostics = FailureDiagnostics.describe(exc, classification)
+            self._trip_breaker_and_raise(exc, classification, breaker, redacted_secrets)
+        diagnostics = FailureDiagnostics.describe(exc, classification, redacted_secrets)
         if attempt >= self._max_retries:
             self._log_retries_exhausted(label, diagnostics)
             raise GeminiRetriesExhaustedError(
-                f"Gemini {self.slot} {label} call failed after {self._max_retries} retries: {exc}"
+                f"Gemini {self.slot} {label} call failed after {self._max_retries} retries: "
+                f"{redact_secrets(str(exc), redacted_secrets)}"
             ) from exc
         return self.backoff_delay(attempt, classification.retry_after_sec), diagnostics
 
@@ -624,13 +666,15 @@ class GeminiResilience:
         exc: Exception,
         classification: ErrorClassification,
         breaker: CircuitBreaker,
+        redacted_secrets: Collection[str] = (),
     ) -> None:
         reason = (
             BreakerReason.QUOTA_EXHAUSTED
             if classification.kind is GeminiErrorKind.QUOTA_EXHAUSTED
             else BreakerReason.API_ERROR
         )
-        detail = f"HTTP {classification.status_code}: {exc}"
+        # The breaker logs and stores this text, so it is redacted before it gets there.
+        detail = redact_secrets(f"HTTP {classification.status_code}: {exc}", redacted_secrets)
         breaker.trip(reason, detail)
         raise GeminiCallBlockedError(self.slot, reason, detail[:_MAX_DETAIL_CHARS]) from exc
 
