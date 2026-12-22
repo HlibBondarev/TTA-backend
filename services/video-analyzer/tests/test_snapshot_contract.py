@@ -19,6 +19,8 @@ from video_analyzer.media.ffmpeg_client import VideoChunk
 from video_analyzer.pass1.prompt_builder import Pass1PromptBuilder
 from video_analyzer.schemas.draft import FoulImpact
 from video_analyzer.schemas.request import AnalyzeJobRequest, MatchSnapshot, RuntimeHints
+from video_analyzer.sport import water_polo_ids as wp
+from video_analyzer.sport.events import build_event_catalog
 
 SVG_MARKER = "UNIQUE-PLAYGROUND-SVG-MARKER"
 SHOT_MAP_MARKER = "UNIQUE-SHOTMAP-SVG-MARKER"
@@ -73,12 +75,33 @@ def test_playground_and_shot_map_are_preserved_on_the_model(
 def test_numeric_foul_impact_from_net_is_mapped_to_enum() -> None:
     raw = _raw_sample()
     by_name = {item["name"]: item for item in raw["eventDefinitions"]}
-    assert by_name["Red Card (18s)"]["foulImpact"] == 2
+    assert by_name["Red Card"]["foulImpact"] == 2
     parsed = MatchSnapshot.model_validate(raw)
     impacts = {d.name: d.foul_impact for d in parsed.event_definitions}
-    assert impacts["Red Card (18s)"] == FoulImpact.DISQUALIFICATION_WITH_SUB
+    assert impacts["Red Card"] == FoulImpact.DISQUALIFICATION_WITH_SUB
     assert impacts["Exclusion"] == FoulImpact.PERSONAL_FOUL
     assert impacts["Steal"] == FoulImpact.NONE
+
+
+def test_only_timeout_is_parsed_as_a_team_event(sample_snapshot: MatchSnapshot) -> None:
+    definitions = sample_snapshot.event_definitions
+    timeout = next(d for d in definitions if d.id == wp.TIMEOUT)
+
+    assert all("isTeamEvent" in item for item in _raw_sample()["eventDefinitions"])
+    assert (timeout.name, timeout.short_name, timeout.is_positive) == ("Timeout", "TA", True)
+    assert [d.id for d in definitions if d.is_team_event] == [wp.TIMEOUT]
+    catalog = build_event_catalog(definitions)
+    assert [d.event_definition_id for d in catalog if d.is_team_event] == [wp.TIMEOUT]
+
+
+def test_snapshot_without_team_event_flags_defaults_to_player_events() -> None:
+    raw = _raw_sample()
+    for definition in raw["eventDefinitions"]:
+        del definition["isTeamEvent"]
+
+    snapshot = MatchSnapshot.model_validate(raw)
+
+    assert not any(d.is_team_event for d in snapshot.event_definitions)
 
 
 def test_event_definitions_require_unique_ids() -> None:

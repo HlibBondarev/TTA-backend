@@ -1689,6 +1689,7 @@ END;$$ LANGUAGE plpgsql;
  * Returns ONLY active system-level event definitions (ownerid IS NULL, not soft-deleted)
  * for the given sport. Custom user-defined definitions are never returned.
  **********************************************************************************/
+DROP FUNCTION IF EXISTS public.get_system_event_definitions_by_sport(UUID);
 CREATE OR REPLACE FUNCTION public.get_system_event_definitions_by_sport(
     p_sport_id UUID
 )
@@ -1700,13 +1701,14 @@ RETURNS TABLE (
     isshot BOOLEAN,
     score INT,
     foulimpact INT,
-    penaltydurationseconds INT
+    penaltydurationseconds INT,
+    isteamevent BOOLEAN
 ) AS $$
 BEGIN
     RETURN QUERY
     SELECT
         ed.id, ed.name, ed.shortname, ed.ispositive, ed.isshot,
-        ed.score, ed.foulimpact, ed.penaltydurationseconds
+        ed.score, ed.foulimpact, ed.penaltydurationseconds, ed.isteamevent
     FROM public.eventdefinitions ed
     WHERE ed.sportid = p_sport_id
       AND ed.ownerid IS NULL
@@ -1875,10 +1877,13 @@ END;$$ LANGUAGE plpgsql;
  *   - foulimpact = 3 (DisqualificationNoSub): NULL means the team plays shorthanded
  *     until the end of the match (e.g., football red card); > 0 applies a timed
  *     shorthanded duration without player replacement.
+ * Includes optional p_is_team_event: TRUE marks a team-level event (e.g., a timeout) that
+ * stays on the match timeline but is excluded from individual player reports.
  * Validates ownership and prohibits modifying system default definitions.
  **********************************************************************************/
 DROP FUNCTION IF EXISTS public.upsert_custom_event_definition(UUID, UUID, VARCHAR, VARCHAR, VARCHAR, BOOLEAN, BOOLEAN);
 DROP FUNCTION IF EXISTS public.upsert_custom_event_definition(UUID, UUID, VARCHAR, VARCHAR, VARCHAR, BOOLEAN, BOOLEAN, INT);
+DROP FUNCTION IF EXISTS public.upsert_custom_event_definition(UUID, UUID, VARCHAR, VARCHAR, VARCHAR, BOOLEAN, BOOLEAN, INT, INT, INT);
 CREATE OR REPLACE FUNCTION public.upsert_custom_event_definition(
     p_id UUID,
     p_sport_id UUID,
@@ -1889,7 +1894,8 @@ CREATE OR REPLACE FUNCTION public.upsert_custom_event_definition(
     p_is_shot BOOLEAN DEFAULT FALSE,
     p_score INT DEFAULT 0,
     p_foulimpact INT DEFAULT 0,
-    p_penaltydurationseconds INT DEFAULT NULL
+    p_penaltydurationseconds INT DEFAULT NULL,
+    p_is_team_event BOOLEAN DEFAULT FALSE
 )
 RETURNS SETOF public.eventdefinitions AS $$
 DECLARE
@@ -1945,11 +1951,11 @@ BEGIN
             USING ERRCODE = 'P0001';
     END IF;
 
-    -- Validation: Existing definition cannot change immutable semantic attributes (including isshot and score)
+    -- Validation: Existing definition cannot change immutable semantic attributes (including isshot, score, and isteamevent)
     IF EXISTS (
         SELECT 1 FROM public.eventdefinitions
         WHERE id = p_id
-          AND (sportid <> p_sport_id OR name <> p_name OR shortname <> p_short_name OR ispositive <> p_is_positive OR isshot <> COALESCE(p_is_shot, FALSE) OR score <> COALESCE(p_score, 0) OR foulimpact <> COALESCE(p_foulimpact, 0) OR penaltydurationseconds IS DISTINCT FROM p_penaltydurationseconds)
+          AND (sportid <> p_sport_id OR name <> p_name OR shortname <> p_short_name OR ispositive <> p_is_positive OR isshot <> COALESCE(p_is_shot, FALSE) OR score <> COALESCE(p_score, 0) OR foulimpact <> COALESCE(p_foulimpact, 0) OR penaltydurationseconds IS DISTINCT FROM p_penaltydurationseconds OR isteamevent <> COALESCE(p_is_team_event, FALSE))
     ) THEN
         RAISE EXCEPTION 'Modifying existing custom event definition attributes is prohibited. Create a new event definition instead.'
             USING ERRCODE = 'P0001';
@@ -1969,12 +1975,12 @@ BEGIN
             USING ERRCODE = 'P0001';
     END IF;
 
-    -- Upsert operation with isshot and score persistence
+    -- Upsert operation with isshot, score, and isteamevent persistence
     INSERT INTO public.eventdefinitions (
-        id, sportid, ownerid, name, shortname, ispositive, isshot, score, foulimpact, penaltydurationseconds, issoftdeleted, createdat
+        id, sportid, ownerid, name, shortname, ispositive, isshot, score, foulimpact, penaltydurationseconds, isteamevent, issoftdeleted, createdat
     )
     VALUES (
-        p_id, p_sport_id, p_owner_id, p_name, p_short_name, p_is_positive, COALESCE(p_is_shot, FALSE), COALESCE(p_score, 0), COALESCE(p_foulimpact, 0), p_penaltydurationseconds, FALSE, v_now
+        p_id, p_sport_id, p_owner_id, p_name, p_short_name, p_is_positive, COALESCE(p_is_shot, FALSE), COALESCE(p_score, 0), COALESCE(p_foulimpact, 0), p_penaltydurationseconds, COALESCE(p_is_team_event, FALSE), FALSE, v_now
     )
     ON CONFLICT (id) DO UPDATE SET
         name = EXCLUDED.name,
@@ -1983,7 +1989,8 @@ BEGIN
         isshot = EXCLUDED.isshot,
         score = EXCLUDED.score,
         foulimpact = EXCLUDED.foulimpact,
-        penaltydurationseconds = EXCLUDED.penaltydurationseconds
+        penaltydurationseconds = EXCLUDED.penaltydurationseconds,
+        isteamevent = EXCLUDED.isteamevent
     WHERE eventdefinitions.issoftdeleted = FALSE AND eventdefinitions.ownerid = p_owner_id;
 
     GET DIAGNOSTICS v_rows = ROW_COUNT;
@@ -2111,7 +2118,7 @@ $$ LANGUAGE plpgsql;
 
 /**********************************************************************************
  * Retrieves all available event definitions for a user and sport context.
- * Includes isshot and score columns in projection output.
+ * Includes isshot, score, and isteamevent columns in projection output.
  **********************************************************************************/
 DROP FUNCTION IF EXISTS public.get_user_available_event_definitions(VARCHAR, UUID);
 CREATE OR REPLACE FUNCTION public.get_user_available_event_definitions(
@@ -2128,6 +2135,7 @@ RETURNS TABLE (
     score INT,
     foulimpact INT,
     penaltydurationseconds INT,
+    isteamevent BOOLEAN,
     iscustom BOOLEAN,
     isenabled BOOLEAN,
     sortorder INT
@@ -2144,6 +2152,7 @@ BEGIN
         ed.score,
         ed.foulimpact,
         ed.penaltydurationseconds,
+        ed.isteamevent,
         (ed.ownerid IS NOT NULL) AS iscustom,
         (uep.eventdefinitionid IS NOT NULL) AS isenabled,
         COALESCE(uep.sortorder, ed.defaultposition, 0) AS sortorder
@@ -2164,7 +2173,7 @@ $$ LANGUAGE plpgsql;
 
 /**********************************************************************************
  * Retrieves active event definitions required for match hydration.
- * Includes isshot and score columns in output projection.
+ * Includes isshot, score, and isteamevent columns in output projection.
  **********************************************************************************/
 DROP FUNCTION IF EXISTS public.get_match_event_definitions(UUID, VARCHAR);
 CREATE OR REPLACE FUNCTION public.get_match_event_definitions(
@@ -2181,6 +2190,7 @@ RETURNS TABLE (
     score INT,
     foulimpact INT,
     penaltydurationseconds INT,
+    isteamevent BOOLEAN,
     iscustom BOOLEAN,
     isenabled BOOLEAN,
     sortorder INT
@@ -2222,6 +2232,7 @@ BEGIN
             ed.score,
             ed.foulimpact,
             ed.penaltydurationseconds,
+            ed.isteamevent,
             (ed.ownerid IS NOT NULL) AS iscustom,
             TRUE AS isenabled,
             uep.sortorder
@@ -2244,6 +2255,7 @@ BEGIN
             ed.score,
             ed.foulimpact,
             ed.penaltydurationseconds,
+            ed.isteamevent,
             FALSE AS iscustom,
             TRUE AS isenabled,
             COALESCE(ed.defaultposition, 0) AS sortorder
@@ -3096,6 +3108,9 @@ $$ LANGUAGE plpgsql STABLE;
  *              (stoppages excluded, open presences capped at PeriodEnd) and nominal_seconds
  *              from public.get_match_period_duration_minutes. Returns 0 when the
  *              denominator is not positive (no played period or no configuration).
+ *              Team events (eventdefinitions.isteamevent = TRUE, e.g., timeouts) of any sport
+ *              are excluded from scores and all action counters; every roster player row
+ *              and its playpercentage are preserved.
  *              Declared STABLE (read-only) so that period_active and the nested
  *              calculate_players_dirty_time_by_period call read one MVCC snapshot.
  **********************************************************************************/
@@ -3174,8 +3189,11 @@ BEGIN
     INNER JOIN public.playerrosters pr ON ml.playerrosterid = pr.id
     INNER JOIN public.players p ON pr.playerid = p.id
     CROSS JOIN nominal_total nt
-    LEFT JOIN public.gameevents ge ON ml.id = ge.matchlineupid
-    LEFT JOIN public.eventdefinitions ed ON ge.eventdefinitionid = ed.id
+    -- Team events never match the inner join, so the player row is kept with NULL event columns
+    LEFT JOIN (
+        public.gameevents ge
+        INNER JOIN public.eventdefinitions ed ON ge.eventdefinitionid = ed.id AND ed.isteamevent = FALSE
+    ) ON ml.id = ge.matchlineupid
     LEFT JOIN player_clean pc ON ml.id = pc.lineup_id
     WHERE ml.matchid = p_match_id AND pr.teamid = p_team_id
     GROUP BY ml.id, p.firstname, p.lastname, ml.number, pc.clean_seconds, nt.total_seconds
@@ -3187,6 +3205,9 @@ $$ LANGUAGE plpgsql STABLE;
  * Function: public.get_match_player_detailed_report
  * Description: Retrieves detailed event chronologies for a specific player lineup 
  *              entry across match periods with spatial event coordinates.
+ *              Team events (eventdefinitions.isteamevent = TRUE, e.g., timeouts) of any sport
+ *              are excluded from the personal action card. A player without personal events
+ *              (including one with team events only) still yields one row with eventid = NULL.
  **********************************************************************************/
 CREATE OR REPLACE FUNCTION public.get_match_player_detailed_report(
     p_match_id UUID,
@@ -3230,8 +3251,11 @@ BEGIN
     FROM public.matchlineups ml
     INNER JOIN public.playerrosters pr ON ml.playerrosterid = pr.id
     INNER JOIN public.players p ON pr.playerid = p.id
-    LEFT JOIN public.gameevents ge ON ml.id = ge.matchlineupid
-    LEFT JOIN public.eventdefinitions ed ON ge.eventdefinitionid = ed.id
+    -- Team events never match the inner join, so the player row is kept with NULL event columns
+    LEFT JOIN (
+        public.gameevents ge
+        INNER JOIN public.eventdefinitions ed ON ge.eventdefinitionid = ed.id AND ed.isteamevent = FALSE
+    ) ON ml.id = ge.matchlineupid
     WHERE ml.id = p_match_lineup_id AND ml.matchid = p_match_id
     ORDER BY ge.eventtimestamp ASC;
 END;

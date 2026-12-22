@@ -35,6 +35,7 @@ _EVENT_CONSTANT_SHORT_NAMES: dict[str, str] = {
     "EXCLUSION_EARNED": "EE",
     "SPRINT_WON": "SW",
     "PENALTY_EARNED": "PE",
+    "TIMEOUT": "TA",
     "GOAL_CONCEDED": "GC",
     "TURNOVER": "TO",
     "BAD_PASS": "BP",
@@ -47,9 +48,7 @@ _EVENT_CONSTANT_SHORT_NAMES: dict[str, str] = {
     "BALL_UNDER": "BU",
     "SPRINT_LOST": "SL",
     "PENALTY_COMMITTED": "PC",
-    "RED_CARD_18S": "RC18",
-    "RED_CARD_4MIN": "RC4M",
-    "RED_CARD_PENALTY": "RCP",
+    "RED_CARD": "RC",
     "OWN_GOAL": "OG",
 }
 
@@ -86,8 +85,8 @@ def test_seed_event_allowlist_matches_the_water_polo_profile() -> None:
     positive = {event_id for event_id, is_positive in events.values() if is_positive}
     negative = {event_id for event_id, is_positive in events.values() if not is_positive}
 
-    assert len(positive) == 10
-    assert len(negative) == 16
+    assert len(positive) == 11
+    assert len(negative) == 14
     assert wp.POSITIVE_EVENT_DEFINITION_IDS == positive
     assert wp.NEGATIVE_EVENT_DEFINITION_IDS == negative
     assert WaterPoloProfile().system_event_definition_ids == positive | negative
@@ -122,7 +121,12 @@ def test_seed_goalkeeper_position_id_matches_the_water_polo_profile() -> None:
 
 # ---------------------------------------------------------------------- id-kind isolation
 
-_REMOVED_EVENT_SHORT_NAMES = ("DA", "FT", "CAS", "PEO", "PED", "STO", "STD", "CAC")
+_REMOVED_EVENT_SHORT_NAMES = (
+    *("DA", "FT", "CAS", "PEO", "PED", "STO", "STD", "CAC"),
+    *("RC18", "RC4M", "RCP"),
+)
+# Split red cards that the seed only soft-deletes on upgraded databases.
+_RETIRED_RED_CARD_SUFFIXES = ("83", "84")
 
 # Position UUIDs that the seed also uses as event definition ids: suffix -> (position, event).
 _COLLIDING_SUFFIXES: dict[str, tuple[str, str]] = {
@@ -143,6 +147,16 @@ def test_pruned_event_definitions_are_absent_from_the_seed_and_the_profile() -> 
     assert set(_REMOVED_EVENT_SHORT_NAMES).isdisjoint(events)
     for constant in ("DRIBBLE_ADVANCE", "COUNTER_ATTACK_STOPPED", "POSITIONAL_ERROR_OFFENSE"):
         assert not hasattr(wp, constant)
+
+
+@pytest.mark.parametrize("suffix", _RETIRED_RED_CARD_SUFFIXES)
+def test_retired_red_card_is_named_by_the_seed_but_is_not_a_system_definition(suffix: str) -> None:
+    retired_id = _shared_uuid(suffix)
+
+    # The soft-delete statement names the id without looking like a seeded catalog row.
+    assert str(retired_id) in _seed_text()
+    assert retired_id not in {event_id for event_id, _ in _seed_events().values()}
+    assert EventDefinitionId(retired_id) not in WaterPoloProfile().system_event_definition_ids
 
 
 def test_goalkeeper_position_uuid_is_no_longer_an_event_definition_id() -> None:

@@ -13,6 +13,7 @@ namespace TTA.BusinessLogic.Features.EventDefinitions.DTOs;
 /// <param name="Score">The score points awarded for this custom event action.</param>
 /// <param name="FoulImpact">The disciplinary impact of the custom event on the player.</param>
 /// <param name="PenaltyDurationSeconds">The optional team penalty duration in seconds; must be greater than zero when provided.</param>
+/// <param name="IsTeamEvent">Indicates whether the custom event is a team-level event (e.g., a timeout) that is excluded from individual player statistics; defaults to false.</param>
 public record CreateCustomEventDefinitionRequest(
     Guid Id,
     string Name,
@@ -21,4 +22,5 @@ public record CreateCustomEventDefinitionRequest(
     bool IsShot = false,
     int Score = 0,
     FoulImpact FoulImpact = FoulImpact.None,
-    int? PenaltyDurationSeconds = null);
+    int? PenaltyDurationSeconds = null,
+    bool IsTeamEvent = false);

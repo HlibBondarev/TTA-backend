@@ -277,6 +277,9 @@ CREATE TABLE eventdefinitions (
     defaultposition INT NULL,
     foulimpact INT NOT NULL DEFAULT 0 CHECK (foulimpact BETWEEN 0 AND 3),
     penaltydurationseconds INT NULL CHECK (penaltydurationseconds IS NULL OR penaltydurationseconds > 0),
+    -- Team-level events (e.g., team timeouts) remain visible on the match timeline but are excluded
+    -- from individual player statistics and personal action cards
+    isteamevent BOOLEAN NOT NULL DEFAULT FALSE,
     issoftdeleted BOOLEAN NOT NULL DEFAULT FALSE,
     createdat TIMESTAMPTZ NOT NULL
 );

@@ -141,6 +141,23 @@ public class MatchAnalysisSnapshotRepositoryTests(DatabaseFixture fixture) : Bas
     }
 
     /// <summary>
+    /// Verifies <c>IsTeamEvent</c> is <c>true</c> for the team-level <c>Timeout</c> and <c>false</c> for every player action.
+    /// </summary>
+    [Fact]
+    public async Task GetMatchAnalysisSnapshotAsync_ShouldReturnIsTeamEvent_ForTeamAndPlayerDefinitions()
+    {
+        // Arrange
+        var seeded = await MatchAnalysisSnapshotSeeder.SeedAsync(Fixture.ConnectionFactory);
+
+        // Act
+        var result = await _repository.GetMatchAnalysisSnapshotAsync(seeded.MatchId, seeded.HomeTeamId);
+
+        // Assert
+        result!.EventDefinitions.Select(e => (e.ShortName, e.IsTeamEvent))
+            .Should().BeEquivalentTo([("TA", true), ("G", false), ("E", false)]);
+    }
+
+    /// <summary>
     /// Verifies null is returned when the match does not exist.
     /// </summary>
     [Fact]

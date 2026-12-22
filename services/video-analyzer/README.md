@@ -374,8 +374,9 @@ Gemini no longer reports `isLeadToGoal`. After the polarity repair and before Pa
 | Cause class | Definitions | Max active time | Stoppage in between |
 |---|---|---|---|
 | Live play | Player Beaten, Turnover, Bad Pass, Ball Under, Goalkeeper Error, Assist, Key Pass, Steal | 12 s | Blocks the link |
-| Disciplinary | Exclusion, Exclusion Earned, Penalty Committed, Penalty Earned, Red Card (18s), Red Card (Penalty) | 25 s | Allowed |
-| Disciplinary, long | Red Card (4 Min) | 240 s | Allowed |
+| Disciplinary | Exclusion, Exclusion Earned, Penalty Committed, Penalty Earned, Red Card | 25 s | Allowed |
+
+`Timeout` is a team event and never a cause, so it cannot take over the link of an `Exclusion -> Timeout -> Goal` sequence.
 
 A stoppage that starts less than 1 s before the goal, or after it, is the goal's own stoppage and never counts as intervening. Goals (`...4f57`, `...4f72`) are never flagged: a draft event that tries it fails validation with `GOAL_FLAGGED_AS_LEAD_TO_GOAL`. With `--debug-dir`, every decision is written to `pipeline/goal_links.json`.
 
@@ -398,7 +399,7 @@ Spatial actor matching reads the cap of the chosen tracklet correctly but often 
 | `GOAL_SIDE_INCONSISTENT` | The event's absolute goal (`poolZoneHint`) contradicts the resolved match orientation; the per-chunk Pass 1 direction never decides |
 | `LOW_ACTOR_MARGIN` | Optional (`PASS2_MIN_ACTOR_MARGIN`, default off): the top-2 actor scores are closer than the threshold |
 | `BALL_EVIDENCE_MISSING` | Ball-action events (Turnover, Assist and the profile's other ball actions): the chosen tracklet was never near the ball (`ballBonus` 0) and, with refined matching, never held or released it (#207) |
-| `NON_POSSESSION_ACTOR_AMBIGUOUS` | The event's actor neither holds nor wins the ball (`non_possession_actor_event_ids`: Sprint Lost, Player Beaten, Field Block, exclusions, penalties, offensive fouls and red cards), so the ball cannot tell the actor from a nearby teammate (#235). Sprint Won and Steal are not affected |
+| `NON_POSSESSION_ACTOR_AMBIGUOUS` | The event's actor neither holds nor wins the ball (`non_possession_actor_event_ids`: Sprint Lost, Player Beaten, Field Block, exclusions, penalties, offensive fouls, `Red Card` and the team-level `Timeout`), so the ball cannot tell the actor from a nearby teammate (#235). Sprint Won and Steal are not affected |
 
 Goalkeeper-role events (Save, Goal conceded, Goalkeeper error) bypass these gates; they keep the goalkeeper side and role checks. `replay-actor-gates` re-evaluates the gates on a draft's auto-confirms from its Pass 2 debug records and scores them against a full-match ground truth, fully offline:
 
@@ -569,7 +570,7 @@ A conceded goal and a save are always credited to the tracked team's goalkeeper 
 
 | Goalkeepers in the lineup | Result |
 |---|---|
-| One | Auto-confirmed to that goalkeeper, unless an Exclusion, Red Card (18s) or Red Card (4 Min) attributed to that goalkeeper lies within 20 s of active play time before the event (verified stoppages subtracted, same period): `needsReview = true`, `GOALKEEPER_RECENTLY_EXCLUDED` |
+| One | Auto-confirmed to that goalkeeper, unless an Exclusion or Red Card attributed to that goalkeeper lies within 20 s of active play time before the event (verified stoppages subtracted, same period): `needsReview = true`, `GOALKEEPER_RECENTLY_EXCLUDED` |
 | Two or more, no hint | Goalkeeper-only candidates in lineup order, no cap resolved, `needsReview = true`, `MULTIPLE_GOALKEEPERS_IN_LINEUP` |
 | Two or more, `--starting-gk-cap` | The hinted goalkeeper is ranked first and resolved (`matchLineupId`, `resolvedCapNumber`), the others stay as lower-ranked candidates, `needsReview = true`, `STARTING_GOALKEEPER_ASSUMED` + `MULTIPLE_GOALKEEPERS_IN_LINEUP`. Not resolved when the hinted goalkeeper was recently excluded (same 20 s rule as above, `GOALKEEPER_RECENTLY_EXCLUDED`) or on an `OPPONENT_GOALKEEPER_SIDE` violation |
 | None | `needsReview = true`, `NO_GOALKEEPER_IN_LINEUP`, no candidates |

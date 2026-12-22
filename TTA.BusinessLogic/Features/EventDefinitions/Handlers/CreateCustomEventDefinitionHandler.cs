@@ -47,6 +47,7 @@ public class CreateCustomEventDefinitionHandler(
             Score = request.Score,
             FoulImpact = request.FoulImpact,
             PenaltyDurationSeconds = request.PenaltyDurationSeconds,
+            IsTeamEvent = request.IsTeamEvent,
             IsSoftDeleted = false,
             CreatedAt = DateTime.UtcNow
         };
@@ -73,6 +74,7 @@ public class CreateCustomEventDefinitionHandler(
                 Score: created.Score,
                 FoulImpact: created.FoulImpact,
                 PenaltyDurationSeconds: created.PenaltyDurationSeconds,
+                IsTeamEvent: created.IsTeamEvent,
                 IsCustom: true,
                 IsEnabled: false,
                 SortOrder: 0

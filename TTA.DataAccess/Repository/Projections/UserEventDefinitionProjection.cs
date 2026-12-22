@@ -14,6 +14,7 @@ namespace TTA.DataAccess.Repository.Projections;
 /// <param name="Score">The score points awarded for this event action.</param>
 /// <param name="FoulImpact">The disciplinary impact of the event on the player.</param>
 /// <param name="PenaltyDurationSeconds">The team penalty duration in seconds, or null when not time-limited.</param>
+/// <param name="IsTeamEvent">Indicates whether the event is a team-level event (e.g., a timeout) that is excluded from individual player statistics.</param>
 /// <param name="IsCustom">Indicates whether this definition is custom user-owned.</param>
 /// <param name="IsEnabled">Indicates whether this definition is actively enabled in the user preset.</param>
 /// <param name="SortOrder">The display layout sort order index.</param>
@@ -27,6 +28,7 @@ public record UserEventDefinitionProjection(
     int Score,
     FoulImpact FoulImpact,
     int? PenaltyDurationSeconds,
+    bool IsTeamEvent,
     bool IsCustom,
     bool IsEnabled,
     int SortOrder);

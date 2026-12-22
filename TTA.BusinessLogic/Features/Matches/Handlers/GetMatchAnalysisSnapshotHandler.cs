@@ -109,5 +109,6 @@ public class GetMatchAnalysisSnapshotHandler(
         definition.IsShot,
         definition.Score,
         definition.FoulImpact,
-        definition.PenaltyDurationSeconds);
+        definition.PenaltyDurationSeconds,
+        definition.IsTeamEvent);
 }

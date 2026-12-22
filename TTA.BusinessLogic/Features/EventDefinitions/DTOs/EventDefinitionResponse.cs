@@ -15,6 +15,7 @@ namespace TTA.BusinessLogic.Features.EventDefinitions.DTOs;
 /// <param name="Score">The score points awarded for this event action.</param>
 /// <param name="FoulImpact">The disciplinary impact of the event on the player.</param>
 /// <param name="PenaltyDurationSeconds">The temporary team shorthanded penalty duration in clean match seconds, or null when no timed team penalty applies (or when combined with <see cref="FoulImpact.DisqualificationNoSub"/>, indicating the team remains shorthanded until match end).</param>
+/// <param name="IsTeamEvent">Indicates whether the event is a team-level event (e.g., a timeout) that is excluded from individual player statistics.</param>
 /// <param name="IsCustom">Indicates whether this definition is custom user-owned.</param>
 /// <param name="IsEnabled">Indicates whether this definition is enabled in the user preset layout.</param>
 /// <param name="SortOrder">The display layout sort order index.</param>
@@ -28,6 +29,7 @@ public record EventDefinitionResponse(
     int Score,
     FoulImpact FoulImpact,
     int? PenaltyDurationSeconds,
+    bool IsTeamEvent,
     bool IsCustom,
     bool IsEnabled,
     int SortOrder);
@@ -54,6 +56,7 @@ public static class EventDefinitionResponseExtensions
             Score: projection.Score,
             FoulImpact: projection.FoulImpact,
             PenaltyDurationSeconds: projection.PenaltyDurationSeconds,
+            IsTeamEvent: projection.IsTeamEvent,
             IsCustom: projection.IsCustom,
             IsEnabled: projection.IsEnabled,
             SortOrder: projection.SortOrder);

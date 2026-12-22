@@ -19,7 +19,7 @@ SPORT_ID = SportId(UUID("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f5f"))
 
 GOALKEEPER_POSITION_ID = PositionId(UUID("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f61"))
 
-# Positive system event definitions (10).
+# Positive system event definitions (11).
 GOAL = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f57")
 STEAL = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f51")
 KEY_PASS = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f52")
@@ -30,8 +30,9 @@ ASSIST = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f58")
 EXCLUSION_EARNED = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f60")
 SPRINT_WON = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f62")
 PENALTY_EARNED = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f63")
+TIMEOUT = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f85")
 
-# Negative system event definitions (16).
+# Negative system event definitions (14).
 GOAL_CONCEDED = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f72")
 TURNOVER = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f64")
 BAD_PASS = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f65")
@@ -44,9 +45,7 @@ EXCLUSION = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f73")
 BALL_UNDER = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f77")
 SPRINT_LOST = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f78")
 PENALTY_COMMITTED = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f79")
-RED_CARD_18S = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f83")
-RED_CARD_4MIN = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f80")
-RED_CARD_PENALTY = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f84")
+RED_CARD = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f80")
 OWN_GOAL = _event("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f82")
 
 POSITIVE_EVENT_DEFINITION_IDS: frozenset[EventDefinitionId] = frozenset(
@@ -61,6 +60,7 @@ POSITIVE_EVENT_DEFINITION_IDS: frozenset[EventDefinitionId] = frozenset(
         EXCLUSION_EARNED,
         SPRINT_WON,
         PENALTY_EARNED,
+        TIMEOUT,
     }
 )
 NEGATIVE_EVENT_DEFINITION_IDS: frozenset[EventDefinitionId] = frozenset(
@@ -77,16 +77,14 @@ NEGATIVE_EVENT_DEFINITION_IDS: frozenset[EventDefinitionId] = frozenset(
         BALL_UNDER,
         SPRINT_LOST,
         PENALTY_COMMITTED,
-        RED_CARD_18S,
-        RED_CARD_4MIN,
-        RED_CARD_PENALTY,
+        RED_CARD,
         OWN_GOAL,
     }
 )
 SYSTEM_EVENT_DEFINITION_IDS: frozenset[EventDefinitionId] = (
     POSITIVE_EVENT_DEFINITION_IDS | NEGATIVE_EVENT_DEFINITION_IDS
 )
-"""Allowlist of the 26 water polo system event definitions."""
+"""Allowlist of the 25 water polo system event definitions."""
 
 GOAL_ROLE_EVENT_DEFINITION_IDS: frozenset[EventDefinitionId] = frozenset({GOAL, GOAL_CONCEDED})
 """Scored and conceded goals: never flagged ``isLeadToGoal`` (they are what a cause leads to)."""

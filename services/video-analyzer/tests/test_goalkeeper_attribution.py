@@ -114,9 +114,7 @@ def test_water_polo_strict_goalkeeper_events_are_conceded_goal_and_save_only() -
 def test_water_polo_exclusion_events_and_lookback() -> None:
     profile = WaterPoloProfile()
 
-    assert profile.goalkeeper_exclusion_event_ids == frozenset(
-        {wp.EXCLUSION, wp.RED_CARD_18S, wp.RED_CARD_4MIN}
-    )
+    assert profile.goalkeeper_exclusion_event_ids == frozenset({wp.EXCLUSION, wp.RED_CARD})
     assert profile.goalkeeper_exclusion_lookback_sec == pytest.approx(20.0)
 
 
@@ -224,7 +222,7 @@ def test_only_resolved_exclusion_class_events_are_collected() -> None:
     context = _context([1, 7])
     rules = GoalkeeperRules.for_profile(context.profile)
     goalkeeper_id = _entry(context.snapshot, 1).id
-    red_card = make_candidate(context, "Red Card (18s)", False, time_sec=10.0)
+    red_card = make_candidate(context, "Red Card", False, time_sec=10.0)
     exclusion = make_candidate(context, "Exclusion", False, time_sec=20.0)
     turnover = make_candidate(context, "Turnover", False, time_sec=30.0)
 

@@ -27,6 +27,7 @@ public class EventDefinitionRepository(IDbConnectionFactory connectionFactory)
         parameters.Add(SqlParameters.Score, entity.Score);
         parameters.Add(SqlParameters.FoulImpact, (int)entity.FoulImpact);
         parameters.Add(SqlParameters.PenaltyDurationSeconds, entity.PenaltyDurationSeconds);
+        parameters.Add(SqlParameters.IsTeamEvent, entity.IsTeamEvent);
 
         using var connection = await OpenConnectionAsync(cancellationToken);
 

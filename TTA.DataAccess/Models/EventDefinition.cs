@@ -59,6 +59,12 @@ public class EventDefinition : IKeyedEntity<Guid>
     public int? PenaltyDurationSeconds { get; set; }
 
     /// <summary>
+    /// Gets or sets a value indicating whether the event is a team-level event (e.g., a timeout) that stays visible
+    /// on the match timeline but is excluded from individual player statistics and personal action cards.
+    /// </summary>
+    public bool IsTeamEvent { get; set; }
+
+    /// <summary>
     /// Gets or sets the default frequency rank position for system default event definitions.
     /// </summary>
     public int? DefaultPosition { get; set; }

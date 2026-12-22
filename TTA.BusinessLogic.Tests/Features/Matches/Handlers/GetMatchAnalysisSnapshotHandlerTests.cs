@@ -74,6 +74,7 @@ public class GetMatchAnalysisSnapshotHandlerTests
         result.EventDefinitions[0].ShortName.Should().Be("EV0");
         result.EventDefinitions[0].FoulImpact.Should().Be(1);
         result.EventDefinitions[0].PenaltyDurationSeconds.Should().Be(18);
+        result.EventDefinitions.Select(d => d.IsTeamEvent).Should().Equal(false, true, false);
     }
 
     /// <summary>
@@ -188,7 +189,7 @@ public class GetMatchAnalysisSnapshotHandlerTests
 
         var definitions = Enumerable.Range(0, eventDefinitionCount)
             .Select(i => new MatchAnalysisEventDefinitionProjection(
-                Guid.NewGuid(), $"Event {i}", $"EV{i}", i % 2 == 0, true, 1, 1, 18))
+                Guid.NewGuid(), $"Event {i}", $"EV{i}", i % 2 == 0, true, 1, 1, 18, IsTeamEvent: i == 1))
             .ToList();
 
         return new MatchAnalysisSnapshotProjection(context, lineup, definitions);

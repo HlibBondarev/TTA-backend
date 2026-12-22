@@ -171,20 +171,22 @@ public static class MatchAnalysisSnapshotSeeder
     {
         var goal = Guid.NewGuid();
         var exclusion = Guid.NewGuid();
+        var timeout = Guid.NewGuid();
         var softDeleted = Guid.NewGuid();
         var custom = Guid.NewGuid();
 
         const string sql = @"
             INSERT INTO public.eventdefinitions
-                (id, sportid, ownerid, name, shortname, ispositive, isshot, score, foulimpact, penaltydurationseconds, issoftdeleted, createdat)
-            VALUES (@id, @sportId, @ownerId, @name, @shortName, @isPositive, @isShot, @score, @foulImpact, @penalty, @isSoftDeleted, NOW())";
+                (id, sportid, ownerid, name, shortname, ispositive, isshot, score, foulimpact, penaltydurationseconds, isteamevent, issoftdeleted, createdat)
+            VALUES (@id, @sportId, @ownerId, @name, @shortName, @isPositive, @isShot, @score, @foulImpact, @penalty, @isTeamEvent, @isSoftDeleted, NOW())";
 
         var rows = new[]
         {
-            new { id = goal, ownerId = (string?)null, name = "Goal", shortName = "G", isPositive = true, isShot = true, score = 1, foulImpact = 0, penalty = (int?)null, isSoftDeleted = false },
-            new { id = exclusion, ownerId = (string?)null, name = "Exclusion", shortName = "E", isPositive = false, isShot = false, score = 0, foulImpact = 1, penalty = (int?)18, isSoftDeleted = false },
-            new { id = softDeleted, ownerId = (string?)null, name = "Retired", shortName = "RET", isPositive = true, isShot = false, score = 0, foulImpact = 0, penalty = (int?)null, isSoftDeleted = true },
-            new { id = custom, ownerId = (string?)OwnerId, name = "Custom Action", shortName = "CUS", isPositive = true, isShot = false, score = 0, foulImpact = 0, penalty = (int?)null, isSoftDeleted = false }
+            new { id = goal, ownerId = (string?)null, name = "Goal", shortName = "G", isPositive = true, isShot = true, score = 1, foulImpact = 0, penalty = (int?)null, isTeamEvent = false, isSoftDeleted = false },
+            new { id = exclusion, ownerId = (string?)null, name = "Exclusion", shortName = "E", isPositive = false, isShot = false, score = 0, foulImpact = 1, penalty = (int?)18, isTeamEvent = false, isSoftDeleted = false },
+            new { id = timeout, ownerId = (string?)null, name = "Timeout", shortName = "TA", isPositive = true, isShot = false, score = 0, foulImpact = 0, penalty = (int?)null, isTeamEvent = true, isSoftDeleted = false },
+            new { id = softDeleted, ownerId = (string?)null, name = "Retired", shortName = "RET", isPositive = true, isShot = false, score = 0, foulImpact = 0, penalty = (int?)null, isTeamEvent = false, isSoftDeleted = true },
+            new { id = custom, ownerId = (string?)OwnerId, name = "Custom Action", shortName = "CUS", isPositive = true, isShot = false, score = 0, foulImpact = 0, penalty = (int?)null, isTeamEvent = false, isSoftDeleted = false }
         };
 
         foreach (var row in rows)
@@ -192,11 +194,11 @@ public static class MatchAnalysisSnapshotSeeder
             await conn.ExecuteAsync(sql, new
             {
                 row.id, sportId, row.ownerId, row.name, row.shortName, row.isPositive, row.isShot,
-                row.score, row.foulImpact, row.penalty, row.isSoftDeleted
+                row.score, row.foulImpact, row.penalty, row.isTeamEvent, row.isSoftDeleted
             }, tx);
         }
 
-        return ([goal, exclusion], [softDeleted, custom]);
+        return ([goal, exclusion, timeout], [softDeleted, custom]);
     }
 
     private static async Task<Guid> SeedTeamAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid clubId, Guid sportId, string name)
