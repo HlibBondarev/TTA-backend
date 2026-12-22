@@ -58,7 +58,6 @@ def build_studio_router(protocol_parser: BaseProtocolParser) -> APIRouter:
 
     @router.post(
         PROTOCOL_PARSE_PATH,
-        response_model=ProtocolParseResponse,
         responses={
             status.HTTP_400_BAD_REQUEST: {"description": "Unusable protocol image."},
             status.HTTP_502_BAD_GATEWAY: {"description": "No usable reading from Gemini."},

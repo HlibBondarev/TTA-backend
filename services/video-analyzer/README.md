@@ -156,7 +156,7 @@ The four checksums (`validation.checksums`):
 | `player_goal_tallies` | Goals per player and period agree with the roster table. |
 | `player_foul_counts` | Personal fouls per player agree with the roster marks. A different total is an error, a different type (`X` / `П`) a warning. |
 
-Other checks cover missing action codes, caps or colors, penalties without an outcome, actions after a disqualification, timeouts and caps missing from the lineup. `validation.isValid` is `true` when there are no errors; warnings do not change it.
+Other checks cover missing action codes, caps or colors, penalties without an outcome, actions after a disqualification, timeouts and caps missing from the lineup. A cap on several roster rows (`DUPLICATE_ROSTER_CAP`) fails both roster checksums. `validation.isValid` is `true` when there are no errors; warnings do not change it.
 
 ---
 
@@ -172,7 +172,7 @@ All values are environment variables (see `.env.example`). Defaults target a sin
 | `GEMINI_VERIFIER_THINKING_LEVEL` | `LOW` (unset = model default budget, ~10k thought tokens per batch) | same |
 | `GEMINI_VERIFIER_FAST_THINKING_LEVEL` | `LOW`; resolves to none when unset with `GEMINI_VERIFIER_FAST_MODEL=gemini-3.5-flash-lite` | same |
 | `GEMINI_PASS2_THINKING_LEVEL` | `LOW` (`gemini-3.8-flash` rejects `MINIMAL`); resolves to none when unset with `GEMINI_PASS2_MODEL=gemini-3.5-flash-lite`; an explicit value, including `none`, is kept | same |
-| `GEMINI_PROTOCOL_MODEL` (paper protocol scanner; uses the RPM of the slots with the same model, otherwise `GEMINI_PASS1_RPM`) | `gemini-4-hydrogen` | same |
+| `GEMINI_PROTOCOL_MODEL` (paper protocol scanner; uses the RPM of the enabled slots with the same model, otherwise `GEMINI_PASS1_RPM`) | `gemini-4-hydrogen` | same |
 | `GEMINI_PROTOCOL_THINKING_LEVEL` | `LOW`; resolves to none when unset with `GEMINI_PROTOCOL_MODEL=gemini-3.5-flash-lite` | same |
 | `PASS2_CAP_OCR_PROMPT_MODE` | `strict` (null abstention instead of guessing; `default` restores the pre-#210 prompt) | same |
 | `GEMINI_PASS1_RPM` (shared by Pass 1 and the verifier) / `GEMINI_VERIFIER_FAST_RPM` / `GEMINI_PASS2_RPM` (one pacer per model: the lowest rate of the slots sharing a model applies) | `10` / `120` / `120` | `5` / `15` / `15` |

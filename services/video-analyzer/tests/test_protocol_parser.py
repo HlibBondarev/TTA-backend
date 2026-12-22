@@ -222,9 +222,10 @@ def test_an_already_parsed_response_is_accepted() -> None:
 
 def test_unusable_image_never_reaches_gemini() -> None:
     client = FakeGeminiClient()
+    parser, request = _parser(client), _request(imageBase64="AAAA")
 
     with pytest.raises(ProtocolImageError):
-        _parser(client).parse(_request(imageBase64="AAAA"))
+        parser.parse(request)
 
     assert client.calls == []
 
@@ -242,22 +243,31 @@ def test_unusable_image_never_reaches_gemini() -> None:
     ],
 )
 def test_unusable_response_is_an_extraction_error_that_keeps_the_usage(response: Any) -> None:
+    parser, request = _parser(FakeGeminiClient(response)), _request()
+
     with pytest.raises(ProtocolExtractionError, match="unusable protocol reading") as exc_info:
-        _parser(FakeGeminiClient(response)).parse(_request())
+        parser.parse(request)
 
     assert exc_info.value.usage is not None
     assert exc_info.value.usage.usage.total_tokens == 6500
 
 
-def test_transient_errors_are_retried_then_reported_as_unavailable() -> None:
+def test_transient_errors_are_retried_then_reported_as_unavailable(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="video_analyzer")
     recovering = FakeGeminiClient(errors=[_api_error(503, "UNAVAILABLE")])
     assert _parser(recovering).parse(_request()).validation.is_valid is True
     assert len(recovering.calls) == 2
 
     failing = FakeGeminiClient(errors=[_api_error(503, "UNAVAILABLE")] * 3)
+    parser, request = _parser(failing), _request()
     with pytest.raises(ProtocolParserUnavailableError, match="temporarily unavailable"):
-        _parser(failing).parse(_request())
+        parser.parse(request)
     assert len(failing.calls) == 3
+    # Both the retry warnings and the final error quote the upstream text without the key.
+    assert "UNAVAILABLE for key [REDACTED]" in caplog.text
+    assert SECRET not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -273,24 +283,26 @@ def test_a_failed_request_never_blocks_the_next_one_or_leaks_the_key(
     error: Exception, expected: type[Exception], caplog: pytest.LogCaptureFixture
 ) -> None:
     client = FakeGeminiClient(errors=[error])
-    parser = _parser(client)
-    caplog.set_level(logging.DEBUG, logger="video_analyzer.studio")
+    parser, request = _parser(client), _request()
+    caplog.set_level(logging.DEBUG, logger="video_analyzer")
 
     with pytest.raises(expected) as exc_info:
-        parser.parse(_request())
+        parser.parse(request)
 
     assert SECRET not in str(exc_info.value)
-    assert not [r for r in caplog.records if "studio" in r.name and SECRET in r.getMessage()]
+    assert caplog.records
+    assert not [record for record in caplog.records if SECRET in record.getMessage()]
     # The breaker opened by the failure belonged to that request only.
-    assert parser.parse(_request()).validation.is_valid is True
+    assert parser.parse(request).validation.is_valid is True
     assert len(client.calls) == 2
 
 
 def test_missing_api_key_is_reported_before_any_client_is_built() -> None:
     parser = build_protocol_parser(Settings(_env_file=None, gemini_api_key=""))
+    request = _request()
 
     with pytest.raises(ProtocolParserUnavailableError, match="GEMINI_API_KEY"):
-        parser.parse(_request())
+        parser.parse(request)
 
 
 # --------------------------------------------------------------------- prompt and schema
@@ -405,3 +417,25 @@ def test_protocol_slot_reuses_the_rate_of_its_model(model: str, expected_rpm: in
     assert resilience.model == model
     assert resilience._pacer is shared_pacer(model, expected_rpm)
     assert resilience._pacer._interval_sec == pytest.approx(60.0 / expected_rpm)
+
+
+@pytest.mark.parametrize(("verifier_enabled", "expected_rpm"), [(True, 10), (False, 90)])
+def test_disabled_verifier_never_lowers_the_rate_of_pass2(
+    verifier_enabled: bool, expected_rpm: int
+) -> None:
+    model = "gemini-4-neon"
+    settings = Settings(
+        _env_file=None,
+        verifier_enabled=verifier_enabled,
+        gemini_protocol_model=model,
+        gemini_verifier_model=model,
+        gemini_pass2_model=model,
+        gemini_pass1_rpm=10,
+        gemini_pass2_rpm=90,
+    )
+    pass2 = GeminiResilience.from_settings(settings, "pass2")
+
+    protocol = GeminiResilience.from_settings(settings, PROTOCOL_SLOT)
+
+    assert protocol._pacer is pass2._pacer
+    assert pass2._pacer._interval_sec == pytest.approx(60.0 / expected_rpm)

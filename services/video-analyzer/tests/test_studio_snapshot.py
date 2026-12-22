@@ -227,11 +227,10 @@ def test_fetch_refuses_unsafe_input_without_sending_a_request(
     base_url: str, match_id: str, message: str
 ) -> None:
     captured: list[httpx.Request] = []
+    client = _client(_recording(captured))
 
     with pytest.raises(SnapshotSourceError, match=message) as exc_info:
-        fetch_studio_snapshot(
-            base_url, match_id, client=_client(_recording(captured)), api_key=SECRET_KEY
-        )
+        fetch_studio_snapshot(base_url, match_id, client=client, api_key=SECRET_KEY)
 
     assert captured == []
     assert SECRET_KEY not in str(exc_info.value)
@@ -244,13 +243,10 @@ def test_fetch_never_follows_redirects() -> None:
         hosts.append(request.url.host)
         return httpx.Response(302, headers={"location": "http://169.254.169.254/latest"})
 
+    client = _client(redirect, follow_redirects=True)
+
     with pytest.raises(SnapshotSourceError, match="HTTP 302"):
-        fetch_studio_snapshot(
-            BASE_URL,
-            MATCH_ID,
-            client=_client(redirect, follow_redirects=True),
-            api_key=SECRET_KEY,
-        )
+        fetch_studio_snapshot(BASE_URL, MATCH_ID, client=client, api_key=SECRET_KEY)
 
     assert hosts == ["tta.test"]
 
@@ -272,8 +268,9 @@ def test_fetch_enforces_the_contract_and_the_system_catalog() -> None:
         (_with_custom_definition(), CUSTOM_DEFINITION_ID),
         (_with_unknown_sport(), UNKNOWN_SPORT_ID),
     ):
+        client = _client(_recording([], payload))
         with pytest.raises(SnapshotSourceError, match=message):
-            fetch_studio_snapshot(BASE_URL, MATCH_ID, client=_client(_recording([], payload)))
+            fetch_studio_snapshot(BASE_URL, MATCH_ID, client=client)
 
 
 def test_studio_url_uses_the_canonical_match_id() -> None:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import binascii
 from dataclasses import dataclass
 from io import BytesIO
 from typing import Literal, get_args
@@ -11,6 +10,7 @@ from typing import Literal, get_args
 from PIL import Image
 
 ProtocolImageMimeType = Literal["image/jpeg", "image/png", "image/webp"]
+JPEG_MIME_TYPE: ProtocolImageMimeType = "image/jpeg"
 
 _BYTES_PER_MIB = 1024 * 1024
 MAX_PROTOCOL_IMAGE_MIB = 15
@@ -20,14 +20,14 @@ _BASE64_INPUT_BLOCK = 3
 _BASE64_OUTPUT_BLOCK = 4
 _DATA_URI_SCHEME = "data:"
 _DATA_URI_BASE64_MARKER = ";base64"
-_MIME_TYPE_ALIASES: dict[str, ProtocolImageMimeType] = {"image/jpg": "image/jpeg"}
+_MIME_TYPE_ALIASES: dict[str, ProtocolImageMimeType] = {"image/jpg": JPEG_MIME_TYPE}
 _SUPPORTED_MIME_TYPES: tuple[ProtocolImageMimeType, ...] = get_args(ProtocolImageMimeType)
 _PILLOW_DECODERS: tuple[str, ...] = ("JPEG", "PNG", "WEBP")
 # Phone cameras often store JPEG photos in an MPO container (one JPEG followed by extra frames),
 # which Pillow reports under its own name although the file is a valid image/jpeg.
 _MIME_TYPE_BY_PILLOW_FORMAT: dict[str, ProtocolImageMimeType] = {
-    "JPEG": "image/jpeg",
-    "MPO": "image/jpeg",
+    "JPEG": JPEG_MIME_TYPE,
+    "MPO": JPEG_MIME_TYPE,
     "PNG": "image/png",
     "WEBP": "image/webp",
 }
@@ -91,7 +91,7 @@ def decode_protocol_image(
         raise _oversized_error()
     try:
         data = base64.b64decode(compact, validate=True)
-    except (binascii.Error, ValueError) as exc:
+    except ValueError as exc:
         raise ProtocolImageError("imageBase64 is not valid base64 data.") from exc
     return verify_protocol_image(data, expected_mime_type)
 

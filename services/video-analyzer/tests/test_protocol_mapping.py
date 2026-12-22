@@ -132,7 +132,59 @@ def test_too_few_matching_players_are_not_evidence() -> None:
     assert validate_sheet(sheet).cap_color_mapping.source == "default_home_white"
 
 
-def test_unknown_teams_default_to_home_white_with_a_warning() -> None:
+def _sheet_with_white_roster(rows: list[tuple[int, str]]) -> dict[str, Any]:
+    """A sheet without team names whose only roster rows are these white caps and names."""
+    sheet = _without_team_names(sheet_payload(()))
+    sheet["rosters"]["blue"]["players"] = []
+    sheet["rosters"]["white"]["players"] = [
+        {"cap_number": cap, "player_name": name} for cap, name in rows
+    ]
+    return sheet
+
+
+@pytest.mark.parametrize(
+    ("rows", "source"),
+    [
+        ([(1, "Захарчук"), (2, "Дмитрук"), (3, "Федоров")], "roster_name_match"),
+        # The same row read three times is one player, not three.
+        ([(1, "Захарчук")] * 3, "default_home_white"),
+        ([(1, "Захарчук"), (2, "Дмитрук"), (2, "Дмитрук")], "default_home_white"),
+        # A repeated row still counts once, but contradicting rows of one cap do not count.
+        ([(1, "Захарчук"), (2, "Дмитрук"), (3, "Федоров")] * 2, "roster_name_match"),
+        (
+            [(1, "Захарчук"), (2, "Дмитрук"), (3, "Федоров"), (3, "Коваленко")],
+            "default_home_white",
+        ),
+        (
+            [(1, "Захарчук"), (2, "Дмитрук"), (3, "Коваленко"), (3, "Федоров")],
+            "default_home_white",
+        ),
+    ],
+)
+def test_only_distinct_consistent_caps_are_roster_evidence(
+    rows: list[tuple[int, str]], source: str
+) -> None:
+    mapping = validate_sheet(_sheet_with_white_roster(rows)).cap_color_mapping
+
+    assert mapping.source == source
+    assert mapping.home_cap_color == ("blue" if source == "roster_name_match" else "white")
+
+
+def test_unknown_teams_default_to_home_white_and_mark_every_attributed_row() -> None:
+    sheet = _without_player_names(_without_team_names(sheet_payload()))
+    sheet["events"][0]["cap_color"] = None
+
+    result = validate_sheet(sheet)
+
+    issue = next(i for i in result.report.issues if i.code == "CAP_COLOR_MAPPING_UNCERTAIN")
+    assert issue.severity == "warning"
+    # A row without a color has no team to confirm; it is reported for the missing color.
+    assert issue.row_indexes == [event.row_index for event in result.events[1:]]
+    assert "CAP_COLOR_MAPPING_UNCERTAIN" not in result.events[0].issue_codes
+    assert all(event.needs_review for event in result.events)
+
+
+def test_uncertain_mapping_alone_keeps_the_sheet_valid() -> None:
     result = validate_sheet(_without_player_names(_without_team_names(sheet_payload())))
 
     mapping = result.cap_color_mapping
@@ -142,6 +194,7 @@ def test_unknown_teams_default_to_home_white_with_a_warning() -> None:
         ("CAP_COLOR_MAPPING_UNCERTAIN", "warning")
     ]
     assert result.report.is_valid is True
+    assert all(event.needs_review for event in result.events)
 
 
 def test_normalize_name_transliterates_and_drops_punctuation() -> None:

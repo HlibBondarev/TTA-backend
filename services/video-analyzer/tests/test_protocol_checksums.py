@@ -300,6 +300,29 @@ def test_shootout_rows_are_compared_with_the_shootout_column() -> None:
     assert (issue.period_number, issue.cap_color) == (5, "white")
 
 
+def test_shootout_goal_of_one_team_enables_the_comparison_of_both() -> None:
+    sheet = sheet_payload((*CLEAN_ROWS, (5, "0:00", "blue", 9, "Г")))
+    sheet["events"][-1] |= {"clock": None, "running_score": None}
+    sheet["score_summary"]["white"] |= {"shootout_goals": 1, "total_goals": 7}
+    sheet["score_summary"]["blue"] |= {"shootout_goals": 1, "total_goals": 5}
+
+    result = validate_sheet(sheet)
+
+    assert _codes(result) == ["PERIOD_SCORE_MISMATCH"]
+    issue = result.report.issues[0]
+    assert (issue.period_number, issue.cap_color) == (5, "white")
+
+
+def test_missed_shootout_attempt_is_not_an_orphan_penalty() -> None:
+    shootout: tuple[Row, ...] = ((5, "0:00", "white", 2, "Г"), (5, "0:00", "blue", 8, "НР"))
+    sheet = sheet_payload((*CLEAN_ROWS, *shootout))
+    for event in sheet["events"][-2:]:
+        event |= {"clock": None, "running_score": None}
+    sheet["score_summary"]["white"] |= {"shootout_goals": 1, "total_goals": 7}
+
+    assert validate_sheet(sheet).report.issues == []
+
+
 # --------------------------------------------------------------------- 3. player_goal_tallies
 
 
@@ -338,6 +361,37 @@ def test_illegible_tally_is_a_warning() -> None:
     assert [(i.code, i.severity) for i in result.report.issues] == [
         ("PLAYER_GOAL_TALLY_MISMATCH", "warning")
     ]
+
+
+@pytest.mark.parametrize("position", ["before", "after"])
+def test_duplicate_roster_cap_fails_both_roster_checksums(position: str) -> None:
+    sheet = sheet_payload()
+    players = sheet["rosters"]["white"]["players"]
+    duplicate = {"cap_number": 2, "foul_marks": ["X"], "goals_by_period": [9, 0, 0, 0]}
+    players.insert(0 if position == "before" else len(players), duplicate)
+
+    result = validate_sheet(sheet)
+
+    # The order of the rows does not matter, and no row is picked for a misleading comparison.
+    assert _codes(result) == ["DUPLICATE_ROSTER_CAP", "DUPLICATE_ROSTER_CAP"]
+    assert [issue.checksum for issue in result.report.issues] == [GOALS, FOULS]
+    assert {(i.severity, i.cap_color, i.cap_number) for i in result.report.issues} == {
+        ("error", "white", 2)
+    }
+    assert _flagged_rows(result, "DUPLICATE_ROSTER_CAP") == [1, 10, 18]
+    assert _failed(result) == {GOALS, FOULS}
+
+
+def test_duplicate_roster_cap_is_reported_for_its_own_team_and_keeps_the_foul_limit() -> None:
+    clocks = ("7:00", "6:00", "5:00", "4:00")
+    sheet = sheet_payload(tuple((1, clock, "blue", 7, "В") for clock in clocks))
+    sheet["rosters"]["blue"]["players"].append({"cap_number": 7})
+
+    result = validate_sheet(sheet)
+
+    assert {i.cap_color for i in _find(result, "DUPLICATE_ROSTER_CAP")} == {"blue"}
+    assert _flagged_rows(result, "DUPLICATE_ROSTER_CAP") == [0, 1, 2, 3]
+    assert _flagged_rows(result, "FOULS_EXCEED_MAX") == [0, 1, 2, 3]
 
 
 # --------------------------------------------------------------------- 4. player_foul_counts

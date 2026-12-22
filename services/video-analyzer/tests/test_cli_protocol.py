@@ -21,6 +21,7 @@ from tests.protocol_support import (
 from video_analyzer import cli_protocol, snapshot_source
 from video_analyzer.cli import main as cli_main
 from video_analyzer.config import INTERNAL_API_KEY_HEADER
+from video_analyzer.studio import protocol_image
 from video_analyzer.studio.protocol_parser import (
     ProtocolExtractionError,
     ProtocolParserUnavailableError,
@@ -171,14 +172,43 @@ def test_unusable_input_exits_with_2_before_the_paid_request(
     assert parser.images == []
 
 
-def test_oversized_image_is_rejected_without_reading_it(
+@pytest.mark.parametrize("env_file", ["custom.env", " custom.env "])
+def test_json_out_never_overwrites_the_loaded_env_file(
+    files: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    env_file: str,
+) -> None:
+    parser = _use_parser(monkeypatch, FakeProtocolParser())
+    loaded = files["image"].parent / "custom.env"
+    loaded.write_text("INTERNAL_API_KEY=cli-key-273\n", encoding="utf-8")
+
+    exit_code = cli_main(_args(files, "--env-file", env_file, "--json-out", "custom.env"))
+
+    assert exit_code == 2
+    assert "must not overwrite an input file" in capsys.readouterr().err
+    assert loaded.read_text(encoding="utf-8") == "INTERNAL_API_KEY=cli-key-273\n"
+    assert parser.images == []
+
+
+def test_oversized_image_is_rejected_without_reading_all_of_it(
     files: dict[str, Path], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(cli_protocol, "MAX_PROTOCOL_IMAGE_BYTES", 10)
+    limit = 10
+    sizes: list[int] = []
+
+    def verify(data: bytes) -> protocol_image.ProtocolImage:
+        sizes.append(len(data))
+        return protocol_image.verify_protocol_image(data)
+
+    monkeypatch.setattr(cli_protocol, "verify_protocol_image", verify)
+    for module in (cli_protocol, protocol_image):
+        monkeypatch.setattr(module, "MAX_PROTOCOL_IMAGE_BYTES", limit)
     parser = _use_parser(monkeypatch, FakeProtocolParser())
 
     assert cli_main(_args(files)) == 2
     assert "exceeds 15 MiB" in capsys.readouterr().err
+    assert sizes == [limit + 1]
     assert parser.images == []
 
 

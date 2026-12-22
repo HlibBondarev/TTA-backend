@@ -85,7 +85,9 @@ def _similarity(first: str, second: str) -> float:
 def _team_name_similarity(sheet_name: str, team_name: str) -> float:
     """Similarity of two normalized names; a full name containing the short one counts as equal."""
     sheet_words, team_words = set(sheet_name.split()), set(team_name.split())
-    if sheet_words <= team_words or team_words <= sheet_words:
+    if not sheet_words or not team_words:
+        return 0.0
+    if sheet_words.issubset(team_words) or team_words.issubset(sheet_words):
         return 1.0
     return _similarity(sheet_name, team_name)
 
@@ -125,12 +127,20 @@ def _match_rosters(
 
 
 def _count_matches(players: Iterable[ProtocolRosterEntry], lineup: Iterable[LineupEntry]) -> int:
-    """Players whose cap number and last name both match a lineup entry."""
+    """Distinct caps whose number and last name both match a lineup entry.
+
+    A cap written on several rows counts once, and only when all of its rows match: repeated rows
+    are not independent evidence, and contradicting ones are no evidence at all.
+    """
     last_names = {entry.number: normalize_name(entry.last_name) for entry in lineup}
-    return sum(
-        _has_last_name(normalize_name(player.player_name), last_names.get(player.cap_number, ""))
-        for player in players
-    )
+    matches: dict[int, bool] = {}
+    for player in players:
+        cap_number = player.cap_number
+        is_match = _has_last_name(
+            normalize_name(player.player_name), last_names.get(cap_number, "")
+        )
+        matches[cap_number] = is_match and matches.get(cap_number, True)
+    return sum(matches.values())
 
 
 def _has_last_name(sheet_name: str, last_name: str) -> bool:

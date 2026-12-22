@@ -123,6 +123,8 @@ class ProtocolIssueCode(StrEnum):
     PLAYER_FOUL_TYPE_MISMATCH = "PLAYER_FOUL_TYPE_MISMATCH"
     FOULS_EXCEED_MAX = "FOULS_EXCEED_MAX"
     ACTION_AFTER_DISQUALIFICATION = "ACTION_AFTER_DISQUALIFICATION"
+    # Both roster checksums: player_goal_tallies and player_foul_counts
+    DUPLICATE_ROSTER_CAP = "DUPLICATE_ROSTER_CAP"
     # Structural checks and team mapping
     NO_PROTOCOL_EVENTS = "NO_PROTOCOL_EVENTS"
     UNKNOWN_ACTION_CODE = "UNKNOWN_ACTION_CODE"

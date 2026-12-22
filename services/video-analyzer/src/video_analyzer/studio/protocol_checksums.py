@@ -93,6 +93,11 @@ class ProtocolSheet:
         return any(self.score_summary.for_color(color).shootout_goals for color in CAP_COLORS)
 
     @property
+    def has_shootout_rows(self) -> bool:
+        """Whether the timeline itself has penalty shootout rows of either team."""
+        return any(event.period_number == self.shootout_period for event in self.events)
+
+    @property
     def regular_events(self) -> list[ParsedProtocolEvent]:
         """Rows of the regular periods."""
         return [event for event in self.events if event.period_number in self.periods]
@@ -292,12 +297,12 @@ def _next_scores(event: ParsedProtocolEvent, bases: Iterable[Score]) -> tuple[Sc
     )
 
 
-def _score_increments(event: ParsedProtocolEvent) -> tuple[Score, ...]:
+def _score_increments(event: ParsedProtocolEvent) -> list[Score]:
     if event.action_code != ProtocolActionCode.GOAL:
-        return (_NO_GOAL,)
+        return [_NO_GOAL]
     if event.cap_color is None:
-        return (_WHITE_GOAL, _BLUE_GOAL)
-    return (_WHITE_GOAL if event.cap_color == WHITE else _BLUE_GOAL,)
+        return [_WHITE_GOAL, _BLUE_GOAL]
+    return [_WHITE_GOAL if event.cap_color == WHITE else _BLUE_GOAL]
 
 
 def _written_score(event: ParsedProtocolEvent) -> Score | None:
@@ -379,7 +384,9 @@ def _period_score_issues(
     goals: Counter[int],
 ) -> list[ProtocolValidationIssue]:
     expected = _period_values(summary.goals_by_period, sheet.periods)
-    if goals[sheet.shootout_period]:
+    # Without shootout rows the table is the only record of the shootout. With them both teams are
+    # compared, because a team without a goal row may be the one with the missing goal.
+    if sheet.has_shootout_rows:
         expected.append((sheet.shootout_period, summary.shootout_goals or 0))
     return [
         _summary_issue(
@@ -453,16 +460,28 @@ def _roster_total_issues(
     ]
 
 
+def _duplicate_caps(players: Iterable[ProtocolRosterEntry]) -> set[int]:
+    """Cap numbers written on more than one roster row; it is unknown which row is right."""
+    counts = Counter(player.cap_number for player in players)
+    return {cap_number for cap_number, count in counts.items() if count > 1}
+
+
 # --------------------------------------------------------------------- 3. player_goal_tallies
 
 
 def check_player_goal_tallies(sheet: ProtocolSheet) -> list[ProtocolValidationIssue]:
-    """Compare every player's goals per period with the tally marks of the roster table."""
+    """Compare every player's goals per period with the tally marks of the roster table.
+
+    A cap with several roster rows is reported instead of being compared with one of them.
+    """
     issues: list[ProtocolValidationIssue] = []
     for color in CAP_COLORS:
         scored = _goal_rows(sheet, color)
         tallies = _goal_tallies(sheet, color)
-        for cap_number, period in sorted(scored.keys() | tallies.keys()):
+        duplicates = _duplicate_caps(sheet.rosters.for_color(color).players)
+        issues += [_duplicate_tally_issue((color, cap), scored) for cap in sorted(duplicates)]
+        cells = (cell for cell in scored.keys() | tallies.keys() if cell[0] not in duplicates)
+        for cap_number, period in sorted(cells):
             rows = scored.get((cap_number, period), [])
             # A player without a roster row, or a cell the model left out, has no tally marks.
             tally = tallies.get((cap_number, period), 0)
@@ -490,6 +509,23 @@ def _goal_tallies(sheet: ProtocolSheet, color: CapColor) -> dict[tuple[int, int]
     }
 
 
+def _duplicate_tally_issue(
+    player: PlayerKey, scored: Mapping[tuple[int, int], list[int]]
+) -> ProtocolValidationIssue:
+    color, cap_number = player
+    return ProtocolValidationIssue(
+        code=ProtocolIssueCode.DUPLICATE_ROSTER_CAP,
+        message=(
+            f"{color.capitalize()} #{cap_number}: the roster has several rows with this cap, so "
+            "its goal tallies cannot be checked."
+        ),
+        checksum=ProtocolChecksumName.PLAYER_GOAL_TALLIES,
+        row_indexes=[row for (cap, _), rows in scored.items() if cap == cap_number for row in rows],
+        cap_color=color,
+        cap_number=cap_number,
+    )
+
+
 def _tally_issue(
     player: PlayerKey, period: int, rows: list[int], tally: int | None
 ) -> ProtocolValidationIssue:
@@ -514,15 +550,23 @@ def _tally_issue(
 
 
 def check_player_foul_counts(sheet: ProtocolSheet) -> list[ProtocolValidationIssue]:
-    """Compare every player's fouls with the roster marks and check the disqualification rules."""
+    """Compare every player's fouls with the roster marks and check the disqualification rules.
+
+    A cap with several roster rows is reported instead of being compared with one of them.
+    """
     issues: list[ProtocolValidationIssue] = []
     for color in CAP_COLORS:
         fouls = _foul_events(sheet, color)
-        marks = _foul_marks(sheet.rosters.for_color(color).players)
-        for cap_number in sorted(fouls.keys() | marks.keys()):
+        players = sheet.rosters.for_color(color).players
+        marks = _foul_marks(players)
+        duplicates = _duplicate_caps(players)
+        for cap_number in sorted(fouls.keys() | marks.keys() | duplicates):
             player = (color, cap_number)
             events = fouls.get(cap_number, [])
-            issues += _foul_mark_issues(sheet, player, events, marks.get(cap_number, []))
+            if cap_number in duplicates:
+                issues.append(_duplicate_marks_issue(player, events))
+            else:
+                issues += _foul_mark_issues(sheet, player, events, marks.get(cap_number, []))
             issues += _max_foul_issues(sheet, player, events)
     return [*issues, *_post_disqualification_issues(sheet)]
 
@@ -538,6 +582,13 @@ def _foul_events(sheet: ProtocolSheet, color: CapColor) -> dict[int, list[Parsed
 
 def _foul_marks(players: Iterable[ProtocolRosterEntry]) -> dict[int, list[ProtocolFoulMark]]:
     return {player.cap_number: player.foul_marks for player in players if player.foul_marks}
+
+
+def _duplicate_marks_issue(
+    player: PlayerKey, events: Iterable[ParsedProtocolEvent]
+) -> ProtocolValidationIssue:
+    message = "the roster has several rows with this cap, so its foul marks cannot be checked."
+    return _foul_issue(ProtocolIssueCode.DUPLICATE_ROSTER_CAP, player, events, message)
 
 
 def _foul_mark_issues(

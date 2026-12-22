@@ -22,7 +22,6 @@ from video_analyzer.snapshot_source import (
 )
 from video_analyzer.studio.protocol_image import (
     MAX_PROTOCOL_IMAGE_BYTES,
-    MAX_PROTOCOL_IMAGE_MIB,
     ProtocolImage,
     ProtocolImageError,
     verify_protocol_image,
@@ -126,11 +125,14 @@ def _build_request(args: argparse.Namespace, settings: Settings) -> ProtocolPars
 
 
 def _load_image(path: Path) -> ProtocolImage:
-    if not path.is_file():
-        raise ProtocolImageError(f"protocol image not found: {path.resolve()}")
-    if path.stat().st_size > MAX_PROTOCOL_IMAGE_BYTES:
-        raise ProtocolImageError(f"The protocol image exceeds {MAX_PROTOCOL_IMAGE_MIB} MiB.")
-    return verify_protocol_image(path.read_bytes())
+    """Read and verify the image; operators may keep their scans in any folder."""
+    resolved = path.resolve()
+    if not resolved.is_file():
+        raise ProtocolImageError(f"protocol image not found: {resolved}")
+    with resolved.open("rb") as handle:
+        # One byte above the limit is enough for the size check of verify_protocol_image.
+        data = handle.read(MAX_PROTOCOL_IMAGE_BYTES + 1)
+    return verify_protocol_image(data)
 
 
 def _load_snapshot(args: argparse.Namespace, settings: Settings) -> MatchStudioSnapshot:
@@ -161,7 +163,9 @@ def _prepare_json_out(args: argparse.Namespace) -> Path | None:
     destination = Path(args.json_out).resolve()
     if destination.is_dir():
         raise IsADirectoryError(f"--json-out is a directory: {destination}")
-    inputs = [args.image, args.snapshot, args.env_file or _DEFAULT_ENV_FILE]
+    # The settings loader strips --env-file, so the loaded file is the one to protect.
+    env_file = (args.env_file or "").strip() or _DEFAULT_ENV_FILE
+    inputs = [args.image, args.snapshot, env_file]
     if destination.exists() and any(_is_same_file(destination, name) for name in inputs):
         raise FileExistsError(f"--json-out must not overwrite an input file: {destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)

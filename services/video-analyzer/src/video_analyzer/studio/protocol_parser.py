@@ -129,6 +129,7 @@ class GeminiProtocolParser(BaseProtocolParser):
         pricing_table: Mapping[str, Mapping[str, float]] | None = None,
     ) -> None:
         self._api_key = api_key.strip()
+        self._secrets = (self._api_key,) if self._api_key else ()
         self._model_name = model_name
         self._timeout_sec = timeout_sec
         self._client = client
@@ -197,6 +198,7 @@ class GeminiProtocolParser(BaseProtocolParser):
                 config=config,
             ),
             label=GENERATE_CONTENT_LABEL,
+            redacted_secrets=self._secrets,
         )
 
     def _get_client(self) -> Any:

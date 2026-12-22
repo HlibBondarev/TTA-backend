@@ -87,7 +87,7 @@ def validate_protocol(
         max_personal_fouls=configuration.max_personal_fouls,
     )
     issues = [
-        *_mapping_issues(mapping),
+        *_mapping_issues(mapping, events),
         *_structural_issues(sheet),
         *_lineup_issues(events, snapshot),
     ]
@@ -148,7 +148,10 @@ def _annotate_events(
     ]
 
 
-def _mapping_issues(mapping: ProtocolCapColorMapping) -> list[ProtocolValidationIssue]:
+def _mapping_issues(
+    mapping: ProtocolCapColorMapping, events: Iterable[ParsedProtocolEvent]
+) -> list[ProtocolValidationIssue]:
+    """Warn about an assumed mapping on every row whose team was derived from it."""
     if mapping.source != "default_home_white":
         return []
     return [
@@ -159,6 +162,7 @@ def _mapping_issues(mapping: ProtocolCapColorMapping) -> list[ProtocolValidation
                 "Neither the team names nor the rosters identify the teams; assumed that the home "
                 "team wears white caps. Pass homeCapColorHint to confirm."
             ),
+            row_indexes=[event.row_index for event in events if event.cap_color is not None],
         )
     ]
 
@@ -193,7 +197,8 @@ def _structural_issues(sheet: ProtocolSheet) -> list[ProtocolValidationIssue]:
             ProtocolIssueCode.CAP_NUMBER_MISSING,
             "the cap number is blank or unreadable",
         ),
-        *_penalty_issues(sheet.events),
+        # A shootout attempt is no penalty foul: its НР has no П row before it.
+        *_penalty_issues(sheet.regular_events),
         *_timeout_issues(sheet),
     ]
 

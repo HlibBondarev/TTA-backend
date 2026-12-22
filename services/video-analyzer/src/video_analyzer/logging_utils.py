@@ -4,13 +4,23 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterable
 
+_REDACTED = "[REDACTED]"
 _API_KEY_QUERY_RE = re.compile(r"([?&]api_key=)[^&\s\"'<>]+", re.IGNORECASE)
 
 
 def redact_sensitive_text(text: str) -> str:
     """Redact API key query parameters from URLs, logs, and error messages."""
     return _API_KEY_QUERY_RE.sub(r"\1[REDACTED]", text)
+
+
+def redact_secrets(text: str, secrets: Iterable[str]) -> str:
+    """Replace every occurrence of the given secrets; blank ones are ignored."""
+    for secret in secrets:
+        if secret.strip():
+            text = text.replace(secret.strip(), _REDACTED)
+    return text
 
 
 class SensitiveQueryParamFilter(logging.Filter):

@@ -615,3 +615,32 @@ def test_raised_call_limit_lets_more_calls_through_before_the_breaker_trips() ->
         with pytest.raises(GeminiCallBlockedError) as exc_info:
             resilience.call(lambda: "c")
     assert exc_info.value.reason is BreakerReason.BUDGET_EXCEEDED
+
+
+def test_secrets_are_redacted_before_the_detail_is_shortened_logged_or_stored(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "TopSecretKey-0123456789"
+    # The key crosses the length limit: shortening first would keep its beginning.
+    error = httpx.HTTPStatusError(
+        "x" * (_MAX_DETAIL_CHARS - len(secret)) + secret,
+        request=httpx.Request("POST", "https://gemini.test"),
+        response=httpx.Response(403),
+    )
+    resilience = GeminiResilience("protocol", "m")
+    scope = GeminiJobScope()
+
+    def rejected() -> None:
+        raise error
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="video_analyzer"),
+        job_scope(scope),
+        pytest.raises(GeminiCallBlockedError) as exc_info,
+    ):
+        resilience.call(rejected, redacted_secrets=(secret, " "))
+
+    detail = scope.breaker_for("protocol").detail
+    assert detail.startswith("HTTP 403")
+    for text in (detail, exc_info.value.detail, str(exc_info.value), caplog.text):
+        assert "TopSecret" not in text
