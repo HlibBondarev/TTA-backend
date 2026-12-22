@@ -49,9 +49,9 @@ public sealed class StudioSnapshotAccessHandler(
 
             await AuthorizeGlobalAdminAsync(context, requirement, httpContext.RequestAborted);
         }
-        catch (OperationCanceledException) when (httpContext.RequestAborted.IsCancellationRequested)
+        catch (OperationCanceledException ex) when (httpContext.RequestAborted.IsCancellationRequested)
         {
-            logger.LogDebug("Studio snapshot authorization stopped: the request was aborted.");
+            logger.LogDebug(ex, "Studio snapshot authorization stopped: the request was aborted.");
         }
         catch (Exception ex)
         {

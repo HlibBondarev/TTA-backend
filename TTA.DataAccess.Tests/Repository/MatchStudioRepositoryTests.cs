@@ -122,7 +122,7 @@ public class MatchStudioRepositoryTests : RecordingRepositoryTestBase
         Assert.Equal(4, command.Parameters[SqlParameters.GuestScore]);
         Assert.Equal(26.5, command.Parameters[SqlParameters.Temperature]);
         Assert.Equal(ReviewVideoUrl, command.Parameters[SqlParameters.ReviewVideoUrl]);
-        Assert.Equal(false, command.Parameters[SqlParameters.NormalizeTime]);
+        Assert.False(Assert.IsType<bool>(command.Parameters[SqlParameters.NormalizeTime]));
 
         var gameEvent = GetSingleItem(command, SqlParameters.Events);
         Assert.Equal(eventId, gameEvent.GetProperty("id").GetGuid());
@@ -163,7 +163,7 @@ public class MatchStudioRepositoryTests : RecordingRepositoryTestBase
         Assert.Null(command.Parameters[SqlParameters.GuestScore]);
         Assert.Null(command.Parameters[SqlParameters.Temperature]);
         Assert.Null(command.Parameters[SqlParameters.ReviewVideoUrl]);
-        Assert.Equal(true, command.Parameters[SqlParameters.NormalizeTime]);
+        Assert.True(Assert.IsType<bool>(command.Parameters[SqlParameters.NormalizeTime]));
         Assert.Equal("[]", command.Parameters[SqlParameters.Events]);
         Assert.Equal("[]", command.Parameters[SqlParameters.Anchors]);
         Assert.Equal("[]", command.Parameters[SqlParameters.Presences]);

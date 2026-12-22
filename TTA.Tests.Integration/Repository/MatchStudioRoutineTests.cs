@@ -169,6 +169,72 @@ public class MatchStudioRoutineTests(DatabaseFixture fixture) : BaseIntegrationT
         (await StudioTimeline.ReadStoredStateAsync(Fixture.ConnectionFactory, seed.HomeTeamId)).Should().BeEmpty();
     }
 
+    /// <summary>
+    /// Verifies that a publish cannot take over an event of the unpublished team that is committed with the same identifier
+    /// after the publish has checked the identifiers but before it writes them.
+    /// </summary>
+    [Fact]
+    public async Task PublishMatchStudioDataAsync_ShouldRaiseP0001_WhenUnpublishedTeamCommitsSameEventIdConcurrently()
+    {
+        // Arrange
+        var seed = await MatchTimelineSeed.CreateAsync(Fixture.ConnectionFactory);
+        var gameEvent = seed.CreateEvent(10);
+        const string insertSql = @"
+            INSERT INTO public.gameevents (id, matchlineupid, eventdefinitionid, periodnumber, eventtimestamp, isleadtogoal, createdat)
+            VALUES (@Id, @GuestLineupId, @EventDefinitionId, 1, @PeriodStart, FALSE, @PeriodStart)";
+
+        // Act & Assert
+        await AssertConcurrentTakeoverIsRejectedAsync(
+            seed,
+            insertSql,
+            new { gameEvent.Id, seed.GuestLineupId, seed.EventDefinitionId, MatchTimelineSeed.PeriodStart },
+            CreateEmptyPublish(seed.HomeTeamId) with { Events = [gameEvent], NormalizeTime = false });
+    }
+
+    /// <summary>
+    /// Verifies that a publish cannot take over a presence of the unpublished team that is committed with the same identifier
+    /// after the publish has checked the identifiers but before it writes them.
+    /// </summary>
+    [Fact]
+    public async Task PublishMatchStudioDataAsync_ShouldRaiseP0001_WhenUnpublishedTeamCommitsSamePresenceIdConcurrently()
+    {
+        // Arrange
+        var seed = await MatchTimelineSeed.CreateAsync(Fixture.ConnectionFactory);
+        var presence = seed.CreatePresence();
+        const string insertSql = @"
+            INSERT INTO public.playerpresences (id, matchlineupid, periodnumber, timein)
+            VALUES (@Id, @GuestLineupId, 1, @PeriodStart)";
+
+        // Act & Assert
+        await AssertConcurrentTakeoverIsRejectedAsync(
+            seed,
+            insertSql,
+            new { presence.Id, seed.GuestLineupId, MatchTimelineSeed.PeriodStart },
+            CreateEmptyPublish(seed.HomeTeamId) with { Presences = [presence], NormalizeTime = false });
+    }
+
+    /// <summary>
+    /// Inserts a guest row in an open transaction, starts a home publish that reuses its identifier, commits the guest row
+    /// once the publish waits for it, and verifies that the publish fails and only the guest row is stored.
+    /// </summary>
+    private async Task AssertConcurrentTakeoverIsRejectedAsync(
+        MatchTimelineSeed seed, string insertGuestRowSql, object guestRow, MatchStudioPublishData homePublish)
+    {
+        await using var writer = (NpgsqlConnection)Fixture.ConnectionFactory.CreateConnection();
+        await writer.OpenAsync();
+        await using var transaction = await writer.BeginTransactionAsync();
+        await writer.ExecuteAsync(insertGuestRowSql, guestRow, transaction);
+
+        var publish = _repository.PublishMatchStudioDataAsync(seed.MatchId, homePublish);
+        await WaitUntilBlockedByAsync(writer.ProcessID);
+        await transaction.CommitAsync();
+        var act = () => publish;
+
+        (await act.Should().ThrowAsync<PostgresException>()).Which.SqlState.Should().Be(PostgresErrorCodes.RaiseException);
+        (await StudioTimeline.ReadStoredStateAsync(Fixture.ConnectionFactory, seed.GuestTeamId)).Should().ContainSingle();
+        (await StudioTimeline.ReadStoredStateAsync(Fixture.ConnectionFactory, seed.HomeTeamId)).Should().BeEmpty();
+    }
+
     private async Task WaitUntilBlockedByAsync(int blockingProcessId)
     {
         using var timeout = new CancellationTokenSource(BlockedPublishTimeout);

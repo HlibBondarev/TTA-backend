@@ -1212,6 +1212,8 @@ $$ LANGUAGE plpgsql;
  *   - an unlocked payload with a normalized time replaces the stored value and unlocks it;
  *   - an unlocked payload without a normalized time keeps both the stored value and its lock,
  *     so a client that does not know about protocol locks can never release them.
+ * A stored event, anchor or presence can only be updated within its own match and team: reusing its ID
+ * for another match or for the other team of the match is rejected with ERRCODE P0001.
  **********************************************************************************/
 CREATE OR REPLACE FUNCTION public.sync_match_batch(
     p_match_id UUID,
@@ -1369,9 +1371,16 @@ BEGIN
                 shotlocationx = EXCLUDED.shotlocationx,
                 shotlocationy = EXCLUDED.shotlocationy,
                 videotimesec = EXCLUDED.videotimesec
+            -- Forbid reassigning an existing event to another match or team; another lineup entry of the same team is allowed
             WHERE EXISTS (
-                SELECT 1 FROM public.matchlineups ml
-                WHERE ml.id = public.gameevents.matchlineupid AND ml.matchid = p_match_id
+                SELECT 1
+                FROM public.matchlineups existing_ml
+                INNER JOIN public.playerrosters existing_pr ON existing_pr.id = existing_ml.playerrosterid
+                INNER JOIN public.matchlineups excluded_ml ON excluded_ml.id = EXCLUDED.matchlineupid
+                INNER JOIN public.playerrosters excluded_pr ON excluded_pr.id = excluded_ml.playerrosterid
+                WHERE existing_ml.id = public.gameevents.matchlineupid
+                  AND existing_ml.matchid = p_match_id
+                  AND existing_pr.teamid = excluded_pr.teamid
             )
             RETURNING id
         )
@@ -1464,9 +1473,16 @@ BEGIN
                 timeout = EXCLUDED.timeout,
                 timeinvideosec = EXCLUDED.timeinvideosec,
                 timeoutvideosec = EXCLUDED.timeoutvideosec
+            -- Forbid reassigning an existing presence to another match or team; another lineup entry of the same team is allowed
             WHERE EXISTS (
-                SELECT 1 FROM public.matchlineups ml
-                WHERE ml.id = public.playerpresences.matchlineupid AND ml.matchid = p_match_id
+                SELECT 1
+                FROM public.matchlineups existing_ml
+                INNER JOIN public.playerrosters existing_pr ON existing_pr.id = existing_ml.playerrosterid
+                INNER JOIN public.matchlineups excluded_ml ON excluded_ml.id = EXCLUDED.matchlineupid
+                INNER JOIN public.playerrosters excluded_pr ON excluded_pr.id = excluded_ml.playerrosterid
+                WHERE existing_ml.id = public.playerpresences.matchlineupid
+                  AND existing_ml.matchid = p_match_id
+                  AND existing_pr.teamid = excluded_pr.teamid
             )
             RETURNING id
         )
@@ -1628,7 +1644,8 @@ BEGIN
       AND ta.teamid = ANY(p_team_ids);
 
     -- 6. A payload identifier that still exists belongs to another match or to the unpublished team.
-    --    public.sync_match_batch would silently take over the unpublished team's row, so it is rejected here.
+    --    Rejecting it here gives an explicit error; rows committed concurrently after this check are rejected
+    --    by the ownership guards of public.sync_match_batch at write time.
     IF EXISTS (
         SELECT 1 FROM jsonb_to_recordset(p_events) AS x(id UUID)
         INNER JOIN public.gameevents ge ON ge.id = x.id
