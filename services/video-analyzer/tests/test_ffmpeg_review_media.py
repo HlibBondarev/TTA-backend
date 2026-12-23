@@ -339,7 +339,7 @@ def test_broken_hardware_encoders_are_skipped_for_later_segments(
     assert tried == ["h264_nvenc", "h264_qsv", "libx264", "libx264"]
 
 
-def test_time_budget_grows_with_the_clip_and_cancellation_is_passed_on(
+def test_time_limit_grows_with_the_video_and_cancellation_is_passed_on(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     commands = _Commands()
@@ -349,17 +349,18 @@ def test_time_budget_grows_with_the_clip_and_cancellation_is_passed_on(
     client.transcode_review_segment(
         SOURCE, video_probe(duration_sec=600.0), SEGMENT, FULL_HD, cancel_event
     )
-    client.concat_review_segments(Path("list.txt"), Path("joined.mp4"), cancel_event)
+    client.concat_review_segments(Path("list.txt"), Path("joined.mp4"), 3000.0, cancel_event)
 
-    assert [options["timeout_sec"] for _, _, options in commands.calls] == [6100.0, 100.0]
+    assert [options["timeout_sec"] for _, _, options in commands.calls] == [6100.0, 30100.0]
     assert all(options["cancel_event"] is cancel_event for _, _, options in commands.calls)
 
 
 def test_segments_are_joined_without_reencoding(monkeypatch: pytest.MonkeyPatch) -> None:
     commands = _Commands()
     list_path, joined = Path("_stitch_tmp/concat_list.txt"), Path("_stitch_tmp/joined.mp4")
+    client = _client(monkeypatch, commands)
 
-    assert _client(monkeypatch, commands).concat_review_segments(list_path, joined) == joined
+    assert client.concat_review_segments(list_path, joined, duration_sec=20.0) == joined
 
     (command,) = commands.of_stage("ffmpeg review concat")
     text = " ".join(command)

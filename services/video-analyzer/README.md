@@ -206,6 +206,7 @@ Every endpoint needs the `X-Internal-Api-Key` header. `<video>` and `<img>` cann
 - HDR clips (HLG and PQ, e.g. from an iPhone) are tone-mapped to SDR. This needs an FFmpeg build with the `zscale` and `tonemap` filters; without them stitching still works, but HDR clips look washed out.
 - `segmentMap` lists where each clip starts and ends in the review video, and `contentBoxNormalized` where it lies between the black bars.
 - One stitch runs at a time, other projects wait in the queue. A 4K60 HDR clip takes about 1.5 times its own length on a laptop with Intel graphics.
+- The review video of a 50-minute match takes about 8-20 GB, depending on the footage. Stitching needs about twice as much free space while it runs.
 - The old review video stays playable until the new one is complete, and also after a failed or cancelled stitch. `isStale` tells that the clips have changed since. On Windows the stage `waiting_for_player_to_close` means that a player still has the old video open.
 - A stitch interrupted by a restart is reported as `failed` and has to be started again.
 

@@ -99,7 +99,8 @@ _VERIFICATION_CLIP_STAGE = "ffmpeg verification clip"
 # Match Studio review video: dense keyframes make seeking in a browser immediate.
 REVIEW_KEYFRAME_INTERVAL_SEC: int = 2
 REVIEW_AUDIO_SAMPLE_RATE: int = 48000
-# Decoding 4K 10-bit HEVC and encoding in software can run several times slower than real time.
+# Decoding 4K 10-bit HEVC and encoding in software can run several times slower than real time, and
+# joining a full match copies up to tens of gigabytes, possibly on a slow external drive.
 REVIEW_TIMEOUT_PER_SOURCE_SEC: float = 10.0
 # Transfer characteristics of HDR sources: HLG (iPhone) and PQ (HDR10).
 HDR_COLOR_TRANSFERS: frozenset[str] = frozenset({"arib-std-b67", "smpte2084"})
@@ -1374,7 +1375,6 @@ class FFmpegClient:
             TimeoutError: The transcode exceeded its time budget.
         """
         tone_map = self._needs_tone_mapping(probe.color_transfer, cancel_event)
-        timeout_sec = self._ffmpeg_timeout_sec + REVIEW_TIMEOUT_PER_SOURCE_SEC * probe.duration_sec
 
         def build_command(encoder: str) -> list[str]:
             return self._build_review_segment_command(
@@ -1382,7 +1382,10 @@ class FFmpegClient:
             )
 
         encoder, elapsed_sec = self._encode_with_fallback(
-            build_command, "ffmpeg review segment", timeout_sec, cancel_event
+            build_command,
+            "ffmpeg review segment",
+            self._review_timeout_sec(probe.duration_sec),
+            cancel_event,
         )
         logger.info(
             "Review segment '%s' built with video encoder '%s' in %.1fs.",
@@ -1391,6 +1394,10 @@ class FFmpegClient:
             elapsed_sec,
         )
         return encoder
+
+    def _review_timeout_sec(self, duration_sec: float) -> float:
+        """Transcoding and joining both process the whole video, so longer video gets more time."""
+        return self._ffmpeg_timeout_sec + REVIEW_TIMEOUT_PER_SOURCE_SEC * duration_sec
 
     def _build_review_segment_command(
         self,
@@ -1457,6 +1464,7 @@ class FFmpegClient:
         self,
         list_path: Path,
         output_path: Path,
+        duration_sec: float,
         cancel_event: threading.Event | None = None,
     ) -> Path:
         """Join review segments without re-encoding.
@@ -1464,6 +1472,7 @@ class FFmpegClient:
         Args:
             list_path: FFmpeg concat list with segment names relative to its own folder.
             output_path: Destination ``.mp4`` file; overwritten.
+            duration_sec: Total length of the segments, which sets the time limit.
             cancel_event: Stops FFmpeg as soon as it is set.
 
         Returns:
@@ -1476,7 +1485,7 @@ class FFmpegClient:
         self._run_command(
             cmd,
             "ffmpeg review concat",
-            timeout_sec=self._ffmpeg_timeout_sec,
+            timeout_sec=self._review_timeout_sec(duration_sec),
             cancel_event=cancel_event,
         )
         return output_path

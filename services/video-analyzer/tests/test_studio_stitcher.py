@@ -86,6 +86,7 @@ def test_clips_become_one_video_with_a_map_of_measured_durations(
     joined = "1-період.MOV;3-період(ч-1).MOV;3-період(ч-2).MOV;"
     assert stitch.review_video.read_text(encoding="utf-8") == joined
     assert os.listdir(stitch.folder) == [REVIEW_VIDEO_FILENAME]
+    assert stitch.ffmpeg.joined_durations == [pytest.approx(24.5)]
     segment_map = result.segment_map
     assert segment_map.total_duration_sec == pytest.approx(24.5)
     borders = [(s.stitched_start_sec, s.stitched_end_sec) for s in segment_map.segments]

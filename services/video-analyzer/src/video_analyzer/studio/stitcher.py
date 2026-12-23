@@ -203,8 +203,9 @@ class StudioStitcher:
             return segments[0].path
         list_path = tmp_dir / _CONCAT_LIST_FILENAME
         list_path.write_text(_concat_list(segments), encoding="ascii", newline="\n")
+        total_sec = sum(segment.duration_sec for segment in segments)
         return self._ffmpeg.concat_review_segments(
-            list_path, tmp_dir / _JOINED_FILENAME, cancel_event
+            list_path, tmp_dir / _JOINED_FILENAME, total_sec, cancel_event
         )
 
 

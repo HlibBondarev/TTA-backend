@@ -133,6 +133,7 @@ class FakeFFmpeg:
         self.measured_durations: dict[str, float] = {}
         self.transcodes: list[tuple[str, ReviewSegmentLayout]] = []
         self.concat_lists: list[str] = []
+        self.joined_durations: list[float] = []
         self.before_transcode: Callable[[threading.Event], None] = lambda _: None
         self.frames: list[np.ndarray | Exception | None] = []
         self.crops: list[dict[str, Any]] = []
@@ -165,10 +166,15 @@ class FakeFFmpeg:
         return self.measured_durations.get(source_name, 10.0)
 
     def concat_review_segments(
-        self, list_path: Path, output_path: Path, cancel_event: threading.Event | None = None
+        self,
+        list_path: Path,
+        output_path: Path,
+        duration_sec: float,
+        cancel_event: threading.Event | None = None,
     ) -> Path:
         listing = list_path.read_text(encoding="ascii")
         self.concat_lists.append(listing)
+        self.joined_durations.append(duration_sec)
         names = re.findall(r"^file '(.+)'$", listing, re.MULTILINE)
         joined = "".join((list_path.parent / name).read_text(encoding="utf-8") for name in names)
         output_path.write_text(joined, encoding="utf-8")
