@@ -209,14 +209,13 @@ class StudioProjectStore:
             StudioProjectNotFoundError: The project does not exist.
         """
         with self._lock:
-            try:
-                is_stitching = self._load(project_id).stitch_state.is_active
-            except StudioProjectStorageError:
-                is_stitching = False  # An unreadable project must still be deletable.
-            if is_stitching:
+            project: StudioProject | None = None
+            with suppress(StudioProjectStorageError):  # An unreadable project is deletable.
+                project = self._load(project_id)
+            if project is not None and project.stitch_state.is_active:
                 raise StudioProjectBusyError("The project is being stitched; cancel that first.")
             directory = self.project_dir(project_id)
-            _require_only_own_files(directory)
+            _require_only_own_files(directory, project)
             # Renaming is all or nothing, so an open file can never leave half a project behind.
             trash = self._root / f"{_DELETED_DIR_PREFIX}{uuid4().hex}"
             try:
@@ -281,12 +280,14 @@ class StudioProjectStore:
     def _tidy_review(self, project: StudioProject) -> None:
         """Give the review video its usual name and delete the videos that it replaced.
 
-        This is only housekeeping: problems are logged, and the next stitch or start tries again.
+        A clip of the project is never touched, whatever its name is. This is only housekeeping:
+        problems are logged, and the next stitch or start tries again.
         """
         try:
             name = self._rename_review(project)
             for entry in self.project_dir(project.project_id).iterdir():
-                if entry.name != name and _UNIQUE_REVIEW_PATTERN.fullmatch(entry.name):
+                is_old_review = entry.name != name and _UNIQUE_REVIEW_PATTERN.fullmatch(entry.name)
+                if is_old_review and not _is_source_clip(project, entry):
                     entry.unlink()
         except (OSError, StudioError) as exc:
             logger.warning(
@@ -301,10 +302,13 @@ class StudioProjectStore:
         if name is None or name == REVIEW_VIDEO_FILENAME:
             return name
         source = self._own_path(project.project_id, name)
+        destination = source.with_name(REVIEW_VIDEO_FILENAME)
+        if _is_source_clip(project, destination):
+            return name  # The match was stitched from an older review video.
         try:
             # The file is missing if the service stopped right after renaming it.
             with suppress(FileNotFoundError):
-                _replace_with_retry(source, source.with_name(REVIEW_VIDEO_FILENAME))
+                _replace_with_retry(source, destination)
         except PermissionError:
             return name  # On Windows a player still has the old video open.
         self.update(
@@ -374,9 +378,23 @@ def _is_own_name(name: str) -> bool:
     return name in _OWN_NAMES or any(pattern.fullmatch(name) for pattern in patterns)
 
 
-def _require_only_own_files(directory: Path) -> None:
+def _is_source_clip(project: StudioProject, path: Path) -> bool:
+    """Whether ``path`` is a clip of the project or one that its review video was made of."""
+    sources = {clip.local_path for clip in project.period_clips}
+    if project.stitch_state.segment_map is not None:
+        sources |= {segment.source_path for segment in project.stitch_state.segment_map.segments}
+    return path.exists() and any(
+        Path(source).exists() and path.samefile(source) for source in sources
+    )
+
+
+def _require_only_own_files(directory: Path, project: StudioProject | None) -> None:
     """Refuse to delete a folder in which somebody stored other files, maybe the only copy."""
-    foreign = [entry.name for entry in directory.iterdir() if not _is_own_name(entry.name)]
+    foreign = [
+        entry.name
+        for entry in directory.iterdir()
+        if not _is_own_name(entry.name) or (project is not None and _is_source_clip(project, entry))
+    ]
     if foreign:
         raise StudioProjectBusyError(
             f"The project folder also contains other files: {', '.join(sorted(foreign))}. "

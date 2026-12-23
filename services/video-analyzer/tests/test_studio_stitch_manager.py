@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import threading
-import time
 from collections.abc import Iterator
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -20,6 +19,7 @@ from tests.studio_support import (
     source_file,
     video_probe,
     wait_for_stitch,
+    wait_until_stopped,
 )
 from video_analyzer.studio import stitch_manager as stitch_manager_module
 from video_analyzer.studio.errors import (
@@ -92,6 +92,7 @@ def test_stitch_is_queued_and_completed_in_the_background(
     assert clip.probe is not None
     assert (clip.probe.duration_sec, clip.probe.color_transfer) == (12.0, "smpte2084")
     assert _review_text(store, project_id) == "1-період.MOV;"
+    wait_until_stopped(manager, project_id)
     assert not store.stitch_tmp_dir(project_id).exists()
 
 
@@ -302,13 +303,6 @@ class _FlakyStore(StudioProjectStore):
         return super().update(project_id, change)
 
 
-def _wait_until_stopped(manager: StudioStitchManager, project_id: UUID) -> None:
-    deadline = time.monotonic() + 10
-    while manager.is_running(project_id):
-        assert time.monotonic() < deadline
-        time.sleep(0.005)
-
-
 def test_lost_progress_update_does_not_stop_a_long_stitch(
     ffmpeg: FakeFFmpeg, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -339,7 +333,7 @@ def test_end_of_a_stitch_that_was_not_saved_is_saved_later(
     project_id = _new_project(store, tmp_path)
     with caplog.at_level(logging.ERROR):
         manager.start(project_id)
-        _wait_until_stopped(manager, project_id)
+        wait_until_stopped(manager, project_id)
     assert "was not saved" in caplog.text
     assert store.get(project_id).stitch_state.is_active
     with pytest.raises(StudioProjectStorageError, match="The drive is busy"):
@@ -350,6 +344,64 @@ def test_end_of_a_stitch_that_was_not_saved_is_saved_later(
 
     assert wait_for_stitch(store, project_id).status == status
     manager.shutdown()
+
+
+@pytest.fixture
+def unsaved_failure(
+    ffmpeg: FakeFFmpeg, tmp_path: Path
+) -> Iterator[tuple[StudioStitchManager, UUID]]:
+    """A manager that could not save the end of a stitch, which it can do now."""
+    store = _FlakyStore(tmp_path / "projects", range(3, 100))
+    manager = StudioStitchManager(store, StudioStitcher(ffmpeg))  # type: ignore[arg-type]
+    project_id = _new_project(store, tmp_path)
+    manager.start(project_id)
+    wait_until_stopped(manager, project_id)
+    store.failing_updates = range(0)
+    yield manager, project_id
+    manager.shutdown()
+
+
+@pytest.fixture
+def other_process(
+    unsaved_failure: tuple[StudioStitchManager, UUID], ffmpeg: FakeFFmpeg, tmp_path: Path
+) -> Iterator[tuple[StudioStitchManager, StudioProjectStore]]:
+    """Another process, e.g. studio-stitch, that opens the folder afterwards and recovers it."""
+    store = StudioProjectStore(tmp_path / "projects")
+    manager = StudioStitchManager(store, StudioStitcher(ffmpeg))  # type: ignore[arg-type]
+    yield manager, store
+    manager.shutdown()
+
+
+def test_failure_saved_late_does_not_replace_a_newer_result(
+    unsaved_failure: tuple[StudioStitchManager, UUID],
+    other_process: tuple[StudioStitchManager, StudioProjectStore],
+) -> None:
+    (manager, project_id), (other_manager, store) = unsaved_failure, other_process
+    other_manager.start(project_id)
+    assert wait_for_stitch(store, project_id).status == "completed"
+    stitched = store.get(project_id)
+
+    manager.cancel(project_id)
+
+    assert store.get(project_id) == stitched
+
+
+def test_failure_saved_late_does_not_end_a_stitch_of_another_process(
+    unsaved_failure: tuple[StudioStitchManager, UUID],
+    other_process: tuple[StudioStitchManager, StudioProjectStore],
+    ffmpeg: FakeFFmpeg,
+) -> None:
+    (manager, project_id), (other_manager, store) = unsaved_failure, other_process
+    gate = TranscodeGate(ffmpeg)
+    other_manager.start(project_id)
+    assert gate.reached.wait(5)
+
+    with pytest.raises(StudioProjectBusyError, match="Another process is stitching"):
+        manager.cancel(project_id)
+
+    assert store.get(project_id).stitch_state.status == "processing"
+    gate.opened.set()
+    assert wait_for_stitch(store, project_id).status == "completed"
 
 
 def test_end_of_a_stitch_that_was_never_saved_is_repaired_by_a_restart(

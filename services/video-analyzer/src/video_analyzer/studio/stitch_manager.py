@@ -35,6 +35,8 @@ _CANCEL_WAIT_SEC = 10.0
 
 @dataclass(slots=True)
 class _StitchJob:
+    # Tells this attempt apart from a later one, maybe of another process.
+    started_at: datetime | None
     future: Future[None] = field(default_factory=Future)
     cancel_event: threading.Event = field(default_factory=threading.Event)
     has_ended: bool = False
@@ -76,7 +78,7 @@ class StudioStitchManager:
                 raise StudioProjectBusyError("The service is shutting down.")
             self._save_outcome(project_id)
             project = self._store.update(project_id, _mark_queued)
-            job = _StitchJob()
+            job = _StitchJob(started_at=project.stitch_state.started_at)
             self._jobs[project_id] = job
             job.future = self._executor.submit(self._run, project_id, job)
         return project
@@ -94,6 +96,7 @@ class StudioStitchManager:
                 project stays locked until a repeated call succeeds.
         """
         with self._lock:
+            self._save_outcome(project_id)
             job = self._jobs.get(project_id)
             if job is None:
                 self._require_no_other_owner(project_id)
@@ -193,7 +196,8 @@ class StudioStitchManager:
         """Save how the last job of a project ended and forget the job.
 
         A job whose outcome cannot be saved stays known. Otherwise the project file would say
-        "processing" until the next start of the service, with no job left to cancel.
+        "processing" until the next start of the service, with no job left to cancel. An outcome
+        that is saved late must not replace the result of a newer stitch, e.g. of studio-stitch.
         """
         with self._lock:
             job = self._jobs.get(project_id)
@@ -201,8 +205,14 @@ class StudioStitchManager:
                 return
             if job.outcome is not None:
                 with suppress(StudioProjectNotFoundError):  # Somebody removed the folder.
-                    self._store.update(project_id, job.outcome)
+                    if self._is_unfinished(project_id, job):
+                        self._store.update(project_id, job.outcome)
             del self._jobs[project_id]
+
+    def _is_unfinished(self, project_id: UUID, job: _StitchJob) -> bool:
+        """Whether the project file still waits for the end of exactly this job."""
+        state = self._store.get(project_id).stitch_state
+        return state.is_active and state.started_at == job.started_at
 
 
 def _mark_queued(project: StudioProject) -> StudioProject:

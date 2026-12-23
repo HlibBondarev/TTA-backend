@@ -450,6 +450,37 @@ def test_open_review_video_can_be_read_to_its_end(store: StudioProjectStore, roo
     assert len(os.listdir(review_video.parent)) == 2
 
 
+def test_clips_named_like_old_review_videos_are_kept(store: StudioProjectStore, root: Path) -> None:
+    project_id = store.create(create_request()).project_id
+    folder = root / str(project_id)
+    stitched, added, leftover = (f"match_review_1080p.{digit * 32}.mp4" for digit in "abc")
+    clip = make_clip(source_file(folder, stitched))
+    _publish(store, store.patch(project_id, _patch(period_clips=[clip])), "review")
+    # The review video in use still needs its clip after the project got another one.
+    new_clip = make_clip(source_file(folder, added).parent / ".." / folder.name / added)
+    store.patch(project_id, _patch(period_clips=[new_clip]))
+    source_file(folder, leftover)
+
+    StudioProjectStore(root)
+
+    expected = [stitched, added, REVIEW_VIDEO_FILENAME, PROJECT_FILENAME]
+    assert sorted(os.listdir(folder)) == sorted(expected)
+
+
+def test_review_video_that_became_a_clip_is_not_replaced(
+    store: StudioProjectStore, root: Path
+) -> None:
+    project_id = _stitched_project(store, make_clip("a")).project_id
+    clip = root / str(project_id) / REVIEW_VIDEO_FILENAME
+    project = store.patch(project_id, _patch(period_clips=[make_clip(clip)]))
+
+    _publish(store, project, "second review")
+    StudioProjectStore(root)
+
+    assert clip.read_text(encoding="utf-8") == "first review"
+    assert _review_text(store, project_id) == "second review"
+
+
 # --------------------------------------------------------------------- delete
 
 
@@ -480,6 +511,21 @@ def test_folder_with_other_files_is_not_deleted(store: StudioProjectStore, root:
     footage = footage.rename(root / footage.name)
     store.delete(project.project_id)
     assert os.listdir(root) == [footage.name]
+
+
+def test_folder_with_a_clip_named_like_the_review_video_is_not_deleted(
+    store: StudioProjectStore, root: Path
+) -> None:
+    project_id = store.create(create_request()).project_id
+    clip = make_clip(source_file(root / str(project_id), REVIEW_VIDEO_FILENAME))
+    store.patch(project_id, _patch(period_clips=[clip]))
+
+    with pytest.raises(StudioProjectBusyError, match=f"other files: {REVIEW_VIDEO_FILENAME}"):
+        store.delete(project_id)
+
+    store.patch(project_id, _patch(period_clips=[]))
+    store.delete(project_id)
+    assert os.listdir(root) == []
 
 
 def test_project_with_an_open_file_stays_complete(

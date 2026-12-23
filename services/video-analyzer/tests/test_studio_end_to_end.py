@@ -20,7 +20,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.protocol_support import FakeProtocolParser, studio_payload
-from tests.studio_support import HLG, wait_for_stitch
+from tests.studio_support import HLG, wait_for_stitch, wait_until_stopped
 from tests.test_orchestrator_and_api import _build_mock_orchestrator
 from video_analyzer.api.app import create_app
 from video_analyzer.config import INTERNAL_API_KEY_HEADER, Settings
@@ -112,6 +112,7 @@ def match(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_StitchedMatch]:
         store = app.state.studio_services.store
         state = wait_for_stitch(store, UUID(project_id))
         assert state.status == "completed", state.error_message
+        wait_until_stopped(app.state.studio_services.stitch_manager, UUID(project_id))
         review_video = store.review_video(store.get(UUID(project_id)))
         assert review_video is not None
         yield _StitchedMatch(client, url, state, review_video)

@@ -34,9 +34,11 @@ from video_analyzer.studio.project_models import (
 )
 from video_analyzer.studio.project_store import StudioProjectStore
 from video_analyzer.studio.protocol_models import ProtocolParseRequest, ProtocolParseResponse
+from video_analyzer.studio.stitch_manager import StudioStitchManager
 
 HLG = "arib-std-b67"
-_WAIT_TIMEOUT_SEC = 10.0
+# Only a stitch that hangs takes this long; a real one can need over 10 s on a busy laptop.
+_WAIT_TIMEOUT_SEC = 60.0
 _WAIT_POLL_SEC = 0.005
 
 
@@ -130,6 +132,17 @@ def wait_for_stitch(store: StudioProjectStore, project_id: UUID) -> StudioStitch
             return state
         time.sleep(_WAIT_POLL_SEC)
     raise AssertionError(f"The stitch of {project_id} did not end.")
+
+
+def wait_until_stopped(manager: StudioStitchManager, project_id: UUID) -> None:
+    """Wait until the worker is done with a stitch.
+
+    The project is already completed a moment earlier, before the temp files are removed.
+    """
+    deadline = time.monotonic() + _WAIT_TIMEOUT_SEC
+    while manager.is_running(project_id):
+        assert time.monotonic() < deadline
+        time.sleep(_WAIT_POLL_SEC)
 
 
 class FakeFFmpeg:
