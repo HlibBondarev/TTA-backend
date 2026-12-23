@@ -247,7 +247,7 @@ tta-video-analyzer studio-stitch --snapshot .\studio_snapshot.json `
 tta-video-analyzer studio-crop --project-id "<projectId>" --time-sec 754.2 --box 0.4,0.4,0.2,0.2 --out .\crop.png
 ```
 
-`studio-stitch` also takes `--match-id` with `--api-base-url` instead of `--snapshot`, and `--protocol-json` for a `parse-protocol` result. With the `--project-id` of an existing project it applies the given arguments to that project and stitches it again. The CLI can work next to a running server, but not on a project that the server is stitching. Do not start the server while `studio-stitch` runs: a starting server marks all unfinished stitches in the folder as interrupted. Exit codes: `0` success, `1` the stitch or the crop failed, `2` unusable input.
+`studio-stitch` also takes `--match-id` with `--api-base-url` instead of `--snapshot`, and `--protocol-json` for a `parse-protocol` result. With the `--project-id` of an existing project it applies the given arguments to that project and stitches it again. The CLI can work next to a running server if the two never change the same project at the same time. Do not start the server while `studio-stitch` runs: a starting server marks all unfinished stitches in the folder as interrupted. Exit codes: `0` success, `1` the stitch or the crop failed, `2` unusable input.
 
 ---
 
