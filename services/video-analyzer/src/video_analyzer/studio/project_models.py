@@ -32,7 +32,7 @@ NormalizedBox = tuple[float, float, float, float]
 """``(x0, y0, x1, y1)`` as fractions of the frame width and height."""
 FULL_FRAME: NormalizedBox = (0.0, 0.0, 1.0, 1.0)
 
-_PERIOD_KEY_PATTERN = re.compile(r"[1-9][0-9]*")
+_PERIOD_KEY_PATTERN = re.compile(r"[1-9]\d*", re.ASCII)
 
 
 class StudioClipProbe(CamelCaseModel):
@@ -352,8 +352,8 @@ def _resolve_single_side(available: list[TeamSide], side: TeamSide | None) -> Te
     if side is None:
         if len(available) > 1:
             raise ValueError("singleTeamSide is required when both teams have a lineup.")
-        return available[0]
-    if side not in available:
+        (side,) = available
+    elif side not in available:
         raise ValueError(f"singleTeamSide is '{side}', but that team has no lineup.")
     return side
 

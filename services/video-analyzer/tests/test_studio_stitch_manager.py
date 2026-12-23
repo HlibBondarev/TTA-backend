@@ -89,6 +89,7 @@ def test_project_is_locked_while_it_is_stitched(
 ) -> None:
     gate = TranscodeGate(ffmpeg)
     project_id = _new_project(store, tmp_path)
+    clips_patch = StudioProjectPatchRequest(period_clips=[])
     manager.start(project_id)
     assert gate.reached.wait(5)
 
@@ -96,7 +97,7 @@ def test_project_is_locked_while_it_is_stitched(
     with pytest.raises(StudioProjectBusyError, match="already being stitched"):
         manager.start(project_id)
     with pytest.raises(StudioProjectBusyError):
-        store.patch(project_id, StudioProjectPatchRequest(period_clips=[]))
+        store.patch(project_id, clips_patch)
     with pytest.raises(StudioProjectBusyError):
         store.delete(project_id)
     store.patch(project_id, StudioProjectPatchRequest(notes="written during the stitch"))
@@ -111,13 +112,14 @@ def test_stitch_needs_clips_and_their_files(
 ) -> None:
     empty = store.create(create_request()).project_id
     unplugged = store.create(create_request([make_clip("X:/немає.MOV")])).project_id
+    unknown = uuid4()
 
     with pytest.raises(StudioNoClipsError):
         manager.start(empty)
     with pytest.raises(StudioSourceMissingError, match="немає.MOV"):
         manager.start(unplugged)
     with pytest.raises(StudioProjectNotFoundError):
-        manager.start(uuid4())
+        manager.start(unknown)
 
     assert store.get(unplugged).stitch_state.status == "not_started"
 
@@ -164,14 +166,14 @@ def test_only_one_stitch_runs_and_a_queued_one_can_be_cancelled(
 def test_cancelling_an_idle_project_changes_nothing(
     manager: StudioStitchManager, store: StudioProjectStore, tmp_path: Path
 ) -> None:
-    project_id = _new_project(store, tmp_path)
+    project_id, unknown = _new_project(store, tmp_path), uuid4()
     before = store.get(project_id)
 
     manager.cancel(project_id)
 
     assert store.get(project_id) == before
     with pytest.raises(StudioProjectNotFoundError):
-        manager.cancel(uuid4())
+        manager.cancel(unknown)
 
 
 @pytest.mark.parametrize("error", [RuntimeError("all encoders failed"), OSError("disk is full")])

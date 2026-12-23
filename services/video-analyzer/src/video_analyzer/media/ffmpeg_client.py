@@ -130,6 +130,8 @@ _REVIEW_AUDIO_FILTER = "aresample=async=1:first_pts=0"
 _REVIEW_AUDIO_MARGIN_SEC: float = 1.0
 _REVIEW_SILENCE_SOURCE = f"anullsrc=channel_layout=mono:sample_rate={REVIEW_AUDIO_SAMPLE_RATE}"
 
+# Writes decoded frames as uncompressed BGR pixels to the standard output.
+_RAW_BGR_OUTPUT_ARGS: tuple[str, ...] = ("-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1")
 # Chroma-subsampled video stores colors for blocks of 2x2 pixels.
 MIN_FRAME_SIZE = 2
 
@@ -1517,7 +1519,7 @@ class FFmpegClient:
         cmd += ["-ss", f"{win_start:.3f}", "-i", str(video_path), "-t", f"{win_dur:.3f}"]
         cmd += [*self._video_map_args(video_stream_index), "-an", "-sn"]
         cmd += ["-vf", f"fps={sample_fps}"]
-        cmd += ["-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"]
+        cmd += _RAW_BGR_OUTPUT_ARGS
 
         extracted: list[ExtractedFrame] = []
         with _RawFrameStream(
@@ -1556,7 +1558,7 @@ class FFmpegClient:
         cmd = [self._ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin"]
         cmd += ["-ss", f"{max(0.0, time_sec):.3f}", "-i", str(video_path)]
         cmd += [*self._video_map_args(video_stream_index), "-an", "-sn", "-frames:v", "1"]
-        cmd += ["-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"]
+        cmd += _RAW_BGR_OUTPUT_ARGS
         return self._read_single_frame(
             cmd,
             (frame_width, frame_height),
@@ -1608,7 +1610,7 @@ class FFmpegClient:
         cmd = [self._ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin"]
         cmd += ["-ss", f"{max(0.0, time_sec):.3f}", "-i", str(video_path)]
         cmd += [*self._video_map_args(video_stream_index), "-an", "-sn", "-frames:v", "1"]
-        cmd += ["-vf", ",".join(filters), "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"]
+        cmd += ["-vf", ",".join(filters), *_RAW_BGR_OUTPUT_ARGS]
         return self._read_single_frame(
             cmd,
             output_size or (width, height),

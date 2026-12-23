@@ -47,7 +47,8 @@ def test_omitted_team_mode_is_derived_from_the_lineups(
 ) -> None:
     request = create_request(studio_snapshot=studio_payload(**lineups), **requested)
 
-    assert (request.mode, request.single_team_side) == expected
+    team_mode = (request.mode, request.single_team_side)
+    assert team_mode == expected
 
 
 @pytest.mark.parametrize(
@@ -97,6 +98,8 @@ def _twice_the_same_id() -> dict[str, Any]:
         ({"goalkeepers_by_period": {"0": {}}}, "must be period numbers"),
         ({"goalkeepers_by_period": {"first": {}}}, "must be period numbers"),
         ({"goalkeepers_by_period": {"1.0": {}}}, "must be period numbers"),
+        # A digit of another script is not a period number either.
+        ({"goalkeepers_by_period": {"1\u0662": {}}}, "must be period numbers"),
         (
             {"goalkeepers_by_period": {"2": {"homeGoalkeeperLineupId": str(GUEST_GOALKEEPER)}}},
             "is not in the home lineup",

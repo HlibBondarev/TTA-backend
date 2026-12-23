@@ -205,7 +205,7 @@ class StudioProjectStore:
         """Yield the ids of all project folders; anything else in the root folder is ignored."""
         if not self._root.is_dir():
             return
-        for entry in list(self._root.iterdir()):
+        for entry in self._root.iterdir():
             try:
                 project_id = UUID(entry.name)
             except ValueError:

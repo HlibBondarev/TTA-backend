@@ -96,11 +96,11 @@ def test_project_survives_a_restart_unchanged(store: StudioProjectStore, root: P
 
 
 def test_given_project_id_is_used_once(store: StudioProjectStore) -> None:
-    project_id = uuid4()
+    project_id, request = uuid4(), create_request()
 
-    assert store.create(create_request(), project_id).project_id == project_id
+    assert store.create(request, project_id).project_id == project_id
     with pytest.raises(StudioProjectBusyError, match="already exists"):
-        store.create(create_request(), project_id)
+        store.create(request, project_id)
 
 
 def test_summaries_list_the_latest_change_first_and_skip_foreign_files(
@@ -128,14 +128,14 @@ def test_summaries_list_the_latest_change_first_and_skip_foreign_files(
 def test_failed_write_keeps_the_previous_version(
     store: StudioProjectStore, root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    project = store.create(create_request(notes="old"))
+    project, patch = store.create(create_request(notes="old")), _patch(notes="new")
 
     def full_disk(*_: object) -> None:
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(project_store.os, "replace", full_disk)
     with pytest.raises(StudioProjectStorageError, match="No space left on device"):
-        store.patch(project.project_id, _patch(notes="new"))
+        store.patch(project.project_id, patch)
     monkeypatch.undo()
 
     assert store.get(project.project_id) == project
@@ -150,6 +150,7 @@ def test_file_locked_for_a_moment_is_replaced_on_a_later_attempt(
     is_saved: bool,
 ) -> None:
     project_id = store.create(create_request(notes="old")).project_id
+    patch = _patch(notes="new")
     real_replace, attempts = os.replace, []
 
     def replace(source: Path, destination: Path) -> None:
@@ -161,10 +162,10 @@ def test_file_locked_for_a_moment_is_replaced_on_a_later_attempt(
     monkeypatch.setattr(project_store.os, "replace", replace)
     monkeypatch.setattr(project_store, "_REPLACE_RETRY_SEC", 0.0)
     if is_saved:
-        store.patch(project_id, _patch(notes="new"))
+        store.patch(project_id, patch)
     else:
         with pytest.raises(StudioProjectStorageError, match="Access is denied"):
-            store.patch(project_id, _patch(notes="new"))
+            store.patch(project_id, patch)
 
     assert store.get(project_id).notes == ("new" if is_saved else "old")
 
@@ -210,11 +211,13 @@ def test_patched_project_is_validated_as_a_whole(store: StudioProjectStore) -> N
     project = store.create(create_request())
     other_match = studio_payload()
     other_match["match"] = other_match["match"] | {"id": str(uuid4())}
+    one_lineup_patch = _patch(studio_snapshot=studio_payload(guestLineup=[]))
+    other_match_patch = _patch(studio_snapshot=other_match)
 
     with pytest.raises(ValidationError, match="lineups of both teams"):
-        store.patch(project.project_id, _patch(studio_snapshot=studio_payload(guestLineup=[])))
+        store.patch(project.project_id, one_lineup_patch)
     with pytest.raises(ValidationError, match="belongs to another match"):
-        store.patch(project.project_id, _patch(studio_snapshot=other_match))
+        store.patch(project.project_id, other_match_patch)
 
     assert store.get(project.project_id) == project
 
@@ -268,9 +271,10 @@ def test_clips_of_a_project_without_review_video_are_never_stale(
 def test_clips_are_locked_while_they_are_stitched(store: StudioProjectStore, status: str) -> None:
     project_id = store.create(create_request([make_clip("a")])).project_id
     _set_stitch(store, project_id, status=status)
+    clips_patch = _patch(period_clips=[])
 
     with pytest.raises(StudioProjectBusyError, match="periodClips"):
-        store.patch(project_id, _patch(period_clips=[]))
+        store.patch(project_id, clips_patch)
     with pytest.raises(StudioProjectBusyError, match="cancel that first"):
         store.delete(project_id)
 
