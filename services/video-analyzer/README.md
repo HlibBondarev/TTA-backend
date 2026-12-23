@@ -229,7 +229,7 @@ Each crop decodes the source clip, which takes 1-2 seconds for 4K60 HDR on the s
 | Variable | Default | Meaning |
 |---|---|---|
 | `STUDIO_PROJECTS_DIR` | `WORK_DIR/studio_projects`, or `./studio_projects` without `WORK_DIR` | One folder per project with `studio_project.json` and `match_review_1080p.mp4`. |
-| `STUDIO_ALLOWED_ORIGINS` | empty, CORS is off | Browser origins that may call the service, e.g. `http://localhost:5173,https://tta-frontend.vercel.app`. `*` is rejected. |
+| `STUDIO_ALLOWED_ORIGINS` | empty, CORS is off | Browser origins that may call the service, e.g. `http://localhost:5173,https://tta-frontend.vercel.app`. `*` is rejected, and international host names must be in punycode (`https://xn--...`). |
 | `STUDIO_MEDIA_TOKEN_TTL_SEC` | `14400` | Lifetime of media tokens, 60-86400 seconds. |
 
 Only one service process may use a projects folder, so run the server with a single worker.

@@ -77,7 +77,8 @@ def test_origins_are_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) 
         ("http://[::1]:5173", "http://[::1]:5173"),
         ("http://[0:0:0:0:0:0:0:1]:5173", "http://[::1]:5173"),
         ("https://[2001:DB8:0:0::1]:443", "https://[2001:db8::1]"),
-        ("https://Матч.укр", "https://xn--80axtu.xn--j1amh"),
+        ("https://XN--80AXTU.xn--j1amh", "https://xn--80axtu.xn--j1amh"),
+        ("https://xn--fa-hia.de", "https://xn--fa-hia.de"),
     ],
 )
 def test_origin_is_written_the_way_browsers_send_it(raw: str, sent_by_browsers: str) -> None:
@@ -95,6 +96,9 @@ def test_origin_is_written_the_way_browsers_send_it(raw: str, sent_by_browsers: 
         ("https://tta-frontend.vercel.app/studio", "must contain only scheme, host, and port"),
         ("ftp://studio.local", "scheme"),
         ("https://studio..local", "label empty"),
+        # Browsers send "xn--fa-hia.de"; Python would turn this name into "fass.de".
+        ("https://faß.de", "must have an ASCII host name"),
+        ("http://localhost:5173,https://матч.укр", "must have an ASCII host name"),
         ('{"origin": "http://localhost:5173"}', "scheme"),
         (5173, "STUDIO_ALLOWED_ORIGINS"),
     ],

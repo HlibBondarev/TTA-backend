@@ -453,19 +453,26 @@ def normalize_origin(raw_origin: str) -> str:
 def normalize_browser_origin(raw_origin: str) -> str:
     """Validate an origin and write it exactly as browsers send it in the ``Origin`` header.
 
-    CORS compares that header as plain text. Browsers leave out the default port of the scheme,
-    shorten IPv6 addresses and write international names in ASCII.
+    CORS compares that header as plain text. Browsers leave out the default port of the scheme
+    and shorten IPv6 addresses. International names must already be in ASCII: Python converts
+    some letters differently than browsers do, which would allow the site of somebody else.
 
     Raises:
-        ValueError: The origin is malformed or contains a wildcard.
+        ValueError: The origin is malformed, contains a wildcard or has a non-ASCII host name.
     """
     if _ORIGIN_WILDCARD in raw_origin:
         raise ValueError("Wildcard origins are not allowed; list every browser origin explicitly.")
     origin = urlsplit(normalize_origin(raw_origin))
     hostname = origin.hostname or ""
+    if not hostname.isascii():
+        raise ValueError(
+            f"Allowed origin '{raw_origin}' must have an ASCII host name; "
+            "write international names in punycode ('xn--...'), as browsers send them."
+        )
     if ":" in hostname:
         host = f"[{ipaddress.ip_address(hostname).compressed}]"
     else:
+        # The codec leaves ASCII names as they are, but refuses empty and overlong labels.
         host = hostname.encode("idna").decode("ascii")
     is_default_port = origin.port == _DEFAULT_PORT_BY_SCHEME[origin.scheme]
     return f"{origin.scheme}://{host}" + ("" if is_default_port else f":{origin.port}")

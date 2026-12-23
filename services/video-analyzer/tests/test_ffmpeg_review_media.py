@@ -412,7 +412,7 @@ def test_native_crop_decodes_one_cropped_frame(monkeypatch: pytest.MonkeyPatch) 
     image = client.extract_cropped_frame_at(SOURCE, 754.1234, (100, 200, 6, 4))
 
     assert image is not None
-    np.testing.assert_array_equal(image, pixels.reshape(4, 6, 3))
+    assert np.array_equal(image, pixels.reshape(4, 6, 3))
     (command,) = decoded
     assert " ".join(command[command.index("-ss") :]) == (
         f"-ss 754.123 -i {SOURCE} -map 0:v:0 -an -sn -frames:v 1 -vf crop=6:4:100:200 "
