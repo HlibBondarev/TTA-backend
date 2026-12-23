@@ -2,14 +2,39 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterator
+from contextlib import contextmanager
 from http import HTTPStatus
-from typing import Any
+from pathlib import Path
+from typing import Annotated, Any
+from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Request, Response, status
+from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse
 from fastapi.routing import APIRoute
+from pydantic import ValidationError
+from pydantic.alias_generators import to_camel
 
+from video_analyzer.studio.errors import (
+    StudioError,
+    StudioNoClipsError,
+    StudioProjectBusyError,
+    StudioProjectNotFoundError,
+    StudioReviewNotReadyError,
+    StudioSourceMissingError,
+    StudioTimeRangeError,
+)
+from video_analyzer.studio.loupe import StudioCropRequest
+from video_analyzer.studio.media_tokens import StudioMediaToken
+from video_analyzer.studio.project_models import (
+    StudioProject,
+    StudioProjectCreateRequest,
+    StudioProjectPatchRequest,
+    StudioProjectSummary,
+    StudioSegmentMap,
+)
+from video_analyzer.studio.project_store import StudioProjectStore
 from video_analyzer.studio.protocol_image import ProtocolImageError
 from video_analyzer.studio.protocol_models import ProtocolParseRequest, ProtocolParseResponse
 from video_analyzer.studio.protocol_parser import (
@@ -17,10 +42,54 @@ from video_analyzer.studio.protocol_parser import (
     ProtocolExtractionError,
     ProtocolParserUnavailableError,
 )
+from video_analyzer.studio.services import StudioServices
 
 STUDIO_PREFIX = "/v1/studio"
 PROTOCOL_PARSE_PATH = "/protocol/parse"
+PROJECTS_PATH = "/projects"
+PROJECT_PATH = "/projects/{project_id}"
+STITCH_PATH = f"{PROJECT_PATH}/stitch"
+MEDIA_TOKEN_PATH = f"{PROJECT_PATH}/media-token"
+REVIEW_VIDEO_PATH = f"{PROJECT_PATH}/review-video"
+NATIVE_CROP_PATH = f"{PROJECT_PATH}/native-crop"
+
+SOURCE_OFFSET_HEADER = "X-Studio-Source-Offset-Sec"
+PERIOD_NUMBER_HEADER = "X-Studio-Period-Number"
+NATIVE_CROP_RECT_HEADER = "X-Studio-Native-Crop-Rect"
+# Response headers that browser code of another origin needs for seeking and for the Loupe.
+STUDIO_EXPOSED_HEADERS: tuple[str, ...] = (
+    "Content-Range",
+    "Accept-Ranges",
+    "Content-Length",
+    SOURCE_OFFSET_HEADER,
+    PERIOD_NUMBER_HEADER,
+    NATIVE_CROP_RECT_HEADER,
+)
+
 _REPORTED_ERROR_FIELDS = ("type", "loc", "msg")
+_VIDEO_MEDIA_TYPE = "video/mp4"
+# The URL stays the same after a new stitch, so browsers must check whether their copy is current.
+_REVALIDATE_HEADERS = {"Cache-Control": "private, no-cache"}
+# Any other workspace failure is a 500: an unusable project file or an undecodable frame.
+_STATUS_BY_ERROR: dict[type[StudioError], int] = {
+    StudioNoClipsError: status.HTTP_400_BAD_REQUEST,
+    StudioTimeRangeError: status.HTTP_400_BAD_REQUEST,
+    StudioProjectNotFoundError: status.HTTP_404_NOT_FOUND,
+    StudioReviewNotReadyError: status.HTTP_404_NOT_FOUND,
+    StudioProjectBusyError: status.HTTP_409_CONFLICT,
+}
+
+_Responses = dict[int | str, dict[str, Any]]
+_NOT_FOUND: _Responses = {status.HTTP_404_NOT_FOUND: {"description": "Unknown project."}}
+_STORAGE_FAILED: _Responses = {
+    status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "The project file is not usable."}
+}
+_STITCHING: _Responses = {
+    status.HTTP_409_CONFLICT: {"description": "The project is being stitched or is in use."}
+}
+_MEDIA_UNAUTHORIZED: _Responses = {
+    status.HTTP_401_UNAUTHORIZED: {"description": "Neither the API key nor a valid token."}
+}
 
 
 class _CompactValidationRoute(APIRoute):
@@ -81,6 +150,192 @@ def build_studio_router(protocol_parser: BaseProtocolParser) -> APIRouter:
     return router
 
 
+def build_studio_project_router(services: StudioServices) -> APIRouter:
+    """Build the project, stitch and media token endpoints; they need the API key dependency.
+
+    Args:
+        services: The Match Studio workspace.
+    """
+    router = APIRouter(prefix=STUDIO_PREFIX, tags=["studio"], route_class=_CompactValidationRoute)
+    store, stitch_manager = services.store, services.stitch_manager
+
+    @router.post(PROJECTS_PATH, status_code=status.HTTP_201_CREATED, responses={**_STORAGE_FAILED})
+    def create_project(request: StudioProjectCreateRequest) -> StudioProject:
+        """Create a project from a studio snapshot and, optionally, clips and a protocol."""
+        with _studio_errors():
+            return store.create(request)
+
+    @router.get(PROJECTS_PATH)
+    def list_projects() -> list[StudioProjectSummary]:
+        """List the saved projects, the most recently updated first."""
+        return store.list_summaries()
+
+    @router.get(PROJECT_PATH, responses={**_NOT_FOUND, **_STORAGE_FAILED})
+    def get_project(project_id: UUID) -> StudioProject:
+        """Return a project with its stitch state and segment map."""
+        with _studio_errors():
+            return store.get(project_id)
+
+    @router.patch(PROJECT_PATH, responses={**_NOT_FOUND, **_STITCHING, **_STORAGE_FAILED})
+    def patch_project(project_id: UUID, request: StudioProjectPatchRequest) -> StudioProject:
+        """Update the fields present in the request; the merged project is validated."""
+        with _studio_errors():
+            return store.patch(project_id, request)
+
+    @router.delete(
+        PROJECT_PATH,
+        status_code=status.HTTP_204_NO_CONTENT,
+        responses={**_NOT_FOUND, **_STITCHING},
+    )
+    def delete_project(project_id: UUID) -> None:
+        """Delete a project and its review video; the source clips stay."""
+        with _studio_errors():
+            store.delete(project_id)
+
+    @router.post(
+        STITCH_PATH,
+        status_code=status.HTTP_202_ACCEPTED,
+        responses={
+            status.HTTP_400_BAD_REQUEST: {"description": "No clips or a missing source file."},
+            **_NOT_FOUND,
+            **_STITCHING,
+            **_STORAGE_FAILED,
+        },
+    )
+    def start_stitch(project_id: UUID) -> StudioProject:
+        """Queue stitching the period clips; progress is reported in ``stitchState``."""
+        with _studio_errors():
+            return stitch_manager.start(project_id)
+
+    @router.delete(
+        STITCH_PATH,
+        status_code=status.HTTP_204_NO_CONTENT,
+        responses={**_NOT_FOUND, **_STORAGE_FAILED},
+    )
+    def cancel_stitch(project_id: UUID) -> None:
+        """Cancel the stitch of a project; does nothing when none is active."""
+        with _studio_errors():
+            stitch_manager.cancel(project_id)
+
+    @router.post(MEDIA_TOKEN_PATH, responses={**_NOT_FOUND, **_STORAGE_FAILED})
+    def create_media_token(project_id: UUID) -> StudioMediaToken:
+        """Mint a token for the ``token`` parameter of the review video and native crop URLs."""
+        with _studio_errors():
+            store.get(project_id)
+        return services.media_tokens.mint(project_id)
+
+    return router
+
+
+def build_studio_media_router(services: StudioServices) -> APIRouter:
+    """Build the endpoints for ``<video>`` and ``<img>``; they need the media access dependency.
+
+    Args:
+        services: The Match Studio workspace.
+    """
+    router = APIRouter(prefix=STUDIO_PREFIX, tags=["studio"], route_class=_CompactValidationRoute)
+
+    @router.get(
+        REVIEW_VIDEO_PATH,
+        response_class=FileResponse,
+        responses={
+            status.HTTP_206_PARTIAL_CONTENT: {"description": "The requested byte range."},
+            status.HTTP_416_RANGE_NOT_SATISFIABLE: {"description": "Range outside the file."},
+            status.HTTP_404_NOT_FOUND: {"description": "Unknown project or no review video."},
+            **_MEDIA_UNAUTHORIZED,
+            **_STORAGE_FAILED,
+        },
+    )
+    def get_review_video(project_id: UUID) -> FileResponse:
+        """Stream the stitched review video; ``Range`` requests make it seekable."""
+        with _studio_errors():
+            path = _review_video_path(services.store, project_id)
+        return FileResponse(path, media_type=_VIDEO_MEDIA_TYPE, headers=_REVALIDATE_HEADERS)
+
+    @router.get(
+        NATIVE_CROP_PATH,
+        response_class=Response,
+        responses={
+            status.HTTP_200_OK: {
+                "description": "The crop as JPEG or PNG.",
+                "content": {"image/jpeg": {}, "image/png": {}},
+            },
+            status.HTTP_400_BAD_REQUEST: {"description": "Time after the end of the video."},
+            status.HTTP_404_NOT_FOUND: {
+                "description": "Unknown project, no review video or a missing source clip."
+            },
+            status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "The frame is not decodable."},
+            **_MEDIA_UNAUTHORIZED,
+        },
+    )
+    def get_native_crop(
+        project_id: UUID, request: Annotated[StudioCropRequest, Query()]
+    ) -> Response:
+        """Return a native-resolution region of the source frame behind a review video time."""
+        with _studio_errors(missing_source=status.HTTP_404_NOT_FOUND):
+            crop = services.loupe.crop(_segment_map(services.store, project_id), request)
+        return Response(
+            crop.image,
+            media_type=crop.media_type,
+            headers={
+                **_REVALIDATE_HEADERS,
+                SOURCE_OFFSET_HEADER: f"{crop.source_offset_sec:.3f}",
+                PERIOD_NUMBER_HEADER: str(crop.period_number),
+                NATIVE_CROP_RECT_HEADER: ",".join(str(value) for value in crop.crop_rect),
+            },
+        )
+
+    return router
+
+
+def _review_video_path(store: StudioProjectStore, project_id: UUID) -> Path:
+    project = store.get(project_id)
+    path = store.review_video_path(project_id)
+    if project.stitch_state.review_video_filename is None or not path.is_file():
+        raise _review_not_ready(project_id)
+    return path
+
+
+def _segment_map(store: StudioProjectStore, project_id: UUID) -> StudioSegmentMap:
+    segment_map = store.get(project_id).stitch_state.segment_map
+    if segment_map is None:
+        raise _review_not_ready(project_id)
+    return segment_map
+
+
+def _review_not_ready(project_id: UUID) -> StudioReviewNotReadyError:
+    return StudioReviewNotReadyError(
+        f"Studio project '{project_id}' has no review video; stitch its clips first."
+    )
+
+
+@contextmanager
+def _studio_errors(*, missing_source: int = status.HTTP_400_BAD_REQUEST) -> Iterator[None]:
+    """Translate workspace failures into HTTP errors.
+
+    Args:
+        missing_source: Status for a source clip that is not on disk.
+    """
+    try:
+        yield
+    except ValidationError as exc:
+        raise _request_error(exc) from exc
+    except StudioSourceMissingError as exc:
+        raise _http_error(missing_source, exc) from exc
+    except StudioError as exc:
+        status_code = _STATUS_BY_ERROR.get(type(exc), status.HTTP_500_INTERNAL_SERVER_ERROR)
+        raise _http_error(status_code, exc) from exc
+
+
+def _request_error(exc: ValidationError) -> RequestValidationError:
+    """Name the fields of a merged project the way the caller sent them."""
+    errors = [
+        error | {"loc": ("body", *(to_camel(str(part)) for part in error["loc"]))}
+        for error in exc.errors()
+    ]
+    return RequestValidationError(errors)
+
+
 def _http_error(status_code: int, exc: Exception) -> HTTPException:
-    """The parser guarantees that these messages carry no upstream text or credentials."""
+    """The raising code guarantees that these messages carry no upstream text or credentials."""
     return HTTPException(status_code=status_code, detail=str(exc))

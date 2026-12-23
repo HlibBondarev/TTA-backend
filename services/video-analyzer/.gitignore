@@ -6,3 +6,6 @@ eval_labels/*
 # The root Visual Studio rule "[Dd]ebug/" would also hide the debug-artifact source package.
 # Only that package is re-included; local debug/ run artifacts stay ignored.
 !/src/video_analyzer/debug/
+
+# Match Studio project workspaces (default STUDIO_PROJECTS_DIR): match videos and project files.
+studio_projects/

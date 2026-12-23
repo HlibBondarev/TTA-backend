@@ -2,29 +2,40 @@
 
 from __future__ import annotations
 
-import hmac
 from contextlib import asynccontextmanager
 from typing import Any
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Response, status
+from fastapi import Depends, FastAPI, HTTPException, Response, status
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from video_analyzer import __version__
 from video_analyzer.api.job_store import JobSnapshot, JobStore
-from video_analyzer.api.studio_routes import build_studio_router
+from video_analyzer.api.security import build_api_key_guard, build_media_guard
+from video_analyzer.api.studio_routes import (
+    STUDIO_EXPOSED_HEADERS,
+    build_studio_media_router,
+    build_studio_project_router,
+    build_studio_router,
+)
 from video_analyzer.config import INTERNAL_API_KEY_HEADER, Settings
 from video_analyzer.logging_utils import configure_safe_http_logging
 from video_analyzer.pipeline.factory import build_default_orchestrator
 from video_analyzer.pipeline.orchestrator import VideoAnalysisOrchestrator
 from video_analyzer.schemas.request import AnalyzeJobRequest
 from video_analyzer.studio.protocol_parser import BaseProtocolParser, build_protocol_parser
+from video_analyzer.studio.services import StudioServices, build_studio_services
+
+_CORS_METHODS = ("GET", "POST", "PATCH", "DELETE", "OPTIONS")
+_CORS_REQUEST_HEADERS = ("Content-Type", INTERNAL_API_KEY_HEADER, "Range")
 
 
 def create_app(
     settings: Settings | None = None,
     orchestrator: VideoAnalysisOrchestrator | None = None,
     protocol_parser: BaseProtocolParser | None = None,
+    studio_services: StudioServices | None = None,
 ) -> FastAPI:
     """Create the FastAPI application with internal API key security.
 
@@ -32,6 +43,7 @@ def create_app(
         settings: Service settings; loaded from the environment when omitted.
         orchestrator: Video analysis pipeline; built from ``settings`` when omitted.
         protocol_parser: Match Studio protocol parser; built from ``settings`` when omitted.
+        studio_services: Match Studio workspace; built from ``settings`` when omitted.
     """
     configure_safe_http_logging()
     active_settings = settings or Settings()
@@ -42,6 +54,7 @@ def create_app(
         callback_allowed_origins=active_settings.resolved_callback_allowed_origins,
         callback_api_key=active_settings.callback_api_key,
     )
+    studio = studio_services or build_studio_services(active_settings)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -49,6 +62,7 @@ def create_app(
             yield
         finally:
             job_store.shutdown()
+            studio.stitch_manager.shutdown()
 
     application = FastAPI(
         title="TTA Video Analyzer Worker",
@@ -60,15 +74,9 @@ def create_app(
     )
     application.state.settings = active_settings
     application.state.job_store = job_store
-
-    def verify_internal_api_key(
-        x_internal_api_key: str | None = Header(default=None, alias=INTERNAL_API_KEY_HEADER),
-    ) -> None:
-        if not x_internal_api_key or not hmac.compare_digest(x_internal_api_key, internal_api_key):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=f"Invalid or missing {INTERNAL_API_KEY_HEADER}.",
-            )
+    application.state.studio_services = studio
+    _allow_studio_origins(application, active_settings.resolved_studio_allowed_origins)
+    verify_internal_api_key = build_api_key_guard(internal_api_key)
 
     @application.get("/health")
     def health() -> dict[str, Any]:
@@ -134,7 +142,28 @@ def create_app(
         build_studio_router(protocol_parser or build_protocol_parser(active_settings)),
         dependencies=[Depends(verify_internal_api_key)],
     )
+    application.include_router(
+        build_studio_project_router(studio), dependencies=[Depends(verify_internal_api_key)]
+    )
+    application.include_router(
+        build_studio_media_router(studio),
+        dependencies=[Depends(build_media_guard(internal_api_key, studio.media_tokens))],
+    )
     return application
+
+
+def _allow_studio_origins(application: FastAPI, allowed_origins: tuple[str, ...]) -> None:
+    """Let the listed browser origins call the service; without any, CORS stays disabled."""
+    if not allowed_origins:
+        return
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=allowed_origins,
+        allow_methods=_CORS_METHODS,
+        allow_headers=_CORS_REQUEST_HEADERS,
+        allow_credentials=False,
+        expose_headers=STUDIO_EXPOSED_HEADERS,
+    )
 
 
 def _serialize_job(snapshot: JobSnapshot) -> dict[str, Any]:

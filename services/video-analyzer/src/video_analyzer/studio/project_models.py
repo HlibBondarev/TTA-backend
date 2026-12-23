@@ -1,0 +1,375 @@
+"""Schemas of a Match Studio project: clips, segment map, stitch state, project and summary."""
+
+from __future__ import annotations
+
+import re
+from bisect import bisect_right
+from collections.abc import Iterable
+from datetime import datetime
+from typing import Literal
+from uuid import UUID, uuid4
+
+from pydantic import ConfigDict, Field, field_validator, model_validator
+
+from video_analyzer.schemas.draft import CamelCaseModel, DraftPlayerPresence
+from video_analyzer.schemas.request import LineupEntry, MatchStudioSnapshot
+from video_analyzer.sport.context import ensure_system_snapshot
+from video_analyzer.studio.errors import StudioTimeRangeError
+from video_analyzer.studio.protocol_models import GUEST, HOME, ProtocolParseResponse, TeamSide
+
+PROJECT_SCHEMA_VERSION: Literal["1.0"] = "1.0"
+
+StudioProjectMode = Literal["dual_team", "single_team"]
+DUAL_TEAM: StudioProjectMode = "dual_team"
+SINGLE_TEAM: StudioProjectMode = "single_team"
+
+StudioStitchStatus = Literal[
+    "not_started", "queued", "processing", "completed", "failed", "cancelled"
+]
+ACTIVE_STITCH_STATUSES: frozenset[StudioStitchStatus] = frozenset({"queued", "processing"})
+
+NormalizedBox = tuple[float, float, float, float]
+"""``(x0, y0, x1, y1)`` as fractions of the frame width and height."""
+FULL_FRAME: NormalizedBox = (0.0, 0.0, 1.0, 1.0)
+
+_PERIOD_KEY_PATTERN = re.compile(r"[1-9][0-9]*")
+
+
+class StudioClipProbe(CamelCaseModel):
+    """Technical metadata of a video file, as measured by ffprobe."""
+
+    duration_sec: float = Field(gt=0.0)
+    width: int = Field(ge=1)
+    height: int = Field(ge=1)
+    fps: float = Field(gt=0.0)
+    has_audio: bool
+    codec_name: str
+    video_stream_index: int | None = None
+    rotation_deg: int = 0
+    # HDR sources report ``arib-std-b67`` (HLG) or ``smpte2084`` (PQ).
+    color_transfer: str | None = None
+
+
+class StudioPeriodClip(CamelCaseModel):
+    """One source video file and its place in the match."""
+
+    clip_id: UUID = Field(default_factory=uuid4)
+    period_number: int = Field(ge=1)
+    order_in_period: int = Field(ge=0)
+    local_path: str = Field(min_length=1)
+    # Filled in by the stitcher.
+    probe: StudioClipProbe | None = None
+
+    @field_validator("local_path")
+    @classmethod
+    def _reject_blank_path(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("localPath must not be blank.")
+        return value
+
+    @property
+    def position(self) -> tuple[int, int]:
+        """Canonical sort key: period first, then the order inside the period."""
+        return self.period_number, self.order_in_period
+
+
+class StudioPeriodGoalkeepers(CamelCaseModel):
+    """Goalkeepers who start a period, as matchLineupIds."""
+
+    home_goalkeeper_lineup_id: UUID | None = None
+    guest_goalkeeper_lineup_id: UUID | None = None
+
+
+class StudioSegmentEntry(CamelCaseModel):
+    """Where one source clip sits in the stitched review video."""
+
+    segment_index: int = Field(ge=0)
+    clip_id: UUID
+    period_number: int = Field(ge=1)
+    order_in_period: int = Field(ge=0)
+    source_path: str = Field(min_length=1)
+    source_duration_sec: float = Field(gt=0.0)
+    source_width: int = Field(ge=1)
+    source_height: int = Field(ge=1)
+    source_fps: float = Field(gt=0.0)
+    source_video_stream_index: int | None = None
+    source_color_transfer: str | None = None
+    stitched_start_sec: float = Field(ge=0.0)
+    stitched_end_sec: float = Field(gt=0.0)
+    # The clip inside the review frame; smaller than the frame only with black bars.
+    content_box_normalized: NormalizedBox = FULL_FRAME
+
+    @model_validator(mode="after")
+    def _validate_ranges(self) -> StudioSegmentEntry:
+        if self.stitched_end_sec <= self.stitched_start_sec:
+            raise ValueError("stitchedEndSec must be greater than stitchedStartSec.")
+        x0, y0, x1, y1 = self.content_box_normalized
+        if not (0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0):
+            raise ValueError("contentBoxNormalized must be a non-empty box inside the frame.")
+        return self
+
+
+class StudioSegmentMap(CamelCaseModel):
+    """Maps the time of the stitched review video to source clips."""
+
+    total_duration_sec: float = Field(gt=0.0)
+    review_width: int = Field(ge=2)
+    review_height: int = Field(ge=2)
+    review_fps: float = Field(gt=0.0)
+    segments: list[StudioSegmentEntry] = Field(min_length=1)
+
+    def resolve(self, video_time_sec: float) -> tuple[StudioSegmentEntry, float]:
+        """Return the segment shown at a review time and the matching offset in its source clip.
+
+        A time on the border of two segments belongs to the later one. Inside the last review
+        frame of a segment the offset stays at the start of that frame, so it always points at a
+        frame that exists; this includes a time equal to the total duration.
+
+        Args:
+            video_time_sec: Time in the stitched review video.
+
+        Raises:
+            StudioTimeRangeError: The time is negative, not a number or after the end of the video.
+        """
+        if not 0.0 <= video_time_sec <= self.total_duration_sec:
+            raise StudioTimeRangeError(
+                f"videoTimeSec must be between 0 and {self.total_duration_sec:.3f}, "
+                f"got {video_time_sec}."
+            )
+        starts = [segment.stitched_start_sec for segment in self.segments]
+        segment = self.segments[max(0, bisect_right(starts, video_time_sec) - 1)]
+        segment_duration = segment.stitched_end_sec - segment.stitched_start_sec
+        last_frame_sec = max(0.0, segment_duration - 1.0 / self.review_fps)
+        offset = max(0.0, video_time_sec - segment.stitched_start_sec)
+        return segment, min(offset, last_frame_sec)
+
+
+class StudioStitchState(CamelCaseModel):
+    """Progress and result of stitching the period clips into one review video.
+
+    While a new stitch runs, and after it fails or is cancelled, the review video, its probe and
+    its segment map still describe the last successful stitch, which stays playable.
+    """
+
+    status: StudioStitchStatus = "not_started"
+    stage: str | None = None
+    progress_percent: int = Field(default=0, ge=0, le=100)
+    error_message: str | None = None
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    review_video_filename: str | None = None
+    review_video_probe: StudioClipProbe | None = None
+    segment_map: StudioSegmentMap | None = None
+    # The clips changed after the review video was made.
+    is_stale: bool = False
+
+    @property
+    def is_active(self) -> bool:
+        """Whether a stitch is waiting or running."""
+        return self.status in ACTIVE_STITCH_STATUSES
+
+
+class StudioProjectContent(CamelCaseModel):
+    """Project data supplied by the user, validated against the match snapshot."""
+
+    studio_snapshot: MatchStudioSnapshot
+    # Derived from the lineups when omitted.
+    mode: StudioProjectMode | None = None
+    single_team_side: TeamSide | None = None
+    period_clips: list[StudioPeriodClip] = Field(default_factory=list)
+    protocol: ProtocolParseResponse | None = None
+    # Keys are period numbers ("1", "2", ...).
+    goalkeepers_by_period: dict[str, StudioPeriodGoalkeepers] = Field(default_factory=dict)
+    presences: list[DraftPlayerPresence] = Field(default_factory=list)
+    notes: str | None = None
+
+    @field_validator("period_clips")
+    @classmethod
+    def _sort_unique_clips(cls, clips: list[StudioPeriodClip]) -> list[StudioPeriodClip]:
+        _require_unique((clip.clip_id for clip in clips), "clipId")
+        _require_unique((clip.position for clip in clips), "(periodNumber, orderInPeriod)")
+        return sorted(clips, key=lambda clip: clip.position)
+
+    @field_validator("goalkeepers_by_period")
+    @classmethod
+    def _require_period_keys(
+        cls, goalkeepers: dict[str, StudioPeriodGoalkeepers]
+    ) -> dict[str, StudioPeriodGoalkeepers]:
+        invalid = [key for key in goalkeepers if not _PERIOD_KEY_PATTERN.fullmatch(key)]
+        if invalid:
+            raise ValueError(f"goalkeepersByPeriod keys must be period numbers, got {invalid}.")
+        return goalkeepers
+
+    @model_validator(mode="after")
+    def _validate_against_snapshot(self) -> StudioProjectContent:
+        snapshot = self.studio_snapshot
+        ensure_system_snapshot(snapshot)
+        self.mode, self.single_team_side = _resolve_mode(snapshot, self.mode, self.single_team_side)
+        if self.protocol is not None and self.protocol.match_id != snapshot.match.id:
+            raise ValueError("protocol.matchId does not belong to the match of the project.")
+        _validate_goalkeepers(snapshot, self.goalkeepers_by_period)
+        return self
+
+
+class StudioProjectCreateRequest(StudioProjectContent):
+    """Payload accepted by ``POST /v1/studio/projects``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class StudioProjectPatchRequest(CamelCaseModel):
+    """Payload accepted by ``PATCH /v1/studio/projects/{project_id}``.
+
+    Only the fields present in the request change. An explicit ``null`` clears ``protocol``,
+    ``notes`` and ``singleTeamSide``. The merged project is validated as a whole.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    studio_snapshot: MatchStudioSnapshot | None = None
+    mode: StudioProjectMode | None = None
+    single_team_side: TeamSide | None = None
+    period_clips: list[StudioPeriodClip] = Field(default_factory=list)
+    protocol: ProtocolParseResponse | None = None
+    goalkeepers_by_period: dict[str, StudioPeriodGoalkeepers] = Field(default_factory=dict)
+    presences: list[DraftPlayerPresence] = Field(default_factory=list)
+    notes: str | None = None
+
+
+class StudioProject(StudioProjectContent):
+    """A Match Studio project as persisted on disk and returned by the API."""
+
+    schema_version: Literal["1.0"] = PROJECT_SCHEMA_VERSION
+    project_id: UUID
+    match_id: UUID
+    created_at: datetime
+    updated_at: datetime
+    mode: StudioProjectMode
+    stitch_state: StudioStitchState = Field(default_factory=StudioStitchState)
+
+    @model_validator(mode="after")
+    def _validate_match_id(self) -> StudioProject:
+        if self.match_id != self.studio_snapshot.match.id:
+            raise ValueError("studioSnapshot belongs to another match than the project.")
+        return self
+
+    def with_stitch(self, **changes: object) -> StudioProject:
+        """Return a copy with updated fields of the stitch state."""
+        return self.model_copy(
+            update={"stitch_state": self.stitch_state.model_copy(update=changes)}
+        )
+
+
+class StudioProjectSummary(CamelCaseModel):
+    """Compact project listing entry without SVG markup, lineups and protocol rows."""
+
+    project_id: UUID
+    match_id: UUID
+    match_number: str | None
+    tournament_name: str
+    scheduled_at: datetime
+    home_team_id: UUID
+    home_team_name: str
+    guest_team_id: UUID
+    guest_team_name: str
+    mode: StudioProjectMode
+    single_team_side: TeamSide | None
+    created_at: datetime
+    updated_at: datetime
+    clip_count: int
+    has_protocol: bool
+    stitch_status: StudioStitchStatus
+    stitch_progress_percent: int
+    total_duration_sec: float | None
+    is_stale: bool
+
+    @classmethod
+    def from_project(cls, project: StudioProject) -> StudioProjectSummary:
+        """Project the full document to its listing entry."""
+        match, teams = project.studio_snapshot.match, project.studio_snapshot.teams
+        stitch = project.stitch_state
+        return cls(
+            project_id=project.project_id,
+            match_id=project.match_id,
+            match_number=match.match_number,
+            tournament_name=match.tournament_name,
+            scheduled_at=match.scheduled_at,
+            home_team_id=teams.home.id,
+            home_team_name=teams.home.name,
+            guest_team_id=teams.guest.id,
+            guest_team_name=teams.guest.name,
+            mode=project.mode,
+            single_team_side=project.single_team_side,
+            created_at=project.created_at,
+            updated_at=project.updated_at,
+            clip_count=len(project.period_clips),
+            has_protocol=project.protocol is not None,
+            stitch_status=stitch.status,
+            stitch_progress_percent=stitch.progress_percent,
+            total_duration_sec=stitch.segment_map.total_duration_sec
+            if stitch.segment_map
+            else None,
+            is_stale=stitch.is_stale,
+        )
+
+
+def _require_unique(values: Iterable[object], label: str) -> None:
+    listed = list(values)
+    if len(listed) != len(set(listed)):
+        raise ValueError(f"periodClips must have unique {label} values.")
+
+
+def _resolve_mode(
+    snapshot: MatchStudioSnapshot,
+    mode: StudioProjectMode | None,
+    single_team_side: TeamSide | None,
+) -> tuple[StudioProjectMode, TeamSide | None]:
+    """Derive the omitted team mode, or check the given one, against the non-empty lineups."""
+    lineups: dict[TeamSide, list[LineupEntry]] = {
+        HOME: snapshot.home_lineup,
+        GUEST: snapshot.guest_lineup,
+    }
+    available = [side for side, lineup in lineups.items() if lineup]
+    if not available:
+        raise ValueError("studioSnapshot needs a lineup of at least one team.")
+    if mode is None:
+        is_single = single_team_side is not None or len(available) == 1
+        mode = SINGLE_TEAM if is_single else DUAL_TEAM
+    if mode == DUAL_TEAM:
+        _check_dual_team(available, single_team_side)
+        return mode, None
+    return mode, _resolve_single_side(available, single_team_side)
+
+
+def _check_dual_team(available: list[TeamSide], single_team_side: TeamSide | None) -> None:
+    if len(available) < 2:
+        raise ValueError("dual_team mode needs the lineups of both teams.")
+    if single_team_side is not None:
+        raise ValueError("singleTeamSide is only allowed in single_team mode.")
+
+
+def _resolve_single_side(available: list[TeamSide], side: TeamSide | None) -> TeamSide:
+    if side is None:
+        if len(available) > 1:
+            raise ValueError("singleTeamSide is required when both teams have a lineup.")
+        return available[0]
+    if side not in available:
+        raise ValueError(f"singleTeamSide is '{side}', but that team has no lineup.")
+    return side
+
+
+def _validate_goalkeepers(
+    snapshot: MatchStudioSnapshot, goalkeepers_by_period: dict[str, StudioPeriodGoalkeepers]
+) -> None:
+    """Every goalkeeper must be in the lineup of the right team."""
+    home_ids = {entry.id for entry in snapshot.home_lineup}
+    guest_ids = {entry.id for entry in snapshot.guest_lineup}
+    for period, goalkeepers in goalkeepers_by_period.items():
+        for side, lineup_id, lineup_ids in (
+            (HOME, goalkeepers.home_goalkeeper_lineup_id, home_ids),
+            (GUEST, goalkeepers.guest_goalkeeper_lineup_id, guest_ids),
+        ):
+            if lineup_id is not None and lineup_id not in lineup_ids:
+                raise ValueError(
+                    f"goalkeepersByPeriod['{period}']: {lineup_id} is not in the {side} lineup."
+                )

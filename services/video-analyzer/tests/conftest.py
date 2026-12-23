@@ -32,6 +32,16 @@ def _isolated_shared_pacers():
     reset_shared_pacers()
 
 
+@pytest.fixture(autouse=True)
+def _isolated_studio_projects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep every application under test away from real Match Studio projects.
+
+    Opening the project store marks unfinished stitches as interrupted, which must never happen to
+    the projects of a developer who runs the tests next to a working service.
+    """
+    monkeypatch.setenv("STUDIO_PROJECTS_DIR", str(tmp_path / "studio_projects"))
+
+
 @pytest.fixture
 def sample_snapshot() -> MatchSnapshot:
     """Load the seeded Water Polo MatchSnapshot fixture."""

@@ -167,6 +167,86 @@ Two fields help the reviewer with mistakes of the secretary. Neither changes the
 
 `НР` rows map to the system event `Penalty Missed` (`PM`).
 
+### Match Studio Workspace (#277)
+
+A Match Studio project lives on the local disk of the service: the match snapshot, the source clips of each period, the corrected protocol and the goalkeepers who start each period. The service stitches the clips into one 1080p review video that a browser can seek in. For any moment of that video, the Loupe returns a crop of the original 4K or 6.2K frame.
+
+| Endpoint | Result |
+|---|---|
+| `POST /v1/studio/projects` | `201`. Needs `studioSnapshot`; optional `periodClips`, `mode`, `singleTeamSide`, `protocol`, `goalkeepersByPeriod`, `presences`, `notes`. An omitted `mode` is derived from the lineups. |
+| `GET /v1/studio/projects` | Short summaries, the latest change first. |
+| `GET /v1/studio/projects/{projectId}` | The whole project, including `stitchState` with the progress and the `segmentMap`. |
+| `PATCH /v1/studio/projects/{projectId}` | Changes only the fields in the body; `null` clears `protocol`, `notes` and `singleTeamSide`. `409` for `periodClips` during a stitch. |
+| `DELETE /v1/studio/projects/{projectId}` | `204`. Deletes the project and its review video, never the source clips. `409` during a stitch, or while a player keeps the video open (Windows). |
+| `POST /v1/studio/projects/{projectId}/stitch` | `202`. `400` without clips or with a missing source file, `409` during a stitch. |
+| `DELETE /v1/studio/projects/{projectId}/stitch` | `204`. Cancels the stitch, if there is one. |
+| `POST /v1/studio/projects/{projectId}/media-token` | `token` and `expiresAt` for the two media endpoints below. |
+| `GET /v1/studio/projects/{projectId}/review-video` | The MP4 file, with `Range` support (`206`, `416`). `404` before the first stitch. |
+| `GET /v1/studio/projects/{projectId}/native-crop` | A JPEG or PNG crop of the original frame. |
+
+Every endpoint needs the `X-Internal-Api-Key` header. `<video>` and `<img>` cannot send it, so the two media endpoints also accept `?token=...`. A token is signed with the API key but does not contain it, opens the media of one project only, expires, and is masked in the logs of the service.
+
+`localPath` is a path on the machine that runs the service:
+
+```json
+{
+  "studioSnapshot": { "...": "the unchanged response of GET api/matches/{matchId}/studio-snapshot" },
+  "periodClips": [
+    { "periodNumber": 1, "orderInPeriod": 0, "localPath": "D:\\Матч\\1-період.MOV" },
+    { "periodNumber": 3, "orderInPeriod": 0, "localPath": "D:\\Матч\\3-період(ч-1).MOV" },
+    { "periodNumber": 3, "orderInPeriod": 1, "localPath": "D:\\Матч\\3-період(ч-2).MOV" }
+  ]
+}
+```
+
+**Stitching**
+
+- A period can have any number of clips, or none. Clips may differ in size, frame rate and sound.
+- The review video is 8-bit SDR H.264 with a constant frame rate of at most 30 fps and a keyframe every 2 seconds. The first clip sets the frame size: at most 1080 pixels high and never upscaled. Clips of another shape get black bars.
+- HDR clips (HLG and PQ, e.g. from an iPhone) are tone-mapped to SDR. This needs an FFmpeg build with the `zscale` and `tonemap` filters; without them stitching still works, but HDR clips look washed out.
+- `segmentMap` lists where each clip starts and ends in the review video, and `contentBoxNormalized` where it lies between the black bars.
+- One stitch runs at a time, other projects wait in the queue. A 4K60 HDR clip takes about 1.5 times its own length on a laptop with Intel graphics.
+- The old review video stays playable until the new one is complete, and also after a failed or cancelled stitch. `isStale` tells that the clips have changed since. On Windows the stage `waiting_for_player_to_close` means that a player still has the old video open.
+- A stitch interrupted by a restart is reported as `failed` and has to be started again.
+
+**Native crop (Loupe)**
+
+| Parameter | Meaning |
+|---|---|
+| `videoTimeSec` | Time in the review video. |
+| `x`, `y`, `w`, `h` | Region as fractions of the review frame; default `0`, `0`, `1`, `1`. |
+| `maxOutputSize` | Longest side of the image, 64-2048, default `1024`. Smaller crops keep their native pixels. |
+| `format`, `quality` | `jpeg` (default) or `png`; JPEG quality 50-100, default `92`. |
+
+The headers `X-Studio-Source-Offset-Sec`, `X-Studio-Period-Number` and `X-Studio-Native-Crop-Rect` (`x,y,width,height` in source pixels) tell where the crop comes from. Status codes: `400` time after the end of the video, `404` no review video or the source clip is not on disk, `500` the frame cannot be decoded.
+
+Each crop decodes the source clip, which takes 1-2 seconds for 4K60 HDR on the same laptop. Request it when the video is paused, not during playback.
+
+**Settings**
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `STUDIO_PROJECTS_DIR` | `WORK_DIR/studio_projects`, or `./studio_projects` without `WORK_DIR` | One folder per project with `studio_project.json` and `match_review_1080p.mp4`. |
+| `STUDIO_ALLOWED_ORIGINS` | empty, CORS is off | Browser origins that may call the service, e.g. `http://localhost:5173,https://tta-frontend.vercel.app`. `*` is rejected. |
+| `STUDIO_MEDIA_TOKEN_TTL_SEC` | `14400` | Lifetime of media tokens, 60-86400 seconds. |
+
+Only one service process may use a projects folder, so run the server with a single worker.
+
+**From the terminal**
+
+```powershell
+# Create a project and stitch it; repeat --clip in playing order
+tta-video-analyzer studio-stitch --snapshot .\studio_snapshot.json `
+  --clip "1=D:\Матч\1-період.MOV" `
+  --clip "3=D:\Матч\3-період(ч-1).MOV" `
+  --clip "3=D:\Матч\3-період(ч-2).MOV"
+
+# Save a native crop of a moment of the review video
+tta-video-analyzer studio-crop --project-id "<projectId>" --time-sec 754.2 --box 0.4,0.4,0.2,0.2 --out .\crop.png
+```
+
+`studio-stitch` also takes `--match-id` with `--api-base-url` instead of `--snapshot`, and `--protocol-json` for a `parse-protocol` result. With the `--project-id` of an existing project it applies the given arguments to that project and stitches it again. The CLI can work next to a running server, but not on a project that the server is stitching. Exit codes: `0` success, `1` the stitch or the crop failed, `2` unusable input.
+
 ---
 
 ## Performance, Resilience & Gemini Configuration
@@ -690,11 +770,22 @@ uv pip compile pyproject.toml --extra yolo --extra onnx --python-version 3.12 --
   --generate-hashes --only-binary :all: --no-header -o requirements/yolo-onnx.txt
 ```
 
+For the [Match Studio workspace](#match-studio-workspace-277), mount the footage and a writable projects
+folder, and use the container paths in `localPath`:
+
+```powershell
+docker run --rm -p 127.0.0.1:8000:8000 --env-file .env `
+  -e STUDIO_PROJECTS_DIR=/studio `
+  -v "${PWD}\studio_projects:/studio" `
+  -v "D:\Матч:/videos:ro" `
+  tta-video-analyzer:dev
+```
+
 **Linux hosts:** the container user has UID/GID 10001 (not root), so bind-mounted output folders must be
 writable by it. Create them before `docker run`:
 
 ```bash
-mkdir -p output debug && sudo chown 10001:10001 output debug
+mkdir -p output debug studio_projects && sudo chown 10001:10001 output debug studio_projects
 ```
 
 ---
@@ -709,4 +800,4 @@ ruff check
 ruff format --check
 ```
 
-All automated tests are fully offline: Gemini, Roboflow and ffmpeg are replaced with mocks and fakes, so no API keys or network access are needed.
+All automated tests are fully offline: Gemini and Roboflow are replaced with mocks and fakes, so no API keys or network access are needed. FFmpeg is faked as well, except in `tests/test_studio_end_to_end.py`, which stitches tiny generated clips with the real FFmpeg and is skipped when `ffmpeg` or `ffprobe` is not on `PATH`.

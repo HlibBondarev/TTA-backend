@@ -1,0 +1,39 @@
+"""Failures of the Match Studio workspace; every message is safe to show to the caller."""
+
+from __future__ import annotations
+
+
+class StudioError(RuntimeError):
+    """Base class of Match Studio workspace failures."""
+
+
+class StudioProjectNotFoundError(StudioError):
+    """No project with this id is stored."""
+
+
+class StudioProjectBusyError(StudioError):
+    """The operation conflicts with a running stitch or with an open project file."""
+
+
+class StudioProjectStorageError(StudioError):
+    """The project file cannot be read or written."""
+
+
+class StudioNoClipsError(StudioError):
+    """The project has no period clips to stitch."""
+
+
+class StudioSourceMissingError(StudioError):
+    """A source clip is not on disk, e.g. because its drive is unplugged."""
+
+
+class StudioReviewNotReadyError(StudioError):
+    """The project has no stitched review video yet."""
+
+
+class StudioTimeRangeError(StudioError, ValueError):
+    """A time lies outside the stitched review video."""
+
+
+class StudioCropError(StudioError):
+    """A native crop could not be decoded or encoded."""

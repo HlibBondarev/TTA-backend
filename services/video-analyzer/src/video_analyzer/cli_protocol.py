@@ -5,21 +5,25 @@ from __future__ import annotations
 import argparse
 import base64
 import json
-import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
-from uuid import UUID
 
 from pydantic import ValidationError
 
+from video_analyzer.cli_support import (
+    FAILURE_EXIT_CODE,
+    USAGE_ERROR_EXIT_CODE,
+    add_env_file_argument,
+    add_studio_snapshot_arguments,
+    fail,
+    is_same_file,
+    load_studio_snapshot,
+    print_lines,
+)
 from video_analyzer.config import Settings
 from video_analyzer.schemas.draft import GeminiStageUsageDiagnostics
 from video_analyzer.schemas.request import MatchStudioSnapshot
-from video_analyzer.snapshot_source import (
-    SnapshotSourceError,
-    fetch_studio_snapshot,
-    load_studio_snapshot_file,
-)
+from video_analyzer.snapshot_source import SnapshotSourceError
 from video_analyzer.studio.protocol_image import (
     MAX_PROTOCOL_IMAGE_BYTES,
     ProtocolImage,
@@ -39,8 +43,6 @@ from video_analyzer.studio.protocol_models import (
 from video_analyzer.studio.protocol_parser import ProtocolParserError, build_protocol_parser
 
 PARSE_PROTOCOL_COMMAND: str = "parse-protocol"
-_PARSER_FAILURE_EXIT_CODE: int = 1
-_USAGE_ERROR_EXIT_CODE: int = 2
 _UNKNOWN = "?"
 _DEFAULT_ENV_FILE = ".env"
 
@@ -55,23 +57,7 @@ def add_parse_protocol_parser(subparsers: argparse._SubParsersAction) -> None:
         ),
     )
     cmd.add_argument("--image", required=True, help="Protocol photo or scan (JPEG, PNG or WebP).")
-    source = cmd.add_mutually_exclusive_group(required=True)
-    source.add_argument(
-        "--snapshot",
-        default=None,
-        help="Path to a MatchStudioSnapshot JSON file, i.e. a saved studio-snapshot response.",
-    )
-    source.add_argument(
-        "--match-id",
-        type=UUID,
-        default=None,
-        help="Fetch the studio snapshot of this match over HTTP.",
-    )
-    cmd.add_argument(
-        "--api-base-url",
-        default=None,
-        help="TTA .NET API base URL for the HTTP fetch (default: TTA_API_BASE_URL setting).",
-    )
+    add_studio_snapshot_arguments(cmd, required=True)
     cmd.add_argument(
         "--home-cap-color",
         choices=CAP_COLORS,
@@ -79,11 +65,7 @@ def add_parse_protocol_parser(subparsers: argparse._SubParsersAction) -> None:
         help="Cap color of the home team (default: detected from the team and player names).",
     )
     cmd.add_argument("--json-out", default=None, help="Optional path for the full JSON response.")
-    cmd.add_argument(
-        "--env-file",
-        default=None,
-        help="Path to .env configuration file (default: .env in current directory if present).",
-    )
+    add_env_file_argument(cmd)
 
 
 def run_parse_protocol(args: argparse.Namespace, settings: Settings) -> int:
@@ -101,16 +83,16 @@ def run_parse_protocol(args: argparse.Namespace, settings: Settings) -> int:
         json_out = _prepare_json_out(args)
         request = _build_request(args, settings)
     except (SnapshotSourceError, ProtocolImageError, OSError) as exc:
-        return _fail(str(exc), _USAGE_ERROR_EXIT_CODE)
+        return fail(str(exc), USAGE_ERROR_EXIT_CODE)
     except ValidationError as exc:
-        return _fail(f"invalid protocol request: {exc.errors()[0]['msg']}", _USAGE_ERROR_EXIT_CODE)
+        return fail(f"invalid protocol request: {exc.errors()[0]['msg']}", USAGE_ERROR_EXIT_CODE)
     try:
         response = build_protocol_parser(settings).parse(request)
     except ProtocolParserError as exc:
-        return _fail(str(exc), _PARSER_FAILURE_EXIT_CODE)
+        return fail(str(exc), FAILURE_EXIT_CODE)
     # Saved before anything is printed: the response is already paid for.
     exit_code = _write_json(json_out, response)
-    _print_lines(format_protocol_summary(response, request.studio_snapshot))
+    print_lines(format_protocol_summary(response, request.studio_snapshot))
     return exit_code
 
 
@@ -118,7 +100,7 @@ def _build_request(args: argparse.Namespace, settings: Settings) -> ProtocolPars
     """Check the free inputs first, so a bad path never costs an HTTP or Gemini request."""
     image = _load_image(Path(args.image))
     return ProtocolParseRequest(
-        studio_snapshot=_load_snapshot(args, settings),
+        studio_snapshot=load_studio_snapshot(args, settings),
         image_base64=base64.b64encode(image.data).decode("ascii"),
         image_mime_type=image.mime_type,
         home_cap_color_hint=args.home_cap_color,
@@ -136,23 +118,6 @@ def _load_image(path: Path) -> ProtocolImage:
     return verify_protocol_image(data)
 
 
-def _load_snapshot(args: argparse.Namespace, settings: Settings) -> MatchStudioSnapshot:
-    if args.snapshot is not None:
-        return load_studio_snapshot_file(Path(args.snapshot))
-    base_url = args.api_base_url or settings.tta_api_base_url
-    if not base_url:
-        raise SnapshotSourceError(
-            "--api-base-url (or TTA_API_BASE_URL) is required with --match-id."
-        )
-    return fetch_studio_snapshot(
-        base_url,
-        args.match_id,
-        timeout_sec=settings.tta_api_timeout_sec,
-        api_key=settings.internal_api_key.strip() or None,
-        allow_insecure_http=settings.tta_api_allow_insecure_http,
-    )
-
-
 def _prepare_json_out(args: argparse.Namespace) -> Path | None:
     """Resolve ``--json-out`` before the paid request.
 
@@ -167,14 +132,10 @@ def _prepare_json_out(args: argparse.Namespace) -> Path | None:
     # The settings loader strips --env-file, so the loaded file is the one to protect.
     env_file = (args.env_file or "").strip() or _DEFAULT_ENV_FILE
     inputs = [args.image, args.snapshot, env_file]
-    if destination.exists() and any(_is_same_file(destination, name) for name in inputs):
+    if any(is_same_file(destination, name) for name in inputs):
         raise FileExistsError(f"--json-out must not overwrite an input file: {destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)
     return destination
-
-
-def _is_same_file(destination: Path, name: str | None) -> bool:
-    return name is not None and Path(name).exists() and destination.samefile(name)
 
 
 def _write_json(destination: Path | None, response: ProtocolParseResponse) -> int:
@@ -184,29 +145,9 @@ def _write_json(destination: Path | None, response: ProtocolParseResponse) -> in
     try:
         destination.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     except OSError as exc:
-        return _fail(f"cannot write the protocol JSON: {exc}", _USAGE_ERROR_EXIT_CODE)
-    _print_lines([f"Protocol JSON written to {destination}"])
+        return fail(f"cannot write the protocol JSON: {exc}", USAGE_ERROR_EXIT_CODE)
+    print_lines([f"Protocol JSON written to {destination}"])
     return 0
-
-
-def _fail(message: str, exit_code: int) -> int:
-    print(f"Error: {_encodable(message, sys.stderr.encoding)}", file=sys.stderr)
-    return exit_code
-
-
-def _print_lines(lines: Iterable[str]) -> None:
-    for line in lines:
-        print(_encodable(line, sys.stdout.encoding))
-
-
-def _encodable(text: str, encoding: str | None) -> str:
-    """Replace characters the stream cannot encode.
-
-    The summary contains Cyrillic codes and names, and a redirected Windows stream uses a legacy
-    code page: without this the output of an already paid request would be lost to an exception.
-    """
-    codec = encoding or "utf-8"
-    return text.encode(codec, errors="replace").decode(codec)
 
 
 # --------------------------------------------------------------------- summary
