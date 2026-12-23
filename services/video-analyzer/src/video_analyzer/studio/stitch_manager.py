@@ -43,8 +43,8 @@ class StudioStitchManager(StudioJobManager):
 
         Raises:
             StudioNoClipsError: The project has no clips.
-            StudioProjectBusyError: The project is already stitched or analysed, or the service
-                is stopping.
+            StudioProjectBusyError: The project is already stitched or analysed, the service is
+                stopping, or a source clip lies in a temp folder of the service.
             StudioProjectNotFoundError: The project does not exist.
             StudioProjectStorageError: The project cannot be read or written.
             StudioSourceMissingError: A source file does not exist.

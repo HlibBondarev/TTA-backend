@@ -300,7 +300,7 @@ def test_an_active_analysis_locks_the_project_until_it_is_cancelled(
         client.delete(url),
     ]
     allowed = client.patch(url, json={"notes": "allowed"})
-    gate.open_soon()
+    gate.open_when_cancelled()
     cancelled = client.delete(f"{url}/analyze")
 
     assert [response.status_code for response in conflicts] == [409] * 4
@@ -318,7 +318,7 @@ def test_stopping_the_service_interrupts_the_analysis(tmp_path: Path, studio: Fa
     with TestClient(_app(tmp_path, studio.settings, studio.services()), headers=KEY) as client:
         client.post(f"{PROJECTS}/{project_id}/analyze")
         gate.wait_until_reached()
-        gate.open_soon()
+        gate.open_when_cancelled()
 
     state = studio.store.get(project_id).analysis_state
     assert (state.status, state.error_message) == ("failed", INTERRUPTED_ANALYSIS_MESSAGE)

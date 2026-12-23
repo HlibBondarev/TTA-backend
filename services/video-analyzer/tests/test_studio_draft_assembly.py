@@ -260,6 +260,31 @@ def test_the_video_adds_who_earned_a_penalty_and_who_saved_it() -> None:
     assert earned.event.normalized_match_time_sec == 100
 
 
+def test_boxes_from_before_the_whistle_keep_their_own_time() -> None:
+    match, periods = aligned([(1, "6:20", "white", 6, "П"), (1, "6:20", "blue", 8, "НР")])
+    foul_sec, throw_sec = 100.0, 112.0
+    for index, seen_sec in enumerate((foul_sec, throw_sec)):
+        event = physical(
+            PhysicalAction.PENALTY_FOUL if index == 0 else PhysicalAction.PENALTY_SAVED,
+            "white" if index == 0 else "blue",
+            seen_sec,
+        )
+        # The referee whistles half a second after the foul.
+        time_sec = seen_sec + (0.5 if index == 0 else 0.0)
+        match.rows[index] = replace(match.rows[index], video_time_sec=time_sec, event=event)
+
+    entries = assemble(match, periods)
+
+    for name, side in ((wp.PENALTY_COMMITTED, "home"), (wp.PENALTY_EARNED, "guest")):
+        foul = only(entries, name, side)
+        assert foul.event.video_time_sec == foul_sec + 0.5
+        assert foul.evidence.actor_time_sec == foul_sec
+    for name, side in ((wp.PENALTY_MISSED, "guest"), (wp.SAVE, "home")):
+        throw = only(entries, name, side)
+        assert throw.event.video_time_sec == throw_sec
+        assert throw.evidence.actor_time_sec is None
+
+
 def test_a_row_without_a_team_is_left_out_with_a_warning() -> None:
     match, periods = aligned(
         [(1, "7:10", None, None, "ТА"), (1, "5:00", "white", 2, "Г")], without=[0]
@@ -539,7 +564,66 @@ def test_a_period_without_a_recording_lies_between_its_neighbours() -> None:
 
     times = times_outside_video(_placed(rows, [None, None]), periods, [])
 
-    assert times == pytest.approx({0: 0.001, 1: 200.001})
+    assert times == pytest.approx({0: -0.001, 1: 199.999})
+
+
+@pytest.mark.parametrize(
+    ("recorded", "row_periods", "times", "expected"),
+    [
+        # The first recording begins with an event of its period.
+        ([(2, 300.0)], [1, 1, 2], [None, None, 0.0], {0: -0.002, 1: -0.001}),
+        ([(1, 200.0), (3, 300.0)], [1, 2, 3], [90.0, None, 200.0], {1: 199.999}),
+        ([(1, 200.0)], [1, 1], [None, 0.0], {0: -0.001}),
+        # The last recording ends with an event of its period.
+        ([(1, 200.0)], [1, 1, 1], [200.0, None, None], {1: 200.001, 2: 200.002}),
+        ([(1, 200.0)], [1, 2], [200.0, None], {1: 200.001}),
+        # A recording ends with an event, and there is still one before the next recording.
+        ([(1, 200.0), (3, 300.0)], [1, 2, 3], [200.0, None, 260.0], {1: 200.001}),
+        ([(1, 200.0), (2, 300.0)], [1, 1, 2], [200.0, None, 260.0], {1: 200.001}),
+    ],
+)
+def test_missing_events_stay_in_order_at_the_edges_of_a_recording(
+    recorded: list[tuple[int, float]],
+    row_periods: list[int],
+    times: list[float | None],
+    expected: dict[int, float],
+) -> None:
+    rows = [
+        (period, f"{7 - index}:00", "white", 2, "В") for index, period in enumerate(row_periods)
+    ]
+    shown = [time_sec for time_sec in times if time_sec is not None]
+
+    missing = times_outside_video(_placed(rows, times), match_periods(*recorded), shown)
+
+    assert missing == pytest.approx(expected)
+    in_match_order = [missing.get(index, time_sec) for index, time_sec in enumerate(times)]
+    assert all(first < second for first, second in pairwise(in_match_order))
+
+
+def test_missing_events_come_after_everything_that_the_video_shows() -> None:
+    periods = match_periods((1, 200.0))
+    rows = [
+        (1, "5:00", "white", 2, "В"),
+        (1, "0:10", "white", 4, "В"),
+        (2, "7:00", "blue", 3, "В"),
+    ]
+
+    # The last thing in the video is an action that no protocol contains.
+    times = times_outside_video(_placed(rows, [90.0, None, None]), periods, [90.0, 200.0])
+
+    assert times == pytest.approx({1: 200.001, 2: 200.002})
+
+
+def test_a_period_that_nobody_recorded_comes_before_the_first_event_of_the_video() -> None:
+    rows = [(1, "7:10", "white", 2, "В"), (2, "8:00", "blue", 3, "В")]
+    match = AlignedMatch(rows=_placed(rows, [None, 0.0]), events=[], anchors=[])
+
+    missing, first = assemble(match, match_periods((2, 600.0)))
+
+    assert (missing.event.protocol_row_index, first.event.protocol_row_index) == (0, 1)
+    assert (missing.event.video_time_sec, first.event.video_time_sec) == (None, 0.0)
+    assert first.event.event_timestamp == VIDEO_START
+    assert missing.event.event_timestamp < VIDEO_START
 
 
 def test_a_draft_event_can_be_judged_like_a_single_team_event() -> None:

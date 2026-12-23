@@ -197,7 +197,9 @@ class FakeVision(BaseDualPass1Analyzer):
             white_attack_direction=direction or "unknown",
             physical_events=_inside(self.events, chunk),
             time_anchors=_inside(self.anchors, chunk),
-            token_usage=GeminiTokenUsage(call_count=1, prompt_tokens=1000, total_tokens=1000),
+            token_usage=GeminiTokenUsage(
+                call_count=1, prompt_tokens=1000, candidates_tokens=0, total_tokens=1000
+            ),
         )
 
 
@@ -215,6 +217,8 @@ class FakeAnalysisFFmpeg(FakeFFmpeg):
     def __init__(self) -> None:
         super().__init__()
         self.windows: list[float] = []
+        # Tells the latest analysis to stop.
+        self.cancel_event = threading.Event()
 
     def create_pass1_chunks(
         self,
@@ -227,6 +231,7 @@ class FakeAnalysisFFmpeg(FakeFFmpeg):
         **options: Any,
     ) -> list[VideoChunk]:
         self.chunk_sources = [video_path]
+        self.cancel_event = cancel_event
         windows = FFmpegClient.compute_chunk_windows(
             probe.duration_sec, chunk_duration_sec, overlap_sec
         )

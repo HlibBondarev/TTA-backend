@@ -41,7 +41,7 @@ from video_analyzer.studio.draft_models import (
     StudioActorEvidence,
     StudioEventEvidence,
 )
-from video_analyzer.studio.loupe import MAX_WAITING_CROPS, StudioLoupe
+from video_analyzer.studio.loupe import StudioLoupe
 from video_analyzer.studio.native_crops import NativeCropSelector
 from video_analyzer.studio.project_files import crop_sheet_name
 from video_analyzer.studio.project_models import StudioSegmentMap
@@ -118,9 +118,16 @@ class DualPass2:
         self._ffmpeg = ffmpeg
         self._create_detector = create_detector
         self._create_resolvers = create_resolvers
-        # Every thread of Pass 2 cuts crops, and the Loupe turns away whoever finds no place.
-        needed = settings.pass2_phase_a_max_concurrency - MAX_WAITING_CROPS
-        self._loupe = StudioLoupe(ffmpeg, max(settings.ffmpeg_extraction_max_concurrency, needed))
+        # The windows of the review video and the crops of the source clips share the decoders.
+        decoders = settings.ffmpeg_extraction_max_concurrency
+        self._decoder_slots = threading.BoundedSemaphore(decoders)
+        self._loupe = StudioLoupe(
+            ffmpeg,
+            decoders,
+            # Every thread of Pass 2 cuts crops, and the Loupe turns away whoever finds no place.
+            max_waiting_crops=settings.pass2_phase_a_max_concurrency,
+            decoder_slots=self._decoder_slots,
+        )
 
     @cached_property
     def _detector(self) -> BaseObjectDetector:
@@ -140,14 +147,16 @@ class DualPass2:
         return None
 
     def load(self) -> None:
-        """Load the detector and the resolvers, so that wrong settings fail before paid calls.
+        """Load the detector and check the resolver, so that wrong settings fail before paid calls.
 
         Raises:
             RuntimeError: A model or its library is missing.
             ValueError: The settings name an unknown provider.
         """
         self._detector.warmup()
-        _ = self._resolvers
+        resolver = self._resolvers[0]
+        if resolver is not None:
+            resolver.ensure_available()
 
     def detector_info(self) -> dict[str, str]:
         """Return the provider and the model of the object detector."""
@@ -180,7 +189,12 @@ class DualPass2:
     def _orchestrator(self, job: DualPass2Job) -> VideoAnalysisOrchestrator:
         crop_selector = NativeCropSelector(self._loupe, job.segment_map, job.cancel_event)
         orchestrator, _ = assemble_replay_orchestrator(
-            self._settings, self._ffmpeg, self._detector, self._resolvers, crop_selector
+            self._settings,
+            self._ffmpeg,
+            self._detector,
+            self._resolvers,
+            crop_selector,
+            self._decoder_slots,
         )
         return orchestrator
 

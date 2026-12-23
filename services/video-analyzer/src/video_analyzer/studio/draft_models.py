@@ -21,6 +21,7 @@ from video_analyzer.schemas.draft import (
     CamelCaseModel,
     DraftPlayerPresence,
     DraftTimeAnchor,
+    GeminiStageUsageDiagnostics,
     GeminiUsageDiagnostics,
     ModelMetadata,
     VideoMetadata,
@@ -211,6 +212,9 @@ class StudioDraftDiagnostics(CamelCaseModel):
     attribution_warnings: list[str] = Field(default_factory=list)
     timings_sec: dict[str, float] = Field(default_factory=dict)
     gemini_usage: GeminiUsageDiagnostics = Field(default_factory=GeminiUsageDiagnostics)
+    # What ``gemini_usage.pass2`` adds up: Pass 2 and every rescan, each with its own model and at
+    # its own price. The settings may change in between.
+    pass2_runs: list[GeminiStageUsageDiagnostics] = Field(default_factory=list)
 
     def with_attribution(self, events: Sequence[StudioDraftEvent], warnings: list[str]) -> Self:
         """Return a copy that tells the result of a new attribution."""
@@ -252,6 +256,13 @@ class StudioAnalysisDraft(CamelCaseModel):
     # Roster fouls of the protocol without a row; the reviewer has to find them.
     unplaced_roster_hints: list[ProtocolUnplacedRosterHint] = Field(default_factory=list)
     diagnostics: StudioDraftDiagnostics = Field(default_factory=StudioDraftDiagnostics)
+
+
+class StudioDraftVersion(CamelCaseModel):
+    """Tells which draft a file holds, and which revision of it, without a look at its events."""
+
+    draft_id: UUID
+    revision: int = Field(ge=1)
 
 
 # --------------------------------------------------------------------- evidence
@@ -315,7 +326,11 @@ class StudioEventEvidence(CamelCaseModel):
 
 
 class StudioAnalysisEvidence(CamelCaseModel):
-    """Evidence of all events of one draft, as stored in ``analysis_evidence.json``."""
+    """Evidence of all events of one draft.
+
+    Every revision of a draft has a file of its own:
+    ``analysis_evidence.<draftId>.r<revision>.json``.
+    """
 
     schema_version: Literal["1.0"] = DRAFT_SCHEMA_VERSION
     draft_id: UUID

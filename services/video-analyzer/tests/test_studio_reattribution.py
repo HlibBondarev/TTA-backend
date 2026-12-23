@@ -22,6 +22,7 @@ from tests.studio_analysis_support import (
     FakeCapResolver,
     FakeDetector,
     FakeVision,
+    app_settings,
     film,
     open_play_vision,
     period_map,
@@ -50,6 +51,7 @@ from video_analyzer.studio.errors import (
     StudioProjectBusyError,
     StudioProjectStorageError,
 )
+from video_analyzer.studio.project_files import evidence_name
 from video_analyzer.studio.project_models import (
     StudioPeriodGoalkeepers,
     StudioProject,
@@ -255,7 +257,7 @@ def test_a_whole_match_is_updated_at_once(open_play: Analysed) -> None:
         events.append(event)
         known.append(evidence.events[index % 2].model_copy(update={"event_id": event.id}))
     draft.events, evidence.events = events, known
-    analyses.save_revision(draft, evidence)
+    analyses.save_revision(draft, evidence, open_play.studio.store.get(project_id))
     everybody = [
         presence(lineup_id(side, number), 40.0 * part, 40.0 * (part + 1))
         for side in (1, 2)
@@ -301,6 +303,47 @@ def test_a_rescan_only_reads_the_open_events(open_play: Analysed) -> None:
     assert usage.pass2.usage.call_count == 3
     assert usage.pass1 == open_play.draft.diagnostics.gemini_usage.pass1
     assert usage.total.call_count == open_play.draft.diagnostics.gemini_usage.total.call_count + 1
+
+
+def test_every_rescan_keeps_the_price_of_its_own_model(open_play: Analysed) -> None:
+    studio = open_play.studio
+    analysis = open_play.draft.diagnostics
+    studio.resolver.caps["white"] = None  # The event stays open, so it is read again each time.
+    presences = water(*SIX_WITHOUT_SEVEN)
+
+    def rescan_with(model: str, input_price: float, output_price: float) -> StudioAnalysisDraft:
+        prices = {model: {"input": input_price, "output": output_price}}
+        studio.settings = app_settings(
+            gemini_pass2_model=model, gemini_model_pricing_usd_per_1m=prices
+        )
+        studio.manager.shutdown()
+        studio.manager = studio.build_manager(studio.analyses)
+        return open_play.reattribute(presences=presences, rescan_unresolved_crops=True)
+
+    rescan_with("expensive-model", 100.0, 1000.0)
+    diagnostics = rescan_with("cheap-model", 10.0, 200.0).diagnostics
+
+    # Every call has 500 tokens of input and 20 of output.
+    runs = diagnostics.pass2_runs
+    assert [(run.model, run.usage.call_count) for run in runs] == [
+        (analysis.gemini_usage.pass2.model, 2),
+        ("expensive-model", 1),
+        ("cheap-model", 1),
+    ]
+    assert runs[0] == analysis.gemini_usage.pass2
+    costs = [run.estimated_cost.total_cost_usd for run in runs if run.estimated_cost is not None]
+    assert costs[1:] == pytest.approx([0.05 + 0.02, 0.005 + 0.004])
+    usage, before = diagnostics.gemini_usage, analysis.gemini_usage
+    assert (usage.pass2.model, usage.pass2.usage.call_count) == ("cheap-model", 4)
+    assert usage.pass2.estimated_cost is not None
+    assert usage.pass2.estimated_cost.total_cost_usd == pytest.approx(sum(costs))
+    assert usage.pass1 == before.pass1
+    assert usage.estimated_cost is not None
+    assert before.estimated_cost is not None
+    assert before.estimated_cost.total_cost_usd is not None
+    assert usage.estimated_cost.total_cost_usd == pytest.approx(
+        before.estimated_cost.total_cost_usd + sum(costs[1:])
+    )
 
 
 def test_a_corrected_presence_restores_the_first_reading(open_play: Analysed) -> None:
@@ -386,7 +429,7 @@ def test_after_a_color_retry_the_second_sheet_is_read(open_play: Analysed) -> No
     first.with_name(f"{event.id}_retry.jpg").write_bytes(second)
     next(e for e in draft.events if e.id == event.id).has_retry_crop_sheet = True
     next(e for e in evidence.events if e.event_id == event.id).is_color_retry = True
-    studio.analyses.save_revision(draft, evidence)
+    studio.analyses.save_revision(draft, evidence, studio.store.get(open_play.project_id))
     studio.resolver.caps["white"] = 4
 
     updated = open_play.reattribute(
@@ -459,11 +502,23 @@ def _definitions_without(*removed: UUID) -> list[dict[str, Any]]:
     ]
 
 
+def _with_swapped_teams() -> dict[str, Any]:
+    """The same match after somebody has noticed that home and guest were mixed up."""
+    match = studio_payload()
+    teams = {"home": match["teams"]["guest"], "guest": match["teams"]["home"]}
+    return match | {
+        "teams": teams,
+        "homeLineup": match["guestLineup"],
+        "guestLineup": match["homeLineup"],
+    }
+
+
 @pytest.mark.parametrize(
     "patch",
     [
         {"mode": "single_team", "single_team_side": "home"},
         {"studio_snapshot": studio_payload(eventDefinitions=_definitions_without(wp.STEAL))},
+        {"studio_snapshot": _with_swapped_teams()},
     ],
 )
 def test_a_draft_of_another_match_setup_is_refused(
@@ -491,9 +546,10 @@ def test_a_stale_draft_can_still_be_updated(open_play: Analysed) -> None:
     assert open_play.studio.store.get(open_play.project_id).analysis_state.is_stale
 
 
-def test_evidence_of_another_draft_is_refused(open_play: Analysed) -> None:
-    crops = open_play.studio.analyses.crop_sheet(open_play.project_id, open_play.draft.events[0].id)
-    (crops.parent / "analysis_evidence.json").unlink()
+def test_a_draft_without_its_evidence_is_refused(open_play: Analysed) -> None:
+    draft = open_play.draft
+    sheet = open_play.studio.analyses.crop_sheet(open_play.project_id, draft.events[0].id)
+    sheet.with_name(evidence_name(draft.draft_id, draft.revision)).unlink()
 
     with pytest.raises(StudioProjectStorageError, match="analyze the project again"):
         open_play.reattribute()
@@ -519,6 +575,29 @@ def test_a_draft_changed_by_another_process_is_not_overwritten(
 
     assert read(open_play.project_id)[0].revision == open_play.draft.revision + 1
     other_process.shutdown()
+
+
+def test_players_changed_during_a_rescan_are_not_overlooked(
+    open_play: Analysed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    studio, project_id = open_play.studio, open_play.project_id
+    before = studio.analyses.draft_with_evidence(project_id)
+    newest = water(2, 3, 4, 5, 6, 7, 13)
+    presences = water(*SIX_WITHOUT_SEVEN)
+    resolve = studio.resolver.resolve
+
+    def change_players(*args: Any, **options: Any) -> Any:
+        studio.store.patch(project_id, StudioProjectPatchRequest(presences=newest))
+        return resolve(*args, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(studio.resolver, "resolve", change_players)
+        with pytest.raises(StudioProjectBusyError, match="players .* changed in the meantime"):
+            open_play.reattribute(presences=presences, rescan_unresolved_crops=True)
+
+    assert studio.analyses.draft_with_evidence(project_id) == before
+    assert studio.store.get(project_id).presences == newest
+    assert only(open_play.reattribute(), wp.STEAL).match_lineup_id == lineup_id(1, 7)
 
 
 # --------------------------------------------------------------------- one team only

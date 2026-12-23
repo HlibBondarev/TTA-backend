@@ -177,9 +177,9 @@ A Match Studio project lives on the local disk of the service: the match snapsho
 | `GET /v1/studio/projects` | Short summaries, the latest change first. |
 | `GET /v1/studio/projects/{projectId}` | The whole project, including `stitchState` with the progress and the `segmentMap`, and `analysisState`. |
 | `PATCH /v1/studio/projects/{projectId}` | Changes only the fields in the body; `null` clears `protocol`, `notes`, `singleTeamSide` and the captains. `409` for `periodClips` during a stitch. |
-| `DELETE /v1/studio/projects/{projectId}` | `204`. Deletes the project with its review video and its analysis, never the source clips. `409` during a stitch or an analysis, while a player keeps the video open (Windows), or if somebody stored other files in the project folder. |
-| `POST /v1/studio/projects/{projectId}/stitch` | `202`. `400` without clips or with a missing source file, `409` during a stitch or an analysis. |
-| `DELETE /v1/studio/projects/{projectId}/stitch` | `204`. Cancels the stitch, if there is one. `409` if the stitch was started with `studio-stitch`: stop it there. |
+| `DELETE /v1/studio/projects/{projectId}` | `204`. Deletes the project with its review video and its analysis, never the source clips. `409` during a stitch or an analysis, while a player keeps the video open (Windows), or if the project folder contains other files, e.g. a source clip. |
+| `POST /v1/studio/projects/{projectId}/stitch` | `202`. `400` without clips or with a missing source file, `409` during a stitch or an analysis, or if a source clip lies in `_stitch_tmp` or `_analysis_tmp` of the project, which the service empties. |
+| `DELETE /v1/studio/projects/{projectId}/stitch` | `204`. Cancels the stitch, if there is one. `409` if it was started with `studio-stitch` (stop it there), if it has not stopped within 10 seconds, or if it was completed in that very moment. |
 | `POST /v1/studio/projects/{projectId}/media-token` | `token` and `expiresAt` for the media endpoints: the two below and the crop sheets of the [analysis](#dual-team-analysis-279). |
 | `GET /v1/studio/projects/{projectId}/review-video` | The MP4 file, with `Range` support (`206`, `416`). `404` before the first stitch. |
 | `GET /v1/studio/projects/{projectId}/native-crop` | A JPEG or PNG crop of the original frame. |
@@ -256,10 +256,10 @@ Analyzes the review video of a [Match Studio project](#match-studio-workspace-27
 
 | Endpoint | Result |
 |---|---|
-| `POST /v1/studio/projects/{projectId}/analyze` | `202`. Queues the analysis; `analysisState` of the project shows the progress. `409` without a review video, or during a stitch, an analysis or a re-attribution. `503` if an API key is missing. |
-| `DELETE /v1/studio/projects/{projectId}/analyze` | `204`. Cancels the analysis, if there is one; the previous draft stays. `409` if it was started with `studio-analyze`, or if it has not stopped within 10 seconds. |
+| `POST /v1/studio/projects/{projectId}/analyze` | `202`. Queues the analysis; `analysisState` of the project shows the progress. `409` without a review video, during a stitch, an analysis or a re-attribution, or if a source clip lies in a temp folder as above. `503` if an API key is missing. |
+| `DELETE /v1/studio/projects/{projectId}/analyze` | `204`. Cancels the analysis, if there is one; the previous draft stays. `409` if it was started with `studio-analyze`, if it has not stopped within 10 seconds, or if its draft was saved in that very moment. |
 | `GET /v1/studio/projects/{projectId}/draft` | The draft with the events of both teams. `404` before the first analysis. |
-| `POST /v1/studio/projects/{projectId}/reattribute` | `200` with the updated draft. `404` without a draft, `409` during an analysis or if the draft does not fit the project any more. |
+| `POST /v1/studio/projects/{projectId}/reattribute` | `200` with the updated draft. `404` without a draft, `409` during an analysis, if the players were changed meanwhile, or if the draft does not fit the project any more. |
 | `GET /v1/studio/projects/{projectId}/events/{eventId}/crop-sheet` | JPEG with the numbered cap crops of the player, for `<img>` with `?token=...`. `?retry=true` returns the crops of the second player that was tried. `404` if there are none, see `hasCropSheet` and `hasRetryCropSheet`. |
 
 The body of `/analyze` is optional, and so are its fields:
@@ -316,14 +316,17 @@ Without a protocol the draft only has the events that were seen, and doubtful go
 
 The fields in the body are saved in the project first, as with `PATCH`; the whole body is optional. Then all events are attributed again from the stored cap readings. This takes a fraction of a second, costs nothing and never opens a video. Every call increments the `revision` of the draft.
 
-With `rescanUnresolvedCrops` the cap resolver also reads the saved crops again (paid Gemini requests), with only the players in mind who were in the water. It skips events of the protocol and events whose stored reading already names one of these players with confidence. Both readings are kept, so the first one counts again if a presence is corrected later. Crops that cannot be read are listed in `diagnostics.attributionWarnings`.
+With `rescanUnresolvedCrops` the cap resolver also reads the saved crops again (paid Gemini requests), with only the players in mind who were in the water. It skips events of the protocol and events whose stored reading already names one of these players with confidence. Both readings are kept, so the first one counts again if a presence is corrected later. Crops that cannot be read are listed in `diagnostics.attributionWarnings`. If somebody changes the presences, the goalkeepers or the captains while the crops are read, the draft stays as it is and the answer is `409`: send the request again.
+
+`diagnostics.geminiUsage` adds the requests of every rescan to those of the analysis. `diagnostics.pass2Runs` lists them one by one, each with its own model and the price at that time.
 
 **Good to know**
 
-- `analysisState.isStale` tells that the protocol, the match data, the team mode or the review video have changed since the analysis. The draft can still be read and re-attributed; only another team mode or missing event definitions need a new analysis (`409`).
+- `analysisState.isStale` tells that the protocol, the match data, the team mode or the review video have changed since the analysis. The draft can still be read and re-attributed; only another team mode, other teams or missing event definitions need a new analysis (`409`).
 - One analysis runs at a time, other projects wait in the queue. Presences, goalkeepers and captains can be entered meanwhile and are used at the end.
 - A running Gemini request cannot be interrupted. Cancelling may therefore answer `409` first; the state becomes `cancelled` when the answer has arrived.
 - An analysis interrupted by a restart is reported as `failed` and has to be started again. The previous draft stays.
+- A new draft or revision replaces the old one only when everything that belongs to it is saved. If the drive is full, for example, the old one stays in use.
 - API keys never appear in the error messages or the logs.
 
 **From the terminal**
@@ -336,7 +339,7 @@ tta-video-analyzer studio-analyze --project-id "<projectId>" --period1-home-defe
 tta-video-analyzer studio-reattribute --project-id "<projectId>" --presences-json .\presences.json --rescan-unresolved-crops
 ```
 
-`studio-analyze` also takes `--skip-pass2` and `--home-cap-color`; Ctrl+C cancels it. Both commands accept `--projects-dir` and `--env-file`, print a summary, and refuse a `--json-out` inside the project folder or over a source clip. Exit codes: `0` success, `1` the analysis failed or was cancelled, `2` unusable input or a missing API key.
+`studio-analyze` also takes `--skip-pass2` and `--home-cap-color`; Ctrl+C cancels it. Both commands accept `--projects-dir` and `--env-file`, print a summary, and refuse a `--json-out` inside the project folder, over a source clip, or over a clip that the current review video was made of. Exit codes: `0` success, `1` the analysis failed or was cancelled, `2` unusable input or a missing API key.
 
 ---
 
@@ -391,7 +394,7 @@ All values are environment variables (see `.env.example`). Defaults target a sin
 
 **Pass 1 transcode speed.** The mezzanine filter is `fps=...,scale=...` (decimate first, then downscale): on a 4K 30 fps HEVC clip, scaling every frame before dropping ~93% of them was about 4x slower. At 2 fps the encoder is never the bottleneck, so the cost is dominated by decoding the 4K source; on the 4-minute Clip 1 the mezzanine takes about 60 s on a laptop with only an Intel iGPU (QSV is picked after NVENC fails).
 
-**Pass 2 memory.** Each concurrent 4K decoder holds roughly 1-1.7 GB with default threading and hardware surface pools, so they are throttled by their own semaphore (`FFMPEG_EXTRACTION_MAX_CONCURRENCY`) rather than by `PASS2_PHASE_A_MAX_CONCURRENCY`, which can stay higher to overlap remote detector latency. With the defaults (2 decoders, 2 threads each, software decode) the 14-window Clip 1 benchmark peaks at about 1.2 GB for Python plus all ffmpeg processes (previously about 7 GB) with the same wall-clock time. Raw frames are read one at a time into a single reusable buffer, downscaled immediately, and only compact JPEG copies of native frames are kept until Phase A for that event finishes. Events are processed in batches of `PASS2_BATCH_SIZE`: Phase A and Phase B run per batch and each cap-crop bundle (crops plus contact sheet) is released as soon as its cap number is resolved, so peak crop memory is bounded by the batch size instead of the match length.
+**Pass 2 memory.** Each concurrent 4K decoder holds roughly 1-1.7 GB with default threading and hardware surface pools, so they are throttled by their own semaphore (`FFMPEG_EXTRACTION_MAX_CONCURRENCY`) rather than by `PASS2_PHASE_A_MAX_CONCURRENCY`, which can stay higher to overlap remote detector latency. An analysis of Match Studio shares this limit between the windows of the review video and the crops of the original clips. With the defaults (2 decoders, 2 threads each, software decode) the 14-window Clip 1 benchmark peaks at about 1.2 GB for Python plus all ffmpeg processes (previously about 7 GB) with the same wall-clock time. Raw frames are read one at a time into a single reusable buffer, downscaled immediately, and only compact JPEG copies of native frames are kept until Phase A for that event finishes. Events are processed in batches of `PASS2_BATCH_SIZE`: Phase A and Phase B run per batch and each cap-crop bundle (crops plus contact sheet) is released as soon as its cap number is resolved, so peak crop memory is bounded by the batch size instead of the match length.
 
 **Error handling (shared by Pass 1 and Pass 2).**
 - Transient failures (HTTP 500/502/503/504, timeouts) and short per-minute `429`s (`retryDelay <= 60 s`, honoring the server delay) are retried with jittered exponential backoff.

@@ -70,7 +70,7 @@ class StudioAnalysisManager(StudioJobManager):
         Raises:
             StudioAnalysisUnavailableError: The service lacks the settings for an analysis.
             StudioProjectBusyError: The project is stitched, analysed or re-attributed right now,
-                or the service is stopping.
+                the service is stopping, or a source clip lies in a temp folder of the service.
             StudioProjectNotFoundError: The project does not exist.
             StudioProjectStorageError: The project cannot be read or written.
             StudioReviewNotReadyError: The project has no review video.
@@ -126,23 +126,25 @@ class StudioAnalysisManager(StudioJobManager):
         if review_video is None:
             raise StudioReviewNotReadyError(_NO_REVIEW_VIDEO)
         with self._analyses.work_dir(project_id) as work_dir:
-            result = self._analyzer.analyze(
-                StudioAnalysisJob(
-                    project=project,
-                    request=request,
-                    review_video=review_video,
-                    work_dir=work_dir,
-                    cancel_event=cancel_event,
-                    on_progress=partial(self._save_progress, project_id),
-                    latest_project=partial(self._store.get, project_id),
+            job = StudioAnalysisJob(
+                project=project,
+                request=request,
+                review_video=review_video,
+                work_dir=work_dir,
+                cancel_event=cancel_event,
+                on_progress=partial(self._save_progress, project_id),
+            )
+            findings = self._analyzer.analyze(job)
+            # A change of the players has to wait until the draft that needs them is saved.
+            with self._store.locked():
+                result = self._analyzer.attribute(job, findings, self._store.get(project_id))
+                self._analyses.publish(
+                    result.draft,
+                    result.evidence,
+                    job.crop_sheets,
+                    partial(_mark_completed, analysed=project),
+                    cancel_event,
                 )
-            )
-            self._analyses.publish(
-                result.draft,
-                result.evidence,
-                result.crop_sheets,
-                partial(_mark_completed, analysed=project),
-            )
 
     def _redact(self, text: str) -> str:
         return self._analyzer.redact(text)

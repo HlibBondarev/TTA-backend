@@ -359,7 +359,7 @@ def run_studio_crop(args: argparse.Namespace, settings: Settings) -> int:
         request = _build_crop_request(args)
         project = store.get(args.project_id)
         segment_map = _stitched_segment_map(project)
-        destination = _prepare_destination(args.out, store, project, segment_map)
+        destination = _prepare_destination(args.out, store, project)
         started = time.perf_counter()
         crop = loupe.crop(segment_map, request)
         elapsed_ms = (time.perf_counter() - started) * _MILLISECONDS_PER_SECOND
@@ -402,9 +402,7 @@ def _stitched_segment_map(project: StudioProject) -> StudioSegmentMap:
     return segment_map
 
 
-def _prepare_destination(
-    out: str, store: StudioProjectStore, project: StudioProject, segment_map: StudioSegmentMap
-) -> Path:
+def _prepare_destination(out: str, store: StudioProjectStore, project: StudioProject) -> Path:
     """Resolve ``--out``, which must never overwrite the original footage or the project.
 
     Raises:
@@ -413,10 +411,7 @@ def _prepare_destination(
     destination = Path(out).resolve()
     if destination.is_dir():
         raise IsADirectoryError(f"--out is a directory: {destination}")
-    # The clips may have changed since the last stitch.
-    sources = {segment.source_path for segment in segment_map.segments}
-    sources |= {clip.local_path for clip in project.period_clips}
-    if any(is_same_file(destination, source) for source in sources):
+    if any(is_same_file(destination, source) for source in project.source_paths):
         raise FileExistsError(f"--out must not overwrite a source clip: {destination}")
     if destination.is_relative_to(store.project_dir(project.project_id)):
         raise FileExistsError(f"--out must not be inside the project folder: {destination}")

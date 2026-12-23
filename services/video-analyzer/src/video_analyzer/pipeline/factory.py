@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import threading
 from collections.abc import Sequence
 
 from video_analyzer.config import Settings
@@ -148,6 +149,7 @@ def assemble_replay_orchestrator(
     detector: BaseObjectDetector,
     resolvers: Sequence[BaseCapResolver | None] | None,
     crop_selector: CropSelector | None = None,
+    extraction_slots: threading.BoundedSemaphore | None = None,
 ) -> tuple[VideoAnalysisOrchestrator, CountingDetector]:
     """Build the replay orchestrator from parts.
 
@@ -157,6 +159,8 @@ def assemble_replay_orchestrator(
         detector: Finds players, caps and the ball.
         resolvers: Cap resolver and its fallback; ``None`` forbids all cap OCR.
         crop_selector: Picks the cap crops; the default takes them from the extracted frames.
+        extraction_slots: Limit of simultaneous decoders to share with a crop selector that
+            decodes video itself; the default is a limit of its own.
 
     Returns:
         The orchestrator and the counting detector that tallies its inference calls.
@@ -174,4 +178,6 @@ def assemble_replay_orchestrator(
         fallback_cap_resolver=fallback,
         verifier=None,
     )
+    if extraction_slots is not None:
+        orchestrator.share_extraction_slots(extraction_slots)
     return orchestrator, counting

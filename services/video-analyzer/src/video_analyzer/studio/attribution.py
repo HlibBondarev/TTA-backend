@@ -243,8 +243,16 @@ class StudioAttributor:
     # ------------------------------------------------------------- timeout
 
     def _representative(self, side: TeamSide, moment: MatchMoment) -> LineupEntry | None:
-        """Return the player to whom TTA assigns a timeout: goalkeeper, captain, lowest cap."""
+        """Return the player to whom TTA assigns a timeout: goalkeeper, captain, lowest cap.
+
+        If nobody is known to be in the water, a player on the bench takes the timeout.
+        """
         players = sorted(self._roster.players(side, moment), key=lambda entry: entry.number)
+        may_play = [
+            entry
+            for entry in self._roster.eligible(side, moment)
+            if self._roster.status(side, entry.id, moment) != PlayerStatus.EXCLUDED
+        ]
         keepers = goalkeeper_entries(players, self._profile)
         configured = self._configured_goalkeeper(side, moment.period_number)
         preferred = [
@@ -252,7 +260,7 @@ class StudioAttributor:
             *keepers,
             *(entry for entry in players if entry.id == self._captains[side]),
             *players,
-            *sorted(self._roster.eligible(side, moment), key=lambda entry: entry.number),
+            *sorted(may_play, key=lambda entry: entry.number),
         ]
         return next(iter(preferred), None)
 

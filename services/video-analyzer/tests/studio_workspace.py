@@ -40,7 +40,8 @@ from video_analyzer.studio.services import StudioServices, build_studio_services
 from video_analyzer.studio.stitch_manager import StudioStitchManager
 from video_analyzer.studio.stitcher import StudioStitcher
 
-_WAIT_TIMEOUT_SEC = 20.0
+# Only an analysis that hangs takes this long; a real one can need over 20 s on a busy laptop.
+_WAIT_TIMEOUT_SEC = 60.0
 _WAIT_POLL_SEC = 0.005
 
 
@@ -137,12 +138,19 @@ class VisionGate:
     def __init__(self, studio: FakeStudio) -> None:
         self.reached = threading.Event()
         self.opened = threading.Event()
+        self._ffmpeg = studio.ffmpeg
         self._answer = studio.vision.analyze
         studio.vision.analyze = self._analyze  # type: ignore[method-assign]
 
-    def open_soon(self) -> None:
-        """Open the gate while the caller is busy with something else."""
-        threading.Timer(0.05, self.opened.set).start()
+    def open_when_cancelled(self) -> None:
+        """Open the gate as soon as the held analysis is told to stop, and never earlier."""
+        cancel_event: threading.Event = self._ffmpeg.cancel_event
+
+        def open_afterwards() -> None:
+            if cancel_event.wait(_WAIT_TIMEOUT_SEC):
+                self.opened.set()
+
+        threading.Thread(target=open_afterwards, daemon=True).start()
 
     def wait_until_reached(self) -> None:
         """Wait until the worker is inside the analysis."""

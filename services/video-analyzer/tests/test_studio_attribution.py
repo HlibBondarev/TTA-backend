@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from tests.cap_ocr_support import gemini_reply
-from tests.protocol_support import lineup_id
+from tests.protocol_support import lineup_id, studio_payload
 from tests.studio_analysis_support import ACTOR_BOX, presence, studio_context, studio_project
 from video_analyzer.sport import water_polo_ids as wp
 from video_analyzer.studio.active_roster import ActiveRoster, MatchMoment, PlayerStatus
@@ -124,7 +124,7 @@ def candidate_ids(item: DraftEntry) -> list[UUID]:
 # --------------------------------------------------------------------- players in the water
 
 
-def roster(presences: Sequence[Any] = (), max_personal_fouls: int = 3) -> ActiveRoster:
+def roster(presences: Sequence[Any] = (), max_personal_fouls: int | None = 3) -> ActiveRoster:
     snapshot = studio_project().studio_snapshot
     return ActiveRoster(
         {HOME: snapshot.home_lineup, GUEST: snapshot.guest_lineup},
@@ -223,6 +223,30 @@ def test_the_last_personal_foul_disqualifies() -> None:
         water.add_personal_foul(home(4), at(time_sec))
 
     assert water.status(HOME, home(4), at(500.1)) == PlayerStatus.DISQUALIFIED
+
+
+def test_fouls_disqualify_nobody_without_a_limit() -> None:
+    water = roster(max_personal_fouls=None)
+    for time_sec in (100.0, 200.0, 300.0, 400.0):
+        water.add_personal_foul(home(4), at(time_sec))
+
+    assert water.status(HOME, home(4), at(500.0)) == PlayerStatus.ACTIVE
+
+
+def test_a_match_without_a_foul_limit_can_be_attributed() -> None:
+    configuration = studio_payload()["sportConfiguration"] | {"maxPersonalFouls": None}
+    fouls = [
+        entry(wp.EXCLUSION, time_sec, player=home(5)) for time_sec in (50.0, 100.0, 150.0, 300.0)
+    ]
+    steal = entry(wp.STEAL, 400.0, cap=5)
+
+    attribute(
+        [*fouls, steal],
+        presences=in_water(*STARTING_SEVEN),
+        studio_snapshot=studio_payload(sportConfiguration=configuration),
+    )
+
+    assert steal.event.match_lineup_id == home(5)
 
 
 # --------------------------------------------------------------------- field players
@@ -641,6 +665,16 @@ def test_a_timeout_never_goes_to_an_excluded_or_disqualified_player() -> None:
     )
 
     assert timeout.event.match_lineup_id == home(6)
+
+
+def test_a_timeout_goes_to_the_bench_before_it_goes_to_an_excluded_player() -> None:
+    timeout = entry(wp.TIMEOUT, 100.0, source="protocol")
+    exclusion = entry(wp.EXCLUSION, 95.0, player=home(1))
+
+    # Nobody else is known to be in the water.
+    attribute([exclusion, timeout], presences=in_water(1))
+
+    assert timeout.event.match_lineup_id == home(2)
 
 
 def test_a_timeout_of_the_guests_goes_to_a_guest() -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import pytest
@@ -31,7 +32,7 @@ from video_analyzer.studio.aligned_match import AlignedMatch, Placement
 from video_analyzer.studio.match_clock import MatchPeriods, PeriodClock, PeriodSpan
 from video_analyzer.studio.pass1_dual import PhysicalTimeline
 from video_analyzer.studio.period_pace import Knot, PeriodPace
-from video_analyzer.studio.physical_actions import PhysicalAction
+from video_analyzer.studio.physical_actions import PhysicalAction, PhysicalEvent
 from video_analyzer.studio.protocol_aligner import align_protocol
 from video_analyzer.studio.protocol_models import ProtocolParseResponse, ProtocolUnplacedRosterHint
 
@@ -112,6 +113,31 @@ def test_pace_assumes_missing_footage_at_the_joins() -> None:
     assert pace.locate(50.0) == pytest.approx(60.0)
     assert pace.locate(200.0) is None
     assert pace.locate(400.0) == pytest.approx(336.0 - 80.0 * 1.2)
+
+
+def test_pace_measures_missing_footage_at_the_pace_of_the_period() -> None:
+    # 180 clean seconds take 216 s of play here, but only 196 s of it were filmed.
+    left, right = Knot(60.0, 72.0), Knot(240.0, 268.0)
+    pace = _pace(PeriodSpan(1, 0.0, 556.0, joins_sec=(120.0,)), known=[left, right])
+
+    assert pace.rate == pytest.approx(1.2)
+    times = [pace.locate(clean, left, right) for clean in (99.0, 101.0, 110.0, 116.0, 118.0, 150.0)]
+    assert times == pytest.approx([118.8, None, None, None, 121.6, 160.0])
+
+
+@pytest.mark.parametrize(
+    ("pace_of_play", "expected"),
+    [pytest.param(1.2, 132.0, id="usual play"), pytest.param(1.05, 115.5, id="fewer stoppages")],
+)
+def test_pace_goes_on_at_a_join_without_missing_footage(
+    pace_of_play: float, expected: float
+) -> None:
+    left, right = (Knot(clean, clean * pace_of_play) for clean in (60.0, 240.0))
+    span = PeriodSpan(1, 0.0, NOMINAL_SEC * pace_of_play, joins_sec=(120.0,))
+
+    pace = _pace(span, known=[left, right])
+
+    assert pace.locate(110.0, left, right) == pytest.approx(expected)
 
 
 # --------------------------------------------------------------------- matching
@@ -301,6 +327,57 @@ def test_two_exclusions_of_one_moment_match_in_any_order() -> None:
     match = _align(protocol_of(rows), timeline, match_periods((1, 576.0)))
 
     assert _times(match) == [290.0, 288.0]
+
+
+def _at_one_moment(rows: Sequence[Any], *seen: PhysicalEvent) -> AlignedMatch:
+    """Align rows and observations of one moment in the middle of a period."""
+    timeline = PhysicalTimeline(
+        events=list(seen), anchors=[anchor(0.0, PERIOD_START), anchor(576.0, PERIOD_END)]
+    )
+    return _align(protocol_of(rows), timeline, match_periods((1, 576.0)))
+
+
+def test_an_observation_never_stands_for_two_rows() -> None:
+    white, blue = (physical(Action.EXCLUSION, color, 288.0) for color in ("white", "blue"))
+    rows = [
+        (1, "4:00", "white", 6, "В"),
+        (1, "4:00", "blue", 7, "В"),
+        (1, "4:00", "white", 8, "В"),
+    ]
+
+    match = _at_one_moment(rows, white, blue)
+
+    observed = [row.event for row in match.rows if row.event is not None]
+    assert len(observed) == 2
+    assert {id(event) for event in observed} == {id(white), id(blue)}
+    assert match.rows[1].event is blue
+    assert sorted(_kinds(match)) == ["interpolated", "matched", "matched"]
+    assert _times(match) == pytest.approx([288.0] * 3)
+
+
+def test_two_observations_of_one_moment_stand_for_two_rows() -> None:
+    first, second = (physical(Action.EXCLUSION, "white", 288.0) for _ in range(2))
+    rows = [(1, "4:00", "white", 6, "В"), (1, "4:00", "white", 8, "В")]
+
+    match = _at_one_moment(rows, first, second)
+
+    assert _kinds(match) == ["matched", "matched"]
+    assert {id(row.event) for row in match.rows} == {id(first), id(second)}
+
+
+def test_a_weak_match_does_not_take_an_observation_from_its_own_row() -> None:
+    white = physical(Action.EXCLUSION, "white", 288.0)
+    blue = physical(Action.RED_CARD, "blue", 288.0)
+    rows = [
+        (1, "4:00", "blue", 7, "В"),
+        (1, "4:00", "blue", 9, "ВЗ"),
+        (1, "4:00", "white", 6, "В"),
+    ]
+
+    # The white exclusion would also fit the first row a little, as a mistaken team.
+    match = _at_one_moment(rows, white, blue)
+
+    assert [row.event for row in match.rows] == [None, blue, white]
 
 
 @pytest.mark.parametrize(

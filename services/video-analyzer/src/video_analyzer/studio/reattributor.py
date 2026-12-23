@@ -11,7 +11,6 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 from video_analyzer.config import Settings
-from video_analyzer.schemas.draft import GeminiUsageDiagnostics
 from video_analyzer.sport.context import AnalysisContext
 from video_analyzer.studio.analysis_store import StudioAnalysisStore
 from video_analyzer.studio.attribution import AttributionReport, StudioAttributor
@@ -19,6 +18,7 @@ from video_analyzer.studio.crop_rescan import CropSheetRescan, RescanReport
 from video_analyzer.studio.draft_entry import DraftEntry
 from video_analyzer.studio.draft_models import (
     StudioAnalysisDraft,
+    StudioDraftDiagnostics,
     StudioReattributeRequest,
 )
 from video_analyzer.studio.errors import StudioDraftOutdatedError, StudioProjectBusyError
@@ -27,7 +27,11 @@ from video_analyzer.studio.pass1_dual import analysed_sides
 from video_analyzer.studio.project_models import StudioProject
 from video_analyzer.studio.protocol_models import TeamSide
 from video_analyzer.studio.team_context import team_context
-from video_analyzer.usage import build_gemini_usage_diagnostics
+from video_analyzer.usage import usage_by_model, with_pass2_runs
+
+_OUTDATED = (
+    "The teams or the events of the match changed after the analysis; analyze the project again."
+)
 
 
 class StudioReattributor:
@@ -68,8 +72,8 @@ class StudioReattributor:
             pydantic.ValidationError: The changes do not fit the project.
             StudioDraftNotFoundError: The project has not been analysed yet.
             StudioDraftOutdatedError: The teams or events of the match changed after the analysis.
-            StudioProjectBusyError: The project is being analysed, or its draft was changed in the
-                meantime.
+            StudioProjectBusyError: The project is being analysed, or its draft or its players
+                were changed in the meantime.
             StudioProjectNotFoundError: The project does not exist.
             StudioProjectStorageError: A file of the project cannot be read or written.
         """
@@ -93,7 +97,7 @@ class StudioReattributor:
         if rescan.read_count:
             report = attributor.attribute(entries)
         return self._analyses.save_revision(
-            self._updated(draft, report, rescan), evidence if rescan.read_count else None
+            self._updated(draft, report, rescan), evidence, attributed=project
         )
 
     def _updated(
@@ -102,36 +106,43 @@ class StudioReattributor:
         diagnostics = draft.diagnostics.with_attribution(
             draft.events, [*report.warnings, *rescan.warnings]
         )
-        diagnostics.gemini_usage = self._total_usage(diagnostics.gemini_usage, rescan)
         return draft.model_copy(
             update={
                 "updated_at": datetime.now(UTC),
                 "off_camera_substitution_warnings": report.substitution_warnings,
-                "diagnostics": diagnostics,
+                "diagnostics": self._with_usage(diagnostics, rescan),
             }
         )
 
-    def _total_usage(
-        self, usage: GeminiUsageDiagnostics, rescan: RescanReport
-    ) -> GeminiUsageDiagnostics:
-        """Add the calls of a rescan to those that the draft has cost already."""
-        if not any(rescan.usages):
-            return usage
-        # The configured model may have changed since the analysis.
-        earlier = usage.pass2.usage.model_copy(update={"model_name": usage.pass2.model})
-        return build_gemini_usage_diagnostics(
-            pass1_model=usage.pass1.model or self._settings.gemini_pass1_model,
-            pass1_usages=[usage.pass1.usage],
-            pass2_model=self._settings.gemini_pass2_model,
-            pass2_usages=[earlier, *rescan.usages],
-            pricing_table=self._settings.resolved_gemini_model_pricing,
-        )
+    def _with_usage(
+        self, diagnostics: StudioDraftDiagnostics, rescan: RescanReport
+    ) -> StudioDraftDiagnostics:
+        """Add the calls of a rescan to those that the draft has cost already.
+
+        The earlier ones keep their models and prices; both may have changed in the settings.
+        """
+        model = self._settings.gemini_pass2_model
+        prices = self._settings.resolved_gemini_model_pricing
+        added = usage_by_model(model, rescan.usages, prices)
+        if not added:
+            return diagnostics
+        runs = [*diagnostics.pass2_runs, *added]
+        usage = with_pass2_runs(diagnostics.gemini_usage, model, runs)
+        return diagnostics.model_copy(update={"gemini_usage": usage, "pass2_runs": runs})
 
 
 def _contexts_of(
     project: StudioProject, draft: StudioAnalysisDraft
 ) -> Mapping[TeamSide, AnalysisContext]:
     """Return the views of the teams of a draft, as long as the project still has them."""
+    teams = project.studio_snapshot.teams
+    if (teams.home.id, teams.guest.id, project.mode, project.single_team_side) != (
+        draft.home_team_id,
+        draft.guest_team_id,
+        draft.mode,
+        draft.single_team_side,
+    ):
+        raise StudioDraftOutdatedError(_OUTDATED)
     contexts = {
         side: team_context(project.studio_snapshot, side, draft.cap_colors)
         for side in analysed_sides(project)
@@ -141,11 +152,6 @@ def _contexts_of(
         for context in contexts.values()
         for definition in context.event_catalog
     }
-    if (project.mode, project.single_team_side) != (draft.mode, draft.single_team_side) or any(
-        event.event_definition_id not in known for event in draft.events
-    ):
-        raise StudioDraftOutdatedError(
-            "The teams or the events of the match changed after the analysis; analyze the project "
-            "again."
-        )
+    if any(event.event_definition_id not in known for event in draft.events):
+        raise StudioDraftOutdatedError(_OUTDATED)
     return contexts

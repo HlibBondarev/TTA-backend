@@ -37,7 +37,9 @@ from video_analyzer.sport.profile import StoppageReason
 from video_analyzer.studio.draft_models import StudioCapColors
 from video_analyzer.studio.dual_prompt import build_dual_prompt
 from video_analyzer.studio.dual_vision import (
+    AnchorObservation,
     GeminiDualPass1Analyzer,
+    PhysicalChunkResult,
     build_dual_response_schema,
 )
 from video_analyzer.studio.errors import StudioVisionModelError
@@ -215,6 +217,39 @@ def test_one_action_seen_in_two_chunks_is_one_event(tmp_path: Path) -> None:
     assert timeline.observation_count == 3
     assert timeline.chunk_count == len(vision.prompts)
     assert len(timeline.usages) == timeline.chunk_count
+
+
+@pytest.mark.parametrize("whistle", [heard(99.8, PERIOD_END), heard(100.2, PERIOD_START)])
+def test_actions_before_and_after_a_break_are_two_events(
+    tmp_path: Path, whistle: AnchorObservation
+) -> None:
+    vision = FakeVision([seen(99.5, "STEAL"), seen(100.5, "STEAL")], [whistle])
+
+    timeline = _watch(vision, match_periods((1, 100.0), (2, 300.0)), tmp_path)
+
+    steals = [(event.video_time_sec, event.candidate.period_number) for event in timeline.events]
+    assert steals == [(99.5, 1), (100.5, 2)]
+
+
+class _LateSecondView(FakeVision):
+    """Reports every action a little later in the second chunk than in the first one."""
+
+    def analyze(self, chunk: VideoChunk, prompt: str) -> PhysicalChunkResult:
+        answer = super().analyze(chunk, prompt)
+        for event in answer.physical_events:
+            event.time_sec += 0.4 * chunk.index
+        return answer
+
+
+def test_one_action_reported_on_both_sides_of_a_border_is_one_event(tmp_path: Path) -> None:
+    # Nobody saw a break between the reports of the two chunks, at 109.8 s and at 110.2 s.
+    vision = _LateSecondView([seen(109.8, "STEAL")])
+
+    timeline = _watch(vision, match_periods((1, 110.0), (2, 300.0)), tmp_path)
+
+    (steal,) = timeline.events
+    assert (steal.video_time_sec, steal.candidate.period_number) == (109.8, 1)
+    assert timeline.observation_count == 2
 
 
 def test_the_recordings_tell_the_periods(tmp_path: Path) -> None:

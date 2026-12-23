@@ -229,7 +229,11 @@ def build_studio_project_router(services: StudioServices) -> APIRouter:
         responses={
             status.HTTP_400_BAD_REQUEST: {"description": "No clips or a missing source file."},
             **_NOT_FOUND,
-            **_STITCHING,
+            status.HTTP_409_CONFLICT: {
+                "description": (
+                    "The project is stitched or analysed, or a source clip is in a temp folder."
+                )
+            },
             **_STORAGE_FAILED,
         },
     )
@@ -244,7 +248,10 @@ def build_studio_project_router(services: StudioServices) -> APIRouter:
         responses={
             **_NOT_FOUND,
             status.HTTP_409_CONFLICT: {
-                "description": "Another process stitches the project, or the stitch is stopping."
+                "description": (
+                    "Another process stitches the project, or the stitch is stopping or was just "
+                    "completed."
+                )
             },
             **_STORAGE_FAILED,
         },
@@ -280,7 +287,8 @@ def build_studio_analysis_router(services: StudioServices) -> APIRouter:
             **_NOT_FOUND,
             status.HTTP_409_CONFLICT: {
                 "description": (
-                    "No review video yet, or the project is stitched, analysed or re-attributed."
+                    "No review video yet, the project is stitched, analysed or re-attributed, or "
+                    "a source clip is in a temp folder."
                 )
             },
             **_STORAGE_FAILED,
@@ -300,7 +308,10 @@ def build_studio_analysis_router(services: StudioServices) -> APIRouter:
         responses={
             **_NOT_FOUND,
             status.HTTP_409_CONFLICT: {
-                "description": "Another process runs the analysis, or it is still stopping."
+                "description": (
+                    "Another process runs the analysis, or it is still stopping or was just "
+                    "completed."
+                )
             },
             **_STORAGE_FAILED,
         },
@@ -321,7 +332,10 @@ def build_studio_analysis_router(services: StudioServices) -> APIRouter:
         responses={
             **_NO_DRAFT,
             status.HTTP_409_CONFLICT: {
-                "description": "The project is being analysed, or the draft does not fit it."
+                "description": (
+                    "The project is being analysed, its draft or its players were changed "
+                    "meanwhile, or the draft does not fit it."
+                )
             },
             **_STORAGE_FAILED,
         },

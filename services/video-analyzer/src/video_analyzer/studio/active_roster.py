@@ -68,7 +68,7 @@ class ActiveRoster:
         presences: Iterable[DraftPlayerPresence],
         clocks: Mapping[int, PeriodClock],
         exclusion_sec: float,
-        max_personal_fouls: int,
+        max_personal_fouls: int | None,
     ) -> None:
         """Start before the match.
 
@@ -78,7 +78,8 @@ class ActiveRoster:
                 in :attr:`unknown_presences` and otherwise ignored.
             clocks: Play time of every recorded period.
             exclusion_sec: Play time that an excluded player misses.
-            max_personal_fouls: Number of personal fouls that ends the match for a player.
+            max_personal_fouls: Number of personal fouls that ends the match for a player;
+                ``None`` if the rules of the match have no such limit.
         """
         self._lineups = lineups
         self._clocks = clocks
@@ -165,7 +166,8 @@ class ActiveRoster:
     def add_personal_foul(self, lineup_id: UUID, moment: MatchMoment) -> None:
         """Record a personal foul, in match order; the last allowed one disqualifies."""
         self._fouls[lineup_id] += 1
-        if self._fouls[lineup_id] >= self._max_personal_fouls:
+        limit = self._max_personal_fouls
+        if limit is not None and self._fouls[lineup_id] >= limit:
             self.disqualify(lineup_id, moment)
 
     def disqualify(self, lineup_id: UUID, moment: MatchMoment) -> None:

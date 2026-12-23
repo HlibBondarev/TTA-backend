@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import sys
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -34,6 +37,7 @@ from tests.studio_analysis_support import (
 from tests.studio_support import source_file, video_probe
 from video_analyzer.config import Settings
 from video_analyzer.detectors.base import BaseObjectDetector
+from video_analyzer.pipeline.factory import build_cap_resolvers
 from video_analyzer.sport import water_polo_ids as wp
 from video_analyzer.studio.analyzer import StudioAnalysisJob, StudioAnalysisResult, StudioAnalyzer
 from video_analyzer.studio.draft_models import (
@@ -42,8 +46,9 @@ from video_analyzer.studio.draft_models import (
     StudioDraftEvent,
 )
 from video_analyzer.studio.errors import StudioReviewNotReadyError
+from video_analyzer.studio.loupe import NativeCrop, StudioLoupe
 from video_analyzer.studio.pass1_dual import DualPass1
-from video_analyzer.studio.pass2_dual import DualPass2
+from video_analyzer.studio.pass2_dual import CapResolvers, DualPass2
 from video_analyzer.studio.project_models import StudioSegmentMap
 
 REVIEW_NAME = "match_review_1080p.mp4"
@@ -58,11 +63,12 @@ class Stage:
         vision: FakeVision,
         segment_map: StudioSegmentMap,
         resolver: FakeCapResolver | None = None,
+        ffmpeg: FakeAnalysisFFmpeg | None = None,
         **project_values: Any,
     ) -> None:
         self.vision = vision
         self.resolver = resolver or FakeCapResolver(white=7, blue=5)
-        self.ffmpeg = FakeAnalysisFFmpeg()
+        self.ffmpeg = ffmpeg or FakeAnalysisFFmpeg()
         self.ffmpeg.probes[REVIEW_NAME] = video_probe(
             duration_sec=segment_map.total_duration_sec, width=1920, height=1080, fps=30.0
         )
@@ -78,6 +84,7 @@ class Stage:
         self.progress: list[tuple[str, int]] = []
         self.on_progress: Callable[[str, int], None] = lambda *_: None
         self.load_detector: Callable[[Settings], BaseObjectDetector] = self._load_detector
+        self.create_resolvers: Callable[[Settings], CapResolvers] = lambda _: (self.resolver, None)
 
     def _load_detector(self, _: Settings) -> FakeDetector:
         self.detectors.append(FakeDetector())
@@ -93,19 +100,18 @@ class Stage:
             self.settings,
             ffmpeg,
             DualPass1(ffmpeg, self.vision),
-            DualPass2(self.settings, ffmpeg, self.load_detector, lambda _: (self.resolver, None)),
+            DualPass2(self.settings, ffmpeg, self.load_detector, self.create_resolvers),
         )
-        return analyzer.analyze(
-            StudioAnalysisJob(
-                project=self.project,
-                request=StudioAnalyzeRequest(**options),
-                review_video=self.work_dir.parent / REVIEW_NAME,
-                work_dir=self.work_dir,
-                cancel_event=self.cancel_event,
-                on_progress=self._report,
-                latest_project=lambda: self.latest_project,
-            )
+        job = StudioAnalysisJob(
+            project=self.project,
+            request=StudioAnalyzeRequest(**options),
+            review_video=self.work_dir.parent / REVIEW_NAME,
+            work_dir=self.work_dir,
+            cancel_event=self.cancel_event,
+            on_progress=self._report,
         )
+        self.crop_sheets = job.crop_sheets
+        return analyzer.attribute(job, analyzer.analyze(job), self.latest_project)
 
 
 def protocol_match(tmp_path: Path, *extra: Any, **values: Any) -> Stage:
@@ -200,7 +206,7 @@ def test_players_of_the_protocol_are_not_tracked(tmp_path: Path) -> None:
     assert stage.ffmpeg.windows == []
     assert stage.resolver.calls == []
     assert stage.detectors == [] or len(stage.detectors) == 1
-    assert list(result.crop_sheets.iterdir()) == []
+    assert list(stage.crop_sheets.iterdir()) == []
     assert result.draft.diagnostics.pass2_windows_processed == 0
 
 
@@ -223,7 +229,7 @@ def test_a_clear_cap_names_the_player_and_leaves_its_evidence(tmp_path: Path) ->
     for event in (ours, theirs):
         assert event.has_crop_sheet
         assert not event.has_retry_crop_sheet
-        sheet = (result.crop_sheets / f"{event.id}.jpg").read_bytes()
+        sheet = (stage.crop_sheets / f"{event.id}.jpg").read_bytes()
         assert cv2.imdecode(np.frombuffer(sheet, np.uint8), cv2.IMREAD_COLOR) is not None
     assert {call["color"] for call in stage.resolver.calls} == {"white", "blue"}
     assert result.draft.diagnostics.resolved_actor_count == 2
@@ -371,6 +377,76 @@ def test_a_track_over_two_clips_keeps_the_review_crops(tmp_path: Path) -> None:
     assert stage.ffmpeg.crops == []
 
 
+class CountingFFmpeg(FakeAnalysisFFmpeg):
+    """Counts how many videos are decoded at the same time.
+
+    After the first windows, the next ones stay open until Pass 2 wants a crop. So the crop always
+    comes at a moment when all decoders are busy.
+    """
+
+    def __init__(self, decoders: int) -> None:
+        super().__init__()
+        self.peak = 0
+        self.crop_wanted = threading.Event()
+        self._crop_started = threading.Event()
+        self._decoders = decoders
+        self._running = 0
+        self._lock = threading.Lock()
+
+    @contextmanager
+    def _decoder(self) -> Iterator[None]:
+        with self._lock:
+            self._running += 1
+            self.peak = max(self.peak, self._running)
+        time.sleep(0.01)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._running -= 1
+
+    def extract_window_frames(self, *args: Any, **options: Any) -> Any:
+        with self._decoder():
+            if len(self.windows) >= self._decoders and not self.crop_wanted.is_set():
+                self.crop_wanted.wait(10.0)
+                self._crop_started.wait(0.2)  # It only can if it does not need a free decoder.
+            return super().extract_window_frames(*args, **options)
+
+    def extract_cropped_frame_at(self, *args: Any, **options: Any) -> Any:
+        with self._decoder():
+            self._crop_started.set()
+            return super().extract_cropped_frame_at(*args, **options)
+
+
+@pytest.mark.parametrize("decoders", [1, 2])
+def test_windows_and_native_crops_share_the_decoder_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decoders: int
+) -> None:
+    source_file(tmp_path / "clips", "p1-0.mov")
+    ffmpeg = CountingFFmpeg(decoders)
+    cut = StudioLoupe.crop
+
+    def announced_cut(*args: Any) -> NativeCrop:
+        ffmpeg.crop_wanted.set()
+        return cut(*args)
+
+    monkeypatch.setattr(StudioLoupe, "crop", announced_cut)
+    steals = [seen(10.0 * number, "STEAL") for number in range(1, 17)]
+    stage = open_play(tmp_path, *steals, sources=tmp_path / "clips", ffmpeg=ffmpeg)
+    stage.settings = app_settings(
+        pass2_phase_a_max_concurrency=16, ffmpeg_extraction_max_concurrency=decoders
+    )
+
+    stage.analyze()
+
+    assert 0 < ffmpeg.peak <= decoders
+    assert len(ffmpeg.windows) == 16
+    # However many crops have to wait, none is refused and replaced by one of the review video.
+    assert len(stage.resolver.calls) == 16
+    crops = [crop.crop_bgr for call in stage.resolver.calls for crop in call["crops"]]
+    assert all((crop == 90).all() for crop in crops)
+
+
 # --------------------------------------------------------------------- options
 
 
@@ -464,7 +540,9 @@ def test_the_progress_never_goes_back(tmp_path: Path) -> None:
     assert stages[-1] == "attribution"
 
 
-@pytest.mark.parametrize("stage_name", ["pass1_chunking", "aligning_protocol", "pass2_tracking"])
+@pytest.mark.parametrize(
+    "stage_name", ["pass1_chunking", "aligning_protocol", "pass2_tracking", "attribution"]
+)
 def test_an_analysis_can_be_cancelled_at_any_stage(tmp_path: Path, stage_name: str) -> None:
     stage = open_play(tmp_path, *(seen(10.0 * n, "STEAL") for n in range(1, 12)))
     stage.on_progress = lambda name, _: stage.cancel_event.set() if name == stage_name else None
@@ -522,6 +600,20 @@ def test_an_unusable_detector_fails_before_the_paid_pass(tmp_path: Path) -> None
     stage.load_detector = lambda _: BrokenDetector()
 
     with pytest.raises(RuntimeError, match="missing.onnx"):
+        stage.analyze()
+
+    assert stage.vision.prompts == {}
+
+
+def test_a_missing_local_ocr_fails_before_the_paid_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "easyocr", None)
+    stage = open_play(tmp_path, seen(100.0, "STEAL"))
+    stage.settings = app_settings(cap_resolver_provider="local_ocr")
+    stage.create_resolvers = build_cap_resolvers
+
+    with pytest.raises(RuntimeError, match="easyocr is required"):
         stage.analyze()
 
     assert stage.vision.prompts == {}

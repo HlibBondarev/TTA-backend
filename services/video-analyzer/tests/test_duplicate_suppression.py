@@ -250,6 +250,18 @@ def test_the_closest_pair_settles_first_and_a_removed_event_is_never_compared_ag
     assert all(f"id {best.event_id}" in warning for warning in result.warnings)
 
 
+def test_events_known_to_be_separate_are_never_merged() -> None:
+    first, again, other = (_event("Steal", time_sec) for time_sec in (100.0, 100.25, 100.75))
+
+    def are_separate(one: Pass1EventCandidate, two: Pass1EventCandidate) -> bool:
+        return (one is other) != (two is other)
+
+    result = suppress_duplicates([first, again, other], [], PROFILE, are_separate)
+
+    assert result.events == [first, other]
+    assert result.removed == [again]
+
+
 def test_a_chain_never_joins_events_at_opposite_goals() -> None:
     left = _event("Save", 100.0, zone="left_goal", confidence=0.5)
     unknown = _event("Save", 100.25, zone=None, confidence=0.75)

@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 
 from pydantic import ValidationError
 
+from video_analyzer.studio.draft_models import StudioDraftVersion
 from video_analyzer.studio.errors import (
     StudioError,
     StudioProjectBusyError,
@@ -28,6 +29,7 @@ from video_analyzer.studio.project_files import (
     PROJECT_FILENAME,
     REVIEW_VIDEO_FILENAME,
     STITCH_TMP_DIRNAME,
+    evidence_name,
     is_own_crops_name,
     is_own_name,
     is_unique_review_name,
@@ -253,6 +255,24 @@ class StudioProjectStore:
         """
         return self.own_path(project_id, STITCH_TMP_DIRNAME)
 
+    def require_safe_clips(self, project: StudioProject) -> None:
+        """Refuse a job as long as a source clip lies in a temp folder, because jobs empty them.
+
+        Raises:
+            StudioProjectBusyError: There is such a clip.
+        """
+        directory = self.project_dir(project.project_id)
+        clips = [
+            clip
+            for name in (STITCH_TMP_DIRNAME, ANALYSIS_TMP_DIRNAME)
+            for clip in _source_clips_in(directory / name, project)
+        ]
+        if clips:
+            raise StudioProjectBusyError(
+                f"A source clip lies in a temp folder of the service: {clips[0]}. Move it "
+                "elsewhere and change its path in the project."
+            )
+
     def own_path(self, project_id: UUID, *names: str) -> Path:
         """Return a file or folder of a project, given by the names that lead to it.
 
@@ -309,16 +329,25 @@ class StudioProjectStore:
             project = self._load(project_id)
             if not project.analysis_state.is_active:
                 return project
-            directory = self.project_dir(project_id)
-            shutil.rmtree(directory / ANALYSIS_TMP_DIRNAME, ignore_errors=True)
+            shutil.rmtree(self.project_dir(project_id) / ANALYSIS_TMP_DIRNAME, ignore_errors=True)
             # The service may have stopped right after it had saved the draft.
-            has_draft = (directory / DRAFT_FILENAME).is_file()
+            has_draft = self._has_complete_draft(project_id)
             return self.update(
                 project_id,
                 lambda current: mark_analysis_interrupted(current).with_analysis(
                     has_draft=has_draft
                 ),
             )
+
+    def _has_complete_draft(self, project_id: UUID) -> bool:
+        """Whether there is a readable draft together with the evidence of the same revision."""
+        try:
+            draft = self.own_path(project_id, DRAFT_FILENAME).read_bytes()
+            version = StudioDraftVersion.model_validate_json(draft)
+            name = evidence_name(version.draft_id, version.revision)
+            return self.own_path(project_id, ANALYSIS_CROPS_DIRNAME, name).is_file()
+        except (OSError, ValidationError, StudioProjectStorageError):
+            return False
 
     def _recover_after_restart(self) -> None:
         for leftover in self._root.glob(f"{_DELETED_DIR_PREFIX}*"):
@@ -441,33 +470,39 @@ def _require_no_active_job(project: StudioProject) -> None:
 
 def _is_source_clip(project: StudioProject, path: Path) -> bool:
     """Whether ``path`` is a clip of the project or one that its review video was made of."""
-    sources = {clip.local_path for clip in project.period_clips}
-    if project.stitch_state.segment_map is not None:
-        sources |= {segment.source_path for segment in project.stitch_state.segment_map.segments}
     return path.exists() and any(
-        Path(source).exists() and path.samefile(source) for source in sources
+        Path(source).exists() and path.samefile(source) for source in project.source_paths
     )
 
 
-def _foreign_names(directory: Path, project: StudioProject | None) -> Iterator[str]:
+def _source_clips_in(folder: Path, project: StudioProject) -> list[Path]:
+    """Return the source clips of a project that lie in a folder, at any depth."""
+    existing = (path for path in map(Path, project.source_paths) if path.is_file())
+    return sorted(clip for clip in {path.resolve() for path in existing} if folder in clip.parents)
+
+
+def _unknown_files(directory: Path) -> Iterator[Path]:
     """Yield the entries of a project folder that the service did not create."""
-    for entry in directory.iterdir():
-        if not is_own_name(entry.name) or (project is not None and _is_source_clip(project, entry)):
-            yield entry.name
+    yield from (entry for entry in directory.iterdir() if not is_own_name(entry.name))
     crops = directory / ANALYSIS_CROPS_DIRNAME
     # Deleting a link removes only the link, so nothing behind it needs protection.
     if crops.is_dir() and crops.resolve() == crops:
-        for entry in crops.iterdir():
-            if not is_own_crops_name(entry.name):
-                yield f"{ANALYSIS_CROPS_DIRNAME}/{entry.name}"
+        yield from (entry for entry in crops.iterdir() if not is_own_crops_name(entry.name))
 
 
 def _require_only_own_files(directory: Path, project: StudioProject | None) -> None:
-    """Refuse to delete a folder in which somebody stored other files, maybe the only copy."""
-    foreign = list(_foreign_names(directory, project))
+    """Refuse to delete a folder in which somebody stored other files, maybe the only copy.
+
+    A source clip is such a file whatever its name is, even in a folder of the service.
+    """
+    foreign = set(_unknown_files(directory))
+    if project is not None:
+        foreign |= {entry for entry in directory.iterdir() if _is_source_clip(project, entry)}
+        foreign |= set(_source_clips_in(directory, project))
     if foreign:
+        names = sorted(path.relative_to(directory).as_posix() for path in foreign)
         raise StudioProjectBusyError(
-            f"The project folder also contains other files: {', '.join(sorted(foreign))}. "
+            f"The project folder also contains other files: {', '.join(names)}. "
             "Move them away and retry."
         )
 
@@ -527,6 +562,17 @@ def analysis_inputs(project: StudioProject) -> tuple[object, ...]:
         project.studio_snapshot,
         project.mode,
         project.single_team_side,
+    )
+
+
+def roster_inputs(project: StudioProject) -> tuple[object, ...]:
+    """Return what decides who was in the water, and so to whom an event may belong."""
+    return (
+        project.studio_snapshot,
+        project.presences,
+        project.goalkeepers_by_period,
+        project.home_captain_lineup_id,
+        project.guest_captain_lineup_id,
     )
 
 

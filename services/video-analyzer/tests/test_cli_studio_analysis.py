@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -10,7 +11,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from tests.protocol_support import lineup_id
-from tests.studio_analysis_support import GEMINI_KEY, presence, protocol_of
+from tests.studio_analysis_support import GEMINI_KEY, period_map, presence, protocol_of
 from tests.studio_support import make_clip, source_file
 from tests.studio_workspace import FakeStudio, VisionGate
 from video_analyzer import cli_studio, cli_studio_analysis
@@ -75,8 +76,9 @@ def test_analyze_saves_and_summarizes_the_draft(
     assert exit_code == 0
     lines = capsys.readouterr().out.splitlines()
     draft = studio.analyses.draft(project_id)
-    assert lines[0].endswith("] queued") or lines[0].endswith("] loading_models")
-    assert "[100%] completed" in lines
+    stages = lines[: lines.index("[100%] completed")]
+    # Which of the stages before are printed depends on how fast they pass.
+    assert all(re.fullmatch(r"\[ *\d+%\] [a-z][a-z0-9_]*", line) for line in stages)
     start = lines.index(f"projectId: {project_id}")
     assert lines[start + 1 : start + 7] == [
         f"draftId: {draft.draft_id} (revision 1)",
@@ -157,7 +159,7 @@ def test_ctrl_c_cancels_the_analysis(
     def press_ctrl_c(_: float) -> None:
         gate.wait_until_reached()
         monkeypatch.setattr(cli_studio.time, "sleep", sleep)
-        gate.open_soon()
+        gate.open_when_cancelled()
         raise KeyboardInterrupt
 
     monkeypatch.setattr(cli_studio.time, "sleep", press_ctrl_c)
@@ -191,16 +193,20 @@ def test_the_json_file_never_overwrites_the_footage_or_the_project(
     studio: FakeStudio, command: Any, capsys: pytest.CaptureFixture[str]
 ) -> None:
     clip = source_file(Path("clips").resolve(), "1.mov")
-    project_id = studio.add_project(clips=[make_clip(clip)])
-    footage = clip.read_bytes()
+    # The review video was made of this one; the clips have changed since then.
+    replaced = source_file(clip.parent, "p1-0.mov")
+    timeline = period_map((1, 600.0), folder=str(clip.parent))
+    project_id = studio.add_project(timeline, clips=[make_clip(clip)])
+    footage = [path.read_bytes() for path in (clip, replaced)]
     folder = studio.store.project_dir(project_id)
     before = sorted(folder.rglob("*"))
 
-    for destination in (str(clip), "test.env", "clips", str(folder / "new" / "draft.json")):
-        assert command(project_id, "--json-out", destination) == 2
+    destinations = [clip, replaced, "test.env", "clips", folder / "new" / "draft.json"]
+    for destination in destinations:
+        assert command(project_id, "--json-out", str(destination)) == 2
         assert "--json-out" in capsys.readouterr().err
 
-    assert clip.read_bytes() == footage
+    assert [path.read_bytes() for path in (clip, replaced)] == footage
     assert sorted(folder.rglob("*")) == before
     assert not studio.vision.prompts
 

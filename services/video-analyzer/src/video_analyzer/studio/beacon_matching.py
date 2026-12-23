@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 
 from video_analyzer.pass1.models import Pass1AnchorCandidate
@@ -33,18 +33,45 @@ class Sighting:
     whistle: Pass1AnchorCandidate | None = None
     spare_sec: float = 0.0
 
+    @property
+    def claims(self) -> frozenset[int]:
+        """Identities of what the row claims in the video; no other row can have it."""
+        return frozenset(id(thing) for thing in (self.event, self.whistle) if thing is not None)
+
     def shows_same_as(self, other: Sighting) -> bool:
         """Tell whether two rows claim the same thing in the video."""
-        if self.whistle is not None and self.whistle is other.whistle:
-            return True
-        return self.event is not None and self.event is other.event
+        return not self.claims.isdisjoint(other.claims)
+
+
+@dataclass(frozen=True, slots=True)
+class _Chain:
+    """Sightings of several rows in order, linked from the last one to the first.
+
+    Attributes:
+        last: Last sighting.
+        total: What speaks for the sightings minus what speaks against them.
+        before: The sightings before the last one.
+        taken: What the chain has claimed and a later sighting could claim again.
+    """
+
+    last: Sighting
+    total: float
+    before: _Chain | None
+    taken: frozenset[int]
+
+    def sightings(self) -> Iterator[Sighting]:
+        """Return the sightings from the last one to the first."""
+        chain: _Chain | None = self
+        while chain is not None:
+            yield chain.last
+            chain = chain.before
 
 
 def match_in_order(sightings: Sequence[Sighting], pace: PeriodPace) -> list[Sighting]:
     """Choose the best sightings whose order in the video is the order in the protocol.
 
-    Every row gets at most one sighting. A row without a good one is left out, so that a wrong
-    sighting never pulls the other rows away.
+    Every row gets at most one sighting, and nothing in the video is used for two rows. A row
+    without a good sighting is left out, so that a wrong one never pulls the other rows away.
 
     Args:
         sightings: All pairs of a row and something that may show it.
@@ -53,61 +80,70 @@ def match_in_order(sightings: Sequence[Sighting], pace: PeriodPace) -> list[Sigh
     Returns:
         The chosen sightings in the order of the rows.
     """
-    ordered = sorted(sightings, key=lambda s: (s.position, s.knot.video_sec))
-    totals: list[float | None] = []
-    links: list[int | None] = []
-    for current in range(len(ordered)):
-        total, link = _best_way_to(current, ordered, totals, pace)
-        totals.append(total)
-        links.append(link)
-    last = _best_end(ordered, totals, pace)
-    chain: list[Sighting] = []
-    while last is not None:
-        chain.append(ordered[last])
-        last = links[last]
-    return chain[::-1]
+    last_sec = _last_moments(sightings)
+    chains: list[_Chain] = []
+    for sighting in sorted(sightings, key=lambda s: (s.position, s.knot.video_sec)):
+        chains += _best_chains_to(sighting, chains, last_sec, pace)
+    best = _best_at_end(chains, pace)
+    return [] if best is None else [*best.sightings()][::-1]
 
 
-def _best_way_to(
-    current: int, ordered: Sequence[Sighting], totals: Sequence[float | None], pace: PeriodPace
-) -> tuple[float | None, int | None]:
-    """Return the best total of a chain that ends with a sighting, and the sighting before it."""
-    sighting = ordered[current]
-    cost = pace.cost_from_start(sighting.knot)
-    best = None if cost is None else sighting.score - cost
-    link: int | None = None
-    for index in range(current):
-        total = _extended(ordered[index], totals[index], sighting, pace)
-        if total is not None and (best is None or total > best):
-            best, link = total, index
-    return best, link
+def _last_moments(sightings: Iterable[Sighting]) -> dict[int, float]:
+    """Return the latest moment of every claim."""
+    by_time = sorted(sightings, key=lambda s: s.knot.video_sec)
+    return {claim: s.knot.video_sec for s in by_time for claim in s.claims}
 
 
-def _extended(
-    earlier: Sighting, total: float | None, sighting: Sighting, pace: PeriodPace
-) -> float | None:
-    """Return the total of a chain after adding one more sighting, or ``None`` if it cannot be."""
-    if (
-        total is None
-        or earlier.position == sighting.position
-        or earlier.knot.video_sec > sighting.knot.video_sec
-        or earlier.shows_same_as(sighting)
-    ):
+def _best_chains_to(
+    sighting: Sighting,
+    chains: Iterable[_Chain],
+    last_sec: Mapping[int, float],
+    pace: PeriodPace,
+) -> Iterable[_Chain]:
+    """Return the best chains that end with a sighting.
+
+    What a chain has taken decides which sightings can still follow. So the best chain for every
+    different set of claims is kept; nearly always there is only one such set.
+
+    Args:
+        sighting: The sighting at the end of the chains.
+        chains: The best chains to all sightings before it.
+        last_sec: Latest moment of every claim.
+        pace: Tells how well the times of two sightings fit together.
+    """
+    claims = sighting.claims
+    best: dict[frozenset[int], _Chain] = {}
+    for before in (None, *(chain for chain in chains if chain.taken.isdisjoint(claims))):
+        total = _total_with(sighting, before, pace)
+        if total is None:
+            continue
+        taken = claims if before is None else claims | before.taken
+        taken = frozenset(c for c in taken if last_sec[c] >= sighting.knot.video_sec)
+        if taken not in best or total > best[taken].total:
+            best[taken] = _Chain(sighting, total, before, taken)
+    return best.values()
+
+
+def _total_with(sighting: Sighting, before: _Chain | None, pace: PeriodPace) -> float | None:
+    """Return the total of a chain after adding a sighting, or ``None`` if that cannot be."""
+    if before is None:
+        cost = pace.cost_from_start(sighting.knot)
+        return None if cost is None else sighting.score - cost
+    last = before.last
+    if last.position == sighting.position or last.knot.video_sec > sighting.knot.video_sec:
         return None
-    cost = pace.cost_between(earlier.knot, sighting.knot, earlier.spare_sec)
-    return None if cost is None else total + sighting.score - cost
+    cost = pace.cost_between(last.knot, sighting.knot, last.spare_sec)
+    return None if cost is None else before.total + sighting.score - cost
 
 
-def _best_end(
-    ordered: Sequence[Sighting], totals: Sequence[float | None], pace: PeriodPace
-) -> int | None:
-    """Return the last sighting of the best chain; ``None`` if no chain is better than none."""
-    best, last = 0.0, None
-    for index, (sighting, total) in enumerate(zip(ordered, totals, strict=True)):
-        cost = pace.cost_to_end(sighting.knot)
-        if total is not None and cost is not None and total - cost > best:
-            best, last = total - cost, index
-    return last
+def _best_at_end(chains: Iterable[_Chain], pace: PeriodPace) -> _Chain | None:
+    """Return the best chain of the whole period; ``None`` if no chain is better than none."""
+    best, result = 0.0, None
+    for chain in chains:
+        cost = pace.cost_to_end(chain.last.knot)
+        if cost is not None and chain.total - cost > best:
+            best, result = chain.total - cost, chain
+    return result
 
 
 def match_same_moments(chain: Sequence[Sighting], sightings: Sequence[Sighting]) -> list[Sighting]:

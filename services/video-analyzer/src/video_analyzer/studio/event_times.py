@@ -7,6 +7,7 @@ recording, or where one recording ends and the next one begins.
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from itertools import groupby
@@ -18,7 +19,7 @@ _STEP_SEC = 0.001
 _FAR_SEC = 1.0
 
 _Place = tuple[float, bool]
-"""A moment of the video, and whether the events belong right before it."""
+"""A moment of the video, and whether the events belong right before it or right after it."""
 
 
 def times_outside_video(
@@ -32,16 +33,22 @@ def times_outside_video(
         shown_sec: Times of all events that the video shows.
 
     Returns:
-        Times by row index. They only order the events and never point at a frame.
+        Times by row index. They only order the events and never point at a frame. A period that
+        nobody recorded before the first one gets negative times.
     """
+    shown = sorted(shown_sec)
+    video_end_sec = periods.spans[-1].end_sec
     places: dict[_Place, list[int]] = defaultdict(list)
+    latest_sec = -math.inf  # Of the rows so far.
     for period_number, group in groupby(rows, key=lambda placed: placed.row.period_number):
         period_rows = list(group)
         for position, placed in enumerate(period_rows):
             if placed.video_time_sec is None:
                 place = _place(period_number, position, period_rows, periods)
+                place = _in_order(place, latest_sec, shown, video_end_sec)
                 places[place].append(placed.row.row_index)
-    shown = sorted(shown_sec)
+            else:
+                latest_sec = max(latest_sec, placed.video_time_sec)
     return {
         row_index: time_sec
         for place, indexes in places.items()
@@ -52,11 +59,15 @@ def times_outside_video(
 def _place(
     period_number: int, position: int, rows: Sequence[PlacedRow], periods: MatchPeriods
 ) -> _Place:
-    """Return where the video misses a row."""
+    """Return where the video misses a row.
+
+    If its period was recorded, that is inside the recording. There the clean time of the row also
+    helps TTA to estimate the clean times of the events next to it.
+    """
     span = periods.span(period_number)
     if span is None:
-        later = (s.start_sec for s in periods.spans if s.period_number > period_number)
-        return next(later, periods.spans[-1].end_sec), False
+        later = [s.start_sec for s in periods.spans if s.period_number > period_number]
+        return (later[0], True) if later else (periods.spans[-1].end_sec, False)
     before = [r.video_time_sec for r in rows[:position] if r.video_time_sec is not None]
     after = [r.video_time_sec for r in rows[position:] if r.video_time_sec is not None]
     if not before:
@@ -65,6 +76,21 @@ def _place(
         return span.end_sec, True
     joins = span.joins_between(before[-1], after[0])
     return (joins[0] if joins else after[0]), True
+
+
+def _in_order(
+    place: _Place, latest_sec: float, shown_sec: Sequence[float], video_end_sec: float
+) -> _Place:
+    """Change the side of a place if something is shown at that very moment.
+
+    What is shown at the border of two recordings belongs to the later one, unless it is a row
+    that comes before the missing one.
+    """
+    moment, is_before = place
+    is_shown = moment in shown_sec
+    if latest_sec >= moment or (is_shown and moment >= video_end_sec):
+        return moment, False
+    return moment, is_before or is_shown
 
 
 def _spread(place: _Place, count: int, shown_sec: Sequence[float]) -> list[float]:

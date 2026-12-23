@@ -216,9 +216,7 @@ def test_number_of_parallel_decoders_is_limited(segment_map: StudioSegmentMap) -
     assert peak == 2
 
 
-def test_crop_is_refused_when_too_many_are_waiting(
-    segment_map: StudioSegmentMap, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_crop_is_refused_when_too_many_are_waiting(segment_map: StudioSegmentMap) -> None:
     decoding, decoded = threading.Event(), threading.Event()
 
     class BlockedFFmpeg(FakeFFmpeg):
@@ -227,8 +225,8 @@ def test_crop_is_refused_when_too_many_are_waiting(
             decoded.wait(10)
             return super().extract_cropped_frame_at(*args, **options)
 
-    monkeypatch.setattr(loupe_module, "MAX_WAITING_CROPS", 0)
-    loupe = StudioLoupe(BlockedFFmpeg(), max_crops_at_once=1)  # type: ignore[arg-type]
+    ffmpeg: Any = BlockedFFmpeg()
+    loupe = StudioLoupe(ffmpeg, max_crops_at_once=1, max_waiting_crops=0)
     request = StudioCropRequest(video_time_sec=1.0, w=0.1, h=0.1)
     with ThreadPoolExecutor(max_workers=1) as executor:
         running = executor.submit(loupe.crop, segment_map, request)

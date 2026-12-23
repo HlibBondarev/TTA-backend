@@ -17,7 +17,7 @@ from video_analyzer.sport.context import ensure_system_snapshot
 from video_analyzer.studio.errors import StudioTimeRangeError
 from video_analyzer.studio.protocol_models import GUEST, HOME, ProtocolParseResponse, TeamSide
 
-PROJECT_SCHEMA_VERSION: Literal["1.0"] = "1.0"
+PROJECT_SCHEMA_VERSION: Literal["1.1"] = "1.1"
 
 StudioProjectMode = Literal["dual_team", "single_team"]
 DUAL_TEAM: StudioProjectMode = "dual_team"
@@ -259,9 +259,13 @@ class StudioProjectPatchRequest(CamelCaseModel):
 
 
 class StudioProject(StudioProjectContent):
-    """A Match Studio project as persisted on disk and returned by the API."""
+    """A Match Studio project as persisted on disk and returned by the API.
 
-    schema_version: Literal["1.0"] = PROJECT_SCHEMA_VERSION
+    Version 1.1 added the captains and ``analysisState``. A service that only knows version 1.0
+    refuses such a project; it would drop the new fields with the next change.
+    """
+
+    schema_version: Literal["1.0", "1.1"] = PROJECT_SCHEMA_VERSION
     project_id: UUID
     match_id: UUID
     created_at: datetime
@@ -270,11 +274,31 @@ class StudioProject(StudioProjectContent):
     stitch_state: StudioStitchState = Field(default_factory=StudioStitchState)
     analysis_state: StudioAnalysisState = Field(default_factory=StudioAnalysisState)
 
+    @field_validator("schema_version")
+    @classmethod
+    def _upgrade_version(cls, _: str) -> str:
+        """Every older version lacks only optional fields, so the next change saves the new one."""
+        return PROJECT_SCHEMA_VERSION
+
     @model_validator(mode="after")
     def _validate_match_id(self) -> StudioProject:
         if self.match_id != self.studio_snapshot.match.id:
             raise ValueError("studioSnapshot belongs to another match than the project.")
         return self
+
+    @property
+    def source_paths(self) -> frozenset[str]:
+        """Paths of all original videos that the project needs.
+
+        Besides the clips these are the files behind the review video, which stay in use until the
+        next stitch even if the clips have changed.
+        """
+        segment_map = self.stitch_state.segment_map
+        segments = segment_map.segments if segment_map is not None else []
+        return frozenset(
+            [clip.local_path for clip in self.period_clips]
+            + [segment.source_path for segment in segments]
+        )
 
     def with_stitch(self, **changes: object) -> StudioProject:
         """Return a copy with updated fields of the stitch state."""

@@ -408,3 +408,19 @@ def test_local_ocr_reader_is_created_once_under_concurrent_first_use(
 
     assert len(created) == 1
     assert len({id(reader) for reader in readers}) == 1
+
+
+def test_local_ocr_checks_its_library_without_loading_the_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def load_models(*_args: object, **_options: object) -> None:
+        raise AssertionError("the models are only needed for the first crop")
+
+    monkeypatch.setitem(sys.modules, "easyocr", SimpleNamespace(Reader=load_models))
+    LocalOcrCapResolver().ensure_available()
+
+    monkeypatch.setitem(sys.modules, "easyocr", None)
+    LocalOcrCapResolver(reader=object()).ensure_available()
+    resolver = LocalOcrCapResolver()
+    with pytest.raises(RuntimeError, match="easyocr is required when CAP_RESOLVER_PROVIDER"):
+        resolver.ensure_available()

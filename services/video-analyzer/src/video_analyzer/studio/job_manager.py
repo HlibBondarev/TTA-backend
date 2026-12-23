@@ -74,6 +74,11 @@ class _Job:
     outcome: ProjectChange | None = None
     last_progress: tuple[str, int] | None = None
 
+    @property
+    def is_completed(self) -> bool:
+        """Whether the job has saved its result; every other end has an outcome to save."""
+        return self.has_ended and self.outcome is None
+
 
 class StudioJobManager:
     """Queues jobs of one kind on a single worker thread.
@@ -99,8 +104,8 @@ class StudioJobManager:
         A project without an active job is left alone.
 
         Raises:
-            StudioProjectBusyError: Another process runs the job, or the job needs unusually long
-                to stop.
+            StudioProjectBusyError: Another process runs the job, the job needs unusually long to
+                stop, or it was completed before it noticed the cancellation.
             StudioProjectNotFoundError: The project does not exist.
             StudioProjectStorageError: The job has stopped, but that cannot be saved. The project
                 stays locked until a repeated call succeeds.
@@ -119,6 +124,10 @@ class StudioJobManager:
                 f"The {self._kind.name} has not stopped yet; check it in a moment."
             )
         self._save_outcome(project_id)
+        if job.is_completed:
+            raise StudioProjectBusyError(
+                f"The {self._kind.name} was completed before it could be cancelled."
+            )
 
     def state_of(self, project: StudioProject) -> StudioJobState:
         """Return the state of the kind of job that this manager runs."""
@@ -211,12 +220,17 @@ class StudioJobManager:
             work(project_id, job.cancel_event)
             outcome = None  # Saved together with the result.
         except _CANCELLED_ERRORS:
-            if not self._closed:
-                outcome = self._mark_cancelled
+            outcome = self._stopped()
         except Exception as exc:  # The SDKs of the providers have their own error classes.
             outcome = self._failed(project_id, exc)
+            if job.cancel_event.is_set():  # What was still running then has failed too late.
+                outcome = self._stopped()
         finally:
             self._end(project_id, job, outcome)
+
+    def _stopped(self) -> ProjectChange:
+        """Return what it means for a project that its job was told to stop."""
+        return self._kind.mark_interrupted if self._closed else self._mark_cancelled
 
     def _failed(self, project_id: UUID, error: Exception) -> ProjectChange:
         """Log why a job failed, and return what that means for its project.
@@ -277,6 +291,7 @@ class StudioJobManager:
         if self._kind.state_of(project).is_active:
             raise StudioProjectBusyError(f"The project is already being {self._kind.done}.")
         check(project)
+        self._store.require_safe_clips(project)
         return self._kind.with_state(
             project,
             status="queued",

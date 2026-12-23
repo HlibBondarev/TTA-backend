@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -83,7 +83,7 @@ class DraftAssembler:
         self._profile = context.profile
         self._catalog = index_catalog(context.event_catalog)
         self._periods = periods
-        self._video_start_utc = video_start_utc
+        self._video_start_utc = to_utc_timestamp(video_start_utc, 0.0)
 
     def assemble(self, match: AlignedMatch) -> list[DraftEntry]:
         """Return the events of the analysed teams in chronological order.
@@ -150,11 +150,10 @@ class DraftAssembler:
         row, event = placed.row, placed.event
         is_unresolved = not row.is_team_event and row.match_lineup_id is None
         extra = [StudioReviewReason.PROTOCOL_PLAYER_UNRESOLVED.value] if is_unresolved else []
-        seen_sec = event.candidate.video_time_sec if event is not None else None
         return {
             "event_review_reasons": [*reasons, *extra],
             "protocol_lineup_id": row.match_lineup_id,
-            "actor_time_sec": seen_sec if seen_sec != placed.video_time_sec else None,
+            "actor_time_sec": _box_time(event, placed.video_time_sec),
         }
 
     def _conceded(
@@ -186,11 +185,12 @@ class DraftAssembler:
         It happened at the clean time of the row, so it shares its lock.
         """
         views = project_action(event, self._colors, self._catalog)
+        box_time = {"actor_time_sec": _box_time(event, moment.video_time_sec)}
         return [
             self._entry(
                 view,
                 moment,
-                {"event_review_reasons": list(reasons)} | self._sides_of(event, view),
+                {"event_review_reasons": list(reasons)} | box_time | self._sides_of(event, view),
                 source=SOURCE_VISUAL,
                 event_confidence=event.candidate.confidence,
             )
@@ -251,8 +251,9 @@ class DraftAssembler:
         hidden_sec: float | None = None,
         clean_sec: int | None = None,
     ) -> _Moment:
+        # What the camera missed before the first recording lies before the start of the video.
         time_sec = hidden_sec if video_time_sec is None else video_time_sec
-        timestamp = to_utc_timestamp(self._video_start_utc, time_sec or 0.0)
+        timestamp = self._video_start_utc + timedelta(seconds=time_sec or 0.0)
         return _Moment(period_number, video_time_sec, timestamp, clean_sec)
 
     def _entry(
@@ -322,6 +323,15 @@ class DraftAssembler:
             cause = shown[link.cause_index].event
             cause.is_lead_to_goal = True
             cause.leads_to_event_id = shown[link.goal_index].event.id
+
+
+def _box_time(event: PhysicalEvent | None, event_sec: float | None) -> float | None:
+    """Return when the boxes of an action were seen, if its event has another time.
+
+    A penalty foul counts from its whistle, but the players were seen at the foul.
+    """
+    seen_sec = event.candidate.video_time_sec if event is not None else None
+    return seen_sec if seen_sec != event_sec else None
 
 
 def _row_reasons(placed: PlacedRow) -> list[str]:

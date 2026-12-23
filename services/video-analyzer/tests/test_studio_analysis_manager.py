@@ -15,12 +15,14 @@ from tests.protocol_support import lineup_id, studio_payload
 from tests.studio_analysis_support import (
     GEMINI_KEY,
     FakeCapResolver,
+    period_map,
     presence,
     protocol_of,
     seen,
 )
 from tests.studio_support import (
     FakeFFmpeg,
+    OtherThread,
     TranscodeGate,
     make_clip,
     source_file,
@@ -28,11 +30,7 @@ from tests.studio_support import (
 )
 from tests.studio_workspace import FakeStudio, VisionGate, wait_for_job
 from video_analyzer.studio import job_manager as job_manager_module
-from video_analyzer.studio.analyzer import (
-    StudioAnalysisJob,
-    StudioAnalysisResult,
-    StudioAnalyzer,
-)
+from video_analyzer.studio.analyzer import StudioAnalysisJob, StudioAnalyzer, StudioFindings
 from video_analyzer.studio.draft_models import StudioAnalyzeRequest, StudioReattributeRequest
 from video_analyzer.studio.errors import (
     StudioAnalysisUnavailableError,
@@ -46,7 +44,7 @@ from video_analyzer.studio.project_files import (
     ANALYSIS_CROPS_DIRNAME,
     ANALYSIS_TMP_DIRNAME,
     DRAFT_FILENAME,
-    EVIDENCE_FILENAME,
+    evidence_name,
 )
 from video_analyzer.studio.project_models import StudioProject, StudioProjectPatchRequest
 from video_analyzer.studio.project_store import (
@@ -59,6 +57,7 @@ from video_analyzer.studio.stitcher import StudioStitcher
 
 _WAIT_SEC = 10.0
 ANALYZE = StudioAnalyzeRequest()
+BENCH_SEVEN = [presence(lineup_id(1, number), 0.0, 600.0) for number in range(1, 7)]
 
 
 @pytest.fixture
@@ -112,7 +111,7 @@ def test_the_result_is_stored_in_the_project_folder(studio: FakeStudio) -> None:
         "match_review_1080p.mp4",
         DRAFT_FILENAME,
         ANALYSIS_CROPS_DIRNAME,
-        f"{ANALYSIS_CROPS_DIRNAME}/{EVIDENCE_FILENAME}",
+        f"{ANALYSIS_CROPS_DIRNAME}/{evidence_name(draft.draft_id, 1)}",
         *sheets,
     }
     assert (draft.revision, draft.project_id) == (1, project_id)
@@ -158,7 +157,7 @@ def test_unchanged_progress_is_not_saved_again(
     analyze = StudioAnalyzer.analyze
     saved: list[ProjectChange] = []
 
-    def repeat_progress(analyzer: StudioAnalyzer, job: StudioAnalysisJob) -> StudioAnalysisResult:
+    def repeat_progress(analyzer: StudioAnalyzer, job: StudioAnalysisJob) -> StudioFindings:
         update = studio.store.update
         with monkeypatch.context() as patch:
             patch.setattr(studio.store, "update", lambda _, change: saved.append(change))
@@ -297,6 +296,21 @@ def test_a_review_video_that_disappears_in_the_queue_is_reported(
     assert "no review video" in str(state.error_message)
 
 
+def test_an_analysis_never_deletes_the_footage(studio: FakeStudio) -> None:
+    project_id = studio.add_project()
+    folder = studio.store.project_dir(project_id) / ANALYSIS_TMP_DIRNAME
+    footage = source_file(folder, "p1-0.mov")
+    # The review video was made of this file, although the clips have changed since then.
+    timeline = period_map((1, 600.0), folder=folder)
+    studio.store.update(project_id, lambda project: project.with_stitch(segment_map=timeline))
+
+    with pytest.raises(StudioProjectBusyError, match="temp folder of the service: .*p1-0.mov"):
+        studio.manager.start(project_id, ANALYZE)
+
+    assert footage.is_file()
+    assert studio.store.get(project_id).analysis_state.status == "not_started"
+
+
 def test_an_analysis_needs_the_api_key(studio: FakeStudio) -> None:
     project_id = studio.add_project()
     studio.vision.missing = "GEMINI_API_KEY is not configured."
@@ -314,7 +328,7 @@ def test_a_running_analysis_can_be_cancelled(studio: FakeStudio, gate: VisionGat
     project_id = studio.add_project()
     studio.manager.start(project_id, ANALYZE)
     gate.wait_until_reached()
-    gate.open_soon()
+    gate.open_when_cancelled()
 
     studio.manager.cancel(project_id)
 
@@ -345,13 +359,88 @@ def test_a_cancelled_analysis_keeps_the_old_draft(studio: FakeStudio) -> None:
     gate = VisionGate(studio)
     studio.manager.start(project_id, ANALYZE)
     gate.wait_until_reached()
-    gate.open_soon()
+    gate.open_when_cancelled()
 
     studio.manager.cancel(project_id)
 
     assert studio.store.get(project_id).analysis_state.has_draft
     assert studio.analyses.draft(project_id) == old
     assert studio.analyses.crop_sheet(project_id, old.events[0].id).is_file()
+
+
+def test_a_cancellation_just_before_the_end_keeps_the_old_draft(
+    studio: FakeStudio, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_id = studio.add_project()
+    studio.analyze(project_id)
+    old, before = studio.analyses.draft_with_evidence(project_id), _files(studio, project_id)
+    cancellation = OtherThread(lambda: studio.manager.cancel(project_id))
+    attribute = StudioAnalyzer.attribute
+
+    def cancel_afterwards(
+        analyzer: StudioAnalyzer, job: StudioAnalysisJob, *findings: Any
+    ) -> object:
+        result = attribute(analyzer, job, *findings)
+        cancellation.start()
+        assert job.cancel_event.wait(_WAIT_SEC)
+        return result
+
+    monkeypatch.setattr(StudioAnalyzer, "attribute", cancel_afterwards)
+
+    studio.manager.start(project_id, ANALYZE)
+    state = studio.wait(project_id).analysis_state
+
+    cancellation.finish()
+    assert cancellation.error is None
+    assert (state.status, state.has_draft) == ("cancelled", True)
+    assert studio.analyses.draft_with_evidence(project_id) == old
+    assert _files(studio, project_id) == before
+
+
+def test_a_cancellation_after_the_end_is_refused(
+    studio: FakeStudio, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_id = studio.add_project()
+    cancellation = OtherThread(lambda: studio.manager.cancel(project_id))
+    write = StudioProjectStore.write_own_file
+
+    def cancel_first(store: StudioProjectStore, target: UUID, data: bytes, *names: str) -> None:
+        if names == (DRAFT_FILENAME,):
+            cancellation.start()
+            assert studio.ffmpeg.cancel_event.wait(_WAIT_SEC)
+        write(store, target, data, *names)
+
+    monkeypatch.setattr(StudioProjectStore, "write_own_file", cancel_first)
+
+    draft = studio.analyze(project_id)
+
+    cancellation.finish()
+    assert isinstance(cancellation.error, StudioProjectBusyError)
+    assert "analysis was completed before it could be cancelled" in str(cancellation.error)
+    assert studio.analyses.draft_with_evidence(project_id)[0] == draft
+
+
+@pytest.mark.parametrize("is_shut_down", [False, True])
+def test_a_request_that_fails_after_the_cancellation_is_no_failure(
+    studio: FakeStudio, gate: VisionGate, is_shut_down: bool
+) -> None:
+    project_id = studio.add_project()
+    studio.vision.error = RuntimeError("the connection was closed")
+    studio.manager.start(project_id, ANALYZE)
+    gate.wait_until_reached()
+    gate.open_when_cancelled()
+
+    if is_shut_down:
+        studio.manager.shutdown()
+    else:
+        studio.manager.cancel(project_id)
+
+    state = studio.store.get(project_id).analysis_state
+    assert (state.status, state.stage, state.error_message) == (
+        ("failed", "failed", INTERRUPTED_ANALYSIS_MESSAGE)
+        if is_shut_down
+        else ("cancelled", "cancelled", None)
+    )
 
 
 def test_cancelling_an_idle_project_changes_nothing(studio: FakeStudio) -> None:
@@ -448,7 +537,7 @@ def test_a_shutdown_interrupts_all_analyses(studio: FakeStudio, gate: VisionGate
     studio.manager.start(running, ANALYZE)
     gate.wait_until_reached()
     studio.manager.start(waiting, ANALYZE)
-    gate.open_soon()
+    gate.open_when_cancelled()
 
     studio.manager.shutdown()
 
@@ -556,11 +645,10 @@ def test_presences_entered_during_the_analysis_are_used(
     studio: FakeStudio, gate: VisionGate
 ) -> None:
     project_id = studio.add_project()
-    bench_seven = [presence(lineup_id(1, number), 0.0, 600.0) for number in range(1, 7)]
     studio.manager.start(project_id, ANALYZE)
     gate.wait_until_reached()
 
-    studio.store.patch(project_id, StudioProjectPatchRequest(presences=bench_seven))
+    studio.store.patch(project_id, StudioProjectPatchRequest(presences=BENCH_SEVEN))
     gate.opened.set()
 
     studio.wait(project_id)
@@ -569,6 +657,34 @@ def test_presences_entered_during_the_analysis_are_used(
     assert {item.match_lineup_id for item in steal.candidate_lineup_ids} <= {
         lineup_id(1, number) for number in range(1, 7)
     }
+
+
+def test_presences_do_not_change_while_the_events_are_attributed(
+    studio: FakeStudio, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_id = studio.add_project()
+    patch = StudioProjectPatchRequest(presences=BENCH_SEVEN)
+    change = OtherThread(lambda: studio.store.patch(project_id, patch))
+    attribute = StudioAnalyzer.attribute
+
+    def change_meanwhile(analyzer: StudioAnalyzer, *args: Any) -> object:
+        change.start()
+        assert change.is_waiting()
+        return attribute(analyzer, *args)
+
+    monkeypatch.setattr(StudioAnalyzer, "attribute", change_meanwhile)
+
+    draft = studio.analyze(project_id)
+
+    change.finish()
+    assert change.error is None
+    project = studio.store.get(project_id)
+    assert (project.analysis_state.status, project.presences) == ("completed", BENCH_SEVEN)
+    # The draft was attributed with the players it was saved with; now they can be used.
+    steal = next(event for event in draft.events if event.team_side == "home")
+    assert steal.match_lineup_id == lineup_id(1, 7)
+    updated = studio.manager.reattribute(project_id, StudioReattributeRequest())
+    assert next(e for e in updated.events if e.id == steal.id).match_lineup_id is None
 
 
 def test_the_request_reaches_the_analysis(studio: FakeStudio) -> None:

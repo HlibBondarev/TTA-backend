@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,6 +17,7 @@ from video_analyzer.gemini.resilience import (
     GeminiCallBlockedError,
     GeminiJobScope,
     GeminiResilience,
+    GeminiRetriesExhaustedError,
     job_scope,
 )
 from video_analyzer.media.ffmpeg_client import VideoChunk
@@ -642,6 +644,32 @@ def test_pass2_resolver_uses_resilience_and_stops_calling_when_breaker_is_open()
         with pytest.raises(GeminiCallBlockedError):
             resolver.resolve(second_crops, allowed_cap_numbers=[7])
     assert client.generate_calls == 1
+
+
+@pytest.mark.parametrize("code", [403, 503])
+def test_pass2_resolver_errors_never_contain_the_api_key(
+    code: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    key = "TopSecretKey-0123456789"
+    # This is how Google reports a suspended key.
+    error = _api_error(code, f"Consumer 'api_key:{key}' has been suspended.")
+    resolver = GeminiCropGridCapResolver(
+        api_key=key,
+        client=_RecordingGeminiClient(_CAP_JSON, errors=[error] * 10),
+        resilience=_fast_resilience("pass2"),
+    )
+    crops = _selected_crops()
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="video_analyzer"),
+        job_scope(GeminiJobScope()),
+        pytest.raises((GeminiCallBlockedError, GeminiRetriesExhaustedError)) as caught,
+    ):
+        resolver.resolve(crops, allowed_cap_numbers=[7])
+
+    for text in (caplog.text, str(caught.value)):
+        assert "api_key:[REDACTED]" in text
+        assert key not in text
 
 
 class _LabelRecordingResilience(GeminiResilience):

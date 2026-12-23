@@ -396,6 +396,14 @@ class VideoAnalysisOrchestrator:
             settings.ffmpeg_extraction_max_concurrency
         )
 
+    def share_extraction_slots(self, slots: threading.BoundedSemaphore) -> None:
+        """Count other video decoders towards the limit of simultaneous frame extractions.
+
+        Args:
+            slots: Replace the own slots; the other decoders hold one of them while they run.
+        """
+        self._extraction_slots = slots
+
     @contextmanager
     def _extraction_slot(self, cancel_event: threading.Event | None) -> Iterator[None]:
         """Hold one 4K extraction slot, staying responsive to cancellation while waiting."""

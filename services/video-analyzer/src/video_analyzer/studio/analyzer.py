@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -58,7 +58,7 @@ from video_analyzer.studio.protocol_models import HOME, WHITE, TeamSide
 from video_analyzer.studio.protocol_timeline import period_duration_seconds
 from video_analyzer.studio.provider_errors import redact_provider_keys
 from video_analyzer.studio.team_context import team_context
-from video_analyzer.usage import build_gemini_usage_diagnostics
+from video_analyzer.usage import build_gemini_usage_diagnostics, usage_by_model
 
 _CROP_SHEETS_DIRNAME = "crop_sheets"
 _TIMING_DECIMALS = 3
@@ -85,8 +85,7 @@ class StudioAnalysisJob:
         work_dir: Empty folder for the files of the analysis.
         cancel_event: Stops the analysis.
         on_progress: Receives the stage and the progress in percent.
-        latest_project: Returns the project as it is now. The user may enter the players in the
-            water while the analysis runs.
+        started: When the analysis started, on the monotonic clock.
     """
 
     project: StudioProject
@@ -95,21 +94,25 @@ class StudioAnalysisJob:
     work_dir: Path
     cancel_event: threading.Event
     on_progress: ProgressCallback
-    latest_project: Callable[[], StudioProject]
+    started: float = field(default_factory=time.monotonic)
+
+    @property
+    def crop_sheets(self) -> Path:
+        """Folder for the crop sheets of the events."""
+        return self.work_dir / _CROP_SHEETS_DIRNAME
 
 
 @dataclass(frozen=True, slots=True)
 class StudioAnalysisResult:
-    """A new draft, and what has to be stored with it."""
+    """A new draft, and what its attributions are based on."""
 
     draft: StudioAnalysisDraft
     evidence: StudioAnalysisEvidence
-    crop_sheets: Path
 
 
 @dataclass(slots=True)
-class _Findings:
-    """What the stages of one analysis found out."""
+class StudioFindings:
+    """What the stages of one analysis found out, before it is told who the players are."""
 
     colors: StudioCapColors
     contexts: Mapping[TeamSide, AnalysisContext]
@@ -162,8 +165,10 @@ class StudioAnalyzer:
         """Remove the API keys of the model providers from an error text."""
         return redact_provider_keys(text, self._settings)
 
-    def analyze(self, job: StudioAnalysisJob) -> StudioAnalysisResult:
-        """Watch the review video of a project and return the events of its teams.
+    def analyze(self, job: StudioAnalysisJob) -> StudioFindings:
+        """Watch the review video of a project and find the events of its teams.
+
+        Everything that takes long happens here; :meth:`attribute` then makes the draft.
 
         Raises:
             FFmpegCancelledError: ``job.cancel_event`` was set.
@@ -174,7 +179,6 @@ class StudioAnalyzer:
         segment_map = job.project.stitch_state.segment_map
         if segment_map is None:
             raise StudioReviewNotReadyError("The project has no review video yet.")
-        started = time.monotonic()
         if not job.request.skip_pass2:
             job.on_progress("loading_models", 1)
             self._pass2.load()
@@ -184,24 +188,40 @@ class StudioAnalyzer:
         )
         with job_scope(scope):
             findings = self._watch(job, segment_map, scope)
-            crop_sheets = job.work_dir / _CROP_SHEETS_DIRNAME
-            crop_sheets.mkdir()
+            job.crop_sheets.mkdir()
             if not job.request.skip_pass2:
-                self._find_players(job, segment_map, findings, crop_sheets)
+                self._find_players(job, segment_map, findings)
         check_cancelled(job.cancel_event)
         job.on_progress("attribution", 96)
-        draft = self._draft_of(job, findings)
-        draft.diagnostics.timings_sec["total"] = _elapsed(started)
+        return findings
+
+    def attribute(
+        self, job: StudioAnalysisJob, findings: StudioFindings, latest: StudioProject
+    ) -> StudioAnalysisResult:
+        """Find the player of every event and make the draft.
+
+        Args:
+            job: The analysis.
+            findings: What it has found.
+            latest: Project as it is now. The user may have entered the players in the water
+                while the analysis was running.
+
+        Raises:
+            FFmpegCancelledError: ``job.cancel_event`` was set.
+        """
+        draft = self._draft_of(job, findings, latest)
+        draft.diagnostics.timings_sec["total"] = _elapsed(job.started)
         evidence = StudioAnalysisEvidence(
             draft_id=draft.draft_id, events=[entry.evidence for entry in findings.entries]
         )
-        return StudioAnalysisResult(draft, evidence, crop_sheets)
+        check_cancelled(job.cancel_event)
+        return StudioAnalysisResult(draft, evidence)
 
     # ------------------------------------------------------------- stages
 
     def _watch(
         self, job: StudioAnalysisJob, segment_map: StudioSegmentMap, scope: GeminiJobScope
-    ) -> _Findings:
+    ) -> StudioFindings:
         """Find the events of both teams and their times."""
         project, snapshot = job.project, job.project.studio_snapshot
         job.on_progress("probing_video", 2)
@@ -233,7 +253,7 @@ class StudioAnalyzer:
         if not timeline.orientation.is_resolved:
             warnings.append(_ORIENTATION_WARNING)
         assembler = DraftAssembler(project, colors, context, periods, video.video_start_utc)
-        return _Findings(
+        return StudioFindings(
             colors=colors,
             contexts=contexts,
             video=video,
@@ -244,11 +264,7 @@ class StudioAnalyzer:
         )
 
     def _find_players(
-        self,
-        job: StudioAnalysisJob,
-        segment_map: StudioSegmentMap,
-        findings: _Findings,
-        crop_sheets: Path,
+        self, job: StudioAnalysisJob, segment_map: StudioSegmentMap, findings: StudioFindings
     ) -> None:
         findings.pass2 = self._pass2.run(
             DualPass2Job(
@@ -257,7 +273,7 @@ class StudioAnalyzer:
                 contexts=findings.contexts,
                 entries=findings.entries,
                 video_start_utc=findings.video.video_start_utc,
-                crop_sheets=crop_sheets,
+                crop_sheets=job.crop_sheets,
                 cancel_event=job.cancel_event,
                 progress_callback=job.on_progress,
             )
@@ -266,11 +282,13 @@ class StudioAnalyzer:
 
     # ------------------------------------------------------------- draft
 
-    def _draft_of(self, job: StudioAnalysisJob, findings: _Findings) -> StudioAnalysisDraft:
+    def _draft_of(
+        self, job: StudioAnalysisJob, findings: StudioFindings, latest: StudioProject
+    ) -> StudioAnalysisDraft:
         project, teams = job.project, job.project.studio_snapshot.teams
         anchors = _draft_anchors(findings.match.anchors, findings.video.video_start_utc)
         report = StudioAttributor(
-            _with_latest_players(project, job.latest_project()),
+            _with_latest_players(project, latest),
             findings.contexts,
             clocks_of_draft(anchors),
         ).attribute(findings.entries)
@@ -300,8 +318,10 @@ class StudioAnalyzer:
             ),
         )
 
-    def _diagnostics_of(self, findings: _Findings) -> StudioDraftDiagnostics:
+    def _diagnostics_of(self, findings: StudioFindings) -> StudioDraftDiagnostics:
         timeline, match, pass2 = findings.timeline, findings.match, findings.pass2
+        pass2_model = self._settings.gemini_pass2_model
+        prices = self._settings.resolved_gemini_model_pricing
         warnings = [*findings.warnings, *timeline.warnings, *match.warnings, *pass2.warnings]
         return StudioDraftDiagnostics(
             pass1_chunks_processed=timeline.chunk_count,
@@ -319,10 +339,11 @@ class StudioAnalyzer:
             gemini_usage=build_gemini_usage_diagnostics(
                 pass1_model=self._settings.gemini_pass1_model,
                 pass1_usages=timeline.usages,
-                pass2_model=self._settings.gemini_pass2_model,
+                pass2_model=pass2_model,
                 pass2_usages=pass2.usages,
-                pricing_table=self._settings.resolved_gemini_model_pricing,
+                pricing_table=prices,
             ),
+            pass2_runs=usage_by_model(pass2_model, pass2.usages, prices),
         )
 
 

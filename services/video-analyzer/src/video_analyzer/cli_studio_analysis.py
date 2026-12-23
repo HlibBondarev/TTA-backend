@@ -224,8 +224,7 @@ def _json_destination(args: argparse.Namespace, store: StudioProjectStore) -> Pa
     folder = store.project_dir(args.project_id)
     if args.json_out is not None and Path(args.json_out).resolve().is_relative_to(folder):
         raise StudioError(f"--json-out must not be inside the project folder: {folder}")
-    clips = [clip.local_path for clip in project.period_clips]
-    return prepare_json_out(args, (*clips, getattr(args, "presences_json", None)))
+    return prepare_json_out(args, (*project.source_paths, getattr(args, "presences_json", None)))
 
 
 def _report(draft: StudioAnalysisDraft, json_out: Path | None) -> int:

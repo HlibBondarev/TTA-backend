@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
+from bisect import bisect_left
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 
 from video_analyzer.media.ffmpeg_client import VideoChunk
@@ -18,7 +19,6 @@ from video_analyzer.pass1.deduplicator import (
 )
 from video_analyzer.pass1.models import (
     ATTACK_DIRECTION_UNKNOWN,
-    LabelConflictGroup,
     Pass1AnchorCandidate,
     Pass1ChunkResult,
     Pass1EventCandidate,
@@ -47,7 +47,7 @@ from video_analyzer.studio.physical_actions import (
     PhysicalEvent,
 )
 from video_analyzer.studio.protocol_models import BLUE, WHITE, CapColor
-from video_analyzer.verifier.duplicate_suppression import suppress_duplicates
+from video_analyzer.verifier.duplicate_suppression import EventPairCheck, suppress_duplicates
 
 ChunkAnswer = tuple[VideoChunk, PhysicalChunkResult]
 ChunkResult = tuple[VideoChunk, Pass1ChunkResult]
@@ -309,7 +309,7 @@ def build_physical_events(
         for candidate, box in zip(candidates, answers.secondary_boxes, strict=True)
     ]
     tell_teams(events, orientation, profile)
-    kept, warnings = _without_duplicates(events, answers.merged.conflict_groups, profile)
+    kept, warnings = _without_duplicates(events, answers, profile)
     return sorted(kept, key=lambda event: event.video_time_sec), warnings
 
 
@@ -351,9 +351,7 @@ def _color_at_goal(candidate: Pass1EventCandidate, profile: SportProfile) -> Cap
 
 
 def _without_duplicates(
-    events: Sequence[PhysicalEvent],
-    conflict_groups: Sequence[LabelConflictGroup],
-    profile: SportProfile,
+    events: Sequence[PhysicalEvent], answers: MergedAnswers, profile: SportProfile
 ) -> tuple[list[PhysicalEvent], list[str]]:
     """Remove double reports of one action.
 
@@ -364,10 +362,13 @@ def _without_duplicates(
     for event in events:
         groups[None if event.action in ONE_TEAM_ACTIONS else event.acting_color].append(event)
     by_candidate = {id(event.candidate): event for event in events}
+    is_split = _split_by_a_break(answers.anchors)
     removed: set[int] = set()
     warnings: list[str] = []
     for group in groups.values():
-        result = suppress_duplicates([event.candidate for event in group], conflict_groups, profile)
+        result = suppress_duplicates(
+            [event.candidate for event in group], answers.merged.conflict_groups, profile, is_split
+        )
         warnings.extend(result.warnings)
         for record in result.suppressed:
             removed.add(id(record.removed))
@@ -375,3 +376,21 @@ def _without_duplicates(
             if by_candidate[id(record.removed)].acting_color != kept.acting_color:
                 kept.is_team_disputed = True
     return [event for event in events if id(event.candidate) not in removed], warnings
+
+
+def _split_by_a_break(anchors: Iterable[Pass1AnchorCandidate]) -> EventPairCheck:
+    """Return a check whether play was seen to stop between two actions of different periods.
+
+    Different periods alone prove nothing: overlapping chunks may report one action on both sides
+    of the border.
+    """
+    breaks_sec = sorted(anchor.video_time_sec for anchor in anchors if not is_inferred(anchor))
+
+    def is_split(first: Pass1EventCandidate, second: Pass1EventCandidate) -> bool:
+        if first.period_number == second.period_number:
+            return False
+        earlier_sec, later_sec = sorted((first.video_time_sec, second.video_time_sec))
+        index = bisect_left(breaks_sec, earlier_sec)
+        return index < len(breaks_sec) and breaks_sec[index] <= later_sec
+
+    return is_split

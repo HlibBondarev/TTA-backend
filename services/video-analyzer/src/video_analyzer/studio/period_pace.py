@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 
 from video_analyzer.studio.match_clock import PeriodClock, PeriodSpan
 
@@ -76,12 +77,12 @@ class PeriodPace:
             *known,
             *([self._last] if self._sees_end else []),
         ]
-        if len(knots) > 1:
-            first, last = knots[0], knots[-1]
-            clean_sec = last.clean_sec - first.clean_sec
-            if clean_sec >= _MIN_MEASURED_SEC and not self._has_join(first, last):
-                rate = self._active_between(first, last) / clean_sec
-                return min(max(rate, _MIN_RATE), _MAX_RATE)
+        # The camera may have missed some of the play at a join.
+        whole_parts = [pair for pair in pairwise(knots) if not self._has_join(*pair)]
+        clean_sec = sum(second.clean_sec - first.clean_sec for first, second in whole_parts)
+        if clean_sec >= _MIN_MEASURED_SEC:
+            play_sec = sum(self._active_between(first, second) for first, second in whole_parts)
+            return min(max(play_sec / clean_sec, _MIN_RATE), _MAX_RATE)
         whole = self._clock.total_sec / self._last.clean_sec
         # A recording that is long enough for the whole period probably shows all of it.
         return min(_DEFAULT_RATE, whole) if whole >= _MIN_RATE else _DEFAULT_RATE
@@ -191,9 +192,9 @@ class PeriodPace:
             return passed
         shown = self._active_between(left, right)
         joins = self._span.joins_between(left.video_sec, right.video_sec)
-        if joins and shown < between:
-            missing = (self.rate * between - shown) / len(joins)
-            return self._active_across_joins(clean_sec, left, joins, missing)
+        missing = self.rate * between - shown
+        if joins and missing > _CLOCK_ERROR_SEC:
+            return self._active_across_joins(clean_sec, left, joins, missing / len(joins))
         return passed + shown * (clean_sec - left.clean_sec) / between
 
     def _active_across_joins(
