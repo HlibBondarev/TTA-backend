@@ -34,6 +34,13 @@ from video_analyzer.cli_protocol import (
     add_parse_protocol_parser,
     run_parse_protocol,
 )
+from video_analyzer.cli_studio import (
+    STUDIO_CROP_COMMAND,
+    STUDIO_STITCH_COMMAND,
+    add_studio_parsers,
+    run_studio_crop,
+    run_studio_stitch,
+)
 from video_analyzer.config import Settings
 from video_analyzer.eval.actor_gate_replay import (
     PASS2_RECORD_GLOB,
@@ -373,6 +380,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_pass2_parsers(subparsers, _parse_pool_roi)
     add_cap_ocr_parser(subparsers)
     add_parse_protocol_parser(subparsers)
+    add_studio_parsers(subparsers)
 
     return parser
 
@@ -841,8 +849,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "replay-pass2":
         return run_replay_pass2(args, settings, _format_gemini_usage_summary)
 
-    if args.command == PARSE_PROTOCOL_COMMAND:
-        return run_parse_protocol(args, settings)
+    studio_runner = _STUDIO_COMMANDS.get(args.command)
+    if studio_runner is not None:
+        return studio_runner(args, settings)
 
     parser.print_help()
     return 1
@@ -1884,6 +1893,12 @@ def _format_gemini_usage_summary(gemini_usage: GeminiUsageDiagnostics) -> str | 
         f"est_cost={cost_text}."
     )
 
+
+_STUDIO_COMMANDS: dict[str, Callable[[argparse.Namespace, Settings], int]] = {
+    PARSE_PROTOCOL_COMMAND: run_parse_protocol,
+    STUDIO_STITCH_COMMAND: run_studio_stitch,
+    STUDIO_CROP_COMMAND: run_studio_crop,
+}
 
 _OFFLINE_COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "evaluate": _run_evaluate,

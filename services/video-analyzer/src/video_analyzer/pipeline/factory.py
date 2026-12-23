@@ -72,14 +72,7 @@ def _fast_verifier_config(settings: Settings) -> FastVerifierConfig | None:
 
 def build_default_orchestrator(settings: Settings) -> VideoAnalysisOrchestrator:
     """Wire Pass 1, verifier, detector, BoT-SORT tracker and cap-resolver from settings."""
-    ffmpeg_client = FFmpegClient(
-        ffmpeg_bin=settings.ffmpeg_bin,
-        ffprobe_bin=settings.ffprobe_bin,
-        hwaccel=settings.ffmpeg_hwaccel,
-        video_encoder=settings.ffmpeg_video_encoder,
-        extraction_threads=settings.ffmpeg_extraction_threads,
-        extraction_hwaccel=settings.ffmpeg_extraction_hwaccel,
-    )
+    ffmpeg_client = FFmpegClient.from_settings(settings)
     pass1_analyzer = GeminiPass1Analyzer(
         api_key=settings.gemini_api_key,
         model_name=settings.gemini_pass1_model,
@@ -129,14 +122,7 @@ def build_replay_orchestrator(
     Returns:
         The orchestrator and the counting detector that tallies its inference calls.
     """
-    ffmpeg_client = FFmpegClient(
-        ffmpeg_bin=settings.ffmpeg_bin,
-        ffprobe_bin=settings.ffprobe_bin,
-        hwaccel=settings.ffmpeg_hwaccel,
-        video_encoder=settings.ffmpeg_video_encoder,
-        extraction_threads=settings.ffmpeg_extraction_threads,
-        extraction_hwaccel=settings.ffmpeg_extraction_hwaccel,
-    )
+    ffmpeg_client = FFmpegClient.from_settings(settings)
     return assemble_replay_orchestrator(
         settings,
         ffmpeg_client,

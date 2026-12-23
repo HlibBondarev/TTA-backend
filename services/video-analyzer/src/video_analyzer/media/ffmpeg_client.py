@@ -1,4 +1,4 @@
-"""FFmpeg/FFprobe wrapper for video inspection, Pass 1 chunking, and Pass 2 4K windows."""
+"""FFmpeg/FFprobe wrapper for inspection, Pass 1 chunks, Pass 2 windows and Studio video."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import re
 import subprocess
 import threading
 import time
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from fractions import Fraction
@@ -23,6 +23,7 @@ import cv2
 import httpx
 import numpy as np
 
+from video_analyzer.config import Settings
 from video_analyzer.schemas.request import VideoSource
 
 logger = logging.getLogger(__name__)
@@ -58,17 +59,25 @@ _KEYFRAME_EPSILON_SEC: float = 1e-3
 _QUARTER_TURN_DEGREES: int = 90
 _FULL_TURN_DEGREES: int = 360
 _ENCODER_LINE_PATTERN = re.compile(r"^\s*V\S*\s+(\S+)")
+# `ffmpeg -filters` lines: two or three flag characters, the filter name, then its pads ("V->V").
+_FILTER_LINE_PATTERN = re.compile(r"^\s*\S{2,3}\s+(\S+)\s+\S+->\S+")
 _DOWNLOAD_CANCELLED_MESSAGE = "Source video download cancelled."
 _MOVFLAGS_FASTSTART = "+faststart"
 _DOWNLOAD_CONNECT_TIMEOUT_CAP_SEC: float = 10.0
 
-# Per-encoder constant-quality arguments (roughly equivalent to libx264 CRF 28).
-_ENCODER_QUALITY_ARGS: dict[str, list[str]] = {
-    LIBX264_ENCODER: ["-preset", "veryfast", "-crf", "28"],
-    "h264_nvenc": ["-preset", "p4", "-rc", "vbr", "-cq", "28", "-b:v", "0"],
-    "h264_qsv": ["-preset", "veryfast", "-global_quality", "28"],
-    "h264_amf": ["-quality", "speed", "-rc", "cqp", "-qp_i", "28", "-qp_p", "28"],
-}
+
+def _constant_quality_args(quality: str) -> dict[str, list[str]]:
+    """Per-encoder constant-quality arguments, roughly equivalent to libx264 CRF ``quality``."""
+    return {
+        LIBX264_ENCODER: ["-preset", "veryfast", "-crf", quality],
+        "h264_nvenc": ["-preset", "p4", "-rc", "vbr", "-cq", quality, "-b:v", "0"],
+        "h264_qsv": ["-preset", "veryfast", "-global_quality", quality],
+        "h264_amf": ["-quality", "speed", "-rc", "cqp", "-qp_i", quality, "-qp_p", quality],
+    }
+
+
+_ENCODER_QUALITY_ARGS: dict[str, list[str]] = _constant_quality_args("28")
+_REVIEW_QUALITY_ARGS: dict[str, list[str]] = _constant_quality_args("23")
 
 # Per-encoder flags that turn every ``-force_key_frames`` keyframe into an IDR frame. Without them
 # some hardware encoders (notably QSV) emit forced keyframes as non-IDR I-frames, which the MP4
@@ -87,6 +96,54 @@ MIN_CUT_DURATION_SEC: float = 0.5
 _CHUNK_RECUT_STAGE = "ffmpeg pass1 chunk re-cut"
 _VERIFICATION_CLIP_STAGE = "ffmpeg verification clip"
 
+# Match Studio review video: dense keyframes make seeking in a browser immediate.
+REVIEW_KEYFRAME_INTERVAL_SEC: int = 2
+REVIEW_AUDIO_SAMPLE_RATE: int = 48000
+# Decoding 4K 10-bit HEVC and encoding in software can run several times slower than real time, and
+# joining a full match copies up to tens of gigabytes, possibly on a slow external drive.
+REVIEW_TIMEOUT_PER_SOURCE_SEC: float = 10.0
+# Transfer characteristics of HDR sources: HLG (iPhone) and PQ (HDR10).
+HDR_COLOR_TRANSFERS: frozenset[str] = frozenset({"arib-std-b67", "smpte2084"})
+HDR_TO_SDR_FILTER: str = (
+    "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,"
+    "zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+)
+_HDR_TO_SDR_REQUIRED_FILTERS: frozenset[str] = frozenset({"zscale", "tonemap"})
+_FILTER_PROBE_TIMEOUT_SEC: float = 30.0
+# A caller waits for a native crop, so a hanging drive must not block it for minutes.
+NATIVE_CROP_TIMEOUT_SEC: float = 60.0
+_BT709_OUTPUT_ARGS: tuple[str, ...] = (
+    "-colorspace",
+    "bt709",
+    "-color_primaries",
+    "bt709",
+    "-color_trc",
+    "bt709",
+)
+# The output options above do not replace tags that arrive with the frames; this filter does.
+_BT709_TAGS_FILTER = "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
+# Starts the audio at zero and fills gaps with silence.
+_REVIEW_AUDIO_FILTER = "aresample=async=1:first_pts=0"
+# The audio of a segment is cut or padded to end this long after the video; ``-shortest`` then
+# removes the rest, so nothing drifts after the concatenation. ``-shortest`` alone is not enough:
+# FFmpeg buffers only a few seconds for it, and while a 4K source is decoded slowly, a minute of
+# longer audio or endless silence would get through.
+_REVIEW_AUDIO_MARGIN_SEC: float = 1.0
+_REVIEW_SILENCE_SOURCE = f"anullsrc=channel_layout=mono:sample_rate={REVIEW_AUDIO_SAMPLE_RATE}"
+
+# Writes decoded frames as uncompressed BGR pixels to the standard output.
+_RAW_BGR_OUTPUT_ARGS: tuple[str, ...] = ("-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1")
+# Chroma-subsampled video stores colors for blocks of 2x2 pixels.
+MIN_FRAME_SIZE = 2
+
+PixelRect = tuple[int, int, int, int]
+"""``(x, y, width, height)`` in pixels."""
+
+
+def is_hdr_transfer(color_transfer: str | None) -> bool:
+    """Return whether ffprobe's ``color_transfer`` marks an HDR (HLG or PQ) source."""
+    return color_transfer in HDR_COLOR_TRANSFERS
+
 
 class FFmpegCancelledError(RuntimeError):
     """Raised when a media download or FFmpeg/FFprobe subprocess is cancelled cooperatively."""
@@ -99,6 +156,9 @@ class VideoProbeResult:
     ``width``/``height`` are the *display* dimensions: they already account for a 90/270 degree
     rotation (``rotation_deg``), because FFmpeg auto-rotates the frames it emits. The stream
     index identifies the video stream that ``probe`` selected so FFmpeg passes map it explicitly.
+    ``duration_sec`` covers the whole file; ``video_duration_sec`` is the length of the video stream
+    alone, when the container reports it. ``color_transfer`` is ``None`` when the source does not
+    tag it.
     """
 
     duration_sec: float
@@ -109,6 +169,28 @@ class VideoProbeResult:
     codec_name: str
     video_stream_index: int | None = None
     rotation_deg: int = 0
+    color_transfer: str | None = None
+    video_duration_sec: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewSegmentLayout:
+    """Uniform format of the review-video segments and the place of one clip on the canvas.
+
+    Every segment of a review video shares the canvas, the frame rate and the presence of audio;
+    only ``content_rect`` differs, for clips that need black bars.
+    """
+
+    canvas_width: int
+    canvas_height: int
+    fps: float
+    content_rect: PixelRect
+    has_audio: bool
+
+    @property
+    def fills_canvas(self) -> bool:
+        """Whether the clip covers the whole canvas, without black bars."""
+        return self.content_rect == (0, 0, self.canvas_width, self.canvas_height)
 
 
 @dataclass(frozen=True, slots=True)
@@ -385,6 +467,20 @@ class FFmpegClient:
         )
         self._encoder_candidates: list[str] | None = None
         self._encoder_lock = threading.Lock()
+        self._hdr_tone_mapping: bool | None = None
+        self._filter_lock = threading.Lock()
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> FFmpegClient:
+        """Build a client with the FFmpeg binaries, encoder and decoder options of the service."""
+        return cls(
+            ffmpeg_bin=settings.ffmpeg_bin,
+            ffprobe_bin=settings.ffprobe_bin,
+            hwaccel=settings.ffmpeg_hwaccel,
+            video_encoder=settings.ffmpeg_video_encoder,
+            extraction_threads=settings.ffmpeg_extraction_threads,
+            extraction_hwaccel=settings.ffmpeg_extraction_hwaccel,
+        )
 
     def resolve_source_path(
         self,
@@ -596,6 +692,8 @@ class FFmpegClient:
             codec_name=codec_name,
             video_stream_index=stream_index if isinstance(stream_index, int) else None,
             rotation_deg=rotation_deg,
+            color_transfer=video_stream.get("color_transfer"),
+            video_duration_sec=self._positive_seconds(video_stream.get("duration")),
         )
 
     @staticmethod
@@ -729,15 +827,46 @@ class FFmpegClient:
         cancel_event: threading.Event | None = None,
     ) -> tuple[Path, str]:
         """Build the mezzanine (see :meth:`create_mezzanine`) and return it with its encoder."""
+
+        def build_command(encoder: str) -> list[str]:
+            return self._build_mezzanine_command(
+                video_path, probe, output_path, encoder, target_height, fps, keyframe_interval_sec
+            )
+
+        encoder, elapsed_sec = self._encode_with_fallback(
+            build_command,
+            "ffmpeg pass1 mezzanine",
+            self._mezzanine_timeout_sec(probe),
+            cancel_event,
+        )
+        logger.info(
+            "Pass 1 mezzanine built with video encoder '%s' in %.1fs.", encoder, elapsed_sec
+        )
+        return output_path, encoder
+
+    def _encode_with_fallback(
+        self,
+        build_command: Callable[[str], list[str]],
+        stage_name: str,
+        timeout_sec: float,
+        cancel_event: threading.Event | None,
+    ) -> tuple[str, float]:
+        """Run an encode with the first working encoder; return its name and elapsed seconds.
+
+        Failed encoders are discarded only once a later candidate succeeds, so a broken source
+        leaves the cached candidates unchanged. If every candidate fails, the last error is raised.
+        """
         last_error: RuntimeError | None = None
         failed_encoders: list[str] = []
         for encoder in self._video_encoder_candidates(cancel_event):
-            cmd = self._build_mezzanine_command(
-                video_path, probe, output_path, encoder, target_height, fps, keyframe_interval_sec
-            )
             started = time.monotonic()
             try:
-                self._run_mezzanine(cmd, self._mezzanine_timeout_sec(probe), cancel_event)
+                self._run_command(
+                    build_command(encoder),
+                    stage_name,
+                    timeout_sec=timeout_sec,
+                    cancel_event=cancel_event,
+                )
             except FFmpegCancelledError:
                 raise
             except RuntimeError as exc:
@@ -749,12 +878,7 @@ class FFmpegClient:
                 continue
             for failed_encoder in failed_encoders:
                 self._discard_video_encoder(failed_encoder)
-            logger.info(
-                "Pass 1 mezzanine built with video encoder '%s' in %.1fs.",
-                encoder,
-                time.monotonic() - started,
-            )
-            return output_path, encoder
+            return encoder, time.monotonic() - started
         assert last_error is not None
         raise last_error
 
@@ -989,6 +1113,32 @@ class FFmpegClient:
         self, video_path: Path, cancel_event: threading.Event | None
     ) -> float | None:
         """Return the first video stream's duration in seconds, or None (with a warning)."""
+        try:
+            return self.probe_video_duration(
+                video_path, cancel_event, stage_name="ffprobe pass1 chunk duration"
+            )
+        except FFmpegCancelledError:
+            raise
+        except (RuntimeError, TimeoutError) as exc:
+            logger.warning(
+                "Duration probe of '%s' failed (%s); keeping the stream-copy cut.",
+                video_path.name,
+                exc,
+            )
+            return None
+
+    def probe_video_duration(
+        self,
+        video_path: Path,
+        cancel_event: threading.Event | None = None,
+        *,
+        stage_name: str = "ffprobe video duration",
+    ) -> float:
+        """Return the duration of the first video stream, which audio padding cannot extend.
+
+        Raises:
+            RuntimeError: ffprobe failed or reported no positive duration.
+        """
         cmd = [
             self._ffprobe_bin,
             "-v",
@@ -1001,23 +1151,13 @@ class FFmpegClient:
             "csv=p=0",
             str(video_path),
         ]
-        try:
-            completed = self._run_command(
-                cmd,
-                "ffprobe pass1 chunk duration",
-                timeout_sec=self._ffprobe_timeout_sec,
-                cancel_event=cancel_event,
-            )
-            return self._parse_probed_duration(completed.stdout)
-        except FFmpegCancelledError:
-            raise
-        except (RuntimeError, TimeoutError) as exc:
-            logger.warning(
-                "Duration probe of '%s' failed (%s); keeping the stream-copy cut.",
-                video_path.name,
-                exc,
-            )
-            return None
+        completed = self._run_command(
+            cmd,
+            stage_name,
+            timeout_sec=self._ffprobe_timeout_sec,
+            cancel_event=cancel_event,
+        )
+        return self._parse_probed_duration(completed.stdout)
 
     @staticmethod
     def _parse_probed_duration(stdout: str | None) -> float:
@@ -1081,16 +1221,6 @@ class FFmpegClient:
         """Return the last keyframe time at or before ``start_sec`` (``start_sec`` if none)."""
         position = bisect.bisect_right(keyframes, start_sec + _KEYFRAME_EPSILON_SEC) - 1
         return keyframes[position] if position >= 0 else start_sec
-
-    def _run_mezzanine(
-        self, cmd: list[str], timeout_sec: float, cancel_event: threading.Event | None
-    ) -> None:
-        self._run_command(
-            cmd,
-            "ffmpeg pass1 mezzanine",
-            timeout_sec=timeout_sec,
-            cancel_event=cancel_event,
-        )
 
     def _build_mezzanine_command(
         self,
@@ -1173,6 +1303,193 @@ class FFmpegClient:
         logger.info("H.264 encoder candidates for the Pass 1 mezzanine: %s.", candidates)
         return candidates
 
+    def supports_hdr_tone_mapping(self, cancel_event: threading.Event | None = None) -> bool:
+        """Return whether this FFmpeg build has every filter of :data:`HDR_TO_SDR_FILTER`.
+
+        The answer is cached for the life of the client. Minimal builds lack ``zscale``; HDR
+        sources are then converted without tone mapping instead of failing.
+        """
+        with self._filter_lock:
+            if self._hdr_tone_mapping is None:
+                self._hdr_tone_mapping = self._detect_hdr_tone_mapping(cancel_event)
+            return self._hdr_tone_mapping
+
+    def _detect_hdr_tone_mapping(self, cancel_event: threading.Event | None) -> bool:
+        try:
+            completed = self._run_command(
+                [self._ffmpeg_bin, "-hide_banner", "-filters"],
+                "ffmpeg filter probe",
+                timeout_sec=_FILTER_PROBE_TIMEOUT_SEC,
+                cancel_event=cancel_event,
+            )
+        except FFmpegCancelledError:
+            raise
+        except (RuntimeError, TimeoutError) as exc:
+            logger.warning("Filter detection failed (%s); HDR video is not tone-mapped.", exc)
+            return False
+        available = {
+            match.group(1)
+            for line in (completed.stdout or "").splitlines()
+            if (match := _FILTER_LINE_PATTERN.match(line))
+        }
+        missing = sorted(_HDR_TO_SDR_REQUIRED_FILTERS - available)
+        if missing:
+            logger.warning(
+                "FFmpeg has no %s filter; HDR video is not tone-mapped.", " or ".join(missing)
+            )
+        return not missing
+
+    def _needs_tone_mapping(
+        self, color_transfer: str | None, cancel_event: threading.Event | None
+    ) -> bool:
+        """Only HDR sources trigger the filter check, so SDR video costs nothing extra."""
+        return is_hdr_transfer(color_transfer) and self.supports_hdr_tone_mapping(cancel_event)
+
+    def transcode_review_segment(
+        self,
+        video_path: Path,
+        probe: VideoProbeResult,
+        output_path: Path,
+        layout: ReviewSegmentLayout,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        """Transcode one source clip into a uniform 8-bit SDR H.264 segment of the review video.
+
+        Segments of one ``layout`` family can be joined with :meth:`concat_review_segments`
+        without re-encoding. HDR clips are tone-mapped to BT.709 when FFmpeg supports it. Encoders
+        fall back like in :meth:`create_mezzanine`.
+
+        Args:
+            video_path: Source clip.
+            probe: Result of :meth:`probe` for the source clip.
+            output_path: Destination ``.mp4`` file; overwritten.
+            layout: Canvas, frame rate, audio presence and position of the clip on the canvas.
+            cancel_event: Stops FFmpeg as soon as it is set.
+
+        Returns:
+            Name of the video encoder that produced the segment.
+
+        Raises:
+            FFmpegCancelledError: ``cancel_event`` was set.
+            RuntimeError: Every encoder failed.
+            TimeoutError: The transcode exceeded its time budget.
+        """
+        tone_map = self._needs_tone_mapping(probe.color_transfer, cancel_event)
+
+        def build_command(encoder: str) -> list[str]:
+            return self._build_review_segment_command(
+                video_path, probe, output_path, layout, encoder, tone_map
+            )
+
+        encoder, elapsed_sec = self._encode_with_fallback(
+            build_command,
+            "ffmpeg review segment",
+            self._review_timeout_sec(probe.duration_sec),
+            cancel_event,
+        )
+        logger.info(
+            "Review segment '%s' built with video encoder '%s' in %.1fs.",
+            output_path.name,
+            encoder,
+            elapsed_sec,
+        )
+        return encoder
+
+    def _review_timeout_sec(self, duration_sec: float) -> float:
+        """Transcoding and joining both process the whole video, so longer video gets more time."""
+        return self._ffmpeg_timeout_sec + REVIEW_TIMEOUT_PER_SOURCE_SEC * duration_sec
+
+    def _build_review_segment_command(
+        self,
+        video_path: Path,
+        probe: VideoProbeResult,
+        output_path: Path,
+        layout: ReviewSegmentLayout,
+        encoder: str,
+        tone_map: bool,
+    ) -> list[str]:
+        cmd = [self._ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error", "-nostdin"]
+        cmd += [*self._hwaccel_args(), "-i", str(video_path)]
+        synthesize_silence = layout.has_audio and not probe.has_audio
+        video_end_sec = probe.video_duration_sec or probe.duration_sec
+        audio_end = f"{video_end_sec + _REVIEW_AUDIO_MARGIN_SEC:.3f}"
+        if synthesize_silence:
+            cmd += ["-f", "lavfi", "-t", audio_end, "-i", _REVIEW_SILENCE_SOURCE]
+        cmd += self._video_map_args(probe.video_stream_index)
+        if layout.has_audio:
+            cmd += ["-map", "1:a:0" if synthesize_silence else "0:a:0"]
+        cmd += ["-vf", self._review_filters(layout, tone_map)]
+        cmd += ["-c:v", encoder, *_REVIEW_QUALITY_ARGS.get(encoder, []), "-pix_fmt", "yuv420p"]
+        cmd += ["-g", str(max(1, round(REVIEW_KEYFRAME_INTERVAL_SEC * layout.fps)))]
+        cmd += ["-force_key_frames", f"expr:gte(t,n_forced*{REVIEW_KEYFRAME_INTERVAL_SEC})"]
+        cmd += [*_ENCODER_FORCED_IDR_ARGS.get(encoder, []), *_BT709_OUTPUT_ARGS]
+        if layout.has_audio and not synthesize_silence:
+            bounds = f"atrim=end={audio_end},apad=whole_dur={audio_end}"
+            cmd += ["-af", f"{_REVIEW_AUDIO_FILTER},{bounds}"]
+        cmd += self._review_audio_args(layout.has_audio)
+        # Chapters would add a data track to some segments only and break the concatenation.
+        cmd += ["-map_metadata", "-1", "-map_chapters", "-1"]
+        cmd += ["-movflags", _MOVFLAGS_FASTSTART, str(output_path)]
+        return cmd
+
+    @staticmethod
+    def _review_filters(layout: ReviewSegmentLayout, tone_map: bool) -> str:
+        """Return the video filters: constant frame rate, scaling, SDR colors, then black bars.
+
+        ``start_time=0`` repeats the first frame when the video starts after the audio, so review
+        and source times stay aligned. Tone mapping comes after scaling, on far fewer pixels.
+        """
+        x, y, width, height = layout.content_rect
+        scale = f"scale={width}:{height}"
+        if tone_map:
+            colors = [scale, HDR_TO_SDR_FILTER]
+        else:
+            colors = [f"{scale}:out_color_matrix=bt709:out_range=tv", "format=yuv420p"]
+        bars = (
+            []
+            if layout.fills_canvas
+            else [f"pad={layout.canvas_width}:{layout.canvas_height}:{x}:{y}:black"]
+        )
+        filters = [f"fps={layout.fps}:start_time=0", *colors, *bars, "setsar=1", _BT709_TAGS_FILTER]
+        return ",".join(filters)
+
+    @staticmethod
+    def _review_audio_args(has_audio: bool) -> list[str]:
+        if not has_audio:
+            return ["-an"]
+        sample_rate = str(REVIEW_AUDIO_SAMPLE_RATE)
+        return ["-c:a", "aac", "-ac", "1", "-ar", sample_rate, "-b:a", "96k", "-shortest"]
+
+    def concat_review_segments(
+        self,
+        list_path: Path,
+        output_path: Path,
+        duration_sec: float,
+        cancel_event: threading.Event | None = None,
+    ) -> Path:
+        """Join review segments without re-encoding.
+
+        Args:
+            list_path: FFmpeg concat list with segment names relative to its own folder.
+            output_path: Destination ``.mp4`` file; overwritten.
+            duration_sec: Total length of the segments, which sets the time limit.
+            cancel_event: Stops FFmpeg as soon as it is set.
+
+        Returns:
+            ``output_path``, once the video has been written.
+        """
+        cmd = [self._ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error", "-nostdin"]
+        # Without -copyts the AAC priming samples would shift the whole video by about 21 ms.
+        cmd += ["-copyts", "-f", "concat", "-safe", "0", "-i", str(list_path)]
+        cmd += ["-c", "copy", "-movflags", _MOVFLAGS_FASTSTART, str(output_path)]
+        self._run_command(
+            cmd,
+            "ffmpeg review concat",
+            timeout_sec=self._review_timeout_sec(duration_sec),
+            cancel_event=cancel_event,
+        )
+        return output_path
+
     def extract_window_frames(
         self,
         video_path: Path,
@@ -1211,7 +1528,7 @@ class FFmpegClient:
         cmd += ["-ss", f"{win_start:.3f}", "-i", str(video_path), "-t", f"{win_dur:.3f}"]
         cmd += [*self._video_map_args(video_stream_index), "-an", "-sn"]
         cmd += ["-vf", f"fps={sample_fps}"]
-        cmd += ["-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"]
+        cmd += _RAW_BGR_OUTPUT_ARGS
 
         extracted: list[ExtractedFrame] = []
         with _RawFrameStream(
@@ -1250,19 +1567,89 @@ class FFmpegClient:
         cmd = [self._ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin"]
         cmd += ["-ss", f"{max(0.0, time_sec):.3f}", "-i", str(video_path)]
         cmd += [*self._video_map_args(video_stream_index), "-an", "-sn", "-frames:v", "1"]
-        cmd += ["-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"]
+        cmd += _RAW_BGR_OUTPUT_ARGS
+        return self._read_single_frame(
+            cmd,
+            (frame_width, frame_height),
+            "ffmpeg single frame extraction",
+            self._ffmpeg_timeout_sec,
+            cancel_event,
+        )
+
+    def extract_cropped_frame_at(
+        self,
+        video_path: Path,
+        time_sec: float,
+        crop_rect: PixelRect,
+        output_size: tuple[int, int] | None = None,
+        *,
+        color_transfer: str | None = None,
+        video_stream_index: int | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> np.ndarray | None:
+        """Decode a native-resolution region of the first frame at or after ``time_sec``.
+
+        Args:
+            video_path: Source clip.
+            time_sec: Position in the source clip.
+            crop_rect: Region in display-orientation source pixels. All four values must be even,
+                because FFmpeg rounds odd ones down on chroma-subsampled video.
+            output_size: Optional even ``(width, height)`` to downscale the region to.
+            color_transfer: Transfer of the source from :meth:`probe`; HDR regions are tone-mapped
+                to SDR when FFmpeg supports it.
+            video_stream_index: Stream index selected by :meth:`probe`; mapped explicitly.
+            cancel_event: Stops FFmpeg as soon as it is set.
+
+        Returns:
+            The region as a BGR array, or ``None`` past the end of the video.
+
+        Raises:
+            ValueError: ``crop_rect`` is smaller than 2x2 pixels, odd or negative.
+            RuntimeError: FFmpeg could not decode the clip.
+        """
+        x, y, width, height = crop_rect
+        is_too_small = min(width, height) < MIN_FRAME_SIZE
+        if is_too_small or min(x, y) < 0 or any(value % 2 for value in crop_rect):
+            raise ValueError("crop_rect needs even, non-negative values and at least 2x2 pixels.")
+        filters = [f"crop={width}:{height}:{x}:{y}"]
+        if output_size is not None:
+            filters.append(f"scale={output_size[0]}:{output_size[1]}")
+        if self._needs_tone_mapping(color_transfer, cancel_event):
+            filters.append(HDR_TO_SDR_FILTER)
+        cmd = [self._ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin"]
+        cmd += ["-ss", f"{max(0.0, time_sec):.3f}", "-i", str(video_path)]
+        cmd += [*self._video_map_args(video_stream_index), "-an", "-sn", "-frames:v", "1"]
+        cmd += ["-vf", ",".join(filters), *_RAW_BGR_OUTPUT_ARGS]
+        return self._read_single_frame(
+            cmd,
+            output_size or (width, height),
+            "ffmpeg native crop extraction",
+            min(NATIVE_CROP_TIMEOUT_SEC, self._ffmpeg_timeout_sec),
+            cancel_event,
+        )
+
+    @staticmethod
+    def _read_single_frame(
+        cmd: list[str],
+        frame_size: tuple[int, int],
+        stage_name: str,
+        timeout_sec: float,
+        cancel_event: threading.Event | None,
+    ) -> np.ndarray | None:
+        """Run ``cmd`` and return its first raw BGR frame, or ``None`` when it emits none."""
+        width, height = frame_size
         with _RawFrameStream(
             cmd,
-            frame_bytes=frame_width * frame_height * 3,
-            stage_name="ffmpeg single frame extraction",
-            timeout_sec=self._ffmpeg_timeout_sec,
+            frame_bytes=width * height * 3,
+            stage_name=stage_name,
+            timeout_sec=timeout_sec,
             cancel_event=cancel_event,
         ) as stream:
             raw = stream.read_frame()
             stream.finish()
         if raw is None:
             return None
-        return np.frombuffer(raw, dtype=np.uint8).reshape(frame_height, frame_width, 3).copy()
+        return np.frombuffer(raw, dtype=np.uint8).reshape(height, width, 3).copy()
 
     @staticmethod
     def _to_extracted_frame(
@@ -1354,14 +1741,19 @@ class FFmpegClient:
     @staticmethod
     def _parse_duration(video_stream: dict[str, Any], fmt: dict[str, Any]) -> float:
         for candidate in (fmt.get("duration"), video_stream.get("duration")):
-            if candidate is not None:
-                try:
-                    value = float(candidate)
-                    if value > 0:
-                        return value
-                except (TypeError, ValueError):
-                    continue
+            value = FFmpegClient._positive_seconds(candidate)
+            if value is not None:
+                return value
         raise RuntimeError("Unable to determine positive video duration from ffprobe metadata.")
+
+    @staticmethod
+    def _positive_seconds(value: Any) -> float | None:
+        """Parse a duration reported by ffprobe; ``None`` when it is missing or unusable."""
+        try:
+            seconds = float(value)
+        except (TypeError, ValueError):
+            return None
+        return seconds if seconds > 0 else None
 
     @staticmethod
     def _run_command(

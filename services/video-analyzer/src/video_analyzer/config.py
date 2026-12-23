@@ -5,7 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import math
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -31,8 +31,9 @@ _FLASH_LITE_MODEL: str = "gemini-3.5-flash-lite"
 
 ThinkingLevelName = Literal["MINIMAL", "LOW", "MEDIUM", "HIGH"]
 _UNSET_TEXT_VALUES: frozenset[str] = frozenset({"", "none", "null", "unset", "off"})
-_DEFAULT_HTTP_PORT: int = 80
-_DEFAULT_HTTPS_PORT: int = 443
+_DEFAULT_PORT_BY_SCHEME: dict[str, int] = {"http": 80, "https": 443}
+_ORIGIN_WILDCARD = "*"
+_STUDIO_PROJECTS_DIR_NAME = "studio_projects"
 
 # Default estimated USD pricing per 1,000,000 tokens (thinking tokens billed at output rate).
 # Override or extend via GEMINI_MODEL_PRICING_USD_PER_1M.
@@ -221,6 +222,14 @@ class Settings(BaseSettings):
     ffmpeg_extraction_hwaccel: str = Field(default="none")
     work_dir: str | None = Field(default=None)
 
+    # Match Studio local workspace: one folder per project (project JSON and stitched review video).
+    # Unset or empty means WORK_DIR/studio_projects, or ./studio_projects without WORK_DIR.
+    studio_projects_dir: str | None = Field(default=None)
+    # Browser origins allowed to call this service (CORS). Empty disables CORS; "*" is rejected.
+    studio_allowed_origins: list[str] | str = Field(default_factory=list)
+    # Lifetime of the project-scoped tokens that <video> and <img> URLs carry instead of the key.
+    studio_media_token_ttl_sec: int = Field(default=14400, ge=60, le=86400)
+
     @field_validator(
         "gemini_pass1_thinking_level",
         "gemini_verifier_thinking_level",
@@ -310,12 +319,14 @@ class Settings(BaseSettings):
     @field_validator("callback_allowed_origins", mode="before")
     @classmethod
     def _parse_callback_allowed_origins(cls, value: Any) -> list[str]:
-        normalized: list[str] = []
-        for item in _collect_callback_origin_items(value):
-            origin = normalize_origin(item)
-            if origin not in normalized:
-                normalized.append(origin)
-        return normalized
+        items = _collect_origin_items(value, "CALLBACK_ALLOWED_ORIGINS")
+        return _normalize_origins(items, normalize_origin)
+
+    @field_validator("studio_allowed_origins", mode="before")
+    @classmethod
+    def _parse_studio_allowed_origins(cls, value: Any) -> list[str]:
+        items = _collect_origin_items(value, "STUDIO_ALLOWED_ORIGINS")
+        return _normalize_origins(items, normalize_browser_origin)
 
     @property
     def resolved_gemini_model_pricing(self) -> dict[str, dict[str, float]]:
@@ -342,6 +353,21 @@ class Settings(BaseSettings):
         if isinstance(self.callback_allowed_origins, list):
             return tuple(self.callback_allowed_origins)
         return tuple(self._parse_callback_allowed_origins(self.callback_allowed_origins))
+
+    @property
+    def resolved_studio_allowed_origins(self) -> tuple[str, ...]:
+        """Return the browser origins allowed by CORS, written the way browsers send them."""
+        if isinstance(self.studio_allowed_origins, list):
+            return tuple(self.studio_allowed_origins)
+        return tuple(self._parse_studio_allowed_origins(self.studio_allowed_origins))
+
+    @property
+    def resolved_studio_projects_dir(self) -> Path:
+        """Return the folder that holds one sub-folder per Match Studio project."""
+        configured = (self.studio_projects_dir or "").strip()
+        if configured:
+            return Path(configured)
+        return Path((self.work_dir or "").strip()) / _STUDIO_PROJECTS_DIR_NAME
 
     @model_validator(mode="after")
     def _omit_pass2_thinking_for_flash_lite(self) -> Settings:
@@ -393,30 +419,63 @@ def _clean_text_items(items: Iterable[Any]) -> list[str]:
     return [item for item in cleaned if item]
 
 
-def _split_origin_text(text: str) -> list[str]:
-    """Split a raw CALLBACK_ALLOWED_ORIGINS string (JSON list or comma-separated) into items."""
+def _split_origin_text(text: str, setting_name: str) -> list[str]:
+    """Split a raw origin allowlist (JSON list or comma-separated text) into items."""
     if not text.startswith("["):
         return _clean_text_items(text.split(","))
     loaded = json.loads(text)
     if not isinstance(loaded, list):
-        raise ValueError("CALLBACK_ALLOWED_ORIGINS JSON value must be a list of origin strings.")
+        raise ValueError(f"{setting_name} JSON value must be a list of origin strings.")
     return _clean_text_items(loaded)
 
 
-def _collect_callback_origin_items(value: Any) -> list[str]:
+def _collect_origin_items(value: Any, setting_name: str) -> list[str]:
     """Return the raw (not yet normalized) origin strings from an env/config value."""
     if value is None:
         return []
     if isinstance(value, str):
-        return _split_origin_text(value.strip())
+        return _split_origin_text(value.strip(), setting_name)
     if isinstance(value, (list, tuple, set)):
         return _clean_text_items(value)
-    raise ValueError("Unsupported type for CALLBACK_ALLOWED_ORIGINS.")
+    raise ValueError(f"Unsupported type for {setting_name}.")
+
+
+def _normalize_origins(items: Iterable[str], normalize: Callable[[str], str]) -> list[str]:
+    """Normalize every origin and drop duplicates, keeping the configured order."""
+    return list(dict.fromkeys(normalize(item) for item in items))
 
 
 def normalize_origin(raw_origin: str) -> str:
     """Validate and canonicalize an HTTP(S) origin string (scheme://host:port)."""
     return _parse_origin(raw_origin, allow_path_and_query=False)
+
+
+def normalize_browser_origin(raw_origin: str) -> str:
+    """Validate an origin and write it exactly as browsers send it in the ``Origin`` header.
+
+    CORS compares that header as plain text. Browsers leave out the default port of the scheme
+    and shorten IPv6 addresses. International names must already be in ASCII: Python converts
+    some letters differently than browsers do, which would allow the site of somebody else.
+
+    Raises:
+        ValueError: The origin is malformed, contains a wildcard or has a non-ASCII host name.
+    """
+    if _ORIGIN_WILDCARD in raw_origin:
+        raise ValueError("Wildcard origins are not allowed; list every browser origin explicitly.")
+    origin = urlsplit(normalize_origin(raw_origin))
+    hostname = origin.hostname or ""
+    if not hostname.isascii():
+        raise ValueError(
+            f"Allowed origin '{raw_origin}' must have an ASCII host name; "
+            "write international names in punycode ('xn--...'), as browsers send them."
+        )
+    if ":" in hostname:
+        host = f"[{ipaddress.ip_address(hostname).compressed}]"
+    else:
+        # The codec leaves ASCII names as they are, but refuses empty and overlong labels.
+        host = hostname.encode("idna").decode("ascii")
+    is_default_port = origin.port == _DEFAULT_PORT_BY_SCHEME[origin.scheme]
+    return f"{origin.scheme}://{host}" + ("" if is_default_port else f":{origin.port}")
 
 
 def extract_origin(url: str) -> str:
@@ -476,7 +535,7 @@ def _parse_origin(raw_url: str, *, allow_path_and_query: bool) -> str:
 
     parsed = urlsplit(stripped)
     scheme = parsed.scheme.lower()
-    if scheme not in {"http", "https"}:
+    if scheme not in _DEFAULT_PORT_BY_SCHEME:
         raise ValueError(f"Unsupported URL scheme '{parsed.scheme}'; expected http or https.")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("URLs containing embedded userinfo credentials are not allowed.")
@@ -488,15 +547,13 @@ def _parse_origin(raw_url: str, *, allow_path_and_query: bool) -> str:
     if not allow_path_and_query and (
         parsed.path not in ("", "/") or parsed.query or parsed.fragment
     ):
-        raise ValueError(
-            f"Allowed callback origin '{raw_url}' must contain only scheme, host, and port."
-        )
+        raise ValueError(f"Allowed origin '{raw_url}' must contain only scheme, host, and port.")
     if allow_path_and_query and parsed.fragment:
         raise ValueError("Callback URLs must not contain URL fragments.")
 
     port = parsed.port
     if port is None:
-        port = _DEFAULT_HTTP_PORT if scheme == "http" else _DEFAULT_HTTPS_PORT
+        port = _DEFAULT_PORT_BY_SCHEME[scheme]
     formatted_host = f"[{hostname}]" if ":" in hostname else hostname
     return f"{scheme}://{formatted_host}:{port}"
 
