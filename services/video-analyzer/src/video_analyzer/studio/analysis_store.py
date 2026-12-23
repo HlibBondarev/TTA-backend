@@ -39,9 +39,11 @@ from video_analyzer.studio.project_models import StudioProject
 from video_analyzer.studio.project_store import (
     ProjectChange,
     StudioProjectStore,
+    is_source_clip,
     replace_with_retry,
     roster_inputs,
 )
+from video_analyzer.studio.team_context import require_same_match
 
 logger = logging.getLogger(__name__)
 
@@ -126,16 +128,22 @@ class StudioAnalysisStore:
         """Provide an empty folder for the files of one analysis and delete it afterwards.
 
         Raises:
-            StudioProjectStorageError: The folder is a link or cannot be created.
+            StudioProjectStorageError: The folder is a link, or cannot be created or emptied.
         """
         path = self._projects.own_path(project_id, ANALYSIS_TMP_DIRNAME)
         shutil.rmtree(path, ignore_errors=True)
         try:
             path.mkdir(exist_ok=True)
+            leftover = next(path.iterdir(), None)
         except OSError as exc:
             raise StudioProjectStorageError(
                 f"The analysis folder of project '{project_id}' cannot be created: {exc.strerror}."
             ) from exc
+        if leftover is not None:  # It would stop the analysis later, after the paid requests.
+            raise StudioProjectStorageError(
+                f"The analysis folder of project '{project_id}' cannot be emptied: "
+                f"'{leftover.name}' is still there. Close the program that uses it and try again."
+            )
         try:
             yield path
         finally:
@@ -197,6 +205,7 @@ class StudioAnalysisStore:
             The draft as saved.
 
         Raises:
+            StudioDraftOutdatedError: The teams or events of the match were changed meanwhile.
             StudioProjectBusyError: The stored draft is not the one that was changed any more, or
                 the project has other players in the water by now.
             StudioProjectNotFoundError: The project does not exist.
@@ -210,6 +219,7 @@ class StudioAnalysisStore:
             changed = StudioDraftVersion(draft_id=draft.draft_id, revision=draft.revision)
             if project.analysis_state.is_active or stored != changed:
                 raise StudioProjectBusyError("The draft was changed in the meantime; try again.")
+            require_same_match(project, draft)
             if roster_inputs(project) != roster_inputs(attributed):
                 raise StudioProjectBusyError(
                     "The players of the project were changed in the meantime; try again."
@@ -284,12 +294,15 @@ class StudioAnalysisStore:
     def _delete_unused_files(self, project_id: UUID) -> None:
         """Delete the evidence and the crop sheets of every draft but the stored one.
 
-        What cannot be deleted now is deleted after the next change.
+        A source clip is never touched, whatever its name is. What cannot be deleted now is
+        deleted after the next change.
         """
         try:
+            project = self._projects.get(project_id)
             used = _files_behind(self._read(project_id, StudioAnalysisDraft, DRAFT_FILENAME))
             for entry in self._projects.own_path(project_id, ANALYSIS_CROPS_DIRNAME).iterdir():
-                if is_own_crops_name(entry.name) and entry.name not in used:
+                is_unused = is_own_crops_name(entry.name) and entry.name not in used
+                if is_unused and not is_source_clip(project, entry):
                     entry.unlink()
         except (OSError, StudioError) as exc:
             logger.warning(

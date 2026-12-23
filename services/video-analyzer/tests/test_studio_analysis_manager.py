@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -528,6 +529,31 @@ def test_a_draft_that_cannot_be_saved_leaves_the_old_one(
     draft, evidence = studio.analyses.draft_with_evidence(project_id)
     assert draft == old
     assert evidence.draft_id == old.draft_id
+
+
+def test_an_analysis_does_not_start_in_a_folder_that_cannot_be_emptied(
+    studio: FakeStudio, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_id = studio.add_project()
+    folder = studio.store.project_dir(project_id) / ANALYSIS_TMP_DIRNAME
+    source_file(folder / "crops", "old.jpg")
+    unlink = os.unlink
+
+    def refuse_old(path: Any, **options: Any) -> None:
+        if Path(path).name == "old.jpg":
+            raise PermissionError(13, "Permission denied")
+        unlink(path, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", refuse_old)
+        studio.manager.start(project_id, ANALYZE)
+        state = studio.wait(project_id).analysis_state
+
+    assert state.status == "failed"
+    assert "cannot be emptied: 'crops' is still there" in str(state.error_message)
+    # The paid requests come after this check.
+    assert studio.vision.prompts == {}
+    assert studio.analyze(project_id).events
 
 
 @pytest.mark.parametrize("is_readable", [True, False])

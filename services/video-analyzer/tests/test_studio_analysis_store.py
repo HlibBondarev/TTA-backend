@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -13,7 +14,7 @@ import pytest
 
 from tests.protocol_support import lineup_id
 from tests.studio_analysis_support import presence
-from tests.studio_support import link_folder
+from tests.studio_support import link_folder, make_clip, make_segment, make_segment_map
 from tests.studio_workspace import FakeStudio
 from video_analyzer.media.ffmpeg_client import FFmpegCancelledError
 from video_analyzer.studio import analysis_store, project_store
@@ -506,6 +507,39 @@ def test_a_revision_for_players_that_have_changed_is_refused(
     with pytest.raises(StudioProjectBusyError, match="players .* were changed in the meantime"):
         files.analyses.save_revision(draft, evidence, attributed)
     assert files.content == before
+
+
+# --------------------------------------------------------------------- footage
+
+
+@pytest.mark.parametrize("is_current_clip", [True, False])
+def test_footage_named_like_a_crop_sheet_is_never_deleted(
+    files: Files, tmp_path: Path, is_current_clip: bool
+) -> None:
+    footage, obsolete = (files.crops / crop_sheet_name(name) for name in (EVENT_ID, uuid4()))
+    clip = make_clip(footage)
+    # The review video may still be made of a file that is no clip of the project any more.
+    segment_map = make_segment_map(make_segment(clip, 0.0, 600.0))
+    files.projects.update(
+        files.project_id,
+        lambda project: (
+            project.model_copy(update={"period_clips": [clip]})
+            if is_current_clip
+            else project.with_stitch(segment_map=segment_map)
+        ),
+    )
+    footage.write_bytes(b"only copy")
+    changes: list[Callable[[], object]] = [
+        lambda: files.publish(files.next_analysis(tmp_path)),
+        lambda: files.analyses.save_revision(*files.stored, files.project),
+    ]
+
+    for change in changes:
+        obsolete.write_bytes(b"old sheet")
+        change()
+
+        assert footage.read_bytes() == b"only copy"
+        assert not obsolete.exists()
 
 
 # --------------------------------------------------------------------- recovery

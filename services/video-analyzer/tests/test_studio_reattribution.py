@@ -32,12 +32,14 @@ from tests.studio_analysis_support import (
     seen,
     vision_of,
 )
+from tests.studio_support import OtherThread
 from tests.studio_workspace import FakeStudio
 from video_analyzer.gemini.resilience import BreakerReason, GeminiCallBlockedError
 from video_analyzer.pass2.cap_resolver import CapResolutionError
 from video_analyzer.pass2.crop_selector import read_contact_sheet
 from video_analyzer.schemas.draft import DraftPlayerPresence, GeminiTokenUsage
 from video_analyzer.sport import water_polo_ids as wp
+from video_analyzer.studio.attribution import StudioAttributor
 from video_analyzer.studio.crop_rescan import CropSheetRescan, build_cap_resolver
 from video_analyzer.studio.draft_models import (
     StudioAnalysisDraft,
@@ -513,14 +515,14 @@ def _with_swapped_teams() -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize(
-    "patch",
-    [
-        {"mode": "single_team", "single_team_side": "home"},
-        {"studio_snapshot": studio_payload(eventDefinitions=_definitions_without(wp.STEAL))},
-        {"studio_snapshot": _with_swapped_teams()},
-    ],
-)
+OTHER_SETUPS = [
+    {"mode": "single_team", "single_team_side": "home"},
+    {"studio_snapshot": studio_payload(eventDefinitions=_definitions_without(wp.STEAL))},
+    {"studio_snapshot": _with_swapped_teams()},
+]
+
+
+@pytest.mark.parametrize("patch", OTHER_SETUPS)
 def test_a_draft_of_another_match_setup_is_refused(
     open_play: Analysed, patch: dict[str, Any]
 ) -> None:
@@ -598,6 +600,56 @@ def test_players_changed_during_a_rescan_are_not_overlooked(
     assert studio.analyses.draft_with_evidence(project_id) == before
     assert studio.store.get(project_id).presences == newest
     assert only(open_play.reattribute(), wp.STEAL).match_lineup_id == lineup_id(1, 7)
+
+
+@pytest.mark.parametrize("setup", OTHER_SETUPS)
+def test_a_match_setup_changed_during_a_rescan_is_not_overlooked(
+    open_play: Analysed, monkeypatch: pytest.MonkeyPatch, setup: dict[str, Any]
+) -> None:
+    studio, project_id = open_play.studio, open_play.project_id
+    before = studio.analyses.draft_with_evidence(project_id)
+    presences = water(*SIX_WITHOUT_SEVEN)
+    resolve = studio.resolver.resolve
+
+    def change_setup(*args: Any, **options: Any) -> Any:
+        studio.store.patch(project_id, StudioProjectPatchRequest(**setup))
+        return resolve(*args, **options)
+
+    monkeypatch.setattr(studio.resolver, "resolve", change_setup)
+
+    with pytest.raises(StudioDraftOutdatedError, match="analyze the project again"):
+        open_play.reattribute(presences=presences, rescan_unresolved_crops=True)
+
+    assert studio.analyses.draft_with_evidence(project_id) == before
+
+
+def test_the_teams_do_not_change_between_the_check_and_the_new_players(
+    open_play: Analysed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    studio, project_id = open_play.studio, open_play.project_id
+    before = studio.analyses.draft_with_evidence(project_id)
+    swap = StudioProjectPatchRequest(studio_snapshot=_with_swapped_teams())
+    change = OtherThread(lambda: studio.store.patch(project_id, swap))
+    project_patch, attribute = StudioReattributeRequest.project_patch, StudioAttributor.attribute
+
+    def change_meanwhile(request: StudioReattributeRequest) -> StudioProjectPatchRequest | None:
+        change.start()
+        assert change.is_waiting()
+        return project_patch(request)
+
+    def attribute_afterwards(attributor: StudioAttributor, *args: Any) -> object:
+        change.finish()
+        return attribute(attributor, *args)
+
+    monkeypatch.setattr(StudioReattributeRequest, "project_patch", change_meanwhile)
+    monkeypatch.setattr(StudioAttributor, "attribute", attribute_afterwards)
+    presences = water(*SIX_WITHOUT_SEVEN)
+
+    with pytest.raises(StudioDraftOutdatedError, match="analyze the project again"):
+        open_play.reattribute(presences=presences)
+
+    assert change.error is None
+    assert studio.analyses.draft_with_evidence(project_id) == before
 
 
 # --------------------------------------------------------------------- one team only

@@ -262,6 +262,28 @@ def test_events_known_to_be_separate_are_never_merged() -> None:
     assert result.removed == [again]
 
 
+@pytest.mark.parametrize(
+    ("reports", "separate", "kept"),
+    [
+        # The best report lies between two actions and could be either of them.
+        ([(99.5, 0.8), (100.1, 0.95), (100.5, 0.85)], {0, 2}, [0, 1]),
+        # Both groups have absorbed a report before they are compared.
+        ([(100.0, 0.7), (100.1, 0.8), (100.5, 0.95), (100.6, 0.9)], {0, 3}, [1, 2]),
+    ],
+)
+def test_a_chain_never_joins_events_known_to_be_separate(
+    reports: list[tuple[float, float]], separate: set[int], kept: list[int]
+) -> None:
+    events = [_event("Steal", time_sec, confidence=confidence) for time_sec, confidence in reports]
+
+    def are_separate(one: Pass1EventCandidate, two: Pass1EventCandidate) -> bool:
+        return {events.index(one), events.index(two)} == separate
+
+    result = suppress_duplicates(events, [], PROFILE, are_separate)
+
+    assert result.events == [events[index] for index in kept]
+
+
 def test_a_chain_never_joins_events_at_opposite_goals() -> None:
     left = _event("Save", 100.0, zone="left_goal", confidence=0.5)
     unknown = _event("Save", 100.25, zone=None, confidence=0.75)

@@ -390,7 +390,7 @@ class StudioProjectStore:
             name = self._rename_review(project)
             for entry in self.project_dir(project.project_id).iterdir():
                 is_old_review = entry.name != name and is_unique_review_name(entry.name)
-                if is_old_review and not _is_source_clip(project, entry):
+                if is_old_review and not is_source_clip(project, entry):
                     entry.unlink()
         except (OSError, StudioError) as exc:
             logger.warning(
@@ -406,7 +406,7 @@ class StudioProjectStore:
             return name
         source = self.own_path(project.project_id, name)
         destination = source.with_name(REVIEW_VIDEO_FILENAME)
-        if _is_source_clip(project, destination):
+        if is_source_clip(project, destination):
             return name  # The match was stitched from an older review video.
         try:
             # The file is missing if the service stopped right after renaming it.
@@ -489,7 +489,7 @@ def _require_no_active_job(project: StudioProject) -> None:
         raise StudioProjectBusyError("The project is being analysed; cancel that first.")
 
 
-def _is_source_clip(project: StudioProject, path: Path) -> bool:
+def is_source_clip(project: StudioProject, path: Path) -> bool:
     """Whether ``path`` is a clip of the project or one that its review video was made of."""
     return path.exists() and any(
         Path(source).exists() and path.samefile(source) for source in project.source_paths
@@ -518,7 +518,7 @@ def _require_only_own_files(directory: Path, project: StudioProject | None) -> N
     """
     foreign = set(_unknown_files(directory))
     if project is not None:
-        foreign |= {entry for entry in directory.iterdir() if _is_source_clip(project, entry)}
+        foreign |= {entry for entry in directory.iterdir() if is_source_clip(project, entry)}
         foreign |= set(_source_clips_in(directory, project))
     if foreign:
         names = sorted(path.relative_to(directory).as_posix() for path in foreign)

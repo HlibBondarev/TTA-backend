@@ -231,6 +231,24 @@ def test_actions_before_and_after_a_break_are_two_events(
     assert steals == [(99.5, 1), (100.5, 2)]
 
 
+def test_a_report_between_two_actions_does_not_join_them(tmp_path: Path) -> None:
+    # Nobody saw a break between the first two reports or the last two, but one between the
+    # first and the last. The second one is the most certain, so the others could join it.
+    vision = FakeVision(
+        [
+            seen(99.5, "STEAL", confidence=0.8),
+            seen(100.1, "STEAL", confidence=0.95),
+            seen(100.5, "STEAL", confidence=0.85),
+        ],
+        [heard(100.3, PERIOD_START)],
+    )
+
+    timeline = _watch(vision, match_periods((1, 100.0), (2, 300.0)), tmp_path)
+
+    steals = [(event.video_time_sec, event.candidate.period_number) for event in timeline.events]
+    assert steals == [(99.5, 1), (100.1, 2)]
+
+
 class _LateSecondView(FakeVision):
     """Reports every action a little later in the second chunk than in the first one."""
 

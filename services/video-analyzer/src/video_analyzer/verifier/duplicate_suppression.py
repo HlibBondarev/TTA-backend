@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from itertools import product
 
 from video_analyzer.pass1.models import LabelConflictGroup, Pass1EventCandidate
 from video_analyzer.sport.profile import DuplicateSuppressionRules, ExpectedGoal, SportProfile
@@ -86,8 +87,9 @@ def suppress_duplicates(
     Candidate pairs are settled closest first, so in a chain of three detections the two nearest
     collapse before the survivor is compared with the third. A merged group keeps the first known
     goal side of its members, so a chain can never join events at opposite goals, and a merge
-    happens only when every member of both groups is a duplicate of the survivor under the rules.
-    Every record names the group's final survivor as the kept event.
+    happens only when every member of both groups is a duplicate of the survivor under the rules
+    and no two members are known to be separate. Every record names the group's final survivor as
+    the kept event.
 
     Args:
         events: Verified events; ``UNVERIFIED`` and back-tracked events are never touched.
@@ -102,18 +104,17 @@ def suppress_duplicates(
     if rules is None:
         return DuplicateSuppression(events=list(events))
     group_of = _conflict_group_index(conflict_groups)
+    is_separate = are_separate or _is_never_separate
 
     def is_duplicate(first: Pass1EventCandidate, second: Pass1EventCandidate) -> bool:
-        if are_separate is not None and are_separate(first, second):
-            return False
-        return _is_duplicate(first, second, rules, group_of)
+        return not is_separate(first, second) and _is_duplicate(first, second, rules, group_of)
 
     eligible = sorted(
         (event for event in events if _is_eligible(event)), key=lambda e: e.video_time_sec
     )
     longest = rules.longest_window_sec + _WINDOW_EPSILON_SEC
     pairs = sorted(_duplicate_pairs(eligible, longest, is_duplicate), key=_pair_order)
-    removed = _settle_pairs(pairs, eligible, is_duplicate)
+    removed = _settle_pairs(pairs, eligible, is_duplicate, is_separate)
     return DuplicateSuppression(
         events=[event for event in events if id(event) not in removed],
         suppressed=_final_records(removed),
@@ -124,6 +125,7 @@ def _settle_pairs(
     pairs: Sequence[tuple[Pass1EventCandidate, Pass1EventCandidate]],
     events: Sequence[Pass1EventCandidate],
     is_duplicate: EventPairCheck,
+    is_separate: EventPairCheck,
 ) -> dict[int, SuppressedDuplicate]:
     """Merge the pairs in order; a merge that would break a group's side or rules is skipped."""
     group_sides = {id(event): goal_side_key(event) for event in events}
@@ -136,13 +138,21 @@ def _settle_pairs(
         if left is not None and right is not None and left != right:
             continue
         kept, loser = _rank(first, second)
-        members = [loser, *absorbed.get(id(loser), ()), *absorbed.get(id(kept), ())]
+        kept_members, lost = absorbed.get(id(kept), []), [loser, *absorbed.get(id(loser), ())]
+        members = [*lost, *kept_members]
         if not all(is_duplicate(member, kept) for member in members):
+            continue
+        # The survivor may lie between two actions without being separate from either of them.
+        if any(is_separate(one, other) for one, other in product(lost, kept_members)):
             continue
         group_sides[id(kept)] = left if left is not None else right
         absorbed[id(kept)] = members
         removed[id(loser)] = SuppressedDuplicate(removed=loser, kept=kept)
     return removed
+
+
+def _is_never_separate(_first: Pass1EventCandidate, _second: Pass1EventCandidate) -> bool:
+    return False
 
 
 def _final_records(removed: Mapping[int, SuppressedDuplicate]) -> list[SuppressedDuplicate]:
