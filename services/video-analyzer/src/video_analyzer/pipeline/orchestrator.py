@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import re
 import tempfile
 import threading
 import time
@@ -23,6 +22,7 @@ from video_analyzer.gemini.resilience import (
     BreakerReason,
     GeminiCallBlockedError,
     GeminiJobScope,
+    current_job_scope,
     job_scope,
 )
 from video_analyzer.media.ffmpeg_client import (
@@ -66,13 +66,11 @@ from video_analyzer.pass2.assist_scorer_guard import (
 )
 from video_analyzer.pass2.auto_confirm_gates import verified_conflict_indices
 from video_analyzer.pass2.cap_color_retry import (
-    REVIEW_OCR_CAP_COLOR_RETRY,
     CapColorRetry,
     CapColorRetryStatus,
     runner_up_actor,
 )
 from video_analyzer.pass2.cap_resolver import BaseCapResolver, CapResolutionResult
-from video_analyzer.pass2.color_constants import cap_color_rejected
 from video_analyzer.pass2.crop_filters import CropSelectionContext
 from video_analyzer.pass2.crop_selector import CropSelector, SelectedCrops
 from video_analyzer.pass2.debug_artifacts import (
@@ -84,6 +82,14 @@ from video_analyzer.pass2.debug_artifacts import (
     write_detection_overlay,
     write_event_json,
     write_summary_json,
+)
+from video_analyzer.pass2.event_attribution import (
+    AttributionInputs,
+    Pass2EventRecord,
+    expected_cap_color,
+    read_cap,
+    reading_rejected,
+    resolve_attribution,
 )
 from video_analyzer.pass2.failure_reasons import (
     REVIEW_ASSIST_SAME_AS_SCORER,
@@ -116,8 +122,10 @@ from video_analyzer.pass2.time_anchoring import anchor_event_time, event_hint
 from video_analyzer.pass2.tracker import BoTSortTracker, TrackingResult, Tracklet
 from video_analyzer.pipeline.anchor_refinement import refine_segmented_anchors
 from video_analyzer.pipeline.budget_scaling import ScaledJobLimits, scale_job_limits
+from video_analyzer.pipeline.model_metadata import build_model_metadata
 from video_analyzer.pipeline.orientation_stage import OrientationResolution, OrientationStage
 from video_analyzer.pipeline.parallel import ordered_lagged_map, ordered_parallel_map
+from video_analyzer.pipeline.progress import ProgressTracker
 from video_analyzer.pipeline.timestamp_aligner import (
     resolve_video_start_utc,
     synthesize_closed_presences,
@@ -146,8 +154,6 @@ from video_analyzer.verifier.goal_stoppage import (
 from video_analyzer.verifier.models import VerificationResult
 
 logger = logging.getLogger(__name__)
-_CAP_COLOR_HINT_MISMATCH_REASON = "CAP_COLOR_HINT_MISMATCH"
-_GEMINI_CAP_RESOLVER_PROVIDER = "gemini_crop_grid"
 
 _PASS1_PROGRESS_BASE = 15
 _PASS1_PROGRESS_SPAN = 35
@@ -155,10 +161,13 @@ _VERIFICATION_PROGRESS = 52
 _PASS1_CHUNKS_DIRNAME = "pass1_chunks"
 # Pass 2 shares one progress range: Phase A (3 units per event) and Phase B (1 unit per event)
 # interleave batch by batch, so a single monotonic counter covers both.
-_PASS2_PROGRESS_BASE = 55
-_PASS2_PROGRESS_SPAN = 40
+PASS2_PROGRESS_BASE = 55
+PASS2_PROGRESS_SPAN = 40
 _PHASE_A_PROGRESS_UNITS = 3
 _PHASE_B_PROGRESS_UNITS = 1
+
+Pass2EventSink = Callable[[Pass2EventRecord], None]
+"""Called from the worker threads of Pass 2, so it must be thread-safe."""
 
 
 class JobCancelledError(RuntimeError):
@@ -243,7 +252,6 @@ class _Pass2Context:
     probe: VideoProbeResult
     request: AnalyzeJobRequest
     analysis: AnalysisContext
-    cap_color_hint: str | None
     cancel_event: threading.Event | None
     debug_dir: Path | None
     # 1-based Pass 2 event indices of the candidates that lead to a goal.
@@ -256,6 +264,8 @@ class _Pass2Context:
     stoppage_intervals: Mapping[int, Sequence[Interval]] = field(default_factory=dict)
     # Replay only (#206): never call a cap resolver; actors and frame evidence are still produced.
     skip_ocr: bool = False
+    # Receives the crops and the evidence of every event as soon as its cap was read.
+    on_event: Pass2EventSink | None = None
 
     def needs_scorer_evidence(self, event_index: int) -> bool:
         """The event is a goal linked to an assist: keep its per-frame evidence (#207)."""
@@ -316,37 +326,6 @@ class _CapBreakerState:
                 self._detail = detail
 
 
-class _ProgressTracker:
-    """Thread-safe progress reporter; each completed task advances ``total`` by some units."""
-
-    def __init__(
-        self,
-        callback: Callable[[str, int], None] | None,
-        stage: str,
-        total: int,
-        base: int,
-        span: int,
-    ) -> None:
-        self._callback = callback
-        self._stage = stage
-        self._total = max(1, total)
-        self._base = base
-        self._span = span
-        self._done = 0
-        self._lock = threading.Lock()
-
-    def advance(self, stage: str | None = None, units: int = 1) -> None:
-        """Record ``units`` of finished work, optionally reporting under a different ``stage``."""
-        if self._callback is None:
-            return
-        # Percentage computation and delivery share one critical section so concurrent workers
-        # can never emit updates out of order (e.g. 60 % arriving after 65 %).
-        with self._lock:
-            self._done += units
-            pct = self._base + int((self._done / self._total) * self._span)
-            self._callback(stage or self._stage, pct)
-
-
 @dataclass(frozen=True, slots=True)
 class Pass2ReplayJob:
     """Inputs of :meth:`VideoAnalysisOrchestrator.replay_pass2` rebuilt from saved artifacts."""
@@ -355,11 +334,13 @@ class Pass2ReplayJob:
     request: AnalyzeJobRequest
     candidates: Sequence[Pass1EventCandidate]
     video_start_utc: datetime
-    debug_dir: Path
+    debug_dir: Path | None
     lead_to_goal_causes: frozenset[int] = frozenset()
     stoppage_intervals: Mapping[int, Sequence[Interval]] = field(default_factory=dict)
     skip_ocr: bool = False
     progress_callback: Callable[[str, int], None] | None = None
+    cancel_event: threading.Event | None = None
+    on_event: Pass2EventSink | None = None
 
 
 @dataclass(slots=True)
@@ -371,6 +352,8 @@ class Pass2ReplayOutcome:
     warnings: list[str]
     timings: dict[str, float]
     gemini_usage: GeminiUsageDiagnostics
+    # Token usage of every cap resolver call, for callers that add up several stages.
+    usages: list[GeminiTokenUsage | None] = field(default_factory=list)
 
 
 class VideoAnalysisOrchestrator:
@@ -412,6 +395,14 @@ class VideoAnalysisOrchestrator:
         self._extraction_slots = threading.BoundedSemaphore(
             settings.ffmpeg_extraction_max_concurrency
         )
+
+    def share_extraction_slots(self, slots: threading.BoundedSemaphore) -> None:
+        """Count other video decoders towards the limit of simultaneous frame extractions.
+
+        Args:
+            slots: Replace the own slots; the other decoders hold one of them while they run.
+        """
+        self._extraction_slots = slots
 
     @contextmanager
     def _extraction_slot(self, cancel_event: threading.Event | None) -> Iterator[None]:
@@ -700,17 +691,19 @@ class VideoAnalysisOrchestrator:
 
         Used by ``replay-pass2`` (#206): the candidates, goal causes and stoppages come from the
         saved artifacts of an earlier run. Gemini cap OCR is skipped when ``replay.skip_ocr``.
+        A caller that already runs in a Gemini job scope, like Match Studio, keeps its budget.
 
         Raises:
-            JobCancelledError: When ffmpeg is cancelled.
+            FFmpegCancelledError: When ffmpeg is cancelled.
+            JobCancelledError: When ``replay.cancel_event`` is set between two events.
         """
-        scope = GeminiJobScope(
+        scope = current_job_scope() or GeminiJobScope(
             max_calls=self._settings.gemini_max_calls_per_job,
             max_cost_usd=self._settings.gemini_max_estimated_cost_usd,
         )
         warnings: list[str] = []
         with job_scope(scope):
-            probe = self._ffmpeg.probe(replay.video_path)
+            probe = self._ffmpeg.probe(replay.video_path, replay.cancel_event)
             self._apply_duration_scaled_limits(scope, probe)
             result = self._run_pass2(
                 video_path=replay.video_path,
@@ -721,13 +714,13 @@ class VideoAnalysisOrchestrator:
                 ),
                 candidates=list(replay.candidates),
                 video_start_utc=replay.video_start_utc,
-                cancel_event=None,
+                cancel_event=replay.cancel_event,
                 progress_callback=replay.progress_callback,
                 debug_dir=replay.debug_dir,
                 warnings=warnings,
                 lead_to_goal_causes=replay.lead_to_goal_causes,
                 stoppage_intervals=replay.stoppage_intervals,
-                skip_ocr=replay.skip_ocr,
+                replay=replay,
             )
             warnings.extend(self._breaker_warnings(scope))
         usage = build_gemini_usage_diagnostics(
@@ -745,6 +738,7 @@ class VideoAnalysisOrchestrator:
             warnings=warnings,
             timings=result.timings,
             gemini_usage=usage,
+            usages=result.usages,
         )
 
     def _replay_recorder(
@@ -765,24 +759,13 @@ class VideoAnalysisOrchestrator:
         detector_info: dict[str, str],
     ) -> ModelMetadata:
         settings = self._settings
-        uses_gemini_cap_model = (
-            settings.cap_resolver_provider == _GEMINI_CAP_RESOLVER_PROVIDER
-            and not request.analysis_options.skip_pass2
+        metadata = build_model_metadata(
+            settings, detector_info, skip_pass2=request.analysis_options.skip_pass2
         )
-        return ModelMetadata(
-            pass1_vlm_model=settings.gemini_pass1_model,
-            detector_provider=detector_info.get("provider", settings.detector_provider),
-            detector_model=detector_info.get("model", settings.detector_model_path_or_id),
-            tracker=settings.tracker_type,
-            cap_resolver=(
-                "skipped" if request.analysis_options.skip_pass2 else settings.cap_resolver_provider
-            ),
-            pass2_cap_model=settings.gemini_pass2_model if uses_gemini_cap_model else None,
-            verifier_model=settings.gemini_verifier_model,
-            verifier_fast_model=(
-                None if self._verifier is None else settings.resolved_verifier_fast_model
-            ),
-        )
+        metadata.verifier_model = settings.gemini_verifier_model
+        if self._verifier is not None:
+            metadata.verifier_fast_model = settings.resolved_verifier_fast_model
+        return metadata
 
     @staticmethod
     def _to_draft_anchors(
@@ -874,7 +857,7 @@ class VideoAnalysisOrchestrator:
         chunk_sec = round(time.monotonic() - t_chunk, 3)
 
         t_vlm = time.monotonic()
-        progress = _ProgressTracker(
+        progress = ProgressTracker(
             progress_callback,
             "pass1_vlm",
             len(chunks),
@@ -956,12 +939,12 @@ class VideoAnalysisOrchestrator:
         warnings: list[str],
         lead_to_goal_causes: frozenset[int] = frozenset(),
         stoppage_intervals: Mapping[int, Sequence[Interval]] | None = None,
-        skip_ocr: bool = False,
+        replay: Pass2ReplayJob | None = None,
     ) -> _Pass2Result:
         """Resolve actors and build draft events; ``lead_to_goal_causes`` are 0-based indices.
 
-        ``skip_ocr`` skips every cap resolver call (tracking, time anchoring and crop selection
-        still run), so caps stay unresolved.
+        A ``replay`` with ``skip_ocr`` skips every cap resolver call (tracking, time anchoring and
+        crop selection still run), so caps stay unresolved.
 
         ``stoppage_intervals`` are the verified stoppages per period, as the goal linker uses
         them; the goalkeeper attribution measures exclusions in active play time with them.
@@ -971,7 +954,6 @@ class VideoAnalysisOrchestrator:
             probe=probe,
             request=request,
             analysis=analysis,
-            cap_color_hint=analysis.tracked_cap_color_hint,
             cancel_event=cancel_event,
             debug_dir=debug_dir,
             lead_to_goal_indices=frozenset(index + 1 for index in lead_to_goal_causes),
@@ -979,7 +961,8 @@ class VideoAnalysisOrchestrator:
                 index + 1 for index in verified_conflict_indices(candidates)
             ),
             stoppage_intervals=dict(stoppage_intervals or {}),
-            skip_ocr=skip_ocr,
+            skip_ocr=replay is not None and replay.skip_ocr,
+            on_event=replay.on_event if replay is not None else None,
             scorer_pairs=tuple(
                 scorer_distinct_pairs(candidates, lead_to_goal_causes, analysis.profile)
             ),
@@ -1184,12 +1167,12 @@ class VideoAnalysisOrchestrator:
         tripped Gemini breaker keeps affecting the remaining events.
         """
         batch_size = self._settings.pass2_batch_size
-        progress = _ProgressTracker(
+        progress = ProgressTracker(
             progress_callback,
             "pass2_tracking",
             len(candidates) * (_PHASE_A_PROGRESS_UNITS + _PHASE_B_PROGRESS_UNITS),
-            _PASS2_PROGRESS_BASE,
-            _PASS2_PROGRESS_SPAN,
+            PASS2_PROGRESS_BASE,
+            PASS2_PROGRESS_SPAN,
         )
         state = _CapBreakerState()
         prepared: list[_PreparedEvent] = []
@@ -1208,7 +1191,7 @@ class VideoAnalysisOrchestrator:
         self,
         candidates: list[Pass1EventCandidate],
         ctx: _Pass2Context,
-        progress: _ProgressTracker,
+        progress: ProgressTracker,
         first_index: int = 1,
     ) -> list[_PreparedEvent]:
         """Extract frames, detect, track and select crops for every event of one batch."""
@@ -1495,7 +1478,7 @@ class VideoAnalysisOrchestrator:
         prepared: list[_PreparedEvent],
         ctx: _Pass2Context,
         state: _CapBreakerState,
-        progress: _ProgressTracker,
+        progress: ProgressTracker,
     ) -> list[_CapOutcome]:
         """Resolve cap numbers for all prepared events of one batch.
 
@@ -1509,6 +1492,8 @@ class VideoAnalysisOrchestrator:
             try:
                 outcome = self._resolve_cap(item, ctx, state)
                 outcome = self._retry_cap_color(item, outcome, ctx, state)
+                if ctx.on_event is not None:
+                    ctx.on_event(self._event_record(item, outcome, ctx))
             finally:
                 # Release the crop bundles as soon as the outcome is recorded; later stages only
                 # need the outcome, so memory does not accumulate across a long match. Releasing
@@ -1575,8 +1560,8 @@ class VideoAnalysisOrchestrator:
         crops, actor = item.retry_crops, item.retry_actor
         if ctx.skip_ocr or crops is None or actor is None:
             return outcome
-        if outcome.cap_result is None or not self._reading_rejected(
-            item.candidate, outcome.cap_result, ctx
+        if outcome.cap_result is None or not reading_rejected(
+            item.candidate, outcome.cap_result, ctx.analysis
         ):
             return outcome
         started = time.monotonic()
@@ -1615,7 +1600,7 @@ class VideoAnalysisOrchestrator:
                 error=str(exc),
                 token_usage=usage if isinstance(usage, GeminiTokenUsage) else None,
             )
-        rejected = self._reading_rejected(item.candidate, result, ctx)
+        rejected = reading_rejected(item.candidate, result, ctx.analysis)
         status = CapColorRetryStatus.REJECTED if rejected else CapColorRetryStatus.ACCEPTED
         return CapColorRetry(actor, status, result, token_usage=result.token_usage)
 
@@ -1654,19 +1639,8 @@ class VideoAnalysisOrchestrator:
         crops: SelectedCrops,
         ctx: _Pass2Context,
     ) -> CapResolutionResult:
-        profile = ctx.analysis.profile
-        expected_color = profile.expected_actor_cap_color(
-            item.candidate.definition.event_definition_id, ctx.cap_color_hint
-        )
-        return resolver.resolve(
-            selected_crops=crops,
-            allowed_cap_numbers=ctx.allowed_caps_for(item.candidate),
-            cap_color_hint=expected_color or item.candidate.cap_color_hint,
-            crop_subject=profile.pass2_crop_subject,
-            occlusion_hint=profile.pass2_occlusion_hint,
-            opponent_cap_color=ctx.analysis.hints.opponent_cap_color_hint,
-            goalkeeper_cap_color=profile.goalkeeper_cap_color,
-        )
+        allowed_caps = ctx.allowed_caps_for(item.candidate)
+        return read_cap(resolver, crops, item.candidate, ctx.analysis, allowed_caps)
 
     @staticmethod
     def _fallback_summary(outcomes: list[_CapOutcome], events: list[DraftEvent]) -> list[str]:
@@ -1709,10 +1683,13 @@ class VideoAnalysisOrchestrator:
         """Resolve the lineup, build the draft event, and record debug data and counters."""
         analysis = ctx.analysis
         cand = item.candidate
-        expected_color = analysis.profile.expected_actor_cap_color(
-            cand.definition.event_definition_id, analysis.tracked_cap_color_hint
+        expected_color = expected_cap_color(cand, analysis)
+        lineup = resolve_attribution(
+            self._attribution_inputs(item, outcome, ctx),
+            self._lineup_matcher,
+            analysis,
+            ctx.request.analysis_options.min_cap_confidence,
         )
-        lineup = self._resolve_lineup(item, outcome, ctx, expected_color)
         lineup = self._apply_guardrails(lineup, item, ctx, assist_decision)
         # A retry only runs after the first reading failed the cap color guard.
         color_rejected = lineup.gate_outcomes.get(REVIEW_OCR_CAP_COLOR_MISMATCH, False)
@@ -1765,84 +1742,58 @@ class VideoAnalysisOrchestrator:
             guardrails["assistScorer"] = assist_decision.to_debug_dict()
         return guardrails or None
 
-    def _resolve_lineup(
-        self,
-        item: _PreparedEvent,
-        outcome: _CapOutcome,
-        ctx: _Pass2Context,
-        expected_color: str | None,
-    ) -> LineupMatchOutcome:
-        retry = outcome.retry
-        if retry is not None and retry.accepted:
-            return self._retry_lineup(item, retry, ctx, expected_color)
-        failure = item.failure_reason or outcome.failure_reason
-        ball = item.actor_ball_evidence
-        has_ball_evidence = ball.present if ball is not None else None
-        evidence = (
-            ActorEvidence(
-                item.actor_match_score,
-                item.actor_team_class or TeamClass.UNKNOWN,
-                item.actor_runner_up_margin,
-                has_ball_evidence,
-            )
-            if item.actor_match_score is not None
-            else None
-        )
-        return self._lineup_from_reading(
-            item,
-            outcome.cap_result,
-            evidence,
-            ctx,
-            expected_color,
-            failure=str(failure) if failure is not None else None,
-        )
+    @staticmethod
+    def _attribution_inputs(
+        item: _PreparedEvent, outcome: _CapOutcome, ctx: _Pass2Context
+    ) -> AttributionInputs:
+        """Collect what the lineup decision of one event is based on.
 
-    def _retry_lineup(
-        self,
-        item: _PreparedEvent,
-        retry: CapColorRetry,
-        ctx: _Pass2Context,
-        expected_color: str | None,
-    ) -> LineupMatchOutcome:
-        """Lineup candidates from the accepted retry reading, always sent to review (#208).
-
-        The event already showed one wrong pick, so the runner-up's reading only ranks the
-        candidates; the lineup entry stays unresolved under ``OCR_CAP_COLOR_RETRY``.
+        An accepted cap color retry (#208) replaces the rejected reading of the first pick.
         """
-        evidence = ActorEvidence(retry.actor.score, retry.actor.team_class)
-        lineup = self._lineup_from_reading(item, retry.cap_result, evidence, ctx, expected_color)
-        return flag_for_review(lineup, REVIEW_OCR_CAP_COLOR_RETRY)
-
-    def _lineup_from_reading(
-        self,
-        item: _PreparedEvent,
-        cap_result: CapResolutionResult | None,
-        evidence: ActorEvidence | None,
-        ctx: _Pass2Context,
-        expected_color: str | None,
-        failure: str | None = None,
-    ) -> LineupMatchOutcome:
-        """Resolve the lineup from one cap reading, then apply the cap color guard."""
-        cand = item.candidate
-        lineup = self._lineup_matcher.resolve(
-            candidate=cand,
+        retry = outcome.retry
+        is_color_retry = retry is not None and retry.accepted
+        failure: Pass2FailureReason | None = None
+        actor: ActorEvidence | None = None
+        if is_color_retry:
+            cap_result = retry.cap_result
+            actor = ActorEvidence(retry.actor.score, retry.actor.team_class)
+        else:
+            cap_result = outcome.cap_result
+            failure = item.failure_reason or outcome.failure_reason
+            ball = item.actor_ball_evidence
+            if item.actor_match_score is not None:
+                actor = ActorEvidence(
+                    item.actor_match_score,
+                    item.actor_team_class or TeamClass.UNKNOWN,
+                    item.actor_runner_up_margin,
+                    ball.present if ball is not None else None,
+                )
+        return AttributionInputs(
+            candidate=item.candidate,
             cap_result=cap_result,
-            context=ctx.analysis,
-            min_cap_confidence=ctx.request.analysis_options.min_cap_confidence,
+            actor=actor,
             has_spatial_hint=item.has_spatial_hint,
             actor_match_tied=item.actor_match_tied,
             cap_ambiguous=item.cap_ambiguous,
-            pass2_failure_reason=failure,
-            actor_evidence=evidence,
+            failure_reason=str(failure) if failure is not None else None,
             conflicting_event_nearby=item.event_index in ctx.conflict_indices,
+            is_color_retry=is_color_retry,
         )
-        return self._apply_cap_color_guard(
-            lineup,
-            cand,
-            expected_color,
-            cap_result.observed_cap_color if cap_result else None,
-            tile_cap_colors=cap_result.tile_cap_colors if cap_result else (),
-            opponent_cap_color=ctx.analysis.hints.opponent_cap_color_hint,
+
+    @classmethod
+    def _event_record(
+        cls, item: _PreparedEvent, outcome: _CapOutcome, ctx: _Pass2Context
+    ) -> Pass2EventRecord:
+        """Everything a caller needs to attribute the event again without its frames."""
+        sheet, retry_sheet = item.selected_crops, item.retry_crops
+        was_retried = outcome.retry is not None and retry_sheet is not None
+        return Pass2EventRecord(
+            inputs=cls._attribution_inputs(item, outcome, ctx),
+            shot_direction_inconsistent=(
+                item.shot_direction is not None and item.shot_direction.inconsistent
+            ),
+            crop_sheet_jpeg=sheet.contact_sheet_jpeg if sheet is not None else None,
+            retry_crop_sheet_jpeg=retry_sheet.contact_sheet_jpeg if was_retried else None,
         )
 
     @staticmethod
@@ -1913,53 +1864,9 @@ class VideoAnalysisOrchestrator:
             review_reasons=list(lineup.review_reasons),
         )
 
-    @classmethod
-    def _apply_cap_color_guard(
-        cls,
-        outcome: LineupMatchOutcome,
-        candidate: Pass1EventCandidate,
-        tracked_team_hint: str | None,
-        observed_cap_color: str | None = None,
-        *,
-        tile_cap_colors: tuple[str | None, ...] = (),
-        opponent_cap_color: str | None = None,
-    ) -> LineupMatchOutcome:
-        """Block auto-confirmation when a cap color contradicts the expected actor.
-
-        ``tracked_team_hint`` is the cap color the acting player is expected to wear: the tracked
-        team's color, or the sport's goalkeeper color for goalkeeper-only events. Compared with
-        it are the Pass 1 ``cap_color_hint`` and the color the OCR resolver observed on the
-        tracklet (``observed_cap_color``). The per-tile colors additionally expose a mixed or
-        opponent-colored sheet that the model summarized as no color at all.
-        """
-        hint_mismatch = cls._has_cap_color_hint_mismatch(
-            candidate.cap_color_hint, tracked_team_hint
-        )
-        observed_mismatch = cap_color_rejected(
-            observed_cap_color, tile_cap_colors, tracked_team_hint, opponent_cap_color
-        )
-        if not (hint_mismatch or observed_mismatch):
-            return outcome
-        reasons = list(outcome.review_reasons)
-        gates = dict(outcome.gate_outcomes)
-        if hint_mismatch:
-            _append_reason(reasons, _CAP_COLOR_HINT_MISMATCH_REASON)
-        if observed_mismatch:
-            _append_reason(reasons, REVIEW_OCR_CAP_COLOR_MISMATCH)
-            gates[REVIEW_OCR_CAP_COLOR_MISMATCH] = True
-        return LineupMatchOutcome(
-            match_lineup_id=None,
-            resolved_cap_number=None,
-            cap_confidence=outcome.cap_confidence,
-            candidate_lineup_ids=outcome.candidate_lineup_ids,
-            needs_review=True,
-            review_reasons=reasons,
-            gate_outcomes=gates,
-        )
-
-    @classmethod
+    @staticmethod
     def _color_checked_cap(
-        cls, candidate: Pass1EventCandidate, outcome: _CapOutcome, ctx: _Pass2Context
+        candidate: Pass1EventCandidate, outcome: _CapOutcome, ctx: _Pass2Context
     ) -> CapResolutionResult | None:
         """The cap reading, or ``None`` when the cap color guard rejects it (#207).
 
@@ -1967,39 +1874,9 @@ class VideoAnalysisOrchestrator:
         the boxes instead of matching on it.
         """
         cap = outcome.cap_result
-        if cap is None or cls._reading_rejected(candidate, cap, ctx):
+        if cap is None or reading_rejected(candidate, cap, ctx.analysis):
             return None
         return cap
-
-    @staticmethod
-    def _reading_rejected(
-        candidate: Pass1EventCandidate, cap: CapResolutionResult, ctx: _Pass2Context
-    ) -> bool:
-        """The cap reading's colors contradict the expected actor (``OCR_CAP_COLOR_MISMATCH``)."""
-        analysis = ctx.analysis
-        expected = analysis.profile.expected_actor_cap_color(
-            candidate.definition.event_definition_id, analysis.tracked_cap_color_hint
-        )
-        return cap_color_rejected(
-            cap.observed_cap_color,
-            cap.tile_cap_colors,
-            expected,
-            analysis.hints.opponent_cap_color_hint,
-        )
-
-    @staticmethod
-    def _normalize_cap_color_hint(value: str | None) -> str:
-        return " ".join(re.sub(r"[-_]+", " ", (value or "").strip().lower()).split())
-
-    @classmethod
-    def _has_cap_color_hint_mismatch(
-        cls,
-        candidate_hint: str | None,
-        tracked_team_hint: str | None,
-    ) -> bool:
-        norm_candidate = cls._normalize_cap_color_hint(candidate_hint)
-        norm_tracked = cls._normalize_cap_color_hint(tracked_team_hint)
-        return bool(norm_candidate and norm_tracked and norm_candidate != norm_tracked)
 
     @staticmethod
     def _check_cancelled(cancel_event: threading.Event | None) -> None:
@@ -2059,9 +1936,3 @@ def _retry_identity(
         return None
     cap = confident_cap(retry.cap_result, min_confidence)
     return ActorIdentity(tracklet.track_id, tracklet_boxes(tracklet), cap)
-
-
-def _append_reason(reasons: list[str], reason: str) -> None:
-    """Append ``reason`` unless already present, preserving order."""
-    if reason not in reasons:
-        reasons.append(reason)

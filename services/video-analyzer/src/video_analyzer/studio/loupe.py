@@ -69,18 +69,23 @@ class StudioLoupe:
     """Extracts native crops with one short FFmpeg call each."""
 
     def __init__(
-        self, ffmpeg: FFmpegClient, max_crops_at_once: int = DEFAULT_MAX_CROPS_AT_ONCE
+        self,
+        ffmpeg: FFmpegClient,
+        max_crops_at_once: int = DEFAULT_MAX_CROPS_AT_ONCE,
+        max_waiting_crops: int = MAX_WAITING_CROPS,
+        decoder_slots: threading.BoundedSemaphore | None = None,
     ) -> None:
         """Create the Loupe.
 
         Args:
             ffmpeg: Client that decodes the source clips.
-            max_crops_at_once: A few further requests wait, the rest is refused. Every 4K HEVC
-                decoder needs over 1 GB of RAM.
+            max_crops_at_once: Every 4K HEVC decoder needs over 1 GB of RAM.
+            max_waiting_crops: Further requests that wait for their turn; the rest is refused.
+            decoder_slots: Just as many slots, if other decoders have to share them.
         """
         self._ffmpeg = ffmpeg
-        self._slots = threading.BoundedSemaphore(max_crops_at_once)
-        self._places = threading.BoundedSemaphore(max_crops_at_once + MAX_WAITING_CROPS)
+        self._slots = decoder_slots or threading.BoundedSemaphore(max_crops_at_once)
+        self._places = threading.BoundedSemaphore(max_crops_at_once + max_waiting_crops)
 
     def crop(self, segment_map: StudioSegmentMap, request: StudioCropRequest) -> NativeCrop:
         """Return the requested region of the source frame that the review video shows.

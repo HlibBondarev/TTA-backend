@@ -20,8 +20,9 @@ Every removal is reported as a ``DUPLICATE_SUPPRESSED`` warning naming the kept 
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from itertools import product
 
 from video_analyzer.pass1.models import LabelConflictGroup, Pass1EventCandidate
 from video_analyzer.sport.profile import DuplicateSuppressionRules, ExpectedGoal, SportProfile
@@ -36,6 +37,9 @@ _DEFENDED_ZONE_TOKEN: str = "tracked_goal"
 _ATTACKED: ExpectedGoal = "attacked"
 _DEFENDED: ExpectedGoal = "defended"
 _UNRESOLVED_PREFIX: str = "unresolved:"
+
+EventPairCheck = Callable[[Pass1EventCandidate, Pass1EventCandidate], bool]
+"""Answers a question about two events; their order does not matter."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,19 +80,22 @@ def suppress_duplicates(
     events: Sequence[Pass1EventCandidate],
     conflict_groups: Sequence[LabelConflictGroup],
     profile: SportProfile,
+    are_separate: EventPairCheck | None = None,
 ) -> DuplicateSuppression:
     """Remove verified near-duplicates from ``events`` (the input is not modified).
 
     Candidate pairs are settled closest first, so in a chain of three detections the two nearest
     collapse before the survivor is compared with the third. A merged group keeps the first known
     goal side of its members, so a chain can never join events at opposite goals, and a merge
-    happens only when every member of both groups is a duplicate of the survivor under the rules.
-    Every record names the group's final survivor as the kept event.
+    happens only when every member of both groups is a duplicate of the survivor under the rules
+    and no two members are known to be separate. Every record names the group's final survivor as
+    the kept event.
 
     Args:
         events: Verified events; ``UNVERIFIED`` and back-tracked events are never touched.
         conflict_groups: Pass 1 label-conflict groups (cross-chunk, different labels).
         profile: Supplies the windows and the collapsible definition pairs.
+        are_separate: Tells which events are known to be two actions, however close they are.
 
     Returns:
         The kept events in input order and one record per removed event.
@@ -97,11 +104,17 @@ def suppress_duplicates(
     if rules is None:
         return DuplicateSuppression(events=list(events))
     group_of = _conflict_group_index(conflict_groups)
+    is_separate = are_separate or _is_never_separate
+
+    def is_duplicate(first: Pass1EventCandidate, second: Pass1EventCandidate) -> bool:
+        return not is_separate(first, second) and _is_duplicate(first, second, rules, group_of)
+
     eligible = sorted(
         (event for event in events if _is_eligible(event)), key=lambda e: e.video_time_sec
     )
-    pairs = sorted(_duplicate_pairs(eligible, rules, group_of), key=_pair_order)
-    removed = _settle_pairs(pairs, eligible, rules, group_of)
+    longest = rules.longest_window_sec + _WINDOW_EPSILON_SEC
+    pairs = sorted(_duplicate_pairs(eligible, longest, is_duplicate), key=_pair_order)
+    removed = _settle_pairs(pairs, eligible, is_duplicate, is_separate)
     return DuplicateSuppression(
         events=[event for event in events if id(event) not in removed],
         suppressed=_final_records(removed),
@@ -111,8 +124,8 @@ def suppress_duplicates(
 def _settle_pairs(
     pairs: Sequence[tuple[Pass1EventCandidate, Pass1EventCandidate]],
     events: Sequence[Pass1EventCandidate],
-    rules: DuplicateSuppressionRules,
-    group_of: Mapping[int, int],
+    is_duplicate: EventPairCheck,
+    is_separate: EventPairCheck,
 ) -> dict[int, SuppressedDuplicate]:
     """Merge the pairs in order; a merge that would break a group's side or rules is skipped."""
     group_sides = {id(event): goal_side_key(event) for event in events}
@@ -125,13 +138,21 @@ def _settle_pairs(
         if left is not None and right is not None and left != right:
             continue
         kept, loser = _rank(first, second)
-        members = [loser, *absorbed.get(id(loser), ()), *absorbed.get(id(kept), ())]
-        if not all(_is_duplicate(member, kept, rules, group_of) for member in members):
+        kept_members, lost = absorbed.get(id(kept), []), [loser, *absorbed.get(id(loser), ())]
+        members = [*lost, *kept_members]
+        if not all(is_duplicate(member, kept) for member in members):
+            continue
+        # The survivor may lie between two actions without being separate from either of them.
+        if any(is_separate(one, other) for one, other in product(lost, kept_members)):
             continue
         group_sides[id(kept)] = left if left is not None else right
         absorbed[id(kept)] = members
         removed[id(loser)] = SuppressedDuplicate(removed=loser, kept=kept)
     return removed
+
+
+def _is_never_separate(_first: Pass1EventCandidate, _second: Pass1EventCandidate) -> bool:
+    return False
 
 
 def _final_records(removed: Mapping[int, SuppressedDuplicate]) -> list[SuppressedDuplicate]:
@@ -156,16 +177,15 @@ def _conflict_group_index(groups: Sequence[LabelConflictGroup]) -> dict[int, int
 
 def _duplicate_pairs(
     ordered: Sequence[Pass1EventCandidate],
-    rules: DuplicateSuppressionRules,
-    group_of: Mapping[int, int],
+    longest_sec: float,
+    is_duplicate: EventPairCheck,
 ) -> Iterator[tuple[Pass1EventCandidate, Pass1EventCandidate]]:
-    """Every pair of time-ordered events that the rules call one action."""
-    longest = rules.longest_window_sec + _WINDOW_EPSILON_SEC
+    """Every pair of time-ordered events, not further apart than this, that is one action."""
     for index, first in enumerate(ordered):
         for second in ordered[index + 1 :]:
-            if second.video_time_sec - first.video_time_sec > longest:
+            if second.video_time_sec - first.video_time_sec > longest_sec:
                 break
-            if _is_duplicate(first, second, rules, group_of):
+            if is_duplicate(first, second):
                 yield first, second
 
 

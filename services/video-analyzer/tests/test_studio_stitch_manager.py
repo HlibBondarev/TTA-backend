@@ -6,12 +6,14 @@ import logging
 import threading
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 
 from tests.studio_support import (
     FakeFFmpeg,
+    OtherThread,
     TranscodeGate,
     create_request,
     link_folder,
@@ -21,7 +23,7 @@ from tests.studio_support import (
     wait_for_stitch,
     wait_until_stopped,
 )
-from video_analyzer.studio import stitch_manager as stitch_manager_module
+from video_analyzer.studio import job_manager as job_manager_module
 from video_analyzer.studio.errors import (
     StudioNoClipsError,
     StudioProjectBusyError,
@@ -29,6 +31,7 @@ from video_analyzer.studio.errors import (
     StudioProjectStorageError,
     StudioSourceMissingError,
 )
+from video_analyzer.studio.project_files import ANALYSIS_TMP_DIRNAME
 from video_analyzer.studio.project_models import StudioProject, StudioProjectPatchRequest
 from video_analyzer.studio.project_store import (
     INTERRUPTED_STITCH_MESSAGE,
@@ -136,6 +139,21 @@ def test_stitch_needs_clips_and_their_files(
     assert store.get(unplugged).stitch_state.status == "not_started"
 
 
+@pytest.mark.parametrize("name", [STITCH_TMP_DIRNAME, f"{ANALYSIS_TMP_DIRNAME}/кліпи"])
+def test_stitch_never_deletes_its_own_sources(
+    manager: StudioStitchManager, store: StudioProjectStore, name: str
+) -> None:
+    project_id = store.create(create_request()).project_id
+    clip = source_file(store.project_dir(project_id) / name, "a.MOV")
+    store.patch(project_id, StudioProjectPatchRequest(period_clips=[make_clip(clip)]))
+
+    with pytest.raises(StudioProjectBusyError, match="temp folder of the service: .*a.MOV"):
+        manager.start(project_id)
+
+    assert clip.is_file()
+    assert store.get(project_id).stitch_state.status == "not_started"
+
+
 def test_running_stitch_can_be_cancelled_and_started_again(
     manager: StudioStitchManager, store: StudioProjectStore, ffmpeg: FakeFFmpeg, tmp_path: Path
 ) -> None:
@@ -189,7 +207,7 @@ def test_cancel_reports_a_stitch_that_does_not_stop_in_time(
         drive_answers.wait(10)
 
     ffmpeg.before_transcode = hang
-    monkeypatch.setattr(stitch_manager_module, "_CANCEL_WAIT_SEC", 0.01)
+    monkeypatch.setattr(job_manager_module, "_CANCEL_WAIT_SEC", 0.01)
     project_id = _new_project(store, tmp_path)
     manager.start(project_id)
     assert transcoding.wait(5)
@@ -200,6 +218,35 @@ def test_cancel_reports_a_stitch_that_does_not_stop_in_time(
     assert manager.is_running(project_id)
     drive_answers.set()
     assert wait_for_stitch(store, project_id).status == "cancelled"
+
+
+def test_cancel_after_the_end_of_a_stitch_is_refused(
+    manager: StudioStitchManager,
+    store: StudioProjectStore,
+    ffmpeg: FakeFFmpeg,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cancel_events: list[threading.Event] = []
+    ffmpeg.before_transcode = cancel_events.append
+    project_id = _new_project(store, tmp_path)
+    cancellation = OtherThread(lambda: manager.cancel(project_id))
+    publish = StudioProjectStore.publish_review
+
+    def cancel_first(*args: Any) -> None:
+        cancellation.start()
+        assert cancel_events[0].wait(5)
+        publish(*args)
+
+    monkeypatch.setattr(StudioProjectStore, "publish_review", cancel_first)
+
+    manager.start(project_id)
+
+    assert wait_for_stitch(store, project_id).status == "completed"
+    cancellation.finish()
+    assert isinstance(cancellation.error, StudioProjectBusyError)
+    assert "stitch was completed before it could be cancelled" in str(cancellation.error)
+    assert _review_text(store, project_id)
 
 
 def test_stitch_of_another_process_cannot_be_cancelled(

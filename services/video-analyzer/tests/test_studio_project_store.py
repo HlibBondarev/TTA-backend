@@ -30,6 +30,7 @@ from video_analyzer.studio.errors import (
     StudioProjectNotFoundError,
     StudioProjectStorageError,
 )
+from video_analyzer.studio.project_files import ANALYSIS_CROPS_DIRNAME, ANALYSIS_TMP_DIRNAME
 from video_analyzer.studio.project_models import (
     StudioPeriodClip,
     StudioProject,
@@ -103,13 +104,32 @@ def test_project_survives_a_restart_unchanged(store: StudioProjectStore, root: P
 
     path = root / str(created.project_id) / PROJECT_FILENAME
     document = json.loads(path.read_text(encoding="utf-8"))
-    assert document["schemaVersion"] == "1.0"
+    assert document["schemaVersion"] == "1.1"
     assert document["notes"] == "Фінал"
     assert document["stitchState"]["status"] == "not_started"
     assert document["matchId"] == document["studioSnapshot"]["match"]["id"]
     assert [clip["periodNumber"] for clip in document["periodClips"]] == [1, 3]
     assert os.listdir(path.parent) == [PROJECT_FILENAME]
     assert StudioProjectStore(root).get(created.project_id) == created
+
+
+def test_project_from_before_the_analysis_can_still_be_read(
+    store: StudioProjectStore, root: Path
+) -> None:
+    project = _stitched_project(store, make_clip("a"))
+    path = root / str(project.project_id) / PROJECT_FILENAME
+    document = json.loads(path.read_text(encoding="utf-8"))
+    for name in ("analysisState", "homeCaptainLineupId", "guestCaptainLineupId"):
+        del document[name]
+    path.write_text(json.dumps(document | {"schemaVersion": "1.0"}), encoding="utf-8")
+
+    reopened = StudioProjectStore(root)
+    assert reopened.get(project.project_id) == project
+    assert reopened.list_summaries()[0].analysis_status == "not_started"
+
+    # A service that only knows version 1.0 would drop the new fields with its next change.
+    reopened.patch(project.project_id, _patch(notes="Фінал"))
+    assert json.loads(path.read_text(encoding="utf-8"))["schemaVersion"] == "1.1"
 
 
 def test_given_project_id_is_used_once(store: StudioProjectStore) -> None:
@@ -526,6 +546,52 @@ def test_folder_with_a_clip_named_like_the_review_video_is_not_deleted(
     store.patch(project_id, _patch(period_clips=[]))
     store.delete(project_id)
     assert os.listdir(root) == []
+
+
+@pytest.mark.parametrize("is_replaced", [False, True])
+@pytest.mark.parametrize(
+    "name",
+    [
+        f"{STITCH_TMP_DIRNAME}/1-період.MOV",
+        f"{ANALYSIS_TMP_DIRNAME}/кліпи/1-період.MOV",
+        # Even if it looks like a crop sheet of the analysis.
+        f"{ANALYSIS_CROPS_DIRNAME}/0f8fad5b-d9cb-469f-a165-70867728950e.jpg",
+    ],
+)
+def test_a_folder_of_the_service_with_a_source_clip_is_not_deleted(
+    store: StudioProjectStore, root: Path, tmp_path: Path, name: str, is_replaced: bool
+) -> None:
+    project_id = store.create(create_request()).project_id
+    path = root / str(project_id) / name
+    clip = make_clip(source_file(path.parent, path.name))
+    project = store.patch(project_id, _patch(period_clips=[clip]))
+    if is_replaced:
+        # The review video still needs the clip that the project has no longer.
+        _publish(store, project, "review")
+        store.patch(project_id, _patch(period_clips=[]))
+
+    with pytest.raises(StudioProjectBusyError, match=f"other files: {name}"):
+        store.delete(project_id)
+
+    assert path.is_file()
+    path.rename(tmp_path / path.name)
+    store.delete(project_id)
+    assert os.listdir(root) == []
+
+
+def test_a_source_clip_behind_a_link_does_not_keep_the_project(
+    store: StudioProjectStore, root: Path, tmp_path: Path
+) -> None:
+    project_id = store.create(create_request()).project_id
+    footage = source_file(tmp_path / "outside", "1-період.MOV")
+    link = root / str(project_id) / STITCH_TMP_DIRNAME
+    link_folder(link, footage.parent)
+    store.patch(project_id, _patch(period_clips=[make_clip(link / footage.name)]))
+
+    store.delete(project_id)
+
+    assert os.listdir(root) == []
+    assert footage.is_file()
 
 
 def test_project_with_an_open_file_stays_complete(

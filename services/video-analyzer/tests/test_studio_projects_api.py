@@ -137,7 +137,7 @@ def test_project_is_created_read_listed_and_deleted(client: TestClient) -> None:
     )
     url = f"{PROJECTS}/{created['projectId']}"
 
-    assert (created["schemaVersion"], created["mode"]) == ("1.0", "dual_team")
+    assert (created["schemaVersion"], created["mode"]) == ("1.1", "dual_team")
     assert [clip["periodNumber"] for clip in created["periodClips"]] == [1, 3]
     assert created["stitchState"]["status"] == "not_started"
     assert client.get(url).json() == created

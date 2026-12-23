@@ -140,6 +140,14 @@ CapPromptBuilder = Callable[..., str]
 class BaseCapResolver(ABC):
     """Interface for resolving a player's cap number from selected native-4K crops."""
 
+    def ensure_available(self) -> None:
+        """Check that every library the resolver needs is installed, without any paid call.
+
+        Raises:
+            RuntimeError: A library is missing.
+        """
+        return None
+
     @abstractmethod
     def resolve(
         self,
@@ -234,6 +242,7 @@ class GeminiCropGridCapResolver(BaseCapResolver):
                 config=config,
             ),
             label=GENERATE_CONTENT_LABEL,
+            redacted_secrets=(self._api_key,),
         )
         usage = extract_usage_metadata(response)
         try:
@@ -302,6 +311,25 @@ def cap_result_from_raw_response(
     """
     parsed = _GeminiCapGridResponse.model_validate(raw_response)
     return GeminiCropGridCapResolver._to_result(parsed, set(allowed_cap_numbers))
+
+
+def raw_response_of(result: CapResolutionResult) -> dict[str, Any]:
+    """Return a reading in the form that :func:`cap_result_from_raw_response` understands.
+
+    The local OCR has no response of its own, so its scores take the place of one.
+    """
+    if result.raw_response is not None:
+        return result.raw_response
+    return _GeminiCapGridResponse(
+        consensus_cap_number=result.resolved_cap_number,
+        confidence=result.confidence,
+        candidate_numbers=[
+            _GeminiCandidateNumber(cap_number=number, score=score)
+            for number, score in result.candidate_scores.items()
+        ],
+        observed_cap_color=result.observed_cap_color,
+        reasoning=result.reasoning,
+    ).model_dump()
 
 
 def _clean_color(value: str | None) -> str | None:
@@ -486,6 +514,15 @@ class LocalOcrCapResolver(BaseCapResolver):
         # Guards lazy reader creation only; ``readtext`` stays unsynchronized by design.
         self._reader_lock = threading.Lock()
 
+    def ensure_available(self) -> None:
+        """Check that EasyOCR can be imported; its models are only loaded for the first crop.
+
+        Raises:
+            RuntimeError: EasyOCR is not installed.
+        """
+        if self._reader is None:
+            _import_easyocr()
+
     def resolve(
         self,
         selected_crops: SelectedCrops,
@@ -564,14 +601,19 @@ class LocalOcrCapResolver(BaseCapResolver):
         return self._reader
 
     def _create_reader(self) -> Any:
-        try:
-            import easyocr
-        except ImportError as exc:
-            raise RuntimeError(
-                "easyocr is required when CAP_RESOLVER_PROVIDER=local_ocr. "
-                "Install it with: pip install '.[ocr]'"
-            ) from exc
-        return easyocr.Reader(self._languages, gpu=False, verbose=False)
+        return _import_easyocr().Reader(self._languages, gpu=False, verbose=False)
+
+
+def _import_easyocr() -> Any:
+    """Return the optional OCR library, or raise :class:`RuntimeError` if it is not installed."""
+    try:
+        import easyocr
+    except ImportError as exc:
+        raise RuntimeError(
+            "easyocr is required when CAP_RESOLVER_PROVIDER=local_ocr. "
+            "Install it with: pip install '.[ocr]'"
+        ) from exc
+    return easyocr
 
 
 class CapResolverFactory:

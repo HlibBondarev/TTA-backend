@@ -8,9 +8,9 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, get_args
+from typing import Any, ClassVar, get_args
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from video_analyzer.config import DEFAULT_GEMINI_MODEL
 from video_analyzer.gemini.request_config import build_generate_content_config
@@ -20,6 +20,7 @@ from video_analyzer.gemini.resilience import (
     GeminiResilience,
     GeminiResilienceError,
 )
+from video_analyzer.logging_utils import redact_secrets
 from video_analyzer.media.ffmpeg_client import VideoChunk
 from video_analyzer.pass1.chunk_context import Pass1ChunkContext
 from video_analyzer.pass1.models import ActingTeam, AttackDirection, GoalSide, Pass1ChunkResult
@@ -30,7 +31,6 @@ from video_analyzer.sport.profile import StoppageReason
 from video_analyzer.usage import aggregate_token_usage, extract_usage_metadata
 
 logger = logging.getLogger(__name__)
-_REQUIRED_PASS1_KEYS: frozenset[str] = frozenset({"period_events", "time_anchors"})
 _DEFAULT_VIDEO_MIME_TYPE: str = "video/mp4"
 
 
@@ -197,52 +197,58 @@ class BasePass1Analyzer(ABC):
         return Pass1RequestInfo()
 
 
-class GeminiPass1Analyzer(BasePass1Analyzer):
-    """Pass 1 analyzer using the official google-genai SDK and Gemini Files API.
+class GeminiChunkAnalyzer[ResultT: BaseModel](ABC):
+    """Shows one video chunk to Gemini (Files API) and parses the structured answer.
 
     Every API request goes through a shared :class:`GeminiResilience` (RPM pacing, classified
     retries, circuit and budget breakers). Malformed model output is retried separately here.
 
     Each chunk is sampled at its own frame rate (``VideoChunk.fps``); ``sample_fps`` is the rate
     used for chunks that do not carry one.
+
+    Subclasses supply the prompt and describe the answer: its model, which needs a
+    ``token_usage`` field, the keys that must be present, and the response schema.
     """
+
+    _result_model: ClassVar[type[BaseModel]]
+    _required_keys: ClassVar[frozenset[str]]
 
     def __init__(
         self,
         api_key: str,
         model_name: str = DEFAULT_GEMINI_MODEL,
         timeout_sec: float = 180.0,
-        prompt_builder: Pass1PromptBuilder | None = None,
         client: Any = None,
         thinking_level: str | None = None,
         resilience: GeminiResilience | None = None,
         sample_fps: float | None = None,
     ) -> None:
         self._api_key = api_key.strip()
+        self._secrets = (self._api_key,) if self._api_key else ()
         self._model_name = model_name
         self._timeout_sec = timeout_sec
-        self._prompt_builder = prompt_builder or Pass1PromptBuilder()
         self._client = client
         self._thinking_level = thinking_level
         self._resilience = resilience or GeminiResilience("pass1", model_name)
         self._sample_fps = sample_fps
 
-    def analyze_chunk(self, context: AnalysisContext, chunk: VideoChunk) -> Pass1ChunkResult:
-        return self.analyze_chunk_in_context(context, chunk, None)
+    @abstractmethod
+    def _build_response_schema(self, types_module: Any) -> Any:
+        """Build the Gemini response schema of the answer."""
 
-    def analyze_chunk_in_context(
-        self,
-        context: AnalysisContext,
-        chunk: VideoChunk,
-        chunk_context: Pass1ChunkContext | None,
-    ) -> Pass1ChunkResult:
+    def _request_chunk_analysis(self, chunk: VideoChunk, prompt: str) -> ResultT:
+        """Upload the chunk, ask about it and delete the upload again.
+
+        Raises:
+            GeminiResilienceError: A breaker is open or all retries failed.
+            RuntimeError: No API key is configured, or the answer stays unusable.
+        """
         if not self._api_key and self._client is None:
             raise RuntimeError("GEMINI_API_KEY must be set to run Pass 1 video analysis.")
 
         from google.genai import types
 
         client = self._get_client()
-        prompt = self._prompt_builder.build_chunk_prompt(context, chunk, chunk_context)
         fps = chunk.fps if chunk.fps is not None else self._sample_fps
 
         uploaded_file = self._resilience.call(
@@ -250,6 +256,7 @@ class GeminiPass1Analyzer(BasePass1Analyzer):
             paced=False,
             counted=False,
             label=FILES_UPLOAD_LABEL,
+            redacted_secrets=self._secrets,
         )
         try:
             active_file = self._wait_until_active(client, uploaded_file)
@@ -261,22 +268,13 @@ class GeminiPass1Analyzer(BasePass1Analyzer):
                     types,
                     thinking_level=self._thinking_level,
                     response_mime_type="application/json",
-                    response_schema=_build_pass1_response_schema(types),
+                    response_schema=self._build_response_schema(types),
                     temperature=0.1,
                 ),
                 chunk_index=chunk.index,
             )
         finally:
             self._safe_delete_file(client, uploaded_file)
-
-    def describe_request(
-        self,
-        context: AnalysisContext,
-        chunk: VideoChunk,
-        chunk_context: Pass1ChunkContext | None = None,
-    ) -> Pass1RequestInfo:
-        prompt = self._prompt_builder.build_chunk_prompt(context, chunk, chunk_context)
-        return Pass1RequestInfo(model_name=self._model_name, prompt_sha256=prompt_sha256(prompt))
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -317,7 +315,7 @@ class GeminiPass1Analyzer(BasePass1Analyzer):
         config: Any,
         chunk_index: int,
         max_attempts: int = 3,
-    ) -> Pass1ChunkResult:
+    ) -> ResultT:
         last_exc: Exception | None = None
         attempt_usages: list[GeminiTokenUsage] = []
         for attempt in range(1, max_attempts + 1):
@@ -329,6 +327,7 @@ class GeminiPass1Analyzer(BasePass1Analyzer):
                         config=config,
                     ),
                     label=GENERATE_CONTENT_LABEL,
+                    redacted_secrets=self._secrets,
                 )
                 usage = extract_usage_metadata(response)
                 if usage is not None:
@@ -347,7 +346,7 @@ class GeminiPass1Analyzer(BasePass1Analyzer):
                     "Gemini Pass 1 call attempt %d/%d failed (%s); retrying in %.1fs.",
                     attempt,
                     max_attempts,
-                    exc,
+                    redact_secrets(str(exc), self._secrets),
                     sleep_sec,
                 )
                 time.sleep(sleep_sec)
@@ -360,9 +359,9 @@ class GeminiPass1Analyzer(BasePass1Analyzer):
         ) from last_exc
 
     @classmethod
-    def _parse_response(cls, response: Any, chunk_index: int) -> Pass1ChunkResult:
+    def _parse_response(cls, response: Any, chunk_index: int) -> ResultT:
         parsed = getattr(response, "parsed", None)
-        if isinstance(parsed, Pass1ChunkResult):
+        if isinstance(parsed, cls._result_model):
             return parsed
         if isinstance(parsed, dict):
             return cls._validate_payload_dict(parsed, chunk_index)
@@ -382,27 +381,77 @@ class GeminiPass1Analyzer(BasePass1Analyzer):
             )
         return cls._validate_payload_dict(payload, chunk_index)
 
-    @staticmethod
-    def _validate_payload_dict(payload: dict[str, Any], chunk_index: int) -> Pass1ChunkResult:
-        missing_keys = sorted(_REQUIRED_PASS1_KEYS - payload.keys())
+    @classmethod
+    def _validate_payload_dict(cls, payload: dict[str, Any], chunk_index: int) -> ResultT:
+        missing_keys = sorted(cls._required_keys - payload.keys())
         if missing_keys:
             raise RuntimeError(
                 f"Gemini Pass 1 response for chunk {chunk_index} is missing required keys: "
                 f"{', '.join(missing_keys)}."
             )
         try:
-            return Pass1ChunkResult.model_validate(payload)
+            return cls._result_model.model_validate(payload)
         except ValidationError as exc:
             raise RuntimeError(
                 f"Gemini Pass 1 response failed schema validation for chunk {chunk_index}: {exc}"
             ) from exc
 
-    @staticmethod
-    def _safe_delete_file(client: Any, uploaded_file: Any) -> None:
+    def _safe_delete_file(self, client: Any, uploaded_file: Any) -> None:
         name = getattr(uploaded_file, "name", None)
         if not name:
             return
         try:
             client.files.delete(name=name)
         except Exception as exc:
-            logger.debug("Failed to delete temporary Gemini file '%s': %s", name, exc)
+            logger.debug(
+                "Failed to delete temporary Gemini file '%s': %s",
+                name,
+                redact_secrets(str(exc), self._secrets),
+            )
+
+
+class GeminiPass1Analyzer(GeminiChunkAnalyzer[Pass1ChunkResult], BasePass1Analyzer):
+    """Pass 1 analyzer using the official google-genai SDK and Gemini Files API."""
+
+    _result_model = Pass1ChunkResult
+    _required_keys = frozenset({"period_events", "time_anchors"})
+
+    def __init__(
+        self,
+        api_key: str,
+        model_name: str = DEFAULT_GEMINI_MODEL,
+        timeout_sec: float = 180.0,
+        prompt_builder: Pass1PromptBuilder | None = None,
+        client: Any = None,
+        thinking_level: str | None = None,
+        resilience: GeminiResilience | None = None,
+        sample_fps: float | None = None,
+    ) -> None:
+        super().__init__(
+            api_key, model_name, timeout_sec, client, thinking_level, resilience, sample_fps
+        )
+        self._prompt_builder = prompt_builder or Pass1PromptBuilder()
+
+    def analyze_chunk(self, context: AnalysisContext, chunk: VideoChunk) -> Pass1ChunkResult:
+        return self.analyze_chunk_in_context(context, chunk, None)
+
+    def analyze_chunk_in_context(
+        self,
+        context: AnalysisContext,
+        chunk: VideoChunk,
+        chunk_context: Pass1ChunkContext | None,
+    ) -> Pass1ChunkResult:
+        prompt = self._prompt_builder.build_chunk_prompt(context, chunk, chunk_context)
+        return self._request_chunk_analysis(chunk, prompt)
+
+    def describe_request(
+        self,
+        context: AnalysisContext,
+        chunk: VideoChunk,
+        chunk_context: Pass1ChunkContext | None = None,
+    ) -> Pass1RequestInfo:
+        prompt = self._prompt_builder.build_chunk_prompt(context, chunk, chunk_context)
+        return Pass1RequestInfo(model_name=self._model_name, prompt_sha256=prompt_sha256(prompt))
+
+    def _build_response_schema(self, types_module: Any) -> Any:
+        return _build_pass1_response_schema(types_module)

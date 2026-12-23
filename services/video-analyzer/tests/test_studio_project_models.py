@@ -25,6 +25,8 @@ from video_analyzer.studio.project_models import (
 
 HOME_GOALKEEPER = lineup_id(1, 1)
 GUEST_GOALKEEPER = lineup_id(2, 1)
+HOME_CAPTAIN = lineup_id(1, 7)
+GUEST_CAPTAIN = lineup_id(2, 7)
 
 
 # --------------------------------------------------------------------- team mode
@@ -108,6 +110,8 @@ def _twice_the_same_id() -> dict[str, Any]:
             {"goalkeepers_by_period": {"2": {"guestGoalkeeperLineupId": str(uuid4())}}},
             "is not in the guest lineup",
         ),
+        ({"home_captain_lineup_id": GUEST_CAPTAIN}, "homeCaptainLineupId: .* the home lineup"),
+        ({"guest_captain_lineup_id": HOME_CAPTAIN}, "guestCaptainLineupId: .* the guest lineup"),
         ({"unknown_field": 1}, "Extra inputs are not permitted"),
     ],
 )
@@ -129,6 +133,15 @@ def test_goalkeepers_of_both_lineups_are_accepted() -> None:
 
     assert request.goalkeepers_by_period["1"].guest_goalkeeper_lineup_id is None
     assert request.goalkeepers_by_period["12"].guest_goalkeeper_lineup_id == GUEST_GOALKEEPER
+
+
+def test_captains_are_players_of_their_own_team() -> None:
+    request = create_request(
+        home_captain_lineup_id=HOME_CAPTAIN, guest_captain_lineup_id=GUEST_CAPTAIN
+    )
+
+    assert request.home_captain_lineup_id == HOME_CAPTAIN
+    assert request.guest_captain_lineup_id == GUEST_CAPTAIN
 
 
 def test_snapshot_must_come_from_the_system_catalog() -> None:

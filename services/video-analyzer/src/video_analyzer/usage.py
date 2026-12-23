@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from video_analyzer.config import normalize_gemini_model_name
@@ -347,9 +347,9 @@ def build_gemini_usage_diagnostics(
     Usages tagged with a ``model_name`` are priced at that model's rates; the others at the rates
     of their slot's model.
     """
-    pass1_parts = _per_model_stages(pass1_model, pass1_usages, pricing_table)
-    verifier_parts = _per_model_stages(verifier_model, verifier_usages, pricing_table)
-    pass2_parts = _per_model_stages(pass2_model, pass2_usages, pricing_table)
+    pass1_parts = usage_by_model(pass1_model, pass1_usages, pricing_table)
+    verifier_parts = usage_by_model(verifier_model, verifier_usages, pricing_table)
+    pass2_parts = usage_by_model(pass2_model, pass2_usages, pricing_table)
     pass1_stage = _merge_model_stages(pass1_model, pass1_parts)
     verifier_stage = _merge_model_stages(verifier_model, verifier_parts)
     pass2_stage = _merge_model_stages(pass2_model, pass2_parts)
@@ -366,7 +366,31 @@ def build_gemini_usage_diagnostics(
     )
 
 
-def _per_model_stages(
+def with_pass2_runs(
+    usage: GeminiUsageDiagnostics,
+    pass2_model: str,
+    runs: Sequence[GeminiStageUsageDiagnostics],
+) -> GeminiUsageDiagnostics:
+    """Return a copy in which Pass 2 is the sum of several runs.
+
+    Args:
+        usage: Usage of the other slots, which stays as it is.
+        pass2_model: Model that the slot has now.
+        runs: Runs of Pass 2 as returned by :func:`usage_by_model`. Each one keeps the cost that
+            it had, whatever the models and the prices are now.
+    """
+    pass2 = _merge_model_stages(pass2_model, runs)
+    other_slots = (usage.pass1, usage.verifier)
+    return usage.model_copy(
+        update={
+            "pass2": pass2,
+            "total": aggregate_token_usage(slot.usage for slot in (*other_slots, pass2)),
+            "estimated_cost": _combine_stage_costs([*other_slots, *runs]),
+        }
+    )
+
+
+def usage_by_model(
     model_name: str | None,
     usages: Iterable[GeminiTokenUsage | None],
     pricing_table: Mapping[str, Mapping[str, float]],
@@ -389,7 +413,7 @@ def _per_model_stages(
 
 
 def _merge_model_stages(
-    model_name: str | None, parts: list[GeminiStageUsageDiagnostics]
+    model_name: str | None, parts: Sequence[GeminiStageUsageDiagnostics]
 ) -> GeminiStageUsageDiagnostics:
     """Merge the per-model entries of one stage; costs are summed at each model's own rates."""
     cost = parts[0].estimated_cost if len(parts) == 1 else _combine_stage_costs(parts)

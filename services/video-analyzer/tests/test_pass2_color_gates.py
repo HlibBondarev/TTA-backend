@@ -17,6 +17,7 @@ from video_analyzer.pass2.cap_resolver import (
     build_cap_grid_prompt,
 )
 from video_analyzer.pass2.color_constants import cap_color_rejected
+from video_analyzer.pass2.event_attribution import apply_cap_color_guard
 from video_analyzer.pass2.failure_reasons import (
     REVIEW_ACTOR_TEAM_UNVERIFIED,
     REVIEW_CONFLICTING_EVENT_NEARBY,
@@ -34,7 +35,6 @@ from video_analyzer.pass2.lineup_matcher import (
     LineupMatchOutcome,
 )
 from video_analyzer.pass2.team_classifier import TeamClass
-from video_analyzer.pipeline.orchestrator import VideoAnalysisOrchestrator
 from video_analyzer.sport import DefaultProfile, WaterPoloProfile
 
 MIN_CAP_CONFIDENCE = 0.80
@@ -189,9 +189,7 @@ def test_observed_cap_color_mismatch_blocks_auto_confirm(observed: str) -> None:
     context = make_context()
     candidate = make_candidate(context, cap_color_hint="white")
 
-    guarded = VideoAnalysisOrchestrator._apply_cap_color_guard(
-        _confirmed_outcome(), candidate, "white", observed
-    )
+    guarded = apply_cap_color_guard(_confirmed_outcome(), candidate, "white", observed)
 
     assert guarded.match_lineup_id is None
     assert guarded.resolved_cap_number is None
@@ -207,9 +205,7 @@ def test_matching_observed_cap_color_keeps_the_confirmed_outcome(observed, expec
     candidate = make_candidate(context, cap_color_hint=None)
     outcome = _confirmed_outcome()
 
-    guarded = VideoAnalysisOrchestrator._apply_cap_color_guard(
-        outcome, candidate, expected, observed
-    )
+    guarded = apply_cap_color_guard(outcome, candidate, expected, observed)
 
     assert guarded is outcome
 
@@ -222,9 +218,7 @@ def test_missing_observed_or_expected_color_never_blocks(observed, expected) -> 
     candidate = make_candidate(context, cap_color_hint=None)
     outcome = _confirmed_outcome()
 
-    guarded = VideoAnalysisOrchestrator._apply_cap_color_guard(
-        outcome, candidate, expected, observed
-    )
+    guarded = apply_cap_color_guard(outcome, candidate, expected, observed)
 
     assert guarded is outcome
 
@@ -236,12 +230,8 @@ def test_goalkeeper_event_compares_the_observed_color_with_the_goalkeeper_cap_co
         candidate.definition.event_definition_id, "white"
     )
 
-    blocked = VideoAnalysisOrchestrator._apply_cap_color_guard(
-        _confirmed_outcome(), candidate, expected, "white"
-    )
-    allowed = VideoAnalysisOrchestrator._apply_cap_color_guard(
-        outcome := _confirmed_outcome(), candidate, expected, "red"
-    )
+    blocked = apply_cap_color_guard(_confirmed_outcome(), candidate, expected, "white")
+    allowed = apply_cap_color_guard(outcome := _confirmed_outcome(), candidate, expected, "red")
 
     assert expected == "red"
     assert blocked.review_reasons == [REVIEW_OCR_CAP_COLOR_MISMATCH]
@@ -252,9 +242,7 @@ def test_guard_reports_both_hint_and_ocr_color_mismatches() -> None:
     context = make_context()
     candidate = make_candidate(context, cap_color_hint="blue")
 
-    guarded = VideoAnalysisOrchestrator._apply_cap_color_guard(
-        _confirmed_outcome(), candidate, "white", "blue"
-    )
+    guarded = apply_cap_color_guard(_confirmed_outcome(), candidate, "white", "blue")
 
     assert guarded.review_reasons == ["CAP_COLOR_HINT_MISMATCH", REVIEW_OCR_CAP_COLOR_MISMATCH]
 
@@ -515,10 +503,8 @@ def test_goalkeeper_red_observation_is_accepted_for_goalkeeper_events() -> None:
     )
     outcome = _confirmed_outcome()
 
-    accepted = VideoAnalysisOrchestrator._apply_cap_color_guard(outcome, candidate, expected, "red")
-    rejected = VideoAnalysisOrchestrator._apply_cap_color_guard(
-        _confirmed_outcome(), candidate, expected, "blue"
-    )
+    accepted = apply_cap_color_guard(outcome, candidate, expected, "red")
+    rejected = apply_cap_color_guard(_confirmed_outcome(), candidate, expected, "blue")
 
     assert accepted is outcome
     assert rejected.review_reasons == [REVIEW_OCR_CAP_COLOR_MISMATCH]
@@ -530,7 +516,7 @@ def test_goalkeeper_red_observation_is_accepted_for_goalkeeper_events() -> None:
 def _guard(observed, tiles, expected="white", opponent="blue"):
     candidate = make_candidate(make_context(), cap_color_hint=None)
     outcome = _confirmed_outcome()
-    guarded = VideoAnalysisOrchestrator._apply_cap_color_guard(
+    guarded = apply_cap_color_guard(
         outcome,
         candidate,
         expected,

@@ -130,12 +130,15 @@ Every implementation PR follows the repository rules and workflows in [`.agents/
 - Accept period-mapped video files (including multi-part or truncated period clips) and build a unified `match_review_1080p.mp4` (`H.264`, served with HTTP Range streaming) plus a `SegmentMap` mapping stitched `videoTimeSec` back to native source `.MOV` files and offsets.
 - Add `GET /v1/studio/projects/{id}/native-crop`: extracts an uncompressed native `4K`/`6.2K` frame crop in `~0.2s` for the **`6.2K Loupe`** UI tool.
 
-#### PR 3.3 — Dual-Team Run with Protocol Beacons & Instant Re-Attribution
+#### PR 3.3 — Dual-Team Run with Protocol Beacons & Instant Re-Attribution (`#279`)
+- Cap the bitrate of `match_review_1080p.mp4` (`STUDIO_REVIEW_MAX_BITRATE_MBPS`, default `8`), so that glittering water no longer makes it larger than the source clips.
 - Switch Pass 1 to a neutral physical representation (`white` / `blue` + `left` / `right` goal) projecting events simultaneously for **both teams** (including mirrored pairs: `Shot on Goal <-> Save`, `Shot Blocked <-> Field Block`, `Sprint Won <-> Sprint Lost`, `Penalty Committed <-> Penalty Earned`), with single-team fallback when opponent roster is absent.
 - Elastically align confirmed protocol beacons to `videoTimeSec` via detected `TimeAnchors` while keeping protocol `NormalizedMatchTime` locked.
   - For `Timeout (TA)` events (which have no cap number in the protocol), assign the technical `matchLineupId` via deterministic fallback: *active goalkeeper in water -> team captain in water (if not DQ) -> lowest-number active non-disqualified field player in water*.
   - Tag protocol events outside truncated video coverage as `OUTSIDE_VIDEO_COVERAGE`.
-- Add `POST /v1/studio/projects/{id}/reattribute` (`10–15s`, zero video re-decoding): takes confirmed `PlayerPresences`, per-period goalkeepers, and 20-second protocol exclusion windows, and re-scores pre-cut `4K`/`6.2K` cap crops strictly against the **active 7 players in the water**.
+  - Drop goals and goal stoppages that the protocol does not confirm (`#236`), and mark visual fouls that explain an `unplacedRosterHint`.
+- Add `POST /v1/studio/projects/{id}/reattribute` (`< 0.2s`, `$0`, zero video re-decoding): takes confirmed `PlayerPresences`, per-period goalkeepers, captains, and 20-second protocol exclusion windows, and re-scores the stored cap readings strictly against the **active 7 players in the water**. Only on request (`rescanUnresolvedCrops`) are the pre-cut `4K`/`6.2K` cap crops of unresolved events read again.
+- Expose the draft and the crop sheets: `POST` / `DELETE /v1/studio/projects/{id}/analyze`, `GET .../draft`, `GET .../events/{eventId}/crop-sheet`, plus the `studio-analyze` and `studio-reattribute` CLI commands. Details: [`services/video-analyzer/README.md`](../services/video-analyzer/README.md#dual-team-analysis-279).
 
 ---
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import json
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -14,11 +13,13 @@ from video_analyzer.cli_support import (
     FAILURE_EXIT_CODE,
     USAGE_ERROR_EXIT_CODE,
     add_env_file_argument,
+    add_json_out_argument,
     add_studio_snapshot_arguments,
     fail,
-    is_same_file,
     load_studio_snapshot,
+    prepare_json_out,
     print_lines,
+    write_json,
 )
 from video_analyzer.config import Settings
 from video_analyzer.schemas.draft import GeminiStageUsageDiagnostics
@@ -44,7 +45,6 @@ from video_analyzer.studio.protocol_parser import ProtocolParserError, build_pro
 
 PARSE_PROTOCOL_COMMAND: str = "parse-protocol"
 _UNKNOWN = "?"
-_DEFAULT_ENV_FILE = ".env"
 
 
 def add_parse_protocol_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -64,7 +64,7 @@ def add_parse_protocol_parser(subparsers: argparse._SubParsersAction) -> None:
         default=None,
         help="Cap color of the home team (default: detected from the team and player names).",
     )
-    cmd.add_argument("--json-out", default=None, help="Optional path for the full JSON response.")
+    add_json_out_argument(cmd, "JSON response")
     add_env_file_argument(cmd)
 
 
@@ -80,7 +80,7 @@ def run_parse_protocol(args: argparse.Namespace, settings: Settings) -> int:
         Gemini failed; ``2`` on unusable input or an unwritable ``--json-out``.
     """
     try:
-        json_out = _prepare_json_out(args)
+        json_out = prepare_json_out(args, (args.image, args.snapshot))
         request = _build_request(args, settings)
     except (SnapshotSourceError, ProtocolImageError, OSError) as exc:
         return fail(str(exc), USAGE_ERROR_EXIT_CODE)
@@ -91,7 +91,7 @@ def run_parse_protocol(args: argparse.Namespace, settings: Settings) -> int:
     except ProtocolParserError as exc:
         return fail(str(exc), FAILURE_EXIT_CODE)
     # Saved before anything is printed: the response is already paid for.
-    exit_code = _write_json(json_out, response)
+    exit_code = write_json(json_out, response, "protocol")
     print_lines(format_protocol_summary(response, request.studio_snapshot))
     return exit_code
 
@@ -118,38 +118,6 @@ def _load_image(path: Path) -> ProtocolImage:
     return verify_protocol_image(data)
 
 
-def _prepare_json_out(args: argparse.Namespace) -> Path | None:
-    """Resolve ``--json-out`` before the paid request.
-
-    Raises:
-        OSError: The destination directory cannot be created, or the destination is an input file.
-    """
-    if args.json_out is None:
-        return None
-    destination = Path(args.json_out).resolve()
-    if destination.is_dir():
-        raise IsADirectoryError(f"--json-out is a directory: {destination}")
-    # The settings loader strips --env-file, so the loaded file is the one to protect.
-    env_file = (args.env_file or "").strip() or _DEFAULT_ENV_FILE
-    inputs = [args.image, args.snapshot, env_file]
-    if any(is_same_file(destination, name) for name in inputs):
-        raise FileExistsError(f"--json-out must not overwrite an input file: {destination}")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    return destination
-
-
-def _write_json(destination: Path | None, response: ProtocolParseResponse) -> int:
-    if destination is None:
-        return 0
-    payload = response.model_dump(mode="json", by_alias=True)
-    try:
-        destination.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    except OSError as exc:
-        return fail(f"cannot write the protocol JSON: {exc}", USAGE_ERROR_EXIT_CODE)
-    print_lines([f"Protocol JSON written to {destination}"])
-    return 0
-
-
 # --------------------------------------------------------------------- summary
 
 
@@ -174,7 +142,7 @@ def format_protocol_summary(
         *(f"  [{issue.severity}] {issue.code}: {issue.message}" for issue in report.issues),
         f"Rows to review: {len(flagged)} of {len(response.events)}",
         *(_format_row(event) for event in flagged),
-        *_format_unplaced_hints(response.unplaced_roster_hints),
+        *format_unplaced_hints(response.unplaced_roster_hints),
         _format_usage(response.gemini_usage),
     ]
 
@@ -234,7 +202,8 @@ def _format_row(event: ParsedProtocolEvent) -> str:
     )
 
 
-def _format_unplaced_hints(hints: Sequence[ProtocolUnplacedRosterHint]) -> list[str]:
+def format_unplaced_hints(hints: Sequence[ProtocolUnplacedRosterHint]) -> list[str]:
+    """Format the roster fouls without a timeline row; nothing when there are none."""
     if not hints:
         return []
     return ["Unplaced roster hints:", *(_format_unplaced_hint(hint) for hint in hints)]

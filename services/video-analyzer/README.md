@@ -173,18 +173,18 @@ A Match Studio project lives on the local disk of the service: the match snapsho
 
 | Endpoint | Result |
 |---|---|
-| `POST /v1/studio/projects` | `201`. Needs `studioSnapshot`; optional `periodClips`, `mode`, `singleTeamSide`, `protocol`, `goalkeepersByPeriod`, `presences`, `notes`. An omitted `mode` is derived from the lineups. |
+| `POST /v1/studio/projects` | `201`. Needs `studioSnapshot`; optional `periodClips`, `mode`, `singleTeamSide`, `protocol`, `goalkeepersByPeriod`, `homeCaptainLineupId`, `guestCaptainLineupId`, `presences`, `notes`. An omitted `mode` is derived from the lineups. |
 | `GET /v1/studio/projects` | Short summaries, the latest change first. |
-| `GET /v1/studio/projects/{projectId}` | The whole project, including `stitchState` with the progress and the `segmentMap`. |
-| `PATCH /v1/studio/projects/{projectId}` | Changes only the fields in the body; `null` clears `protocol`, `notes` and `singleTeamSide`. `409` for `periodClips` during a stitch. |
-| `DELETE /v1/studio/projects/{projectId}` | `204`. Deletes the project and its review video, never the source clips. `409` during a stitch, while a player keeps the video open (Windows), or if somebody stored other files in the project folder. |
-| `POST /v1/studio/projects/{projectId}/stitch` | `202`. `400` without clips or with a missing source file, `409` during a stitch. |
-| `DELETE /v1/studio/projects/{projectId}/stitch` | `204`. Cancels the stitch, if there is one. `409` if the stitch was started with `studio-stitch`: stop it there. |
-| `POST /v1/studio/projects/{projectId}/media-token` | `token` and `expiresAt` for the two media endpoints below. |
+| `GET /v1/studio/projects/{projectId}` | The whole project, including `stitchState` with the progress and the `segmentMap`, and `analysisState`. |
+| `PATCH /v1/studio/projects/{projectId}` | Changes only the fields in the body; `null` clears `protocol`, `notes`, `singleTeamSide` and the captains. `409` for `periodClips` during a stitch. |
+| `DELETE /v1/studio/projects/{projectId}` | `204`. Deletes the project with its review video and its analysis, never the source clips. `409` during a stitch or an analysis, while a player keeps the video open (Windows), or if the project folder contains other files, e.g. a source clip. |
+| `POST /v1/studio/projects/{projectId}/stitch` | `202`. `400` without clips or with a missing source file, `409` during a stitch or an analysis, or if a source clip lies in `_stitch_tmp` or `_analysis_tmp` of the project, which the service empties. |
+| `DELETE /v1/studio/projects/{projectId}/stitch` | `204`. Cancels the stitch, if there is one. `409` if it was started with `studio-stitch` (stop it there), if it has not stopped within 10 seconds, or if it was completed in that very moment. |
+| `POST /v1/studio/projects/{projectId}/media-token` | `token` and `expiresAt` for the media endpoints: the two below and the crop sheets of the [analysis](#dual-team-analysis-279). |
 | `GET /v1/studio/projects/{projectId}/review-video` | The MP4 file, with `Range` support (`206`, `416`). `404` before the first stitch. |
 | `GET /v1/studio/projects/{projectId}/native-crop` | A JPEG or PNG crop of the original frame. |
 
-Every endpoint needs the `X-Internal-Api-Key` header. `<video>` and `<img>` cannot send it, so the two media endpoints also accept `?token=...`. A token is signed with the API key but does not contain it, opens the media of one project only, expires, and is masked in the logs of the service.
+Every endpoint needs the `X-Internal-Api-Key` header. `<video>` and `<img>` cannot send it, so the media endpoints also accept `?token=...`. A token is signed with the API key but does not contain it, opens the media of one project only, expires, and is masked in the logs of the service.
 
 `localPath` is a path on the machine that runs the service:
 
@@ -206,7 +206,7 @@ Every endpoint needs the `X-Internal-Api-Key` header. `<video>` and `<img>` cann
 - HDR clips (HLG and PQ, e.g. from an iPhone) are tone-mapped to SDR. This needs an FFmpeg build with the `zscale` and `tonemap` filters; without them stitching still works, but HDR clips look washed out.
 - `segmentMap` lists where each clip starts and ends in the review video, and `contentBoxNormalized` where it lies between the black bars.
 - One stitch runs at a time, other projects wait in the queue. A 4K60 HDR clip takes about 1.5 times its own length on a laptop with Intel graphics.
-- The review video of a 50-minute match takes about 8-20 GB, depending on the footage. Stitching needs about twice as much free space while it runs.
+- `STUDIO_REVIEW_MAX_BITRATE_MBPS` limits the size of the review video. With the default of 8 Mbit/s a 50-minute match takes at most about 3 GB, even with glittering water. Stitching needs about twice as much free space while it runs.
 - The old review video stays playable until the new one is complete, and also after a failed or cancelled stitch. `isStale` tells that the clips have changed since.
 - On Windows a video player can keep the old file open. The new video is used anyway. It has a unique name (`reviewVideoFilename`) until the next stitch or start of the service, which also deletes the old file.
 - A stitch interrupted by a restart is reported as `failed` and has to be started again.
@@ -228,7 +228,8 @@ Each crop decodes the source clip, which takes 1-2 seconds for 4K60 HDR on the s
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `STUDIO_PROJECTS_DIR` | `WORK_DIR/studio_projects`, or `./studio_projects` without `WORK_DIR` | One folder per project with `studio_project.json` and `match_review_1080p.mp4`. |
+| `STUDIO_PROJECTS_DIR` | `WORK_DIR/studio_projects`, or `./studio_projects` without `WORK_DIR` | One folder per project with `studio_project.json` and `match_review_1080p.mp4`, and after an analysis `studio_draft.json` and `analysis_crops`. |
+| `STUDIO_REVIEW_MAX_BITRATE_MBPS` | `8` | Bitrate ceiling of the review video, 2-25 Mbit/s. It applies to the next stitch and does not change what the models see at 720p. |
 | `STUDIO_ALLOWED_ORIGINS` | empty, CORS is off | Browser origins that may call the service, e.g. `http://localhost:5173,https://tta-frontend.vercel.app`. `*` is rejected, and international host names must be in punycode (`https://xn--...`). |
 | `STUDIO_MEDIA_TOKEN_TTL_SEC` | `14400` | Lifetime of media tokens, 60-86400 seconds. |
 
@@ -247,7 +248,98 @@ tta-video-analyzer studio-stitch --snapshot .\studio_snapshot.json `
 tta-video-analyzer studio-crop --project-id "<projectId>" --time-sec 754.2 --box 0.4,0.4,0.2,0.2 --out .\crop.png
 ```
 
-`studio-stitch` also takes `--match-id` with `--api-base-url` instead of `--snapshot`, and `--protocol-json` for a `parse-protocol` result. With the `--project-id` of an existing project it applies the given arguments to that project and stitches it again. The CLI can work next to a running server if the two never change the same project at the same time. Do not start the server while `studio-stitch` runs: a starting server marks all unfinished stitches in the folder as interrupted. Exit codes: `0` success, `1` the stitch or the crop failed, `2` unusable input.
+`studio-stitch` also takes `--match-id` with `--api-base-url` instead of `--snapshot`, and `--protocol-json` for a `parse-protocol` result. With the `--project-id` of an existing project it applies the given arguments to that project and stitches it again. The CLI can work next to a running server if the two never change the same project at the same time. Do not start the server while `studio-stitch` or `studio-analyze` runs: a starting server marks all unfinished stitches and analyses in the folder as interrupted. Exit codes: `0` success, `1` the stitch or the crop failed, `2` unusable input.
+
+### Dual-Team Analysis (#279)
+
+Analyzes the review video of a [Match Studio project](#match-studio-workspace-277) once for both teams, places the events of the paper protocol on the video, and finds the players. After the substitutions have been entered, the players can be attributed again at once, without the video.
+
+| Endpoint | Result |
+|---|---|
+| `POST /v1/studio/projects/{projectId}/analyze` | `202`. Queues the analysis; `analysisState` of the project shows the progress. `409` without a review video, during a stitch, an analysis or a re-attribution, or if a source clip lies in a temp folder as above. `503` if an API key is missing. |
+| `DELETE /v1/studio/projects/{projectId}/analyze` | `204`. Cancels the analysis, if there is one; the previous draft stays. `409` if it was started with `studio-analyze`, if it has not stopped within 10 seconds, or if its draft was saved in that very moment. |
+| `GET /v1/studio/projects/{projectId}/draft` | The draft with the events of both teams. `404` before the first analysis. |
+| `POST /v1/studio/projects/{projectId}/reattribute` | `200` with the updated draft. `404` without a draft, `409` during an analysis, if the players were changed meanwhile, or if the draft does not fit the project any more. |
+| `GET /v1/studio/projects/{projectId}/events/{eventId}/crop-sheet` | JPEG with the numbered cap crops of the player, for `<img>` with `?token=...`. `?retry=true` returns the crops of the second player that was tried. `404` if there are none, see `hasCropSheet` and `hasRetryCropSheet`. |
+
+The body of `/analyze` is optional, and so are its fields:
+
+| Field | Meaning |
+|---|---|
+| `skipPass2` | `true` finds the events but not the players of the open play. |
+| `homeCapColorHint` | `white` (default) or `blue`. Only used without a protocol, which knows the cap colors itself. |
+| `period1HomeDefendedSide` | `left` or `right`: the goal that the home team defends in period 1. It reveals mistaken teams, because the model recognizes the goal of a shot better than the cap color. Without the field the line-ups at the swim-offs tell the side. |
+
+**How the analysis works**
+
+1. Gemini watches the review video once, in 720p chunks at 4 fps, and reports physical actions by cap color (`white` or `blue`), with no team in mind.
+2. The cap colors turn every action into events of the two teams. Five pairs count for both: `Goal` and `Goal Conceded`, `Shot on Goal` and `Save` (only when the goalkeeper stopped the ball, not the post), `Shot Blocked` and `Field Block`, `Sprint Won` and `Sprint Lost`, `Penalty Committed` and `Penalty Earned`. The two events refer to each other with `mirroredEventId`. A `single_team` project only gets the events of `singleTeamSide`.
+3. The rows of the protocol are placed on the video, see below.
+4. The detector tracks the player of every open-play event in the review video. The cap crops are cut from the original 4K or 6.2K clip, or from the review video if the clip is not on disk.
+5. The cap readings are matched with the players who were in the water.
+
+An action at a goal that does not fit its cap color gets the review reason `ACTING_TEAM_UNCERTAIN`. If the cap color was not recognized, the goal tells the team (`ACTING_TEAM_DERIVED_FROM_GOAL_SIDE`).
+
+There is no verification pass with extra clips as in the single-team analysis: with a protocol the disputed goals are already decided. The settings of the detector, the cap resolver and the Gemini budget are the same as for the single-team analysis.
+
+**Events of the protocol**
+
+- Every confirmed row becomes an event with its exact clean time (`normalizedMatchTimeSec`, `isNormalizedTimeLocked = true`) and its player. Neither is ever changed by a re-attribution. A row with an unreadable clock has no clean time; it lies between its neighbors and gets `PROTOCOL_CLOCK_UNREADABLE`.
+- The rows are matched with the video in their order, by what was seen, by the whistles, and by how fast the clean time runs between them. A row that was not clearly recognized gets an estimated time and the review reason `PROTOCOL_TIME_INTERPOLATED`.
+- A row that the recording does not show gets `videoTimeSec = null` and `OUTSIDE_VIDEO_COVERAGE`. Its `eventTimestamp` still keeps the order of the match.
+- A goal that only the video shows is dropped, together with its stoppage (`protocolDroppedFalseGoals`, `prunedGoalStoppages`). The same applies to exclusions, penalties, red cards and timeouts (`protocolDroppedVisualEvents`), except when a mark on the roster may explain them: such a foul stays with `MATCHES_UNPLACED_ROSTER_HINT`, and the player with the mark comes first among its candidates.
+- The goals of the protocol also show which team defends which goal. If they clearly contradict `period1HomeDefendedSide` or the line-ups, they win, and `diagnostics.warnings` reports `ORIENTATION_CORRECTED`.
+- `unplacedRosterHints` of the protocol are repeated in the draft. They never create an event.
+
+Without a protocol the draft only has the events that were seen, and doubtful goals are marked for review.
+
+**Players in the water**
+
+- A player is in the water while one of the project's `presences` covers the moment. If a team has no presences in a period, its whole lineup counts.
+- An excluded player is out for 20 seconds of active play, or until the other team scores. A player with a red card, or with the maximum of personal fouls, does not return.
+- The cap reading only confirms a player who was in the water and may play the role of the event. All others stay in review with up to seven candidates.
+- `Goal Conceded` and `Save` go to the goalkeeper of the period (`goalkeepersByPeriod`). If that player was excluded or disqualified, the event gets `GOALKEEPER_EXCLUDED_OR_DQ` and the other goalkeeper in the water, if there is one. Without an entry for the period the lineup decides, as in [Goalkeeper attribution](#goalkeeper-attribution).
+- A timeout has no player in the protocol, but TTA needs a `matchLineupId`: it is the goalkeeper in the water, else the captain, else the field player with the lowest cap number.
+- `offCameraSubstitutionWarnings` lists protocol events of players who were on the bench (`ON_BENCH`), excluded or disqualified at that moment. Usually the camera missed a substitution.
+
+**Re-attribution**
+
+```json
+{
+  "presences": [ { "...": "as in the project" } ],
+  "goalkeepersByPeriod": { "1": { "homeGoalkeeperLineupId": "...", "guestGoalkeeperLineupId": "..." } },
+  "homeCaptainLineupId": "...",
+  "guestCaptainLineupId": "...",
+  "rescanUnresolvedCrops": false
+}
+```
+
+The fields in the body are saved in the project first, as with `PATCH`; the whole body is optional. Then all events are attributed again from the stored cap readings. This takes a fraction of a second, costs nothing and never opens a video. Every call increments the `revision` of the draft.
+
+With `rescanUnresolvedCrops` the cap resolver also reads the saved crops again (paid Gemini requests), with only the players in mind who were in the water. It skips events of the protocol and events whose stored reading already names one of these players with confidence. Both readings are kept, so the first one counts again if a presence is corrected later. Crops that cannot be read are listed in `diagnostics.attributionWarnings`. If somebody changes the presences, the goalkeepers or the captains while the crops are read, the draft stays as it is and the answer is `409`: send the request again.
+
+`diagnostics.geminiUsage` adds the requests of every rescan to those of the analysis. `diagnostics.pass2Runs` lists them one by one, each with its own model and the price at that time.
+
+**Good to know**
+
+- `analysisState.isStale` tells that the protocol, the match data, the team mode or the review video have changed since the analysis. The draft can still be read and re-attributed; only another team mode, other teams or missing event definitions need a new analysis (`409`).
+- One analysis runs at a time, other projects wait in the queue. Presences, goalkeepers and captains can be entered meanwhile and are used at the end.
+- A running Gemini request cannot be interrupted. Cancelling may therefore answer `409` first; the state becomes `cancelled` when the answer has arrived.
+- An analysis interrupted by a restart is reported as `failed` and has to be started again. The previous draft stays.
+- A new draft or revision replaces the old one only when everything that belongs to it is saved. If the drive is full, for example, the old one stays in use.
+- API keys never appear in the error messages or the logs.
+
+**From the terminal**
+
+```powershell
+# Analyze a stitched project (paid Gemini requests, and Roboflow unless a local detector is set)
+tta-video-analyzer studio-analyze --project-id "<projectId>" --period1-home-defended-side left --json-out .\draft.json
+
+# Attribute the players again; the presences are a JSON array, or an object with "presences"
+tta-video-analyzer studio-reattribute --project-id "<projectId>" --presences-json .\presences.json --rescan-unresolved-crops
+```
+
+`studio-analyze` also takes `--skip-pass2` and `--home-cap-color`; Ctrl+C cancels it. Both commands accept `--projects-dir` and `--env-file`, print a summary, and refuse a `--json-out` inside the project folder, over a source clip, or over a clip that the current review video was made of. Exit codes: `0` success, `1` the analysis failed or was cancelled, `2` unusable input or a missing API key.
 
 ---
 
@@ -302,7 +394,7 @@ All values are environment variables (see `.env.example`). Defaults target a sin
 
 **Pass 1 transcode speed.** The mezzanine filter is `fps=...,scale=...` (decimate first, then downscale): on a 4K 30 fps HEVC clip, scaling every frame before dropping ~93% of them was about 4x slower. At 2 fps the encoder is never the bottleneck, so the cost is dominated by decoding the 4K source; on the 4-minute Clip 1 the mezzanine takes about 60 s on a laptop with only an Intel iGPU (QSV is picked after NVENC fails).
 
-**Pass 2 memory.** Each concurrent 4K decoder holds roughly 1-1.7 GB with default threading and hardware surface pools, so they are throttled by their own semaphore (`FFMPEG_EXTRACTION_MAX_CONCURRENCY`) rather than by `PASS2_PHASE_A_MAX_CONCURRENCY`, which can stay higher to overlap remote detector latency. With the defaults (2 decoders, 2 threads each, software decode) the 14-window Clip 1 benchmark peaks at about 1.2 GB for Python plus all ffmpeg processes (previously about 7 GB) with the same wall-clock time. Raw frames are read one at a time into a single reusable buffer, downscaled immediately, and only compact JPEG copies of native frames are kept until Phase A for that event finishes. Events are processed in batches of `PASS2_BATCH_SIZE`: Phase A and Phase B run per batch and each cap-crop bundle (crops plus contact sheet) is released as soon as its cap number is resolved, so peak crop memory is bounded by the batch size instead of the match length.
+**Pass 2 memory.** Each concurrent 4K decoder holds roughly 1-1.7 GB with default threading and hardware surface pools, so they are throttled by their own semaphore (`FFMPEG_EXTRACTION_MAX_CONCURRENCY`) rather than by `PASS2_PHASE_A_MAX_CONCURRENCY`, which can stay higher to overlap remote detector latency. An analysis of Match Studio shares this limit between the windows of the review video and the crops of the original clips. With the defaults (2 decoders, 2 threads each, software decode) the 14-window Clip 1 benchmark peaks at about 1.2 GB for Python plus all ffmpeg processes (previously about 7 GB) with the same wall-clock time. Raw frames are read one at a time into a single reusable buffer, downscaled immediately, and only compact JPEG copies of native frames are kept until Phase A for that event finishes. Events are processed in batches of `PASS2_BATCH_SIZE`: Phase A and Phase B run per batch and each cap-crop bundle (crops plus contact sheet) is released as soon as its cap number is resolved, so peak crop memory is bounded by the batch size instead of the match length.
 
 **Error handling (shared by Pass 1 and Pass 2).**
 - Transient failures (HTTP 500/502/503/504, timeouts) and short per-minute `429`s (`retryDelay <= 60 s`, honoring the server delay) are retried with jittered exponential backoff.

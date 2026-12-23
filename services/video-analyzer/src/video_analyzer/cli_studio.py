@@ -6,6 +6,7 @@ import argparse
 import time
 from collections import Counter
 from collections.abc import Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, get_args
 from uuid import UUID
@@ -28,9 +29,11 @@ from video_analyzer.snapshot_source import SnapshotSourceError
 from video_analyzer.studio.errors import (
     StudioCropError,
     StudioError,
+    StudioProjectBusyError,
     StudioProjectNotFoundError,
     StudioReviewNotReadyError,
 )
+from video_analyzer.studio.job_manager import StudioJobManager
 from video_analyzer.studio.loupe import (
     CropImageFormat,
     NativeCrop,
@@ -38,6 +41,7 @@ from video_analyzer.studio.loupe import (
     StudioLoupe,
 )
 from video_analyzer.studio.project_models import (
+    StudioJobState,
     StudioPeriodClip,
     StudioProject,
     StudioProjectCreateRequest,
@@ -100,7 +104,7 @@ def _add_stitch_parser(subparsers: argparse._SubParsersAction) -> None:
         default=None,
         help="Optional parse-protocol --json-out file to store in the project.",
     )
-    _add_projects_dir_argument(cmd)
+    add_projects_dir_argument(cmd)
     add_env_file_argument(cmd)
 
 
@@ -139,11 +143,12 @@ def _add_crop_parser(subparsers: argparse._SubParsersAction) -> None:
         "--quality", type=int, default=None, help="JPEG quality, 50-100 (default: 92)."
     )
     cmd.add_argument("--out", required=True, help="Destination image file.")
-    _add_projects_dir_argument(cmd)
+    add_projects_dir_argument(cmd)
     add_env_file_argument(cmd)
 
 
-def _add_projects_dir_argument(cmd: argparse.ArgumentParser) -> None:
+def add_projects_dir_argument(cmd: argparse.ArgumentParser) -> None:
+    """Add ``--projects-dir``."""
     cmd.add_argument(
         "--projects-dir",
         default=None,
@@ -170,8 +175,13 @@ def _parse_box(text: str) -> tuple[float, ...]:
     return values
 
 
-def _projects_dir(args: argparse.Namespace, settings: Settings) -> Path:
-    return Path(args.projects_dir) if args.projects_dir else settings.resolved_studio_projects_dir
+def open_project_store(args: argparse.Namespace, settings: Settings) -> StudioProjectStore:
+    """Open the projects folder of ``--projects-dir`` or of the settings.
+
+    A running service may own jobs in this folder, so none of them is marked as interrupted.
+    """
+    folder = Path(args.projects_dir) if args.projects_dir else settings.resolved_studio_projects_dir
+    return StudioProjectStore(folder, recover_interrupted=False)
 
 
 # --------------------------------------------------------------------- studio-stitch
@@ -188,13 +198,12 @@ def run_studio_stitch(args: argparse.Namespace, settings: Settings) -> int:
         ``0`` when the review video was made, ``1`` when stitching failed or was cancelled, ``2``
         on unusable input.
     """
-    # A running service may own other projects in this folder, so only this project is recovered.
-    store = StudioProjectStore(_projects_dir(args, settings), recover_interrupted=False)
+    store = open_project_store(args, settings)
     manager = StudioStitchManager(store, StudioStitcher(FFmpegClient.from_settings(settings)))
     try:
         project_id = _save_project(args, settings, store).project_id
         manager.start(project_id)
-        project = _follow_stitch(store, manager, project_id)
+        project = follow_job(store, manager, project_id)
     except ValidationError as exc:
         return fail(f"invalid project: {exc.errors()[0]['msg']}", USAGE_ERROR_EXIT_CODE)
     except (SnapshotSourceError, StudioError, OSError) as exc:
@@ -202,10 +211,10 @@ def run_studio_stitch(args: argparse.Namespace, settings: Settings) -> int:
     finally:
         manager.shutdown()
     state = project.stitch_state
-    if state.is_active:
-        return fail("the stitch has stopped, but that could not be saved.", FAILURE_EXIT_CODE)
-    if state.status != "completed" or state.segment_map is None:
-        return fail(state.error_message or f"stitch {state.status}.", FAILURE_EXIT_CODE)
+    failure = explain_failure(state, "stitch")
+    if failure is not None:
+        return fail(failure, FAILURE_EXIT_CODE)
+    assert state.segment_map is not None
     print_lines(
         [
             f"projectId: {project_id}",
@@ -262,26 +271,40 @@ def _load_protocol(path: Path) -> ProtocolParseResponse:
         raise StudioError(f"--protocol-json is not a parse-protocol result: {path}") from exc
 
 
-def _follow_stitch(
-    store: StudioProjectStore, manager: StudioStitchManager, project_id: UUID
+def follow_job(
+    store: StudioProjectStore, manager: StudioJobManager, project_id: UUID
 ) -> StudioProject:
-    """Print every new stage until the stitch has ended; Ctrl+C cancels it."""
+    """Print every new stage until a background job has ended; Ctrl+C cancels it.
+
+    Returns:
+        The project with the final state of the job.
+    """
     try:
         return _print_stages(store, manager, project_id)
     except KeyboardInterrupt:
-        manager.cancel(project_id)
-        return store.get(project_id)
+        print_lines(["Cancelling..."])
+        # The job may still wait for the answer of a model, which nothing can interrupt.
+        with suppress(StudioProjectBusyError):
+            manager.cancel(project_id)
+        return _print_stages(store, manager, project_id)
+
+
+def explain_failure(state: StudioJobState, name: str) -> str | None:
+    """Tell why a job that has ended has no result; ``None`` if it was completed."""
+    if state.is_active:
+        return f"the {name} has stopped, but that could not be saved."
+    return None if state.status == "completed" else state.error_message or f"{name} {state.status}."
 
 
 def _print_stages(
-    store: StudioProjectStore, manager: StudioStitchManager, project_id: UUID
+    store: StudioProjectStore, manager: StudioJobManager, project_id: UUID
 ) -> StudioProject:
     printed: str | None = None
     while True:
         # Asked first, so that the project read afterwards is the final one.
         is_running = manager.is_running(project_id)
         project = store.get(project_id)
-        state = project.stitch_state
+        state = manager.state_of(project)
         if state.stage != printed:
             printed = state.stage
             print_lines([f"[{state.progress_percent:3d}%] {state.stage}"])
@@ -330,14 +353,13 @@ def run_studio_crop(args: argparse.Namespace, settings: Settings) -> int:
         ``0`` when the image was written, ``1`` when the frame could not be decoded, ``2`` on
         unusable input or an unwritable ``--out``.
     """
-    # Read-only: a stitch of a running service must not be marked as interrupted.
-    store = StudioProjectStore(_projects_dir(args, settings), recover_interrupted=False)
+    store = open_project_store(args, settings)
     loupe = StudioLoupe(FFmpegClient.from_settings(settings))
     try:
         request = _build_crop_request(args)
         project = store.get(args.project_id)
         segment_map = _stitched_segment_map(project)
-        destination = _prepare_destination(args.out, store, project, segment_map)
+        destination = _prepare_destination(args.out, store, project)
         started = time.perf_counter()
         crop = loupe.crop(segment_map, request)
         elapsed_ms = (time.perf_counter() - started) * _MILLISECONDS_PER_SECOND
@@ -380,9 +402,7 @@ def _stitched_segment_map(project: StudioProject) -> StudioSegmentMap:
     return segment_map
 
 
-def _prepare_destination(
-    out: str, store: StudioProjectStore, project: StudioProject, segment_map: StudioSegmentMap
-) -> Path:
+def _prepare_destination(out: str, store: StudioProjectStore, project: StudioProject) -> Path:
     """Resolve ``--out``, which must never overwrite the original footage or the project.
 
     Raises:
@@ -391,10 +411,7 @@ def _prepare_destination(
     destination = Path(out).resolve()
     if destination.is_dir():
         raise IsADirectoryError(f"--out is a directory: {destination}")
-    # The clips may have changed since the last stitch.
-    sources = {segment.source_path for segment in segment_map.segments}
-    sources |= {clip.local_path for clip in project.period_clips}
-    if any(is_same_file(destination, source) for source in sources):
+    if any(is_same_file(destination, source) for source in project.source_paths):
         raise FileExistsError(f"--out must not overwrite a source clip: {destination}")
     if destination.is_relative_to(store.project_dir(project.project_id)):
         raise FileExistsError(f"--out must not be inside the project folder: {destination}")

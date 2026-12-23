@@ -43,6 +43,7 @@ from video_analyzer.pipeline.orchestrator import (
     _CapOutcome,
     _retry_identity,
 )
+from video_analyzer.schemas.draft import GeminiTokenUsage
 from video_analyzer.schemas.request import AnalyzeJobRequest
 from video_analyzer.sport import WaterPoloProfile
 from video_analyzer.sport.profile import Pass2Window
@@ -253,6 +254,7 @@ class _ScriptedColorResolver(BaseCapResolver):
             candidate_scores={7: 0.95},
             observed_cap_color=color,
             tile_cap_colors=(color,),
+            token_usage=GeminiTokenUsage(call_count=1, total_tokens=100),
         )
 
 
@@ -307,6 +309,8 @@ def test_accepted_retry_ranks_the_runner_up_reading_for_review(
     assert summary["ocrCapColorRejections"] == len(read)
     warnings = [w for w in draft.diagnostics.warnings if ATTRIBUTION_WARNING in w]
     assert f"{len(read)} cap-color retry(ies)" in warnings[0]
+    # Both readings of every event have been paid for.
+    assert draft.diagnostics.gemini_usage.pass2.usage.call_count == resolver.calls
 
 
 def test_retry_runs_at_most_once_per_event_even_when_it_is_rejected(

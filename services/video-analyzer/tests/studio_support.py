@@ -224,6 +224,33 @@ class FakeFFmpeg:
         return np.full((height, width, 3), 90, dtype=np.uint8)
 
 
+class OtherThread:
+    """A request that arrives while the worker is busy, and may have to wait for it."""
+
+    def __init__(self, request: Callable[[], object]) -> None:
+        self.error: Exception | None = None
+        self._request = request
+        self._thread = threading.Thread(target=self._run)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def is_waiting(self) -> bool:
+        """Whether the request has no answer yet, even after a moment."""
+        self._thread.join(0.05)
+        return self._thread.is_alive()
+
+    def finish(self) -> None:
+        self._thread.join(_WAIT_TIMEOUT_SEC)
+        assert not self._thread.is_alive(), "The request was never answered."
+
+    def _run(self) -> None:
+        try:
+            self._request()
+        except Exception as exc:
+            self.error = exc
+
+
 class TranscodeGate:
     """Holds every transcode until it is opened or the stitch is cancelled."""
 
