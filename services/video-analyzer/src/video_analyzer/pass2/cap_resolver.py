@@ -304,6 +304,25 @@ def cap_result_from_raw_response(
     return GeminiCropGridCapResolver._to_result(parsed, set(allowed_cap_numbers))
 
 
+def raw_response_of(result: CapResolutionResult) -> dict[str, Any]:
+    """Return a reading in the form that :func:`cap_result_from_raw_response` understands.
+
+    The local OCR has no response of its own, so its scores take the place of one.
+    """
+    if result.raw_response is not None:
+        return result.raw_response
+    return _GeminiCapGridResponse(
+        consensus_cap_number=result.resolved_cap_number,
+        confidence=result.confidence,
+        candidate_numbers=[
+            _GeminiCandidateNumber(cap_number=number, score=score)
+            for number, score in result.candidate_scores.items()
+        ],
+        observed_cap_color=result.observed_cap_color,
+        reasoning=result.reasoning,
+    ).model_dump()
+
+
 def _clean_color(value: str | None) -> str | None:
     """Strip a model-reported color; blank values become ``None``."""
     cleaned = (value or "").strip()

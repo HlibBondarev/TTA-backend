@@ -41,6 +41,14 @@ from video_analyzer.cli_studio import (
     run_studio_crop,
     run_studio_stitch,
 )
+from video_analyzer.cli_studio_analysis import (
+    STUDIO_ANALYZE_COMMAND,
+    STUDIO_REATTRIBUTE_COMMAND,
+    add_studio_analysis_parsers,
+    run_studio_analyze,
+    run_studio_reattribute,
+)
+from video_analyzer.cli_support import format_gemini_usage_summary
 from video_analyzer.config import Settings
 from video_analyzer.eval.actor_gate_replay import (
     PASS2_RECORD_GLOB,
@@ -124,7 +132,6 @@ from video_analyzer.eval.schema import (
 from video_analyzer.eval.scoring import DEFAULT_TOLERANCE_SEC, evaluate_draft, format_report
 from video_analyzer.logging_utils import configure_safe_http_logging
 from video_analyzer.pipeline.factory import build_default_orchestrator
-from video_analyzer.schemas.draft import GeminiUsageDiagnostics
 from video_analyzer.schemas.request import (
     AnalysisOptions,
     AnalyzeJobRequest,
@@ -381,6 +388,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_cap_ocr_parser(subparsers)
     add_parse_protocol_parser(subparsers)
     add_studio_parsers(subparsers)
+    add_studio_analysis_parsers(subparsers)
 
     return parser
 
@@ -847,7 +855,7 @@ def main(argv: list[str] | None = None) -> int:
         return _run_analyze(args, settings)
 
     if args.command == "replay-pass2":
-        return run_replay_pass2(args, settings, _format_gemini_usage_summary)
+        return run_replay_pass2(args, settings, format_gemini_usage_summary)
 
     studio_runner = _STUDIO_COMMANDS.get(args.command)
     if studio_runner is not None:
@@ -1857,7 +1865,7 @@ def _run_analyze(args: argparse.Namespace, settings: Settings) -> int:
         f"resolved={draft.diagnostics.resolved_actor_count}, "
         f"unresolved={draft.diagnostics.unresolved_actor_count})."
     )
-    usage_summary = _format_gemini_usage_summary(draft.diagnostics.gemini_usage)
+    usage_summary = format_gemini_usage_summary(draft.diagnostics.gemini_usage)
     if usage_summary is not None:
         print(usage_summary)
     return 0
@@ -1870,34 +1878,12 @@ def _first_error_message(exc: ValueError) -> str:
     return str(exc)
 
 
-def _format_gemini_usage_summary(gemini_usage: GeminiUsageDiagnostics) -> str | None:
-    """Format a concise one-line CLI summary of Gemini token usage and estimated USD cost."""
-    total = gemini_usage.total
-    if total.call_count <= 0:
-        return None
-    cost = gemini_usage.estimated_cost
-    if cost is not None and cost.total_cost_usd is not None:
-        cost_text = f"~${cost.total_cost_usd:.6f} USD"
-    elif cost is not None and not cost.pricing_configured:
-        cost_text = "unconfigured"
-    else:
-        cost_text = "unavailable"
-    prompt_text = str(total.prompt_tokens) if total.prompt_tokens is not None else "n/a"
-    output_text = str(total.candidates_tokens) if total.candidates_tokens is not None else "n/a"
-    thoughts_text = str(total.thoughts_tokens) if total.thoughts_tokens is not None else "n/a"
-    total_text = str(total.total_tokens) if total.total_tokens is not None else "n/a"
-    return (
-        f"Gemini usage: calls={total.call_count}, "
-        f"prompt={prompt_text}, output={output_text}, "
-        f"thoughts={thoughts_text}, total={total_text} tokens, "
-        f"est_cost={cost_text}."
-    )
-
-
 _STUDIO_COMMANDS: dict[str, Callable[[argparse.Namespace, Settings], int]] = {
     PARSE_PROTOCOL_COMMAND: run_parse_protocol,
     STUDIO_STITCH_COMMAND: run_studio_stitch,
     STUDIO_CROP_COMMAND: run_studio_crop,
+    STUDIO_ANALYZE_COMMAND: run_studio_analyze,
+    STUDIO_REATTRIBUTE_COMMAND: run_studio_reattribute,
 }
 
 _OFFLINE_COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {

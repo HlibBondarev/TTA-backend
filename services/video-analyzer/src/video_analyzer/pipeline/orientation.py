@@ -45,6 +45,8 @@ class OrientationSource(StrEnum):
     RUNTIME_HINT = "runtime_hint"
     SPRINT_LINEUP = "sprint_lineup"
     PASS1_TIE_BREAK = "pass1_tie_break"
+    # Only Match Studio has a protocol that knows who scored.
+    PROTOCOL_GOALS = "protocol_goals"
     UNRESOLVED = "unresolved"
 
 

@@ -229,6 +229,8 @@ class Settings(BaseSettings):
     studio_allowed_origins: list[str] | str = Field(default_factory=list)
     # Lifetime of the project-scoped tokens that <video> and <img> URLs carry instead of the key.
     studio_media_token_ttl_sec: int = Field(default=14400, ge=60, le=86400)
+    # Bitrate ceiling of the stitched review video: glittering water would need over 50 Mbit/s.
+    studio_review_max_bitrate_mbps: int = Field(default=8, ge=2, le=25)
 
     @field_validator(
         "gemini_pass1_thinking_level",

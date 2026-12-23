@@ -15,6 +15,7 @@ from video_analyzer.api.job_store import JobSnapshot, JobStore
 from video_analyzer.api.security import build_api_key_guard, build_media_guard
 from video_analyzer.api.studio_routes import (
     STUDIO_EXPOSED_HEADERS,
+    build_studio_analysis_router,
     build_studio_media_router,
     build_studio_project_router,
     build_studio_router,
@@ -62,7 +63,7 @@ def create_app(
             yield
         finally:
             job_store.shutdown()
-            studio.stitch_manager.shutdown()
+            studio.shutdown()
 
     application = FastAPI(
         title="TTA Video Analyzer Worker",
@@ -142,9 +143,10 @@ def create_app(
         build_studio_router(protocol_parser or build_protocol_parser(active_settings)),
         dependencies=[Depends(verify_internal_api_key)],
     )
-    application.include_router(
-        build_studio_project_router(studio), dependencies=[Depends(verify_internal_api_key)]
-    )
+    for build_router in (build_studio_project_router, build_studio_analysis_router):
+        application.include_router(
+            build_router(studio), dependencies=[Depends(verify_internal_api_key)]
+        )
     application.include_router(
         build_studio_media_router(studio),
         dependencies=[Depends(build_media_guard(internal_api_key, studio.media_tokens))],

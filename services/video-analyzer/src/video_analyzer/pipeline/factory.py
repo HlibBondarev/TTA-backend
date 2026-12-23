@@ -22,6 +22,7 @@ from video_analyzer.pass2.cap_resolver import (
     CapResolverFactory,
     LocalOcrCapResolver,
 )
+from video_analyzer.pass2.crop_selector import CropSelector
 from video_analyzer.pipeline.orchestrator import VideoAnalysisOrchestrator
 from video_analyzer.verifier.base import BaseEventVerifier
 from video_analyzer.verifier.gemini_verifier import FastVerifierConfig, GeminiClipVerifier
@@ -127,13 +128,14 @@ def build_replay_orchestrator(
         settings,
         ffmpeg_client,
         DetectorFactory.create(settings),
-        None if skip_ocr else _real_cap_resolvers(settings),
+        None if skip_ocr else build_cap_resolvers(settings),
     )
 
 
-def _real_cap_resolvers(
+def build_cap_resolvers(
     settings: Settings,
 ) -> Sequence[BaseCapResolver | None]:
+    """Return the configured cap resolver and its fallback, if there is one."""
     primary = CapResolverFactory.create(
         settings, resilience=GeminiResilience.from_settings(settings, "pass2")
     )
@@ -145,8 +147,20 @@ def assemble_replay_orchestrator(
     ffmpeg_client: FFmpegClient,
     detector: BaseObjectDetector,
     resolvers: Sequence[BaseCapResolver | None] | None,
+    crop_selector: CropSelector | None = None,
 ) -> tuple[VideoAnalysisOrchestrator, CountingDetector]:
-    """Build the replay orchestrator from parts; ``resolvers=None`` forbids all cap OCR."""
+    """Build the replay orchestrator from parts.
+
+    Args:
+        settings: Service settings.
+        ffmpeg_client: Extracts the frames around the events.
+        detector: Finds players, caps and the ball.
+        resolvers: Cap resolver and its fallback; ``None`` forbids all cap OCR.
+        crop_selector: Picks the cap crops; the default takes them from the extracted frames.
+
+    Returns:
+        The orchestrator and the counting detector that tallies its inference calls.
+    """
     counting = CountingDetector(detector)
     primary, fallback = (ForbiddenCapResolver(), None) if resolvers is None else resolvers
     assert primary is not None
@@ -156,6 +170,7 @@ def assemble_replay_orchestrator(
         pass1_analyzer=_ReplayForbiddenPass1Analyzer(),
         detector=counting,
         cap_resolver=primary,
+        crop_selector=crop_selector,
         fallback_cap_resolver=fallback,
         verifier=None,
     )

@@ -42,6 +42,12 @@ ObservationReport = list[dict[str, object]]
 """Per-observation selection verdicts collected for debug artifacts."""
 
 _CROP_MIN_SIDE_PX = 8
+_DEFAULT_TILE_SIZE_PX = 256
+_SHEET_COLUMNS = 3
+_SHEET_BACKGROUND = 24
+# Black box with the white number of the crop in the top left corner of every tile.
+_LABEL_WIDTH_PX, _LABEL_HEIGHT_PX = 62, 30
+_LABEL_MIN_BRIGHTNESS = 128
 _STATUS_REJECTED = "rejected"
 _STATUS_SELECTED = "selected"
 
@@ -67,10 +73,37 @@ class SelectedCrops:
     has_ambiguous_cap: bool = False
 
 
+def read_contact_sheet(jpeg: bytes, tile_size: int = _DEFAULT_TILE_SIZE_PX) -> SelectedCrops | None:
+    """Take a saved contact sheet apart, so that its caps can be read again.
+
+    Args:
+        jpeg: Sheet of a :class:`CropSelector`.
+        tile_size: Tile size of that selector.
+
+    Returns:
+        The sheet and its crops without their numbers, which look like cap numbers. The crops
+        have no times. ``None`` if the image is damaged or empty.
+    """
+    sheet = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR) if jpeg else None
+    if sheet is None:
+        return None
+    height, width = sheet.shape[:2]
+    corners = [(y, x) for y in range(0, height, tile_size) for x in range(0, width, tile_size)]
+    crops: list[CropCandidate] = []
+    for y, x in corners:
+        tile = sheet[y : y + tile_size, x : x + tile_size].copy()
+        label = tile[: _LABEL_HEIGHT_PX + 1, : _LABEL_WIDTH_PX + 1]
+        if label.max() < _LABEL_MIN_BRIGHTNESS:
+            continue  # The last row of a sheet may have fewer crops.
+        label[:] = _SHEET_BACKGROUND
+        crops.append(CropCandidate(len(crops), 0.0, tile, 0.0))
+    return SelectedCrops(crops, jpeg, sheet) if crops else None
+
+
 class CropSelector:
     """Selects crisp, temporally diverse cap crops from native-resolution frames."""
 
-    def __init__(self, tile_size: int = 256, min_frame_gap: int = 2) -> None:
+    def __init__(self, tile_size: int = _DEFAULT_TILE_SIZE_PX, min_frame_gap: int = 2) -> None:
         self._tile_size = tile_size
         self._min_frame_gap = min_frame_gap
 
@@ -118,13 +151,17 @@ class CropSelector:
         selected = self._pick_diverse_top_k(pool, max_crops=max_crops, event_time_sec=event_time)
         _report_unselected(report, candidates, pool, selected)
         _mark_selected(report, selected)
-        sheet_bgr = self._build_contact_sheet(selected)
+        return self._compose(selected, has_ambiguous_cap)
+
+    def _compose(self, crops: list[CropCandidate], has_ambiguous_cap: bool) -> SelectedCrops | None:
+        """Put the chosen crops on one encoded sheet; ``None`` if it cannot be encoded."""
+        sheet_bgr = self._build_contact_sheet(crops)
         ok, encoded = cv2.imencode(".jpg", sheet_bgr, [cv2.IMWRITE_JPEG_QUALITY, 95])
         if not ok:
             return None
 
         return SelectedCrops(
-            crops=selected,
+            crops=crops,
             contact_sheet_jpeg=encoded.tobytes(),
             contact_sheet_bgr=sheet_bgr,
             has_ambiguous_cap=has_ambiguous_cap,
@@ -263,16 +300,16 @@ class CropSelector:
         return self._build_contact_sheet(crops)
 
     def _build_contact_sheet(self, crops: list[CropCandidate]) -> np.ndarray:
-        cols = min(3, max(1, len(crops)))
+        cols = min(_SHEET_COLUMNS, max(1, len(crops)))
         rows = ceil(len(crops) / cols)
         tile = self._tile_size
-        canvas = np.full((rows * tile, cols * tile, 3), 24, dtype=np.uint8)
+        canvas = np.full((rows * tile, cols * tile, 3), _SHEET_BACKGROUND, dtype=np.uint8)
 
         for idx, crop in enumerate(crops):
             r = idx // cols
             c = idx % cols
             tile_img = self._resize_with_padding(crop.crop_bgr, tile)
-            cv2.rectangle(tile_img, (0, 0), (62, 30), (0, 0, 0), -1)
+            cv2.rectangle(tile_img, (0, 0), (_LABEL_WIDTH_PX, _LABEL_HEIGHT_PX), (0, 0, 0), -1)
             cv2.putText(
                 tile_img,
                 f"#{idx + 1}",
@@ -296,7 +333,7 @@ class CropSelector:
         new_h = max(1, int(round(h * scale)))
         interp = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
         resized = cv2.resize(image, (new_w, new_h), interpolation=interp)
-        tile = np.full((tile_size, tile_size, 3), 24, dtype=np.uint8)
+        tile = np.full((tile_size, tile_size, 3), _SHEET_BACKGROUND, dtype=np.uint8)
         y_off = (tile_size - new_h) // 2
         x_off = (tile_size - new_w) // 2
         tile[y_off : y_off + new_h, x_off : x_off + new_w] = resized

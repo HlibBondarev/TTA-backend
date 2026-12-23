@@ -94,8 +94,8 @@ class DraftTimeAnchor(CamelCaseModel):
     evidence: str | None = None
 
 
-class DraftEvent(CamelCaseModel):
-    """Candidate TTA game event produced for Human-in-the-Loop review."""
+class BaseDraftEvent(CamelCaseModel):
+    """Fields shared by the draft events of the single-team pipeline and of Match Studio."""
 
     id: UUID
     event_definition_id: UUID
@@ -104,7 +104,8 @@ class DraftEvent(CamelCaseModel):
     is_positive: bool
     is_shot: bool
     period_number: int = Field(ge=1)
-    video_time_sec: float = Field(ge=0.0)
+    # ``None``: the video does not show the event.
+    video_time_sec: float | None = Field(default=None, ge=0.0)
     event_timestamp: datetime
     is_lead_to_goal: bool = False
     match_lineup_id: UUID | None = None
@@ -122,13 +123,19 @@ class DraftEvent(CamelCaseModel):
     shot_location_y: float | None = Field(default=None, ge=0.0, le=100.0)
 
     @model_validator(mode="after")
-    def _reject_goal_flagged_as_lead_to_goal(self) -> DraftEvent:
+    def _reject_goal_flagged_as_lead_to_goal(self) -> BaseDraftEvent:
         if self.is_lead_to_goal and self.event_definition_id in _GOAL_ROLE_EVENT_DEFINITION_IDS:
             raise ValueError(
                 f"{GOAL_FLAGGED_AS_LEAD_TO_GOAL}: goal event {self.event_definition_id} cannot "
                 "have isLeadToGoal=true."
             )
         return self
+
+
+class DraftEvent(BaseDraftEvent):
+    """Candidate TTA game event produced for Human-in-the-Loop review."""
+
+    video_time_sec: float = Field(ge=0.0)
 
 
 class DraftPlayerPresence(CamelCaseModel):

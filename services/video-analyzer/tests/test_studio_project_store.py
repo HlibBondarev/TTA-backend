@@ -112,6 +112,20 @@ def test_project_survives_a_restart_unchanged(store: StudioProjectStore, root: P
     assert StudioProjectStore(root).get(created.project_id) == created
 
 
+def test_project_from_before_the_analysis_can_still_be_read(
+    store: StudioProjectStore, root: Path
+) -> None:
+    project = _stitched_project(store, make_clip("a"))
+    path = root / str(project.project_id) / PROJECT_FILENAME
+    document = json.loads(path.read_text(encoding="utf-8"))
+    for name in ("analysisState", "homeCaptainLineupId", "guestCaptainLineupId"):
+        del document[name]
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    assert StudioProjectStore(root).get(project.project_id) == project
+    assert store.list_summaries()[0].analysis_status == "not_started"
+
+
 def test_given_project_id_is_used_once(store: StudioProjectStore) -> None:
     project_id, request = uuid4(), create_request()
 

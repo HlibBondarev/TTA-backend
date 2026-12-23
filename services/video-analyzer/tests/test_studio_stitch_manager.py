@@ -21,7 +21,7 @@ from tests.studio_support import (
     wait_for_stitch,
     wait_until_stopped,
 )
-from video_analyzer.studio import stitch_manager as stitch_manager_module
+from video_analyzer.studio import job_manager as job_manager_module
 from video_analyzer.studio.errors import (
     StudioNoClipsError,
     StudioProjectBusyError,
@@ -189,7 +189,7 @@ def test_cancel_reports_a_stitch_that_does_not_stop_in_time(
         drive_answers.wait(10)
 
     ffmpeg.before_transcode = hang
-    monkeypatch.setattr(stitch_manager_module, "_CANCEL_WAIT_SEC", 0.01)
+    monkeypatch.setattr(job_manager_module, "_CANCEL_WAIT_SEC", 0.01)
     project_id = _new_project(store, tmp_path)
     manager.start(project_id)
     assert transcoding.wait(5)

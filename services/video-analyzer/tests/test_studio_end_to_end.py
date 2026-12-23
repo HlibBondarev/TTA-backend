@@ -11,6 +11,7 @@ import subprocess
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 import cv2
@@ -19,12 +20,32 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from tests.protocol_support import FakeProtocolParser, studio_payload
-from tests.studio_support import HLG, wait_for_stitch, wait_until_stopped
+from tests.protocol_support import FakeProtocolParser, lineup_id, studio_payload
+from tests.studio_analysis_support import (
+    ACTOR_BOX,
+    OTHER_BOX,
+    PERIOD_END,
+    PERIOD_START,
+    FakeCapResolver,
+    FakeVision,
+    heard,
+    presence,
+    seen,
+)
+from tests.studio_support import (
+    HLG,
+    create_request,
+    make_clip,
+    wait_for_stitch,
+    wait_until_stopped,
+)
+from tests.studio_workspace import FakeStudio, wait_for_job
 from tests.test_orchestrator_and_api import _build_mock_orchestrator
 from video_analyzer.api.app import create_app
 from video_analyzer.config import INTERNAL_API_KEY_HEADER, Settings
-from video_analyzer.media.ffmpeg_client import FFmpegClient
+from video_analyzer.media.ffmpeg_client import FFmpegClient, VideoChunk
+from video_analyzer.studio.draft_models import StudioReattributeRequest
+from video_analyzer.studio.dual_vision import PhysicalChunkResult
 from video_analyzer.studio.project_models import StudioStitchState
 from video_analyzer.studio.stitcher import plan_review_layouts
 
@@ -230,6 +251,29 @@ def test_unplugged_source_clip_is_404_while_the_review_video_still_plays(
     assert "1-період.mp4" in crop.json()["detail"]
 
 
+@pytest.mark.parametrize("encoder", ["libx264", "h264_qsv", "h264_nvenc", "h264_amf"])
+def test_glittering_water_stays_below_the_bitrate_ceiling(tmp_path: Path, encoder: str) -> None:
+    """Noise is the worst case of glittering water: every pixel changes in every frame."""
+    source, segment = tmp_path / "noise.mkv", tmp_path / "segment.mp4"
+    _ffmpeg(
+        *("-f", "lavfi", "-i", "color=gray:s=640x360:r=30:d=4,noise=alls=60:allf=t"),
+        *("-c:v", "libx264", "-preset", "ultrafast", "-qp", "10", str(source)),
+    )
+    client = FFmpegClient(video_encoder=encoder, hwaccel="none", review_max_bitrate_mbps=2)
+    probe = client.probe(source)
+    (layout,) = plan_review_layouts([probe])
+
+    if client.transcode_review_segment(source, probe, segment, layout) != encoder:
+        pytest.skip(f"this machine has no {encoder}")
+
+    source_mbps, review_mbps = (
+        path.stat().st_size * 8 / 1e6 / probe.duration_sec for path in (source, segment)
+    )
+    assert source_mbps > 20
+    # The buffer lets a short clip exceed the ceiling for a moment.
+    assert review_mbps < 3
+
+
 def test_hdr_clip_becomes_sdr_in_the_review_video_and_in_crops(tmp_path: Path) -> None:
     """A red HLG clip tagged like those of an iPhone: 10 bit with BT.2020 colors."""
     # Hardware decoders for the lossless test codec take seconds to start.
@@ -260,3 +304,76 @@ def test_hdr_clip_becomes_sdr_in_the_review_video_and_in_crops(tmp_path: Path) -
     # Both paths agree with each other; without tone mapping the red would look washed out.
     _assert_color(review, 0.5, 0.5, tuple(int(value) for value in crop[32, 32]))
     assert int(untouched[32, 32, 1]) - int(crop[32, 32, 1]) > _COLOR_TOLERANCE
+
+
+# --------------------------------------------------------------------- dual-team analysis (#279)
+
+
+class _WatchingVision(FakeVision):
+    """Also notes what kind of video the chunks are."""
+
+    def __init__(self, *args: Any, **values: Any) -> None:
+        super().__init__(*args, **values)
+        self.chunks: list[str] = []
+
+    def analyze(self, chunk: VideoChunk, prompt: str) -> PhysicalChunkResult:
+        self.chunks += _ffprobe(chunk.path, "stream=codec_name,width,height,r_frame_rate")
+        return super().analyze(chunk, prompt)
+
+
+def test_stitched_clips_are_analysed_with_crops_of_the_source(tmp_path: Path) -> None:
+    """Only the models are fakes: the chunks, frames and crops come from real videos."""
+    clips = []
+    for period in (1, 2):
+        clip = tmp_path / f"{period}-період.mp4"
+        _ffmpeg(
+            *("-f", "lavfi", "-i", "testsrc2=s=2560x1440:r=10:d=8"),
+            *("-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(clip)),
+        )
+        clips.append(make_clip(clip, period))
+    vision = _WatchingVision(
+        [
+            seen(4.0, "STEAL", actor_bbox_normalized=ACTOR_BOX),
+            seen(12.0, "STEAL", "blue", actor_bbox_normalized=OTHER_BOX),
+        ],
+        [
+            heard(0.0, PERIOD_START),
+            heard(7.5, PERIOD_END),
+            heard(8.5, PERIOD_START),
+            heard(15.5, PERIOD_END),
+        ],
+    )
+    studio = FakeStudio(
+        tmp_path / "projects",
+        vision,
+        FakeCapResolver(white=7, blue=5),
+        FFmpegClient(video_encoder="libx264", hwaccel="none"),
+    )
+    project_id = studio.store.create(create_request(clips=clips)).project_id
+    stitches = studio.services().stitch_manager
+    stitches.start(project_id)
+    stitched = wait_for_job(studio.store, stitches, project_id)
+    assert stitched.stitch_state.status == "completed", stitched.stitch_state
+
+    draft = studio.analyze(project_id)
+    benched = studio.manager.reattribute(
+        project_id, StudioReattributeRequest(presences=[presence(lineup_id(1, 3), 0.0, 8.0)])
+    )
+
+    assert vision.chunks == ["h264,1280,720,4/1"]
+    assert [(event.team_side, event.period_number) for event in draft.events] == [
+        ("home", 1),
+        ("guest", 2),
+    ]
+    assert [event.match_lineup_id for event in draft.events] == [lineup_id(1, 7), lineup_id(2, 5)]
+    assert [event.match_lineup_id for event in benched.events] == [None, lineup_id(2, 5)]
+    folder = studio.store.project_dir(project_id)
+    assert not (folder / "_analysis_tmp").exists()
+    calls = {call["color"]: call for call in studio.resolver.calls}
+    for event, color in zip(draft.events, ("white", "blue"), strict=True):
+        sheet = studio.analyses.crop_sheet(project_id, event.id).read_bytes()
+        assert calls[color]["sheet"] == sheet
+        # The same part of the picture has only 81 pixels in the review video.
+        assert {crop.crop_bgr.shape[1] for crop in calls[color]["crops"]} == {108}
+    stitches.shutdown()
+    studio.manager.shutdown()

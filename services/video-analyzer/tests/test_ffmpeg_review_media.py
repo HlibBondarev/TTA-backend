@@ -112,6 +112,7 @@ def test_client_takes_every_option_from_the_settings() -> None:
         ffmpeg_video_encoder="h264_qsv",
         ffmpeg_extraction_threads=3,
         ffmpeg_extraction_hwaccel="d3d11va",
+        studio_review_max_bitrate_mbps=12,
     )
 
     client = FFmpegClient.from_settings(settings)
@@ -123,6 +124,7 @@ def test_client_takes_every_option_from_the_settings() -> None:
         video_encoder="h264_qsv",
         extraction_threads=3,
         extraction_hwaccel="d3d11va",
+        review_max_bitrate_mbps=12,
     )
     ignored = {"_encoder_lock", "_filter_lock"}
     values, expected_values = (
@@ -270,7 +272,8 @@ def test_segment_is_seekable_sdr_h264_without_source_metadata(
     assert _option(command, "-i") == str(SOURCE)
     assert command[-1] == str(SEGMENT)
     assert "-map 0:0 -map 0:a:0" in text
-    assert "-c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p -g 60" in text
+    assert "-c:v libx264 -preset veryfast -crf 23 -maxrate 8M -bufsize 16M" in text
+    assert "-pix_fmt yuv420p -g 60" in text
     assert "-force_key_frames expr:gte(t,n_forced*2)" in text
     assert "-colorspace bt709 -color_primaries bt709 -color_trc bt709" in text
     assert "-map_metadata -1 -map_chapters -1 -movflags +faststart" in text
@@ -306,21 +309,61 @@ def test_match_without_any_sound_gets_no_audio_track(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.parametrize(
-    ("encoder", "quality"),
+    ("encoder", "rate_control"),
     [
-        ("libx264", "-crf 23"),
-        ("h264_nvenc", "-rc vbr -cq 23 -b:v 0"),
-        ("h264_qsv", "-global_quality 23"),
-        ("h264_amf", "-qp_i 23 -qp_p 23"),
+        ("libx264", "-preset veryfast -crf 23 -maxrate 8M -bufsize 16M"),
+        ("h264_nvenc", "-preset p4 -rc vbr -cq 23 -b:v 6M -maxrate 8M -bufsize 16M"),
+        ("h264_qsv", "-preset veryfast -b:v 6M -maxrate 8M -bufsize 12M"),
+        ("h264_amf", "-quality speed -rc vbr_peak -b:v 6M -maxrate 8M -bufsize 12M"),
     ],
 )
-def test_every_encoder_uses_review_quality(
-    monkeypatch: pytest.MonkeyPatch, encoder: str, quality: str
+def test_every_encoder_keeps_the_review_video_below_the_bitrate_ceiling(
+    monkeypatch: pytest.MonkeyPatch, encoder: str, rate_control: str
 ) -> None:
-    command = _segment_command(monkeypatch, encoder=encoder)
+    text = " ".join(_segment_command(monkeypatch, encoder=encoder))
 
-    assert _option(command, "-c:v") == encoder
-    assert f"{quality} -pix_fmt yuv420p" in " ".join(command)
+    assert f"-c:v {encoder} {rate_control} -pix_fmt yuv420p" in text
+
+
+@pytest.mark.parametrize(
+    ("max_mbps", "hardware", "software"),
+    [
+        (2, "-b:v 2M -maxrate 2M -bufsize 3M", "-maxrate 2M -bufsize 4M"),
+        (3, "-b:v 2M -maxrate 3M -bufsize 4M", "-maxrate 3M -bufsize 6M"),
+        (25, "-b:v 19M -maxrate 25M -bufsize 38M", "-maxrate 25M -bufsize 50M"),
+    ],
+)
+def test_bitrate_ceiling_is_configurable(
+    monkeypatch: pytest.MonkeyPatch, max_mbps: int, hardware: str, software: str
+) -> None:
+    for encoder, expected in (("h264_qsv", hardware), ("libx264", software)):
+        commands = _Commands()
+        client = _client(monkeypatch, commands, encoder, review_max_bitrate_mbps=max_mbps)
+        client.transcode_review_segment(SOURCE, video_probe(), SEGMENT, FULL_HD)
+        (command,) = commands.of_stage("ffmpeg review segment")
+        assert f"{expected} -pix_fmt yuv420p" in " ".join(command)
+
+
+@pytest.mark.parametrize(
+    ("encoder", "quality"),
+    [
+        ("libx264", "-preset veryfast -crf 28"),
+        ("h264_nvenc", "-preset p4 -rc vbr -cq 28 -b:v 0"),
+        ("h264_qsv", "-preset veryfast -global_quality 28"),
+        ("h264_amf", "-quality speed -rc cqp -qp_i 28 -qp_p 28"),
+    ],
+)
+def test_ceiling_does_not_change_the_pass1_mezzanine(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, encoder: str, quality: str
+) -> None:
+    commands = _Commands()
+    client = _client(monkeypatch, commands, encoder, review_max_bitrate_mbps=2)
+
+    client.create_pass1_chunks(SOURCE, video_probe(), tmp_path)
+
+    commands_text = [" ".join(cmd) for _, cmd, _ in commands.calls if "-c:v" in cmd]
+    assert any(f"-c:v {encoder} {quality} -pix_fmt yuv420p" in text for text in commands_text)
+    assert not any("-maxrate" in text for text in commands_text)
 
 
 def test_broken_hardware_encoders_are_skipped_for_later_segments(

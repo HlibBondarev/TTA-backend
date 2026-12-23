@@ -12,7 +12,7 @@ class StudioProjectNotFoundError(StudioError):
 
 
 class StudioProjectBusyError(StudioError):
-    """The operation conflicts with a running stitch or with a file in the project folder."""
+    """The operation conflicts with a running job or with a file in the project folder."""
 
 
 class StudioProjectStorageError(StudioError):
@@ -29,6 +29,26 @@ class StudioSourceMissingError(StudioError):
 
 class StudioReviewNotReadyError(StudioError):
     """The project has no stitched review video yet."""
+
+
+class StudioDraftNotFoundError(StudioError):
+    """The project has not been analysed yet."""
+
+
+class StudioDraftOutdatedError(StudioError):
+    """The match data changed so much that the draft does not fit the project any more."""
+
+
+class StudioCropSheetNotFoundError(StudioError):
+    """No crop sheet was saved for the event."""
+
+
+class StudioAnalysisUnavailableError(StudioError):
+    """The service is not configured for the analysis, e.g. an API key is missing."""
+
+
+class StudioVisionModelError(StudioError):
+    """The vision model gave no usable answer. The API key never appears in the message."""
 
 
 class StudioTimeRangeError(StudioError, ValueError):

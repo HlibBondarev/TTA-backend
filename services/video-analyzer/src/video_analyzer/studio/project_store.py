@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import shutil
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -22,6 +21,19 @@ from video_analyzer.studio.errors import (
     StudioProjectNotFoundError,
     StudioProjectStorageError,
 )
+from video_analyzer.studio.project_files import (
+    ANALYSIS_CROPS_DIRNAME,
+    ANALYSIS_TMP_DIRNAME,
+    DRAFT_FILENAME,
+    PROJECT_FILENAME,
+    REVIEW_VIDEO_FILENAME,
+    STITCH_TMP_DIRNAME,
+    is_own_crops_name,
+    is_own_name,
+    is_unique_review_name,
+    temp_name,
+    unique_review_name,
+)
 from video_analyzer.studio.project_models import (
     StudioPeriodClip,
     StudioProject,
@@ -33,17 +45,11 @@ from video_analyzer.studio.project_models import (
 
 logger = logging.getLogger(__name__)
 
-PROJECT_FILENAME = "studio_project.json"
-_REVIEW_VIDEO_STEM = "match_review_1080p"
-REVIEW_VIDEO_FILENAME = f"{_REVIEW_VIDEO_STEM}.mp4"
-STITCH_TMP_DIRNAME = "_stitch_tmp"
 INTERRUPTED_STITCH_MESSAGE = "Stitch was interrupted by a service restart; start stitch again."
+INTERRUPTED_ANALYSIS_MESSAGE = (
+    "Analysis was interrupted by a service restart; start analysis again."
+)
 _DELETED_DIR_PREFIX = ".deleted-"
-_OWN_NAMES = frozenset({PROJECT_FILENAME, REVIEW_VIDEO_FILENAME, STITCH_TMP_DIRNAME})
-_UNIQUE_PART = "[0-9a-f]{32}"
-_TEMP_PROJECT_PATTERN = re.compile(rf"\.{re.escape(PROJECT_FILENAME)}\.{_UNIQUE_PART}\.tmp")
-# The name of a new review video until it has replaced the old one.
-_UNIQUE_REVIEW_PATTERN = re.compile(rf"{_REVIEW_VIDEO_STEM}\.{_UNIQUE_PART}\.mp4")
 # On Windows an antivirus or indexer can hold a file for a moment and block its replacement.
 _REPLACE_ATTEMPTS = 10
 _REPLACE_RETRY_SEC = 0.05
@@ -64,8 +70,9 @@ class StudioProjectStore:
 
         Args:
             root: Folder holding one sub-folder per project.
-            recover_interrupted: Mark stitches left queued or processing by a previous process as
-                failed. Disable it next to a running service, whose stitches are still alive.
+            recover_interrupted: Mark stitches and analyses left queued or processing by a
+                previous process as failed. Disable it next to a running service, whose jobs are
+                still alive.
         """
         self._root = root.resolve()
         self._lock = threading.RLock()
@@ -142,7 +149,8 @@ class StudioProjectStore:
     def patch(self, project_id: UUID, patch: StudioProjectPatchRequest) -> StudioProject:
         """Merge the fields present in ``patch`` and validate the project as a whole.
 
-        New period clips mark an existing review video as stale.
+        New period clips mark an existing review video as stale. A new protocol, lineup or team
+        mode marks an existing analysis draft as stale.
 
         Raises:
             pydantic.ValidationError: The merged project is inconsistent.
@@ -169,10 +177,10 @@ class StudioProjectStore:
             StudioProjectNotFoundError: The project does not exist.
             StudioProjectStorageError: The project cannot be read or written.
         """
-        name = f"{_REVIEW_VIDEO_STEM}.{uuid4().hex}.mp4"
+        name = unique_review_name()
         with self._lock:
-            new_video = self._own_path(project_id, name)
-            _replace_with_retry(video, new_video)
+            new_video = self.own_path(project_id, name)
+            replace_with_retry(video, new_video)
             try:
                 project = self.update(
                     project_id,
@@ -195,25 +203,25 @@ class StudioProjectStore:
             return None
         # The video has the usual name already if only that could not be saved after renaming it.
         for candidate in (name, REVIEW_VIDEO_FILENAME):
-            path = self._own_path(project.project_id, candidate)
+            path = self.own_path(project.project_id, candidate)
             if path.is_file():
                 return path
         return None
 
     def delete(self, project_id: UUID) -> None:
-        """Delete a project with its review video; source clips are never touched.
+        """Delete a project with its review video and its analysis, never the source clips.
 
         Raises:
-            StudioProjectBusyError: The project is being stitched, one of its files is open, or
-                somebody stored other files, such as source clips, in its folder.
+            StudioProjectBusyError: The project is being stitched or analysed, one of its files is
+                open, or somebody stored other files, such as source clips, in its folder.
             StudioProjectNotFoundError: The project does not exist.
         """
         with self._lock:
             project: StudioProject | None = None
             with suppress(StudioProjectStorageError):  # An unreadable project is deletable.
                 project = self._load(project_id)
-            if project is not None and project.stitch_state.is_active:
-                raise StudioProjectBusyError("The project is being stitched; cancel that first.")
+            if project is not None:
+                _require_no_active_job(project)
             directory = self.project_dir(project_id)
             _require_only_own_files(directory, project)
             # Renaming is all or nothing, so an open file can never leave half a project behind.
@@ -243,21 +251,48 @@ class StudioProjectStore:
         Raises:
             StudioProjectStorageError: The folder is a link.
         """
-        return self._own_path(project_id, STITCH_TMP_DIRNAME)
+        return self.own_path(project_id, STITCH_TMP_DIRNAME)
 
-    def _own_path(self, project_id: UUID, name: str) -> Path:
-        """Return a file or folder directly inside a project folder.
+    def own_path(self, project_id: UUID, *names: str) -> Path:
+        """Return a file or folder of a project, given by the names that lead to it.
 
         Raises:
+            StudioProjectNotFoundError: See :meth:`project_dir`.
             StudioProjectStorageError: It is a link; following it could change foreign files.
         """
         directory = self.project_dir(project_id)
-        path = directory / name
-        if path.resolve() != path or path.parent != directory:
+        path = directory.joinpath(*names)
+        if path.parts != (*directory.parts, *names) or path.resolve() != path:
             raise StudioProjectStorageError(
-                f"'{name}' of project '{project_id}' is a link or lies outside its folder."
+                f"'{'/'.join(names)}' of project '{project_id}' is a link or lies outside its "
+                "folder."
             )
         return path
+
+    @contextmanager
+    def locked(self) -> Iterator[None]:
+        """Keep every other change out while several files of a project are replaced."""
+        with self._lock:
+            yield
+
+    def write_own_file(self, project_id: UUID, data: bytes, *names: str) -> None:
+        """Create or replace a file of a project atomically; its folder must exist.
+
+        Args:
+            project_id: Project that the file belongs to.
+            data: The whole new content.
+            names: Names that lead to the file, see :meth:`own_path`.
+
+        Raises:
+            StudioProjectStorageError: The file is a link or cannot be written.
+        """
+        path = self.own_path(project_id, *names)
+        try:
+            _write_atomically(path, data)
+        except OSError as exc:
+            raise StudioProjectStorageError(
+                f"'{path.name}' of project '{project_id}' cannot be saved: {exc.strerror}."
+            ) from exc
 
     def recover_interrupted_stitch(self, project_id: UUID) -> StudioProject:
         """Mark a stitch that no process works on any more as failed and drop its temp files."""
@@ -268,11 +303,29 @@ class StudioProjectStore:
             shutil.rmtree(self.project_dir(project_id) / STITCH_TMP_DIRNAME, ignore_errors=True)
             return self.update(project_id, mark_stitch_interrupted)
 
+    def recover_interrupted_analysis(self, project_id: UUID) -> StudioProject:
+        """Mark an analysis that no process works on any more as failed and drop its temp files."""
+        with self._lock:
+            project = self._load(project_id)
+            if not project.analysis_state.is_active:
+                return project
+            directory = self.project_dir(project_id)
+            shutil.rmtree(directory / ANALYSIS_TMP_DIRNAME, ignore_errors=True)
+            # The service may have stopped right after it had saved the draft.
+            has_draft = (directory / DRAFT_FILENAME).is_file()
+            return self.update(
+                project_id,
+                lambda current: mark_analysis_interrupted(current).with_analysis(
+                    has_draft=has_draft
+                ),
+            )
+
     def _recover_after_restart(self) -> None:
         for leftover in self._root.glob(f"{_DELETED_DIR_PREFIX}*"):
             shutil.rmtree(leftover, ignore_errors=True)
         for project_id in self._project_ids():
             try:
+                self.recover_interrupted_analysis(project_id)
                 self._tidy_review(self.recover_interrupted_stitch(project_id))
             except StudioError as exc:
                 logger.warning("Studio project %s was not recovered: %s", project_id, exc)
@@ -286,7 +339,7 @@ class StudioProjectStore:
         try:
             name = self._rename_review(project)
             for entry in self.project_dir(project.project_id).iterdir():
-                is_old_review = entry.name != name and _UNIQUE_REVIEW_PATTERN.fullmatch(entry.name)
+                is_old_review = entry.name != name and is_unique_review_name(entry.name)
                 if is_old_review and not _is_source_clip(project, entry):
                     entry.unlink()
         except (OSError, StudioError) as exc:
@@ -301,14 +354,14 @@ class StudioProjectStore:
         name = project.stitch_state.review_video_filename
         if name is None or name == REVIEW_VIDEO_FILENAME:
             return name
-        source = self._own_path(project.project_id, name)
+        source = self.own_path(project.project_id, name)
         destination = source.with_name(REVIEW_VIDEO_FILENAME)
         if _is_source_clip(project, destination):
             return name  # The match was stitched from an older review video.
         try:
             # The file is missing if the service stopped right after renaming it.
             with suppress(FileNotFoundError):
-                _replace_with_retry(source, destination)
+                replace_with_retry(source, destination)
         except PermissionError:
             return name  # On Windows a player still has the old video open.
         self.update(
@@ -330,7 +383,7 @@ class StudioProjectStore:
                 yield project_id
 
     def _load(self, project_id: UUID) -> StudioProject:
-        path = self._own_path(project_id, PROJECT_FILENAME)
+        path = self.own_path(project_id, PROJECT_FILENAME)
         try:
             project = StudioProject.model_validate_json(path.read_bytes())
         except FileNotFoundError:
@@ -354,7 +407,7 @@ class StudioProjectStore:
         document = project.model_dump_json(by_alias=True, indent=2).encode("utf-8")
         try:
             directory.mkdir(parents=True, exist_ok=True)
-            _write_atomically(self._own_path(project.project_id, PROJECT_FILENAME), document)
+            _write_atomically(self.own_path(project.project_id, PROJECT_FILENAME), document)
         except OSError as exc:
             raise StudioProjectStorageError(
                 f"Project '{project.project_id}' cannot be saved: {exc.strerror}."
@@ -368,14 +421,22 @@ def mark_stitch_interrupted(project: StudioProject) -> StudioProject:
     )
 
 
+def mark_analysis_interrupted(project: StudioProject) -> StudioProject:
+    """Fail the active analysis of a process that stopped; an older draft stays available."""
+    return project.with_analysis(
+        status="failed", stage="failed", error_message=INTERRUPTED_ANALYSIS_MESSAGE
+    )
+
+
 def _not_found(project_id: UUID) -> StudioProjectNotFoundError:
     return StudioProjectNotFoundError(f"Studio project '{project_id}' was not found.")
 
 
-def _is_own_name(name: str) -> bool:
-    """Whether the service itself creates files or folders of this name in a project folder."""
-    patterns = (_TEMP_PROJECT_PATTERN, _UNIQUE_REVIEW_PATTERN)
-    return name in _OWN_NAMES or any(pattern.fullmatch(name) for pattern in patterns)
+def _require_no_active_job(project: StudioProject) -> None:
+    if project.stitch_state.is_active:
+        raise StudioProjectBusyError("The project is being stitched; cancel that first.")
+    if project.analysis_state.is_active:
+        raise StudioProjectBusyError("The project is being analysed; cancel that first.")
 
 
 def _is_source_clip(project: StudioProject, path: Path) -> bool:
@@ -388,13 +449,22 @@ def _is_source_clip(project: StudioProject, path: Path) -> bool:
     )
 
 
+def _foreign_names(directory: Path, project: StudioProject | None) -> Iterator[str]:
+    """Yield the entries of a project folder that the service did not create."""
+    for entry in directory.iterdir():
+        if not is_own_name(entry.name) or (project is not None and _is_source_clip(project, entry)):
+            yield entry.name
+    crops = directory / ANALYSIS_CROPS_DIRNAME
+    # Deleting a link removes only the link, so nothing behind it needs protection.
+    if crops.is_dir() and crops.resolve() == crops:
+        for entry in crops.iterdir():
+            if not is_own_crops_name(entry.name):
+                yield f"{ANALYSIS_CROPS_DIRNAME}/{entry.name}"
+
+
 def _require_only_own_files(directory: Path, project: StudioProject | None) -> None:
     """Refuse to delete a folder in which somebody stored other files, maybe the only copy."""
-    foreign = [
-        entry.name
-        for entry in directory.iterdir()
-        if not _is_own_name(entry.name) or (project is not None and _is_source_clip(project, entry))
-    ]
+    foreign = list(_foreign_names(directory, project))
     if foreign:
         raise StudioProjectBusyError(
             f"The project folder also contains other files: {', '.join(sorted(foreign))}. "
@@ -404,18 +474,23 @@ def _require_only_own_files(directory: Path, project: StudioProject | None) -> N
 
 def _write_atomically(path: Path, data: bytes) -> None:
     """Write through a temp file in the same folder, so readers never see a partial file."""
-    temp_path = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    temp_path = path.with_name(temp_name(path.name))
     try:
         with temp_path.open("wb") as handle:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        _replace_with_retry(temp_path, path)
+        replace_with_retry(temp_path, path)
     finally:
         temp_path.unlink(missing_ok=True)
 
 
-def _replace_with_retry(source: Path, destination: Path) -> None:
+def replace_with_retry(source: Path, destination: Path) -> None:
+    """Move a file, waiting a moment for programs that briefly hold one of the two files.
+
+    Raises:
+        OSError: The file cannot be moved.
+    """
     for _ in range(_REPLACE_ATTEMPTS - 1):
         try:
             os.replace(source, destination)
@@ -435,11 +510,32 @@ def _apply_patch(project: StudioProject, patch: StudioProjectPatchRequest) -> St
         changes.setdefault("single_team_side", None)
     current = {name: getattr(project, name) for name in StudioProject.model_fields}
     patched = StudioProject.model_validate(current | changes)
+    if analysis_inputs(patched) != analysis_inputs(project):
+        patched = mark_analysis_stale(patched)
     segment_map = patched.stitch_state.segment_map
     has_review = changes_clips and segment_map is not None
     if has_review and not _is_made_from(segment_map, patched.period_clips):
         return patched.with_stitch(is_stale=True)
     return patched
+
+
+def analysis_inputs(project: StudioProject) -> tuple[object, ...]:
+    """Return what a draft is made from, apart from what a re-attribution takes into account."""
+    return (
+        project.stitch_state.segment_map,
+        project.protocol,
+        project.studio_snapshot,
+        project.mode,
+        project.single_team_side,
+    )
+
+
+def mark_analysis_stale(project: StudioProject) -> StudioProject:
+    """Mark the draft, if there is one, as older than the project data.
+
+    An analysis that is still running compares the data itself when it has finished.
+    """
+    return project.with_analysis(is_stale=True) if project.analysis_state.has_draft else project
 
 
 def _is_made_from(segment_map: StudioSegmentMap, clips: list[StudioPeriodClip]) -> bool:

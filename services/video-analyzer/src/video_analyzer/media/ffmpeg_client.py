@@ -66,18 +66,13 @@ _MOVFLAGS_FASTSTART = "+faststart"
 _DOWNLOAD_CONNECT_TIMEOUT_CAP_SEC: float = 10.0
 
 
-def _constant_quality_args(quality: str) -> dict[str, list[str]]:
-    """Per-encoder constant-quality arguments, roughly equivalent to libx264 CRF ``quality``."""
-    return {
-        LIBX264_ENCODER: ["-preset", "veryfast", "-crf", quality],
-        "h264_nvenc": ["-preset", "p4", "-rc", "vbr", "-cq", quality, "-b:v", "0"],
-        "h264_qsv": ["-preset", "veryfast", "-global_quality", quality],
-        "h264_amf": ["-quality", "speed", "-rc", "cqp", "-qp_i", quality, "-qp_p", quality],
-    }
-
-
-_ENCODER_QUALITY_ARGS: dict[str, list[str]] = _constant_quality_args("28")
-_REVIEW_QUALITY_ARGS: dict[str, list[str]] = _constant_quality_args("23")
+# Constant-quality arguments of the Pass 1 mezzanine, roughly equivalent to libx264 CRF 28.
+_ENCODER_QUALITY_ARGS: dict[str, list[str]] = {
+    LIBX264_ENCODER: ["-preset", "veryfast", "-crf", "28"],
+    "h264_nvenc": ["-preset", "p4", "-rc", "vbr", "-cq", "28", "-b:v", "0"],
+    "h264_qsv": ["-preset", "veryfast", "-global_quality", "28"],
+    "h264_amf": ["-quality", "speed", "-rc", "cqp", "-qp_i", "28", "-qp_p", "28"],
+}
 
 # Per-encoder flags that turn every ``-force_key_frames`` keyframe into an IDR frame. Without them
 # some hardware encoders (notably QSV) emit forced keyframes as non-IDR I-frames, which the MP4
@@ -99,6 +94,12 @@ _VERIFICATION_CLIP_STAGE = "ffmpeg verification clip"
 # Match Studio review video: dense keyframes make seeking in a browser immediate.
 REVIEW_KEYFRAME_INTERVAL_SEC: int = 2
 REVIEW_AUDIO_SAMPLE_RATE: int = 48000
+# Sparkling pool water cost Quick Sync over 50 Mbit/s at constant quality, about 21 GB per match.
+# With this ceiling the same footage took 6.5 Mbit/s and still looked clean.
+DEFAULT_REVIEW_MAX_BITRATE_MBPS: int = 8
+_REVIEW_QUALITY: str = "23"
+_REVIEW_TARGET_SHARE: float = 0.75
+_REVIEW_BUFFER_SHARE: float = 1.5
 # Decoding 4K 10-bit HEVC and encoding in software can run several times slower than real time, and
 # joining a full match copies up to tens of gigabytes, possibly on a slow external drive.
 REVIEW_TIMEOUT_PER_SOURCE_SEC: float = 10.0
@@ -138,6 +139,26 @@ MIN_FRAME_SIZE = 2
 
 PixelRect = tuple[int, int, int, int]
 """``(x, y, width, height)`` in pixels."""
+
+
+def _review_rate_args(max_mbps: int) -> dict[str, list[str]]:
+    """Return the per-encoder arguments that keep a review video below ``max_mbps``.
+
+    libx264 and NVENC encode at constant quality until they reach the ceiling. Quick Sync and AMF
+    aim at three quarters of it instead, because their constant-quality modes ignore a ceiling.
+    """
+    target = max(1, round(max_mbps * _REVIEW_TARGET_SHARE))
+    target_args = ["-b:v", f"{target}M"]
+    wide_ceiling = ["-maxrate", f"{max_mbps}M", "-bufsize", f"{max_mbps * 2}M"]
+    buffer = max(target, round(max_mbps * _REVIEW_BUFFER_SHARE))
+    ceiling = ["-maxrate", f"{max_mbps}M", "-bufsize", f"{buffer}M"]
+    nvenc_quality = ["-rc", "vbr", "-cq", _REVIEW_QUALITY]
+    return {
+        LIBX264_ENCODER: ["-preset", "veryfast", "-crf", _REVIEW_QUALITY, *wide_ceiling],
+        "h264_nvenc": ["-preset", "p4", *nvenc_quality, *target_args, *wide_ceiling],
+        "h264_qsv": ["-preset", "veryfast", *target_args, *ceiling],
+        "h264_amf": ["-quality", "speed", "-rc", "vbr_peak", *target_args, *ceiling],
+    }
 
 
 def is_hdr_transfer(color_transfer: str | None) -> bool:
@@ -433,6 +454,7 @@ class FFmpegClient:
         video_encoder: str = "auto",
         extraction_threads: int = 0,
         extraction_hwaccel: str | None = None,
+        review_max_bitrate_mbps: int = DEFAULT_REVIEW_MAX_BITRATE_MBPS,
     ) -> None:
         if ffprobe_timeout_sec <= 0:
             raise ValueError("ffprobe_timeout_sec must be positive.")
@@ -465,6 +487,7 @@ class FFmpegClient:
             if extraction_hwaccel is None
             else (extraction_hwaccel.strip().lower() or "auto")
         )
+        self._review_rate_args = _review_rate_args(review_max_bitrate_mbps)
         self._encoder_candidates: list[str] | None = None
         self._encoder_lock = threading.Lock()
         self._hdr_tone_mapping: bool | None = None
@@ -480,6 +503,7 @@ class FFmpegClient:
             video_encoder=settings.ffmpeg_video_encoder,
             extraction_threads=settings.ffmpeg_extraction_threads,
             extraction_hwaccel=settings.ffmpeg_extraction_hwaccel,
+            review_max_bitrate_mbps=settings.studio_review_max_bitrate_mbps,
         )
 
     def resolve_source_path(
@@ -1419,7 +1443,7 @@ class FFmpegClient:
         if layout.has_audio:
             cmd += ["-map", "1:a:0" if synthesize_silence else "0:a:0"]
         cmd += ["-vf", self._review_filters(layout, tone_map)]
-        cmd += ["-c:v", encoder, *_REVIEW_QUALITY_ARGS.get(encoder, []), "-pix_fmt", "yuv420p"]
+        cmd += ["-c:v", encoder, *self._review_rate_args.get(encoder, []), "-pix_fmt", "yuv420p"]
         cmd += ["-g", str(max(1, round(REVIEW_KEYFRAME_INTERVAL_SEC * layout.fps)))]
         cmd += ["-force_key_frames", f"expr:gte(t,n_forced*{REVIEW_KEYFRAME_INTERVAL_SEC})"]
         cmd += [*_ENCODER_FORCED_IDR_ARGS.get(encoder, []), *_BT709_OUTPUT_ARGS]

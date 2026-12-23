@@ -24,7 +24,12 @@ FRONTEND_ORIGINS = ("http://localhost:5173", "https://tta-frontend.vercel.app")
 
 @pytest.fixture(autouse=True)
 def _no_studio_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in ("STUDIO_PROJECTS_DIR", "STUDIO_ALLOWED_ORIGINS", "STUDIO_MEDIA_TOKEN_TTL_SEC"):
+    for name in (
+        "STUDIO_PROJECTS_DIR",
+        "STUDIO_ALLOWED_ORIGINS",
+        "STUDIO_MEDIA_TOKEN_TTL_SEC",
+        "STUDIO_REVIEW_MAX_BITRATE_MBPS",
+    ):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -119,6 +124,17 @@ def test_media_token_lifetime_has_a_default_and_bounds() -> None:
     for seconds in (59, 86401):
         with pytest.raises(ValidationError):
             _settings(studio_media_token_ttl_sec=seconds)
+
+
+def test_review_bitrate_ceiling_has_a_default_and_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _settings().studio_review_max_bitrate_mbps == 8
+    for outside in (1, 26, 8.5):
+        with pytest.raises(ValidationError):
+            _settings(studio_review_max_bitrate_mbps=outside)
+
+    monkeypatch.setenv("STUDIO_REVIEW_MAX_BITRATE_MBPS", "25")
+
+    assert _settings().studio_review_max_bitrate_mbps == 25
 
 
 @pytest.mark.parametrize(
