@@ -30,7 +30,7 @@ Every implementation PR follows the repository rules and workflows in [`.agents/
 - **Verification before commit:**
   - `.NET`: `dotnet build TTA-backend.sln` and `dotnet test TTA-backend.sln`
   - `Python`: `pytest`, `ruff check`, and `ruff format --check` inside `services/video-analyzer`
-  - `Frontend`: `npm run lint`, `npm test -- --run`, and `npm run build`
+  - `Frontend`: `pnpm lint`, `pnpm test` (or `pnpm test:coverage`), and `pnpm build`
 
 ### 2.2 Service URL Prefix Convention
 - **`.NET` Backend (`TTA.WebAPI`):** Uses the `/api/...` route prefix (e.g., `GET /api/matches/{matchId}/studio-snapshot`).
@@ -146,9 +146,12 @@ Every implementation PR follows the repository rules and workflows in [`.agents/
 
 > **Goal:** Deliver a desktop-only analyst workbench (initially gated to `isGlobalAdmin === true`) guiding the user through the 5-step dual-team workflow.
 
-#### PR 4.1 — `Match Studio` Navigation (Admin-Only) & Match/Protocol Setup (Steps 1–2)
-- Add `"MATCH_STUDIO"` to `src/store/slices/navigationSlice.ts`, `src/App.tsx`, and `MainDashboard.tsx` (visible only to `Global Admin` on desktop viewports).
-- Build the project setup wizard: Tournament/Match selector (dual-team default, single-team fallback), local `.MOV` file binding for Periods 1–4, protocol scan upload, interactive protocol verification table highlighting checksum warnings, per-period goalkeeper selector, and background analysis trigger.
+#### PR 4.1 — OpenAPI/Dexie Sync, `isTeamEvent`, Admin Navigation & Match/Protocol Setup (Steps 1–2)
+- Sync `src/api/swagger.json` and regenerate `src/api/types.ts` with all Stage 2 contracts (`studio-snapshot`, `studio-publish`, `isTeamEvent`, `reviewVideoUrl`, `videoTimeSec`, `isNormalizedTimeLocked`, `timeInVideoSec`, `timeOutVideoSec`, `substitutionVideoSec`).
+- Propagate `isTeamEvent` through Dexie (`EventDefinitionLookup`), `EventDefinitionsConfigurator` (display `Team` badge and add a `Team event` checkbox in custom action creation), and `ActionsLog` badges, and add optional video-timecode fields to Dexie entity interfaces without bumping the IndexedDB schema version.
+- Extract a shared fail-closed `useCurrentUserRole` hook, and add `"MATCH_STUDIO"` to `src/store/slices/navigationSlice.ts`, `src/App.tsx`, and `MainDashboard.tsx` (visible only to `Global Admin`; rendered disabled with a `Desktop only` badge below `1024px`, switching to a full desktop layout at `>= 1024px` with a viewport guard inside `MatchStudioView`).
+- Add `.NET` Studio service (`studio-snapshot`, `studio-publish`) and a dedicated local Python `studioEngineClient` (`http://127.0.0.1:8000` default) with an in-UI connection panel storing `X-Internal-Api-Key` in `sessionStorage` by default (plus an opt-in `"Remember on this device"` `localStorage` toggle and clear action — never embedded in `VITE_*` env vars), a connection health check, and an abortable long timeout for `POST /v1/studio/protocol/parse`. Local `services/video-analyzer/.env` must include `https://localhost:5173` in `STUDIO_ALLOWED_ORIGINS` to match Vite's `basicSsl` dev origin.
+- Build the desktop workspace shell and Steps 1–2: saved Studio projects list (resume / delete via `ModalDialog`), Tournament/Match selector (`dual_team` default, `single_team` fallback), local `.MOV` period clip binding (multi-part periods, `Match Folder Path` + file-picker filename helper + automatic stripping of surrounding quotes from Windows *Copy as path*), paper protocol scan upload with interactive verification table (1-click `suggestedActionCode` acceptance, inline row editing, `unplacedRosterHints` banner, and instant client-side recalculation of the 4 deterministic checksums without re-calling Gemini), per-period goalkeeper and optional captain selectors, and background Stitch / Dual-Team Analysis triggers with live progress polling and cancellation.
 
 #### PR 4.2 — Accelerated Substitution Pass UI (Step 3)
 - `1080p` video player (`1x / 1.5x / 2x / 3x`) with a **"Skip Dead Time"** toggle driven by detected `TimeAnchors` and quick-jump controls for period starts and post-goal restarts.
@@ -156,10 +159,9 @@ Every implementation PR follows the repository rules and workflows in [`.agents/
 - **Off-camera substitution detector:** alerts the analyst whenever a protocol event attributes a goal or foul to a player currently marked on the bench.
 - **"Re-attribute TTAs from Active Lineups"** action triggering `/v1/studio/projects/{id}/reattribute`.
 
-#### PR 4.3 — Final Dual-Team TTA Review with `6.2K Loupe` & Publish (Steps 4–5)
-- **Left pane:** `1080p` player with highlighted actor bounding box, interactive **`6.2K Loupe`** (on-demand native zoom on any paused region + cap crop filmstrip), and embedded `InteractivePlayground` and `InteractiveShotMap`.
-- **Right pane:** Unified chronological timeline for both teams (`TimeAnchors`, `Substitutions`, `TTAs`). Selecting any row seeks video to `videoTimeSec - 2s`; 1-click player attribution restricted to active players in the water; `Delete` removes unidentifiable non-protocol events; 1-click manual TTA creation at the current frame; **"Publish Match to TTA"** commits atomically to `.NET`.
-- **Team events:** expose a `Team Event` (`isTeamEvent`) toggle in custom event definition creation and render `isTeamEvent` badges cleanly on match timelines.
+#### PR 4.3 — Final Dual-Team TTA Review with `4K/6.2K Loupe` & Publish (Steps 4–5)
+- **Left pane:** `1080p` player with highlighted actor bounding box, interactive **`4K/6.2K Loupe`** (on-demand native zoom requested **only while paused** due to `0.8–1.7 s` HDR crop latency + persisted cap crop sheet viewer via `GET .../events/{eventId}/crop-sheet`), and embedded `InteractivePlayground` and `InteractiveShotMap`.
+- **Right pane:** Unified chronological timeline for both teams (`TimeAnchors`, `Substitutions`, `TTAs`, with clean `isTeamEvent` badges on `Timeout` rows). Selecting any row seeks video to `videoTimeSec - 2s`; 1-click player attribution restricted to active players in the water; `Delete` removes unidentifiable non-protocol events; 1-click manual TTA creation at the current frame; **"Publish Match to TTA"** commits atomically to `.NET`.
 
 #### Milestone 1 — End-to-End Validation
 - Process all 3 real December Super League matches (`Match-1`, `Match-2`, `Match-3`) together with their 3 paper protocol scans end-to-end through `Match Studio`, verify both teams' generated reports, and measure actual analyst turnaround time per match.
