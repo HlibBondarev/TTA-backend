@@ -324,20 +324,41 @@ class StudioProjectStore:
             return self.update(project_id, mark_stitch_interrupted)
 
     def recover_interrupted_analysis(self, project_id: UUID) -> StudioProject:
-        """Mark an analysis that no process works on any more as failed and drop its temp files."""
+        """Mark an analysis that no process works on any more as failed and drop its temp files.
+
+        ``has_draft`` is compared with the files in any case. The service may have stopped right
+        after it had saved the draft, or the draft of a failed analysis could not be removed.
+        """
         with self._lock:
             project = self._load(project_id)
-            if not project.analysis_state.is_active:
-                return project
-            shutil.rmtree(self.project_dir(project_id) / ANALYSIS_TMP_DIRNAME, ignore_errors=True)
-            # The service may have stopped right after it had saved the draft.
-            has_draft = self._has_complete_draft(project_id)
-            return self.update(
-                project_id,
-                lambda current: mark_analysis_interrupted(current).with_analysis(
-                    has_draft=has_draft
-                ),
-            )
+            recovered = project.with_analysis(has_draft=self._has_complete_draft(project_id))
+            if project.analysis_state.is_active:
+                temp_dir = self.project_dir(project_id) / ANALYSIS_TMP_DIRNAME
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                recovered = mark_analysis_interrupted(recovered)
+            return project if recovered == project else self.update(project_id, lambda _: recovered)
+
+    def end_analysis(self, project_id: UUID, outcome: ProjectChange) -> None:
+        """Save how an analysis ended without a result.
+
+        Its draft may be there all the same, if the project could not be saved and the draft could
+        not be removed after that.
+
+        Args:
+            project_id: Analysed project.
+            outcome: Returns the project with the final state of the analysis.
+
+        Raises:
+            StudioProjectNotFoundError: The project does not exist.
+            StudioProjectStorageError: The project cannot be read or written.
+        """
+
+        def change(project: StudioProject) -> StudioProject:
+            ended = outcome(project)
+            has_draft = ended.analysis_state.has_draft or self._has_complete_draft(project_id)
+            return ended.with_analysis(has_draft=has_draft)
+
+        self.update(project_id, change)
 
     def _has_complete_draft(self, project_id: UUID) -> bool:
         """Whether there is a readable draft together with the evidence of the same revision."""

@@ -23,7 +23,11 @@ from video_analyzer.studio.errors import (
 )
 from video_analyzer.studio.job_manager import COMPLETE_PERCENT, StudioJobKind, StudioJobManager
 from video_analyzer.studio.project_models import StudioProject
-from video_analyzer.studio.project_store import analysis_inputs, mark_analysis_interrupted
+from video_analyzer.studio.project_store import (
+    ProjectChange,
+    analysis_inputs,
+    mark_analysis_interrupted,
+)
 from video_analyzer.studio.reattributor import StudioReattributor
 
 _ANALYSIS = StudioJobKind(
@@ -145,6 +149,9 @@ class StudioAnalysisManager(StudioJobManager):
                     partial(_mark_completed, analysed=project),
                     cancel_event,
                 )
+
+    def _save_end(self, project_id: UUID, outcome: ProjectChange) -> None:
+        self._store.end_analysis(project_id, outcome)
 
     def _redact(self, text: str) -> str:
         return self._analyzer.redact(text)

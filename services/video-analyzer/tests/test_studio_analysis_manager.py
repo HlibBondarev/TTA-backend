@@ -30,6 +30,7 @@ from tests.studio_support import (
 )
 from tests.studio_workspace import FakeStudio, VisionGate, wait_for_job
 from video_analyzer.studio import job_manager as job_manager_module
+from video_analyzer.studio import project_store
 from video_analyzer.studio.analyzer import StudioAnalysisJob, StudioAnalyzer, StudioFindings
 from video_analyzer.studio.draft_models import StudioAnalyzeRequest, StudioReattributeRequest
 from video_analyzer.studio.errors import (
@@ -44,6 +45,7 @@ from video_analyzer.studio.project_files import (
     ANALYSIS_CROPS_DIRNAME,
     ANALYSIS_TMP_DIRNAME,
     DRAFT_FILENAME,
+    PROJECT_FILENAME,
     evidence_name,
 )
 from video_analyzer.studio.project_models import StudioProject, StudioProjectPatchRequest
@@ -526,6 +528,51 @@ def test_a_draft_that_cannot_be_saved_leaves_the_old_one(
     draft, evidence = studio.analyses.draft_with_evidence(project_id)
     assert draft == old
     assert evidence.draft_id == old.draft_id
+
+
+@pytest.mark.parametrize("is_readable", [True, False])
+def test_a_first_draft_that_cannot_be_removed_again_is_found(
+    studio: FakeStudio, monkeypatch: pytest.MonkeyPatch, is_readable: bool
+) -> None:
+    """The project cannot be saved, and another program holds the new draft at that moment."""
+    project_id = studio.add_project()
+    folder = studio.store.project_dir(project_id)
+    draft_file = folder / DRAFT_FILENAME
+    save, unlink, read = project_store._write_atomically, Path.unlink, Path.read_bytes
+    refused = []
+
+    def refuse_once(path: Path, data: bytes) -> None:
+        if path.name == PROJECT_FILENAME and draft_file.exists() and not refused:
+            refused.append(path)
+            raise OSError(28, "No space left on device")
+        save(path, data)
+
+    def unlink_others(path: Path, missing_ok: bool = False) -> None:
+        if path == draft_file:
+            raise PermissionError(13, "Permission denied")
+        unlink(path, missing_ok=missing_ok)
+
+    def read_others(path: Path) -> bytes:
+        if path == draft_file and not is_readable:
+            raise PermissionError(13, "Permission denied")
+        return read(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(project_store, "_write_atomically", refuse_once)
+        patch.setattr(Path, "unlink", unlink_others)
+        patch.setattr(Path, "read_bytes", read_others)
+        studio.manager.start(project_id, ANALYZE)
+        failed = studio.wait(project_id).analysis_state
+
+    assert (failed.status, failed.has_draft) == ("failed", is_readable)
+    assert "No space left on device" in str(failed.error_message)
+
+    recovered = StudioProjectStore(folder.parent).get(project_id).analysis_state
+
+    assert recovered == failed.model_copy(update={"has_draft": True})
+    draft, evidence = studio.analyses.draft_with_evidence(project_id)
+    assert evidence.draft_id == draft.draft_id
+    assert draft.events
 
 
 # --------------------------------------------------------------------- restarts

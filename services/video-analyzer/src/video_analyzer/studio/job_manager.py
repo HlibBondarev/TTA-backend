@@ -277,8 +277,12 @@ class StudioJobManager:
             if job.outcome is not None:
                 with suppress(StudioProjectNotFoundError):  # Somebody removed the folder.
                     if self._is_unfinished(project_id, job):
-                        self._store.update(project_id, job.outcome)
+                        self._save_end(project_id, job.outcome)
             del self._jobs[project_id]
+
+    def _save_end(self, project_id: UUID, outcome: ProjectChange) -> None:
+        """Save the state of a job that ended without a result."""
+        self._store.update(project_id, outcome)
 
     def _is_unfinished(self, project_id: UUID, job: _Job) -> bool:
         """Whether the project file still waits for the end of exactly this job."""

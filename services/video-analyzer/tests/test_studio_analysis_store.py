@@ -520,8 +520,19 @@ def test_a_restart_finds_a_draft_that_was_just_saved(files: Files) -> None:
     assert files.recovered.analysis_state.has_draft
 
 
+def test_a_restart_leaves_a_project_alone_that_knows_its_draft(files: Files) -> None:
+    before = files.project
+
+    assert files.recovered == before
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"), [("processing", "failed"), ("completed", "completed")]
+)
 @pytest.mark.parametrize("loss", ["draft", "draft content", "evidence", "evidence revision"])
-def test_a_restart_does_not_trust_an_incomplete_draft(files: Files, loss: str) -> None:
+def test_a_restart_does_not_trust_an_incomplete_draft(
+    files: Files, loss: str, status: str, expected: str
+) -> None:
     evidence = files.evidence_file
     if loss == "draft":
         files.draft_file.unlink()
@@ -531,13 +542,11 @@ def test_a_restart_does_not_trust_an_incomplete_draft(files: Files, loss: str) -
         evidence.unlink()
     else:
         evidence.rename(evidence.with_name(evidence.name.replace(".r1.", ".r2.")))
-    files.projects.update(
-        files.project_id, lambda project: project.with_analysis(status="processing")
-    )
+    files.projects.update(files.project_id, lambda project: project.with_analysis(status=status))
 
     state = files.recovered.analysis_state
 
-    assert (state.status, state.has_draft) == ("failed", False)
+    assert (state.status, state.has_draft) == (expected, False)
 
 
 # --------------------------------------------------------------------- temp files
