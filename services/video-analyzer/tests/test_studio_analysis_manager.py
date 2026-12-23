@@ -420,9 +420,12 @@ def test_a_cancellation_after_the_end_is_refused(
     assert studio.analyses.draft_with_evidence(project_id)[0] == draft
 
 
-@pytest.mark.parametrize("is_shut_down", [False, True])
+@pytest.mark.parametrize(
+    ("is_shut_down", "status", "message"),
+    [(False, "cancelled", None), (True, "failed", INTERRUPTED_ANALYSIS_MESSAGE)],
+)
 def test_a_request_that_fails_after_the_cancellation_is_no_failure(
-    studio: FakeStudio, gate: VisionGate, is_shut_down: bool
+    studio: FakeStudio, gate: VisionGate, is_shut_down: bool, status: str, message: str | None
 ) -> None:
     project_id = studio.add_project()
     studio.vision.error = RuntimeError("the connection was closed")
@@ -436,11 +439,7 @@ def test_a_request_that_fails_after_the_cancellation_is_no_failure(
         studio.manager.cancel(project_id)
 
     state = studio.store.get(project_id).analysis_state
-    assert (state.status, state.stage, state.error_message) == (
-        ("failed", "failed", INTERRUPTED_ANALYSIS_MESSAGE)
-        if is_shut_down
-        else ("cancelled", "cancelled", None)
-    )
+    assert (state.status, state.stage, state.error_message) == (status, status, message)
 
 
 def test_cancelling_an_idle_project_changes_nothing(studio: FakeStudio) -> None:
