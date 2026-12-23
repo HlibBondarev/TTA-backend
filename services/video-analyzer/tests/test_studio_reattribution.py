@@ -271,8 +271,9 @@ def test_a_whole_match_is_updated_at_once(open_play: Analysed) -> None:
         durations.append(time.perf_counter() - started)
 
     assert len({event.match_lineup_id for event in updated.events}) == 3
-    # The fastest run, because the computer may be busy with other tests.
-    assert min(durations) < 0.2
+    # It takes less than 0.2 s on a laptop at full speed. The limit leaves room for a busy or
+    # throttled computer, but not for opening a video or asking a model.
+    assert min(durations) < 2.0
 
 
 # --------------------------------------------------------------------- reading the sheets again
@@ -469,9 +470,10 @@ def test_a_draft_of_another_match_setup_is_refused(
     open_play: Analysed, patch: dict[str, Any]
 ) -> None:
     open_play.studio.store.patch(open_play.project_id, StudioProjectPatchRequest(**patch))
+    presences = water(2, 3)
 
     with pytest.raises(StudioDraftOutdatedError, match="analyze the project again"):
-        open_play.reattribute(presences=water(2, 3))
+        open_play.reattribute(presences=presences)
 
     project = open_play.studio.store.get(open_play.project_id)
     assert project.presences == []
@@ -510,9 +512,10 @@ def test_a_draft_changed_by_another_process_is_not_overwritten(
         return resolve(*args, **options)
 
     monkeypatch.setattr(studio.resolver, "resolve", interrupted)
+    presences = water(*SIX_WITHOUT_SEVEN)
 
     with pytest.raises(StudioProjectBusyError, match="changed in the meantime"):
-        open_play.reattribute(presences=water(*SIX_WITHOUT_SEVEN), rescan_unresolved_crops=True)
+        open_play.reattribute(presences=presences, rescan_unresolved_crops=True)
 
     assert read(open_play.project_id)[0].revision == open_play.draft.revision + 1
     other_process.shutdown()

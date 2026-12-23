@@ -214,15 +214,23 @@ class StudioJobManager:
             if not self._closed:
                 outcome = self._mark_cancelled
         except Exception as exc:  # The SDKs of the providers have their own error classes.
-            logger.error(
-                "The %s of Studio project %s failed.\n%s",
-                self._kind.name,
-                project_id,
-                self._redact(traceback.format_exc()),
-            )
-            outcome = partial(self._mark_failed, message=self._redact(_describe(exc)))
+            outcome = self._failed(project_id, exc)
         finally:
             self._end(project_id, job, outcome)
+
+    def _failed(self, project_id: UUID, error: Exception) -> ProjectChange:
+        """Log why a job failed, and return what that means for its project.
+
+        ``logger.exception`` would write the traceback with any secrets in it.
+        """
+        details = "".join(traceback.format_exception(error))
+        logger.error(
+            "The %s of Studio project %s failed.\n%s",
+            self._kind.name,
+            project_id,
+            self._redact(details),
+        )
+        return partial(self._mark_failed, message=self._redact(_describe(error)))
 
     def _end(self, project_id: UUID, job: _Job, outcome: ProjectChange | None) -> None:
         """Note how a job ended, once, and save it if possible."""

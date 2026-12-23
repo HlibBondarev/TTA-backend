@@ -7,7 +7,7 @@ inputs whenever the players in the water change, so both use this module and can
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 from video_analyzer.pass1.models import Pass1EventCandidate
 from video_analyzer.pass2.cap_color_retry import REVIEW_OCR_CAP_COLOR_RETRY
@@ -180,10 +180,11 @@ def apply_cap_color_guard(
         gates[REVIEW_OCR_CAP_COLOR_MISMATCH] = True
         if REVIEW_OCR_CAP_COLOR_MISMATCH not in reasons:
             reasons.append(REVIEW_OCR_CAP_COLOR_MISMATCH)
-    return replace(
-        outcome,
+    return LineupMatchOutcome(
         match_lineup_id=None,
         resolved_cap_number=None,
+        cap_confidence=outcome.cap_confidence,
+        candidate_lineup_ids=outcome.candidate_lineup_ids,
         needs_review=True,
         review_reasons=reasons,
         gate_outcomes=gates,

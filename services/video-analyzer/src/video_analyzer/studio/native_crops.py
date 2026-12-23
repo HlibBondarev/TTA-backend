@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Sequence
-from dataclasses import replace
 
 import cv2
 import numpy as np
@@ -116,7 +115,13 @@ class NativeCropSelector(CropSelector):
         image = cv2.imdecode(np.frombuffer(native.image, dtype=np.uint8), cv2.IMREAD_COLOR)
         if image is None:
             raise StudioCropError(f"The native crop at {crop.video_time_sec:.3f} s is damaged.")
-        return replace(crop, crop_bgr=image)
+        return CropCandidate(
+            frame_index=crop.frame_index,
+            video_time_sec=crop.video_time_sec,
+            crop_bgr=image,
+            sharpness_score=crop.sharpness_score,
+            cap_ambiguous=crop.cap_ambiguous,
+        )
 
 
 def _relative_boxes(

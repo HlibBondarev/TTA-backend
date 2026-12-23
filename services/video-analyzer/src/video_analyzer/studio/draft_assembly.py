@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 from uuid import uuid4
@@ -141,7 +141,8 @@ class DraftAssembler:
         if row.action_code == ProtocolActionCode.GOAL:
             entries += self._conceded(row, side, moment, reasons)
         elif placed.event is not None:
-            seen = replace(placed.event, acting_color=color)
+            event = placed.event
+            seen = PhysicalEvent(event.action, color, event.candidate, event.secondary_bbox)
             entries += self._mirrored(seen, moment, reasons)
         return _linked([e for e in entries if e.event.team_side in self._sides])
 

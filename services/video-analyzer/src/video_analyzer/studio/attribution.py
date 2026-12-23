@@ -8,7 +8,8 @@ needs neither the video nor the previous result.
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
+from datetime import datetime
 from uuid import UUID
 
 from pydantic import ValidationError
@@ -164,13 +165,18 @@ class StudioAttributor:
                 f"Ignored {len(self._roster.unknown_presences)} presences of players who are in "
                 "neither lineup."
             )
-        ordered = sorted(entries, key=lambda entry: entry.event.event_timestamp)
-        # An assist comes before its goal, but it takes the scorer to tell who assisted.
-        for entry in sorted(ordered, key=self._is_never_the_scorers):
+        for entry in sorted(entries, key=self._order):
             decision = self._decide(entry, report)
             _apply(entry, decision)
             self._record(entry, decision)
         return report
+
+    def _order(self, entry: DraftEntry) -> tuple[bool, datetime]:
+        """Return the sort key of an event.
+
+        An assist comes before its goal, but it takes the scorer to tell who assisted.
+        """
+        return self._is_never_the_scorers(entry), entry.event.event_timestamp
 
     def _is_never_the_scorers(self, entry: DraftEntry) -> bool:
         return entry.event.event_definition_id in self._profile.scorer_distinct_event_ids
@@ -465,7 +471,8 @@ def _candidate(player: LineupEntry, score: float, reason: str) -> CandidateLineu
 
 def _narrowed(context: AnalysisContext, players: Sequence[LineupEntry]) -> AnalysisContext:
     """Return the view of a team whose lineup is only the given players."""
-    return replace(context, snapshot=context.snapshot.model_copy(update={"lineup": list(players)}))
+    snapshot = context.snapshot.model_copy(update={"lineup": list(players)})
+    return AnalysisContext(snapshot, context.profile, context.event_catalog, context.hints)
 
 
 def read_caps(

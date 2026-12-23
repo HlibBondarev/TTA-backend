@@ -51,13 +51,12 @@ class MatchPeriods:
 
 def _period_spans(segment_map: StudioSegmentMap) -> Iterator[PeriodSpan]:
     for period_number, group in groupby(segment_map.segments, key=lambda s: s.period_number):
-        first, *others = group
-        last = others[-1] if others else first
+        segments = list(group)
         yield PeriodSpan(
             period_number=period_number,
-            start_sec=first.stitched_start_sec,
-            end_sec=last.stitched_end_sec,
-            joins_sec=tuple(segment.stitched_start_sec for segment in others),
+            start_sec=segments[0].stitched_start_sec,
+            end_sec=segments[-1].stitched_end_sec,
+            joins_sec=tuple(segment.stitched_start_sec for segment in segments[1:]),
         )
 
 
