@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import threading
 import time
 from collections.abc import Callable, Iterator
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -32,10 +34,16 @@ from video_analyzer.studio.project_models import (
 logger = logging.getLogger(__name__)
 
 PROJECT_FILENAME = "studio_project.json"
-REVIEW_VIDEO_FILENAME = "match_review_1080p.mp4"
+_REVIEW_VIDEO_STEM = "match_review_1080p"
+REVIEW_VIDEO_FILENAME = f"{_REVIEW_VIDEO_STEM}.mp4"
 STITCH_TMP_DIRNAME = "_stitch_tmp"
 INTERRUPTED_STITCH_MESSAGE = "Stitch was interrupted by a service restart; start stitch again."
 _DELETED_DIR_PREFIX = ".deleted-"
+_OWN_NAMES = frozenset({PROJECT_FILENAME, REVIEW_VIDEO_FILENAME, STITCH_TMP_DIRNAME})
+_UNIQUE_PART = "[0-9a-f]{32}"
+_TEMP_PROJECT_PATTERN = re.compile(rf"\.{re.escape(PROJECT_FILENAME)}\.{_UNIQUE_PART}\.tmp")
+# The name of a new review video until it has replaced the old one.
+_UNIQUE_REVIEW_PATTERN = re.compile(rf"{_REVIEW_VIDEO_STEM}\.{_UNIQUE_PART}\.mp4")
 # On Windows an antivirus or indexer can hold a file for a moment and block its replacement.
 _REPLACE_ATTEMPTS = 10
 _REPLACE_RETRY_SEC = 0.05
@@ -144,11 +152,60 @@ class StudioProjectStore:
         """
         return self.update(project_id, lambda project: _apply_patch(project, patch))
 
+    def publish_review(self, project_id: UUID, video: Path, change: ProjectChange) -> None:
+        """Make ``video`` the review video and save the stitch state that describes it.
+
+        The new video first gets a unique name. The project file names the video in use, so saving
+        it switches the video and its segment map in one step. Whatever fails before that step
+        leaves the old pair in use.
+
+        Args:
+            project_id: Project that was stitched.
+            video: Finished video on the drive of the project; it is moved.
+            change: Returns the project with the new stitch state.
+
+        Raises:
+            OSError: The video cannot be moved.
+            StudioProjectNotFoundError: The project does not exist.
+            StudioProjectStorageError: The project cannot be read or written.
+        """
+        name = f"{_REVIEW_VIDEO_STEM}.{uuid4().hex}.mp4"
+        with self._lock:
+            new_video = self._own_path(project_id, name)
+            _replace_with_retry(video, new_video)
+            try:
+                project = self.update(
+                    project_id,
+                    lambda current: change(current).with_stitch(review_video_filename=name),
+                )
+            except StudioError:
+                with suppress(OSError):
+                    new_video.unlink()
+                raise
+            self._tidy_review(project)
+
+    def review_video(self, project: StudioProject) -> Path | None:
+        """Return the file of the review video, or ``None`` when the project has none.
+
+        Raises:
+            StudioProjectStorageError: The file is a link.
+        """
+        name = project.stitch_state.review_video_filename
+        if name is None:
+            return None
+        # The video has the usual name already if only that could not be saved after renaming it.
+        for candidate in (name, REVIEW_VIDEO_FILENAME):
+            path = self._own_path(project.project_id, candidate)
+            if path.is_file():
+                return path
+        return None
+
     def delete(self, project_id: UUID) -> None:
         """Delete a project with its review video; source clips are never touched.
 
         Raises:
-            StudioProjectBusyError: The project is being stitched or one of its files is open.
+            StudioProjectBusyError: The project is being stitched, one of its files is open, or
+                somebody stored other files, such as source clips, in its folder.
             StudioProjectNotFoundError: The project does not exist.
         """
         with self._lock:
@@ -158,10 +215,12 @@ class StudioProjectStore:
                 is_stitching = False  # An unreadable project must still be deletable.
             if is_stitching:
                 raise StudioProjectBusyError("The project is being stitched; cancel that first.")
+            directory = self.project_dir(project_id)
+            _require_only_own_files(directory)
             # Renaming is all or nothing, so an open file can never leave half a project behind.
             trash = self._root / f"{_DELETED_DIR_PREFIX}{uuid4().hex}"
             try:
-                os.replace(self.project_dir(project_id), trash)
+                os.replace(directory, trash)
             except PermissionError as exc:
                 raise StudioProjectBusyError(
                     "A file of the project is in use, e.g. by a video player. Close it and retry."
@@ -179,9 +238,27 @@ class StudioProjectStore:
             raise _not_found(project_id)
         return directory
 
-    def review_video_path(self, project_id: UUID) -> Path:
-        """Return where the stitched review video of a project is stored."""
-        return self.project_dir(project_id) / REVIEW_VIDEO_FILENAME
+    def stitch_tmp_dir(self, project_id: UUID) -> Path:
+        """Return the folder for the temp files of a stitch, which may not exist yet.
+
+        Raises:
+            StudioProjectStorageError: The folder is a link.
+        """
+        return self._own_path(project_id, STITCH_TMP_DIRNAME)
+
+    def _own_path(self, project_id: UUID, name: str) -> Path:
+        """Return a file or folder directly inside a project folder.
+
+        Raises:
+            StudioProjectStorageError: It is a link; following it could change foreign files.
+        """
+        directory = self.project_dir(project_id)
+        path = directory / name
+        if path.resolve() != path or path.parent != directory:
+            raise StudioProjectStorageError(
+                f"'{name}' of project '{project_id}' is a link or lies outside its folder."
+            )
+        return path
 
     def recover_interrupted_stitch(self, project_id: UUID) -> StudioProject:
         """Mark a stitch that no process works on any more as failed and drop its temp files."""
@@ -197,9 +274,44 @@ class StudioProjectStore:
             shutil.rmtree(leftover, ignore_errors=True)
         for project_id in self._project_ids():
             try:
-                self.recover_interrupted_stitch(project_id)
+                self._tidy_review(self.recover_interrupted_stitch(project_id))
             except StudioError as exc:
                 logger.warning("Studio project %s was not recovered: %s", project_id, exc)
+
+    def _tidy_review(self, project: StudioProject) -> None:
+        """Give the review video its usual name and delete the videos that it replaced.
+
+        This is only housekeeping: problems are logged, and the next stitch or start tries again.
+        """
+        try:
+            name = self._rename_review(project)
+            for entry in self.project_dir(project.project_id).iterdir():
+                if entry.name != name and _UNIQUE_REVIEW_PATTERN.fullmatch(entry.name):
+                    entry.unlink()
+        except (OSError, StudioError) as exc:
+            logger.warning(
+                "Old review videos of Studio project %s are still there: %s",
+                project.project_id,
+                exc,
+            )
+
+    def _rename_review(self, project: StudioProject) -> str | None:
+        """Try to give the review video its usual name; return the name that it has now."""
+        name = project.stitch_state.review_video_filename
+        if name is None or name == REVIEW_VIDEO_FILENAME:
+            return name
+        source = self._own_path(project.project_id, name)
+        try:
+            # The file is missing if the service stopped right after renaming it.
+            with suppress(FileNotFoundError):
+                _replace_with_retry(source, source.with_name(REVIEW_VIDEO_FILENAME))
+        except PermissionError:
+            return name  # On Windows a player still has the old video open.
+        self.update(
+            project.project_id,
+            lambda current: current.with_stitch(review_video_filename=REVIEW_VIDEO_FILENAME),
+        )
+        return REVIEW_VIDEO_FILENAME
 
     def _project_ids(self) -> Iterator[UUID]:
         """Yield the ids of all project folders; anything else in the root folder is ignored."""
@@ -214,7 +326,7 @@ class StudioProjectStore:
                 yield project_id
 
     def _load(self, project_id: UUID) -> StudioProject:
-        path = self.project_dir(project_id) / PROJECT_FILENAME
+        path = self._own_path(project_id, PROJECT_FILENAME)
         try:
             project = StudioProject.model_validate_json(path.read_bytes())
         except FileNotFoundError:
@@ -238,7 +350,7 @@ class StudioProjectStore:
         document = project.model_dump_json(by_alias=True, indent=2).encode("utf-8")
         try:
             directory.mkdir(parents=True, exist_ok=True)
-            _write_atomically(directory / PROJECT_FILENAME, document)
+            _write_atomically(self._own_path(project.project_id, PROJECT_FILENAME), document)
         except OSError as exc:
             raise StudioProjectStorageError(
                 f"Project '{project.project_id}' cannot be saved: {exc.strerror}."
@@ -246,21 +358,30 @@ class StudioProjectStore:
 
 
 def mark_stitch_interrupted(project: StudioProject) -> StudioProject:
-    """Fail the active stitch of a process that stopped.
-
-    An older review video stays available but counts as stale: the process may have stopped right
-    after replacing it.
-    """
+    """Fail the active stitch of a process that stopped; an older review video stays available."""
     return project.with_stitch(
-        status="failed",
-        stage="failed",
-        error_message=INTERRUPTED_STITCH_MESSAGE,
-        is_stale=project.stitch_state.segment_map is not None,
+        status="failed", stage="failed", error_message=INTERRUPTED_STITCH_MESSAGE
     )
 
 
 def _not_found(project_id: UUID) -> StudioProjectNotFoundError:
     return StudioProjectNotFoundError(f"Studio project '{project_id}' was not found.")
+
+
+def _is_own_name(name: str) -> bool:
+    """Whether the service itself creates files or folders of this name in a project folder."""
+    patterns = (_TEMP_PROJECT_PATTERN, _UNIQUE_REVIEW_PATTERN)
+    return name in _OWN_NAMES or any(pattern.fullmatch(name) for pattern in patterns)
+
+
+def _require_only_own_files(directory: Path) -> None:
+    """Refuse to delete a folder in which somebody stored other files, maybe the only copy."""
+    foreign = [entry.name for entry in directory.iterdir() if not _is_own_name(entry.name)]
+    if foreign:
+        raise StudioProjectBusyError(
+            f"The project folder also contains other files: {', '.join(sorted(foreign))}. "
+            "Move them away and retry."
+        )
 
 
 def _write_atomically(path: Path, data: bytes) -> None:
@@ -291,7 +412,7 @@ def _apply_patch(project: StudioProject, patch: StudioProjectPatchRequest) -> St
     changes_clips = "period_clips" in changes
     if changes_clips and project.stitch_state.is_active:
         raise StudioProjectBusyError("periodClips cannot change while the project is stitched.")
-    if "mode" in changes:
+    if changes.get("mode", project.mode) != project.mode:
         # The stored side belongs to the old mode.
         changes.setdefault("single_team_side", None)
     current = {name: getattr(project, name) for name in StudioProject.model_fields}

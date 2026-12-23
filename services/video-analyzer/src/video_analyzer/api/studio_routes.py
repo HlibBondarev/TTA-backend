@@ -18,6 +18,7 @@ from pydantic.alias_generators import to_camel
 
 from video_analyzer.studio.errors import (
     StudioError,
+    StudioLoupeBusyError,
     StudioNoClipsError,
     StudioProjectBusyError,
     StudioProjectNotFoundError,
@@ -77,6 +78,7 @@ _STATUS_BY_ERROR: dict[type[StudioError], int] = {
     StudioProjectNotFoundError: status.HTTP_404_NOT_FOUND,
     StudioReviewNotReadyError: status.HTTP_404_NOT_FOUND,
     StudioProjectBusyError: status.HTTP_409_CONFLICT,
+    StudioLoupeBusyError: status.HTTP_503_SERVICE_UNAVAILABLE,
 }
 
 _Responses = dict[int | str, dict[str, Any]]
@@ -185,7 +187,12 @@ def build_studio_project_router(services: StudioServices) -> APIRouter:
     @router.delete(
         PROJECT_PATH,
         status_code=status.HTTP_204_NO_CONTENT,
-        responses={**_NOT_FOUND, **_STITCHING},
+        responses={
+            **_NOT_FOUND,
+            status.HTTP_409_CONFLICT: {
+                "description": "The project is stitched or in use, or its folder has other files."
+            },
+        },
     )
     def delete_project(project_id: UUID) -> None:
         """Delete a project and its review video; the source clips stay."""
@@ -210,7 +217,13 @@ def build_studio_project_router(services: StudioServices) -> APIRouter:
     @router.delete(
         STITCH_PATH,
         status_code=status.HTTP_204_NO_CONTENT,
-        responses={**_NOT_FOUND, **_STORAGE_FAILED},
+        responses={
+            **_NOT_FOUND,
+            status.HTTP_409_CONFLICT: {
+                "description": "Another process stitches the project, or the stitch is stopping."
+            },
+            **_STORAGE_FAILED,
+        },
     )
     def cancel_stitch(project_id: UUID) -> None:
         """Cancel the stitch of a project; does nothing when none is active."""
@@ -265,6 +278,7 @@ def build_studio_media_router(services: StudioServices) -> APIRouter:
                 "description": "Unknown project, no review video or a missing source clip."
             },
             status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "The frame is not decodable."},
+            status.HTTP_503_SERVICE_UNAVAILABLE: {"description": "Too many crops at once."},
             **_MEDIA_UNAUTHORIZED,
         },
     )
@@ -289,9 +303,8 @@ def build_studio_media_router(services: StudioServices) -> APIRouter:
 
 
 def _review_video_path(store: StudioProjectStore, project_id: UUID) -> Path:
-    project = store.get(project_id)
-    path = store.review_video_path(project_id)
-    if project.stitch_state.review_video_filename is None or not path.is_file():
+    path = store.review_video(store.get(project_id))
+    if path is None:
         raise _review_not_ready(project_id)
     return path
 

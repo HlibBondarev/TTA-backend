@@ -157,6 +157,7 @@ class StudioStitchState(CamelCaseModel):
     error_message: str | None = None
     started_at: datetime | None = None
     completed_at: datetime | None = None
+    # ``match_review_1080p.mp4``, or a unique name while a player keeps the previous video open.
     review_video_filename: str | None = None
     review_video_probe: StudioClipProbe | None = None
     segment_map: StudioSegmentMap | None = None

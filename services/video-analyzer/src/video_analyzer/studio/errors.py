@@ -12,7 +12,7 @@ class StudioProjectNotFoundError(StudioError):
 
 
 class StudioProjectBusyError(StudioError):
-    """The operation conflicts with a running stitch or with an open project file."""
+    """The operation conflicts with a running stitch or with a file in the project folder."""
 
 
 class StudioProjectStorageError(StudioError):
@@ -33,6 +33,10 @@ class StudioReviewNotReadyError(StudioError):
 
 class StudioTimeRangeError(StudioError, ValueError):
     """A time lies outside the stitched review video."""
+
+
+class StudioLoupeBusyError(StudioError):
+    """Too many native crops are requested at once."""
 
 
 class StudioCropError(StudioError):

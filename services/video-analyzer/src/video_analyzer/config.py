@@ -453,16 +453,22 @@ def normalize_origin(raw_origin: str) -> str:
 def normalize_browser_origin(raw_origin: str) -> str:
     """Validate an origin and write it exactly as browsers send it in the ``Origin`` header.
 
-    CORS compares that header as plain text, and browsers leave out the default port of the scheme.
+    CORS compares that header as plain text. Browsers leave out the default port of the scheme,
+    shorten IPv6 addresses and write international names in ASCII.
 
     Raises:
         ValueError: The origin is malformed or contains a wildcard.
     """
     if _ORIGIN_WILDCARD in raw_origin:
         raise ValueError("Wildcard origins are not allowed; list every browser origin explicitly.")
-    origin = normalize_origin(raw_origin)
-    default_port = _DEFAULT_PORT_BY_SCHEME[urlsplit(origin).scheme]
-    return origin.removesuffix(f":{default_port}")
+    origin = urlsplit(normalize_origin(raw_origin))
+    hostname = origin.hostname or ""
+    if ":" in hostname:
+        host = f"[{ipaddress.ip_address(hostname).compressed}]"
+    else:
+        host = hostname.encode("idna").decode("ascii")
+    is_default_port = origin.port == _DEFAULT_PORT_BY_SCHEME[origin.scheme]
+    return f"{origin.scheme}://{host}" + ("" if is_default_port else f":{origin.port}")
 
 
 def extract_origin(url: str) -> str:

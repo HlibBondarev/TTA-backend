@@ -28,8 +28,13 @@ from tests.studio_support import (
 )
 from video_analyzer import cli_studio
 from video_analyzer.cli import main as cli_main
-from video_analyzer.studio.project_models import StudioProject
-from video_analyzer.studio.project_store import REVIEW_VIDEO_FILENAME, StudioProjectStore
+from video_analyzer.studio.errors import StudioProjectStorageError
+from video_analyzer.studio.project_models import StudioProject, StudioProjectPatchRequest
+from video_analyzer.studio.project_store import (
+    REVIEW_VIDEO_FILENAME,
+    ProjectChange,
+    StudioProjectStore,
+)
 
 PROJECT_ID = UUID("11111111-2222-4333-8444-555555555555")
 
@@ -93,11 +98,12 @@ def test_stitch_creates_a_project_and_prints_the_segment_map(
     assert exit_code == 0
     lines = capsys.readouterr().out.splitlines()
     (summary,) = store.list_summaries()
-    review_video = store.review_video_path(summary.project_id)
+    review_video = store.review_video(store.get(summary.project_id))
     start = lines.index(f"projectId: {summary.project_id}")
     assert lines[start + 1] == f"reviewVideoPath: {review_video}"
     assert lines[start + 2] == "Review video: 1920x1080, 30 fps, 1:21.500"
-    rows = [re.split(r"\s+", line.strip()) for line in lines[start + 5 :]]
+    # The temp folder of the test may contain spaces.
+    rows = [re.split(r"\s+", line.strip(), maxsplit=6) for line in lines[start + 5 :]]
     full_frame = "0.000,0.000,1.000,1.000"
     footage = workspace.resolve() / "кліпи"
     assert rows == [
@@ -106,7 +112,7 @@ def test_stitch_creates_a_project_and_prints_the_segment_map(
         ["2", "3", "2", "1:11.500", "1:21.500", full_frame, str(footage / "3-період(ч-2).MOV")],
     ]
     assert "[100%] completed" in lines
-    assert review_video.is_file()
+    assert review_video is not None
 
 
 def test_existing_project_is_updated_without_a_new_snapshot(
@@ -202,6 +208,27 @@ def test_failed_stitch_exits_with_1(
     assert "moov atom not found" in capsys.readouterr().err
 
 
+def test_stitch_whose_end_cannot_be_saved_exits_with_1(
+    ffmpeg: FakeFFmpeg,
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source_file(workspace, "a.MOV")
+    real_update = StudioProjectStore.update
+
+    def update(store: StudioProjectStore, project_id: UUID, change: ProjectChange) -> StudioProject:
+        if ffmpeg.transcodes:
+            raise StudioProjectStorageError("The drive was unplugged.")
+        return real_update(store, project_id, change)
+
+    monkeypatch.setattr(StudioProjectStore, "update", update)
+
+    assert _stitch("--snapshot", "snapshot.json", "--clip", "1=a.MOV") == 1
+
+    assert "that could not be saved" in capsys.readouterr().err
+
+
 def test_ctrl_c_cancels_the_stitch(
     ffmpeg: FakeFFmpeg,
     workspace: Path,
@@ -241,7 +268,7 @@ def stitched(workspace: Path, store: StudioProjectStore) -> StudioProject:
     segment_map = make_segment_map(
         make_segment(first, 0.0, 20.0), make_segment(last, 20.0, 30.0, 1)
     )
-    store.review_video_path(PROJECT_ID).write_bytes(b"review")
+    (store.project_dir(PROJECT_ID) / REVIEW_VIDEO_FILENAME).write_bytes(b"review")
     return store.update(
         PROJECT_ID,
         lambda project: project.with_stitch(status="completed", segment_map=segment_map),
@@ -325,7 +352,25 @@ def test_unusable_crop_input_exits_with_2_and_changes_nothing(
     assert message in capsys.readouterr().err
     assert ffmpeg.crops == []
     assert (workspace / "4-період.MOV").read_bytes() == b"source footage"
-    assert store.review_video_path(PROJECT_ID).read_bytes() == b"review"
+    assert (store.project_dir(PROJECT_ID) / REVIEW_VIDEO_FILENAME).read_bytes() == b"review"
+
+
+def test_crop_never_overwrites_a_clip_that_is_not_stitched_yet(
+    ffmpeg: FakeFFmpeg,
+    workspace: Path,
+    store: StudioProjectStore,
+    stitched: StudioProject,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    new_clip = source_file(workspace, "2-період.MOV")
+    patch = StudioProjectPatchRequest(period_clips=[make_clip(new_clip, 2)])
+    store.patch(stitched.project_id, patch)
+
+    # Neither the new clip nor the clips of the old review video.
+    for name in ("2-період.MOV", "4-період.MOV"):
+        assert _crop("--time-sec", "0", "--out", name) == 2
+        assert "must not overwrite a source clip" in capsys.readouterr().err
+        assert (workspace / name).read_bytes() == b"source footage"
 
 
 def test_crop_needs_a_stitched_project(

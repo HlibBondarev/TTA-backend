@@ -9,7 +9,8 @@ description = "Hybrid two-pass post-match video analysis microservice for TTA Wa
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
 dependencies = [
-    "fastapi>=0.115.0",
+    # The first version that requires a Starlette with Range support for files.
+    "fastapi>=0.115.3",
     # FastAPI's native telemetry calls opentelemetry._logs.get_logger() positionally; the
     # opentelemetry-api 1.46.0 deprecation shim rejects that and fails every request.
     "opentelemetry-api<1.46",

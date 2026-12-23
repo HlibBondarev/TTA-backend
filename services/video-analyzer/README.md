@@ -177,9 +177,9 @@ A Match Studio project lives on the local disk of the service: the match snapsho
 | `GET /v1/studio/projects` | Short summaries, the latest change first. |
 | `GET /v1/studio/projects/{projectId}` | The whole project, including `stitchState` with the progress and the `segmentMap`. |
 | `PATCH /v1/studio/projects/{projectId}` | Changes only the fields in the body; `null` clears `protocol`, `notes` and `singleTeamSide`. `409` for `periodClips` during a stitch. |
-| `DELETE /v1/studio/projects/{projectId}` | `204`. Deletes the project and its review video, never the source clips. `409` during a stitch, or while a player keeps the video open (Windows). |
+| `DELETE /v1/studio/projects/{projectId}` | `204`. Deletes the project and its review video, never the source clips. `409` during a stitch, while a player keeps the video open (Windows), or if somebody stored other files in the project folder. |
 | `POST /v1/studio/projects/{projectId}/stitch` | `202`. `400` without clips or with a missing source file, `409` during a stitch. |
-| `DELETE /v1/studio/projects/{projectId}/stitch` | `204`. Cancels the stitch, if there is one. |
+| `DELETE /v1/studio/projects/{projectId}/stitch` | `204`. Cancels the stitch, if there is one. `409` if the stitch was started with `studio-stitch`: stop it there. |
 | `POST /v1/studio/projects/{projectId}/media-token` | `token` and `expiresAt` for the two media endpoints below. |
 | `GET /v1/studio/projects/{projectId}/review-video` | The MP4 file, with `Range` support (`206`, `416`). `404` before the first stitch. |
 | `GET /v1/studio/projects/{projectId}/native-crop` | A JPEG or PNG crop of the original frame. |
@@ -207,7 +207,8 @@ Every endpoint needs the `X-Internal-Api-Key` header. `<video>` and `<img>` cann
 - `segmentMap` lists where each clip starts and ends in the review video, and `contentBoxNormalized` where it lies between the black bars.
 - One stitch runs at a time, other projects wait in the queue. A 4K60 HDR clip takes about 1.5 times its own length on a laptop with Intel graphics.
 - The review video of a 50-minute match takes about 8-20 GB, depending on the footage. Stitching needs about twice as much free space while it runs.
-- The old review video stays playable until the new one is complete, and also after a failed or cancelled stitch. `isStale` tells that the clips have changed since. On Windows the stage `waiting_for_player_to_close` means that a player still has the old video open.
+- The old review video stays playable until the new one is complete, and also after a failed or cancelled stitch. `isStale` tells that the clips have changed since.
+- On Windows a video player can keep the old file open. The new video is used anyway. It has a unique name (`reviewVideoFilename`) until the next stitch or start of the service, which also deletes the old file.
 - A stitch interrupted by a restart is reported as `failed` and has to be started again.
 
 **Native crop (Loupe)**
@@ -219,7 +220,7 @@ Every endpoint needs the `X-Internal-Api-Key` header. `<video>` and `<img>` cann
 | `maxOutputSize` | Longest side of the image, 64-2048, default `1024`. Smaller crops keep their native pixels. |
 | `format`, `quality` | `jpeg` (default) or `png`; JPEG quality 50-100, default `92`. |
 
-The headers `X-Studio-Source-Offset-Sec`, `X-Studio-Period-Number` and `X-Studio-Native-Crop-Rect` (`x,y,width,height` in source pixels) tell where the crop comes from. Status codes: `400` time after the end of the video, `404` no review video or the source clip is not on disk, `500` the frame cannot be decoded.
+The headers `X-Studio-Source-Offset-Sec`, `X-Studio-Period-Number` and `X-Studio-Native-Crop-Rect` (`x,y,width,height` in source pixels) tell where the crop comes from. Status codes: `400` time after the end of the video, `404` no review video or the source clip is not on disk, `500` the frame cannot be decoded, `503` too many crops at once.
 
 Each crop decodes the source clip, which takes 1-2 seconds for 4K60 HDR on the same laptop. Request it when the video is paused, not during playback.
 
@@ -246,7 +247,7 @@ tta-video-analyzer studio-stitch --snapshot .\studio_snapshot.json `
 tta-video-analyzer studio-crop --project-id "<projectId>" --time-sec 754.2 --box 0.4,0.4,0.2,0.2 --out .\crop.png
 ```
 
-`studio-stitch` also takes `--match-id` with `--api-base-url` instead of `--snapshot`, and `--protocol-json` for a `parse-protocol` result. With the `--project-id` of an existing project it applies the given arguments to that project and stitches it again. The CLI can work next to a running server, but not on a project that the server is stitching. Exit codes: `0` success, `1` the stitch or the crop failed, `2` unusable input.
+`studio-stitch` also takes `--match-id` with `--api-base-url` instead of `--snapshot`, and `--protocol-json` for a `parse-protocol` result. With the `--project-id` of an existing project it applies the given arguments to that project and stitches it again. The CLI can work next to a running server, but not on a project that the server is stitching. Do not start the server while `studio-stitch` runs: a starting server marks all unfinished stitches in the folder as interrupted. Exit codes: `0` success, `1` the stitch or the crop failed, `2` unusable input.
 
 ---
 

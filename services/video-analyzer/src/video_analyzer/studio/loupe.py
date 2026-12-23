@@ -14,7 +14,11 @@ from pydantic import Field
 
 from video_analyzer.media.ffmpeg_client import FFmpegClient, PixelRect
 from video_analyzer.schemas.draft import CamelCaseModel
-from video_analyzer.studio.errors import StudioCropError, StudioSourceMissingError
+from video_analyzer.studio.errors import (
+    StudioCropError,
+    StudioLoupeBusyError,
+    StudioSourceMissingError,
+)
 from video_analyzer.studio.geometry import downscaled_size, native_crop_rect
 from video_analyzer.studio.project_models import StudioSegmentEntry, StudioSegmentMap
 
@@ -22,6 +26,10 @@ CropImageFormat = Literal["jpeg", "png"]
 _FILE_EXTENSIONS: dict[CropImageFormat, str] = {"jpeg": ".jpg", "png": ".png"}
 
 DEFAULT_MAX_CROPS_AT_ONCE = 2
+# A waiting crop occupies a request thread, and the health check and the analysis endpoints need
+# the same threads. Browsers open at most six HTTP/1.1 connections per server, so one viewer does
+# not reach this limit.
+MAX_WAITING_CROPS = 8
 # Players may report a duration that the container rounded up a little past the last frame.
 _END_TOLERANCE_SEC = 0.1
 # Hides floating-point noise when a time is converted to a frame number.
@@ -67,10 +75,12 @@ class StudioLoupe:
 
         Args:
             ffmpeg: Client that decodes the source clips.
-            max_crops_at_once: Further requests wait. Every 4K HEVC decoder needs over 1 GB of RAM.
+            max_crops_at_once: A few further requests wait, the rest is refused. Every 4K HEVC
+                decoder needs over 1 GB of RAM.
         """
         self._ffmpeg = ffmpeg
         self._slots = threading.BoundedSemaphore(max_crops_at_once)
+        self._places = threading.BoundedSemaphore(max_crops_at_once + MAX_WAITING_CROPS)
 
     def crop(self, segment_map: StudioSegmentMap, request: StudioCropRequest) -> NativeCrop:
         """Return the requested region of the source frame that the review video shows.
@@ -79,9 +89,18 @@ class StudioLoupe:
 
         Raises:
             StudioCropError: The frame could not be decoded or encoded.
+            StudioLoupeBusyError: Too many crops are waiting already.
             StudioSourceMissingError: The source clip is not on disk.
             StudioTimeRangeError: The time is after the end of the review video.
         """
+        if not self._places.acquire(blocking=False):
+            raise StudioLoupeBusyError("Too many native crops at once; retry in a moment.")
+        try:
+            return self._crop(segment_map, request)
+        finally:
+            self._places.release()
+
+    def _crop(self, segment_map: StudioSegmentMap, request: StudioCropRequest) -> NativeCrop:
         segment, offset_sec = segment_map.resolve(_within_duration(request, segment_map))
         source_path = Path(segment.source_path)
         if not source_path.is_file():

@@ -7,15 +7,14 @@ The segments are then joined without re-encoding, and their measured durations b
 
 from __future__ import annotations
 
-import os
 import shutil
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from video_analyzer.media.ffmpeg_client import (
-    FFmpegCancelledError,
     FFmpegClient,
     ReviewSegmentLayout,
     VideoProbeResult,
@@ -28,22 +27,17 @@ from video_analyzer.studio.project_models import (
     StudioSegmentEntry,
     StudioSegmentMap,
 )
-from video_analyzer.studio.project_store import REVIEW_VIDEO_FILENAME, STITCH_TMP_DIRNAME
 
 MAX_REVIEW_FPS = 30.0
 
 STAGE_PROBING = "probing"
 STAGE_TRANSCODING = "transcoding"
 STAGE_JOINING = "joining"
-# Windows cannot replace a file that a video player still reads.
-STAGE_WAITING_FOR_PLAYER = "waiting_for_player_to_close"
 
 _PROBING_PERCENT = 1
 _TRANSCODING_START_PERCENT = 5
 _TRANSCODING_END_PERCENT = 90
 _JOINING_PERCENT = 92
-_PUBLISHING_PERCENT = 98
-_PUBLISH_RETRY_SEC = 0.5
 _FPS_DECIMALS = 3
 _TIME_DECIMALS = 6
 _CONCAT_LIST_FILENAME = "concat_list.txt"
@@ -57,8 +51,9 @@ ProbedCallback = Callable[[list[StudioPeriodClip]], None]
 
 @dataclass(frozen=True, slots=True)
 class StitchResult:
-    """What a finished stitch produced."""
+    """What a finished stitch produced; ``video`` is a temp file that has to be moved away."""
 
+    video: Path
     segment_map: StudioSegmentMap
     review_video_probe: StudioClipProbe
 
@@ -111,27 +106,30 @@ def plan_review_layouts(probes: Sequence[VideoProbeResult]) -> list[ReviewSegmen
 
 
 class StudioStitcher:
-    """Produces ``match_review_1080p.mp4`` and its segment map in a project folder."""
+    """Produces review videos together with their segment maps."""
 
     def __init__(self, ffmpeg: FFmpegClient) -> None:
         self._ffmpeg = ffmpeg
 
+    @contextmanager
     def stitch(
         self,
         clips: Sequence[StudioPeriodClip],
-        project_dir: Path,
+        tmp_dir: Path,
         *,
         on_probed: ProbedCallback,
         on_progress: ProgressCallback,
         cancel_event: threading.Event,
-    ) -> StitchResult:
-        """Stitch the clips in the given order and atomically replace the review video.
+    ) -> Iterator[StitchResult]:
+        """Stitch the clips in the given order; the video exists only inside the ``with`` block.
 
-        An existing review video stays untouched unless the new one is complete and readable.
+        The block receives a complete and readable video and moves it to its destination. All
+        temp files are removed afterwards, also when anything fails.
 
         Args:
             clips: Clips in match order.
-            project_dir: Existing folder that receives the review video and the temp files.
+            tmp_dir: Folder for the temp files, on the drive of the destination. It is created
+                here; leftovers of an earlier stitch in it are removed.
             on_probed: Called once, before the first transcode.
             on_progress: Called whenever the stage or the progress changes.
             cancel_event: Stops the stitch as soon as it is set.
@@ -147,19 +145,17 @@ class StudioStitcher:
         on_progress(STAGE_PROBING, _PROBING_PERCENT)
         sources = self._probe_sources(clips, cancel_event)
         on_probed([_with_probe(source.clip, source.probe) for source in sources])
-        tmp_dir = project_dir / STITCH_TMP_DIRNAME
         shutil.rmtree(tmp_dir, ignore_errors=True)
         tmp_dir.mkdir(exist_ok=True)
         try:
             segments = self._transcode_all(sources, tmp_dir, on_progress, cancel_event)
             on_progress(STAGE_JOINING, _JOINING_PERCENT)
-            joined = self._join(segments, tmp_dir, cancel_event)
-            # Probed before it is published: an unreadable file must not replace a good video.
-            review_probe = _clip_probe(self._ffmpeg.probe(joined, cancel_event))
-            _publish(joined, project_dir / REVIEW_VIDEO_FILENAME, on_progress, cancel_event)
+            video = self._join(segments, tmp_dir, cancel_event)
+            # An unreadable file must not replace a good review video, so it is probed first.
+            review_probe = _clip_probe(self._ffmpeg.probe(video, cancel_event))
+            yield StitchResult(video, _build_segment_map(sources, segments), review_probe)
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
-        return StitchResult(_build_segment_map(sources, segments), review_probe)
 
     def _probe_sources(
         self, clips: Sequence[StudioPeriodClip], cancel_event: threading.Event
@@ -222,32 +218,6 @@ def _concat_list(segments: Sequence[_Segment]) -> str:
     return "".join(
         f"file '{segment.path.name}'\nduration {segment.duration_sec:.6f}\n" for segment in segments
     )
-
-
-def _publish(
-    source: Path,
-    destination: Path,
-    on_progress: ProgressCallback,
-    cancel_event: threading.Event,
-) -> None:
-    """Move the finished video into place, waiting while a player still reads the old one."""
-    if _try_replace(source, destination):
-        return
-    on_progress(STAGE_WAITING_FOR_PLAYER, _PUBLISHING_PERCENT)
-    while not _try_replace(source, destination):
-        if cancel_event.wait(_PUBLISH_RETRY_SEC):
-            raise FFmpegCancelledError("Stitch cancelled while the old review video was in use.")
-
-
-def _try_replace(source: Path, destination: Path) -> bool:
-    """Replace the file; return ``False`` while another program keeps the old one open."""
-    try:
-        os.replace(source, destination)
-    except PermissionError:
-        if not destination.exists():
-            raise
-        return False
-    return True
 
 
 def _clip_probe(probe: VideoProbeResult) -> StudioClipProbe:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
@@ -14,11 +15,11 @@ from video_analyzer.media.ffmpeg_client import FFmpegCancelledError
 from video_analyzer.studio.errors import (
     StudioError,
     StudioProjectBusyError,
+    StudioProjectNotFoundError,
     StudioProjectStorageError,
 )
 from video_analyzer.studio.project_models import StudioPeriodClip, StudioProject
 from video_analyzer.studio.project_store import (
-    REVIEW_VIDEO_FILENAME,
     ProjectChange,
     StudioProjectStore,
     mark_stitch_interrupted,
@@ -36,7 +37,9 @@ _CANCEL_WAIT_SEC = 10.0
 class _StitchJob:
     future: Future[None] = field(default_factory=Future)
     cancel_event: threading.Event = field(default_factory=threading.Event)
-    is_finished: bool = False
+    has_ended: bool = False
+    # How the job ended, as long as that has to be saved.
+    outcome: ProjectChange | None = None
 
 
 class StudioStitchManager:
@@ -50,7 +53,8 @@ class StudioStitchManager:
         self._store = store
         self._stitcher = stitcher
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="va-studio-stitch")
-        self._lock = threading.Lock()
+        # Always taken before the lock of the store, never the other way round.
+        self._lock = threading.RLock()
         self._jobs: dict[UUID, _StitchJob] = {}
         self._closed = False
 
@@ -64,11 +68,13 @@ class StudioStitchManager:
             StudioNoClipsError: The project has no clips.
             StudioProjectBusyError: The project is already stitched, or the service is stopping.
             StudioProjectNotFoundError: The project does not exist.
+            StudioProjectStorageError: The project cannot be read or written.
             StudioSourceMissingError: A source file does not exist.
         """
         with self._lock:
             if self._closed:
                 raise StudioProjectBusyError("The service is shutting down.")
+            self._save_outcome(project_id)
             project = self._store.update(project_id, _mark_queued)
             job = _StitchJob()
             self._jobs[project_id] = job
@@ -81,18 +87,29 @@ class StudioStitchManager:
         A project without an active stitch is left alone.
 
         Raises:
+            StudioProjectBusyError: Another process is stitching the project, or the stitch needs
+                unusually long to stop.
             StudioProjectNotFoundError: The project does not exist.
+            StudioProjectStorageError: The stitch has stopped, but that cannot be saved. The
+                project stays locked until a repeated call succeeds.
         """
-        self._store.get(project_id)
         with self._lock:
             job = self._jobs.get(project_id)
-        if job is None:
-            return
+            if job is None:
+                self._require_no_other_owner(project_id)
+                return
         job.cancel_event.set()
         if job.future.cancel():
-            self._finish(project_id, job, _mark_cancelled)
-        else:
-            wait([job.future], timeout=_CANCEL_WAIT_SEC)
+            self._end(project_id, job, _mark_cancelled)
+        elif wait([job.future], timeout=_CANCEL_WAIT_SEC).not_done:
+            raise StudioProjectBusyError("The stitch has not stopped yet; check it in a moment.")
+        self._save_outcome(project_id)
+
+    def is_running(self, project_id: UUID) -> bool:
+        """Return whether a stitch that was started here is still waiting or running."""
+        with self._lock:
+            job = self._jobs.get(project_id)
+            return job is not None and not job.has_ended
 
     def shutdown(self) -> None:
         """Stop the running stitch, drop the queued ones and mark all of them as interrupted."""
@@ -103,15 +120,22 @@ class StudioStitchManager:
             job.cancel_event.set()
         for project_id, job in jobs.items():
             if job.future.cancel():
-                self._finish(project_id, job, mark_stitch_interrupted)
+                self._end(project_id, job, mark_stitch_interrupted)
         self._executor.shutdown(wait=True)
+
+    def _require_no_other_owner(self, project_id: UUID) -> None:
+        """Do not pretend to cancel a stitch that this process cannot stop."""
+        if self._store.get(project_id).stitch_state.is_active:
+            raise StudioProjectBusyError(
+                "Another process is stitching the project, e.g. studio-stitch; stop it there."
+            )
 
     def _run(self, project_id: UUID, job: _StitchJob) -> None:
         # Whatever goes wrong, the project must not stay in an active state.
-        outcome: ProjectChange = mark_stitch_interrupted
+        outcome: ProjectChange | None = mark_stitch_interrupted
         try:
-            result = self._stitch(project_id, job.cancel_event)
-            outcome = partial(_mark_completed, result=result)
+            self._stitch(project_id, job.cancel_event)
+            outcome = None  # Saved together with the new review video.
         except FFmpegCancelledError:
             if not self._closed:
                 outcome = _mark_cancelled
@@ -119,17 +143,20 @@ class StudioStitchManager:
             logger.exception("Stitch of Studio project %s failed.", project_id)
             outcome = partial(_mark_failed, message=str(exc))
         finally:
-            self._finish(project_id, job, outcome)
+            self._end(project_id, job, outcome)
 
-    def _stitch(self, project_id: UUID, cancel_event: threading.Event) -> StitchResult:
+    def _stitch(self, project_id: UUID, cancel_event: threading.Event) -> None:
         project = self._store.update(project_id, _mark_processing)
-        return self._stitcher.stitch(
+        with self._stitcher.stitch(
             project.period_clips,
-            self._store.project_dir(project_id),
+            self._store.stitch_tmp_dir(project_id),
             on_probed=partial(self._save_probed_clips, project_id),
             on_progress=partial(self._save_progress, project_id),
             cancel_event=cancel_event,
-        )
+        ) as result:
+            self._store.publish_review(
+                project_id, result.video, partial(_mark_completed, result=result)
+            )
 
     def _save_probed_clips(self, project_id: UUID, clips: list[StudioPeriodClip]) -> None:
         # The clips cannot be patched during a stitch, so nothing newer is overwritten here.
@@ -147,23 +174,35 @@ class StudioStitchManager:
             # Progress is only informative; losing one update must not cost a long stitch.
             logger.warning("Stitch progress of project %s was not saved: %s", project_id, exc)
 
-    def _finish(self, project_id: UUID, job: _StitchJob, outcome: ProjectChange) -> None:
-        """Save the outcome of a job once and forget the job.
+    def _end(self, project_id: UUID, job: _StitchJob, outcome: ProjectChange | None) -> None:
+        """Note how a job ended, once, and save it if possible."""
+        with self._lock:
+            if job.has_ended:
+                return
+            job.has_ended, job.outcome = True, outcome
+            try:
+                self._save_outcome(project_id)
+            except StudioError:
+                logger.exception(
+                    "The end of the stitch of Studio project %s was not saved. The project stays "
+                    "locked until the stitch is cancelled or started again.",
+                    project_id,
+                )
 
-        As soon as the outcome is saved the project can be stitched again, so from then on the
-        entry in ``_jobs`` may already belong to the next job.
+    def _save_outcome(self, project_id: UUID) -> None:
+        """Save how the last job of a project ended and forget the job.
+
+        A job whose outcome cannot be saved stays known. Otherwise the project file would say
+        "processing" until the next start of the service, with no job left to cancel.
         """
         with self._lock:
-            if job.is_finished:
+            job = self._jobs.get(project_id)
+            if job is None or not job.has_ended:
                 return
-            job.is_finished = True
-        try:
-            self._store.update(project_id, outcome)
-        except StudioError:
-            logger.exception("Stitch outcome of Studio project %s was not saved.", project_id)
-        with self._lock:
-            if self._jobs.get(project_id) is job:
-                del self._jobs[project_id]
+            if job.outcome is not None:
+                with suppress(StudioProjectNotFoundError):  # Somebody removed the folder.
+                    self._store.update(project_id, job.outcome)
+            del self._jobs[project_id]
 
 
 def _mark_queued(project: StudioProject) -> StudioProject:
@@ -198,7 +237,6 @@ def _mark_completed(project: StudioProject, result: StitchResult) -> StudioProje
         stage="completed",
         progress_percent=_COMPLETE_PERCENT,
         completed_at=datetime.now(UTC),
-        review_video_filename=REVIEW_VIDEO_FILENAME,
         review_video_probe=result.review_video_probe,
         segment_map=result.segment_map,
         is_stale=False,

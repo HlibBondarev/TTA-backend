@@ -7,7 +7,20 @@ import re
 from collections.abc import Iterable
 
 _REDACTED = "[REDACTED]"
-_SENSITIVE_QUERY_RE = re.compile(r"([?&](?:api_key|token)=)[^&\s\"'<>]+", re.IGNORECASE)
+
+
+def _in_any_encoding(name: str) -> str:
+    """Return a pattern that also matches ``name`` with percent-encoded characters.
+
+    Servers decode a name before they compare it, but a logged URL stays as it was sent.
+    """
+    return "".join(f"(?:{char}|%{ord(char):02x}|%{ord(char.upper()):02x})" for char in name)
+
+
+_SENSITIVE_QUERY_RE = re.compile(
+    rf"([?&](?:{_in_any_encoding('api_key')}|{_in_any_encoding('token')})=)[^&\s\"'<>]+",
+    re.IGNORECASE,
+)
 _HTTP_CLIENT_LOGGERS = ("httpx", "httpcore")
 # Uvicorn logs the full request path of every call, including the media tokens of Match Studio.
 _ACCESS_LOGGER = "uvicorn.access"

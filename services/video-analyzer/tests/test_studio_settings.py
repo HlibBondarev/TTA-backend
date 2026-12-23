@@ -75,9 +75,12 @@ def test_origins_are_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) 
         ("https://studio.local:80", "https://studio.local:80"),
         ("http://localhost:8080", "http://localhost:8080"),
         ("http://[::1]:5173", "http://[::1]:5173"),
+        ("http://[0:0:0:0:0:0:0:1]:5173", "http://[::1]:5173"),
+        ("https://[2001:DB8:0:0::1]:443", "https://[2001:db8::1]"),
+        ("https://Матч.укр", "https://xn--80axtu.xn--j1amh"),
     ],
 )
-def test_only_the_default_port_is_left_out_of_an_origin(raw: str, sent_by_browsers: str) -> None:
+def test_origin_is_written_the_way_browsers_send_it(raw: str, sent_by_browsers: str) -> None:
     origins = _settings(studio_allowed_origins=raw).resolved_studio_allowed_origins
 
     assert origins == (sent_by_browsers,)
@@ -91,6 +94,7 @@ def test_only_the_default_port_is_left_out_of_an_origin(raw: str, sent_by_browse
         ("http://localhost:5173,*", "Wildcard origins are not allowed"),
         ("https://tta-frontend.vercel.app/studio", "must contain only scheme, host, and port"),
         ("ftp://studio.local", "scheme"),
+        ("https://studio..local", "label empty"),
         ('{"origin": "http://localhost:5173"}', "scheme"),
         (5173, "STUDIO_ALLOWED_ORIGINS"),
     ],
@@ -119,7 +123,12 @@ def test_media_token_lifetime_has_a_default_and_bounds() -> None:
         ("/review-video?token=17.abc", "/review-video?token=[REDACTED]"),
         ("/native-crop?x=0.1&token=17.a-b_c&y=1", "/native-crop?x=0.1&token=[REDACTED]&y=1"),
         ("GET 'https://api.test/?api_key=secret'", "GET 'https://api.test/?api_key=[REDACTED]'"),
-        ("/list?page_token=5&tokens=6", "/list?page_token=5&tokens=6"),
+        # Servers accept names with encoded characters as well.
+        ("/review-video?t%6Fken=17.abc", "/review-video?t%6Fken=[REDACTED]"),
+        ("/?x=1&%61pi%5fkey=secret&y=2", "/?x=1&%61pi%5fkey=[REDACTED]&y=2"),
+        ("/?TOKEN=17.abc&Api_Key=secret", "/?TOKEN=[REDACTED]&Api_Key=[REDACTED]"),
+        ("/list?page_token=5&tokens=6&q=token", "/list?page_token=5&tokens=6&q=token"),
+        ("/a?token=&b=1?token=17.abc", "/a?token=&b=1?token=[REDACTED]"),
     ],
 )
 def test_tokens_and_api_keys_are_masked_in_urls(text: str, redacted: str) -> None:
@@ -144,16 +153,19 @@ def access_log() -> Iterator[io.StringIO]:
     logger.filters[:] = filters
 
 
-def test_access_log_hides_media_tokens_and_keeps_its_format(access_log: io.StringIO) -> None:
+@pytest.mark.parametrize("name", ["token", "t%6fken"])
+def test_access_log_hides_media_tokens_and_keeps_its_format(
+    access_log: io.StringIO, name: str
+) -> None:
     configure_safe_http_logging()
     configure_safe_http_logging()
     logger = logging.getLogger("uvicorn.access")
-    path = "/v1/studio/projects/1/review-video?token=1766.signature"
+    path = f"/v1/studio/projects/1/review-video?{name}=1766.signature"
 
     logger.info('%s - "%s %s HTTP/%s" %d', "127.0.0.1:50000", "GET", path, "1.1", 206)
 
     assert access_log.getvalue() == (
-        '"GET /v1/studio/projects/1/review-video?token=[REDACTED] HTTP/1.1" 206 Partial Content\n'
+        f'"GET /v1/studio/projects/1/review-video?{name}=[REDACTED] HTTP/1.1" 206 Partial Content\n'
     )
     assert logger.level == logging.INFO
     assert sum(isinstance(item, SensitiveQueryParamFilter) for item in logger.filters) == 1

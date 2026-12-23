@@ -44,7 +44,6 @@ from video_analyzer.studio.project_models import (
     StudioProjectPatchRequest,
     StudioSegmentEntry,
     StudioSegmentMap,
-    StudioStitchState,
 )
 from video_analyzer.studio.project_store import StudioProjectStore
 from video_analyzer.studio.protocol_models import ProtocolParseResponse
@@ -195,19 +194,22 @@ def run_studio_stitch(args: argparse.Namespace, settings: Settings) -> int:
     try:
         project_id = _save_project(args, settings, store).project_id
         manager.start(project_id)
-        state = _follow_stitch(store, manager, project_id)
+        project = _follow_stitch(store, manager, project_id)
     except ValidationError as exc:
         return fail(f"invalid project: {exc.errors()[0]['msg']}", USAGE_ERROR_EXIT_CODE)
     except (SnapshotSourceError, StudioError, OSError) as exc:
         return fail(str(exc), USAGE_ERROR_EXIT_CODE)
     finally:
         manager.shutdown()
+    state = project.stitch_state
+    if state.is_active:
+        return fail("the stitch has stopped, but that could not be saved.", FAILURE_EXIT_CODE)
     if state.status != "completed" or state.segment_map is None:
         return fail(state.error_message or f"stitch {state.status}.", FAILURE_EXIT_CODE)
     print_lines(
         [
             f"projectId: {project_id}",
-            f"reviewVideoPath: {store.review_video_path(project_id)}",
+            f"reviewVideoPath: {store.review_video(project)}",
             *format_segment_map(state.segment_map),
         ]
     )
@@ -262,24 +264,29 @@ def _load_protocol(path: Path) -> ProtocolParseResponse:
 
 def _follow_stitch(
     store: StudioProjectStore, manager: StudioStitchManager, project_id: UUID
-) -> StudioStitchState:
+) -> StudioProject:
     """Print every new stage until the stitch has ended; Ctrl+C cancels it."""
     try:
-        return _print_stages(store, project_id)
+        return _print_stages(store, manager, project_id)
     except KeyboardInterrupt:
         manager.cancel(project_id)
-        return store.get(project_id).stitch_state
+        return store.get(project_id)
 
 
-def _print_stages(store: StudioProjectStore, project_id: UUID) -> StudioStitchState:
+def _print_stages(
+    store: StudioProjectStore, manager: StudioStitchManager, project_id: UUID
+) -> StudioProject:
     printed: str | None = None
     while True:
-        state = store.get(project_id).stitch_state
+        # Asked first, so that the project read afterwards is the final one.
+        is_running = manager.is_running(project_id)
+        project = store.get(project_id)
+        state = project.stitch_state
         if state.stage != printed:
             printed = state.stage
             print_lines([f"[{state.progress_percent:3d}%] {state.stage}"])
-        if not state.is_active:
-            return state
+        if not is_running:
+            return project
         time.sleep(_POLL_INTERVAL_SEC)
 
 
@@ -328,8 +335,9 @@ def run_studio_crop(args: argparse.Namespace, settings: Settings) -> int:
     loupe = StudioLoupe(FFmpegClient.from_settings(settings))
     try:
         request = _build_crop_request(args)
-        segment_map = _stitched_segment_map(store, args.project_id)
-        destination = _prepare_destination(args.out, store, args.project_id, segment_map)
+        project = store.get(args.project_id)
+        segment_map = _stitched_segment_map(project)
+        destination = _prepare_destination(args.out, store, project, segment_map)
         started = time.perf_counter()
         crop = loupe.crop(segment_map, request)
         elapsed_ms = (time.perf_counter() - started) * _MILLISECONDS_PER_SECOND
@@ -362,17 +370,18 @@ def _build_crop_request(args: argparse.Namespace) -> StudioCropRequest:
     )
 
 
-def _stitched_segment_map(store: StudioProjectStore, project_id: UUID) -> StudioSegmentMap:
-    segment_map = store.get(project_id).stitch_state.segment_map
+def _stitched_segment_map(project: StudioProject) -> StudioSegmentMap:
+    segment_map = project.stitch_state.segment_map
     if segment_map is None:
         raise StudioReviewNotReadyError(
-            f"project '{project_id}' has no review video; run {STUDIO_STITCH_COMMAND} first."
+            f"project '{project.project_id}' has no review video; "
+            f"run {STUDIO_STITCH_COMMAND} first."
         )
     return segment_map
 
 
 def _prepare_destination(
-    out: str, store: StudioProjectStore, project_id: UUID, segment_map: StudioSegmentMap
+    out: str, store: StudioProjectStore, project: StudioProject, segment_map: StudioSegmentMap
 ) -> Path:
     """Resolve ``--out``, which must never overwrite the original footage or the project.
 
@@ -382,10 +391,12 @@ def _prepare_destination(
     destination = Path(out).resolve()
     if destination.is_dir():
         raise IsADirectoryError(f"--out is a directory: {destination}")
-    sources = [segment.source_path for segment in segment_map.segments]
+    # The clips may have changed since the last stitch.
+    sources = {segment.source_path for segment in segment_map.segments}
+    sources |= {clip.local_path for clip in project.period_clips}
     if any(is_same_file(destination, source) for source in sources):
         raise FileExistsError(f"--out must not overwrite a source clip: {destination}")
-    if destination.is_relative_to(store.project_dir(project_id)):
+    if destination.is_relative_to(store.project_dir(project.project_id)):
         raise FileExistsError(f"--out must not be inside the project folder: {destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)
     return destination

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -98,6 +99,16 @@ def make_segment(
         "stitched_end_sec": end,
     }
     return StudioSegmentEntry(**(values | overrides))
+
+
+def link_folder(link: Path, target: Path) -> None:
+    """Create a folder link; on Windows a junction, which needs no administrator rights."""
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
 
 
 def make_segment_map(*segments: StudioSegmentEntry, fps: float = 30.0) -> StudioSegmentMap:

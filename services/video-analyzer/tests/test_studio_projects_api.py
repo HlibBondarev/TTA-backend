@@ -27,6 +27,8 @@ from tests.studio_support import (
 from tests.test_orchestrator_and_api import _build_mock_orchestrator
 from video_analyzer.api.app import create_app
 from video_analyzer.config import INTERNAL_API_KEY_HEADER, Settings
+from video_analyzer.studio.errors import StudioLoupeBusyError
+from video_analyzer.studio.loupe import StudioLoupe
 from video_analyzer.studio.media_tokens import StudioMediaTokens
 from video_analyzer.studio.project_store import (
     INTERRUPTED_STITCH_MESSAGE,
@@ -105,8 +107,15 @@ def _create_stitched(client: TestClient, folder: Path) -> str:
     assert client.post(f"{PROJECTS}/{project_id}/stitch").status_code == 202
     state = wait_for_stitch(_store(client), UUID(project_id))
     assert state.status == "completed", state.error_message
-    _store(client).review_video_path(UUID(project_id)).write_bytes(REVIEW_VIDEO)
+    _review_video(client, project_id).write_bytes(REVIEW_VIDEO)
     return project_id
+
+
+def _review_video(client: TestClient, project_id: str) -> Path:
+    store = _store(client)
+    path = store.review_video(store.get(UUID(project_id)))
+    assert path is not None
+    return path
 
 
 def _without_key(client: TestClient) -> dict[str, str]:
@@ -138,6 +147,17 @@ def test_project_is_created_read_listed_and_deleted(client: TestClient) -> None:
     assert client.delete(url).status_code == 204
     assert client.get(url).status_code == 404
     assert client.get(PROJECTS).json() == []
+
+
+def test_folder_with_source_clips_is_not_deleted(client: TestClient) -> None:
+    project_id = _create(client)["projectId"]
+    source = source_file(_store(client).project_dir(UUID(project_id)), "1-період.MOV")
+
+    response = client.delete(f"{PROJECTS}/{project_id}")
+
+    assert response.status_code == 409
+    assert "1-період.MOV" in response.json()["detail"]
+    assert source.is_file()
 
 
 def test_list_starts_with_the_latest_change(client: TestClient) -> None:
@@ -285,6 +305,18 @@ def test_stitch_can_be_cancelled_at_any_time(
     assert client.get(url).json()["stitchState"]["status"] == "cancelled"
 
 
+def test_stitch_of_the_cli_cannot_be_cancelled_by_the_service(client: TestClient) -> None:
+    project_id = _create(client)["projectId"]
+    _store(client).update(
+        UUID(project_id), lambda project: project.with_stitch(status="processing")
+    )
+
+    response = client.delete(f"{PROJECTS}/{project_id}/stitch")
+
+    assert response.status_code == 409
+    assert "Another process" in response.json()["detail"]
+
+
 def test_stopping_the_service_interrupts_a_stitch(
     make_app: Callable[..., FastAPI], ffmpeg: FakeFFmpeg, tmp_path: Path
 ) -> None:
@@ -394,7 +426,7 @@ def test_whole_review_video_and_impossible_ranges(client: TestClient, tmp_path: 
 def test_review_video_must_have_been_stitched(client: TestClient, tmp_path: Path) -> None:
     fresh = _create(client)["projectId"]
     stitched = _create_stitched(client, tmp_path)
-    _store(client).review_video_path(UUID(stitched)).unlink()
+    _review_video(client, stitched).unlink()
 
     for url in (
         f"{PROJECTS}/{fresh}/review-video",
@@ -481,6 +513,22 @@ def test_crop_failures_have_clear_status_codes(
     assert "corrupt stream" in undecodable.json()["detail"]
     assert unplugged.status_code == 404
     assert "2-період.MOV" in unplugged.json()["detail"]
+
+
+def test_too_many_crops_at_once_are_503(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_id = _create_stitched(client, tmp_path)
+
+    def refuse(*_: object) -> None:
+        raise StudioLoupeBusyError("Too many native crops at once; retry in a moment.")
+
+    monkeypatch.setattr(StudioLoupe, "crop", refuse)
+
+    response = _get_crop(client, project_id, videoTimeSec=1)
+
+    assert response.status_code == 503
+    assert "retry in a moment" in response.json()["detail"]
 
 
 # --------------------------------------------------------------------- CORS

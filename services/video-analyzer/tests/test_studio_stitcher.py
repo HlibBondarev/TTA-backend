@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -12,51 +11,37 @@ import pytest
 
 from tests.studio_support import HLG, FakeFFmpeg, make_clip, source_file, video_probe
 from video_analyzer.media.ffmpeg_client import FFmpegCancelledError
-from video_analyzer.studio import stitcher as stitcher_module
 from video_analyzer.studio.errors import StudioNoClipsError, StudioSourceMissingError
 from video_analyzer.studio.project_models import FULL_FRAME, StudioPeriodClip
-from video_analyzer.studio.project_store import REVIEW_VIDEO_FILENAME, STITCH_TMP_DIRNAME
-from video_analyzer.studio.stitcher import (
-    STAGE_WAITING_FOR_PLAYER,
-    StitchResult,
-    StudioStitcher,
-    plan_review_layouts,
-)
+from video_analyzer.studio.stitcher import StitchResult, StudioStitcher, plan_review_layouts
 
 
 @dataclass
 class _Stitch:
-    """One stitch in a project folder, with everything it reported."""
+    """One stitch with everything it reported."""
 
-    folder: Path
+    temp_dir: Path
     ffmpeg: FakeFFmpeg = field(default_factory=FakeFFmpeg)
     cancel_event: threading.Event = field(default_factory=threading.Event)
     progress: list[tuple[str, int]] = field(default_factory=list)
     probed: list[StudioPeriodClip] = field(default_factory=list)
-
-    @property
-    def review_video(self) -> Path:
-        return self.folder / REVIEW_VIDEO_FILENAME
-
-    @property
-    def temp_dir(self) -> Path:
-        return self.folder / STITCH_TMP_DIRNAME
+    video: str | None = None
 
     def run(self, *clips: StudioPeriodClip) -> StitchResult:
-        return StudioStitcher(self.ffmpeg).stitch(  # type: ignore[arg-type]
+        with StudioStitcher(self.ffmpeg).stitch(  # type: ignore[arg-type]
             clips,
-            self.folder,
+            self.temp_dir,
             on_probed=self.probed.extend,
             on_progress=lambda stage, percent: self.progress.append((stage, percent)),
             cancel_event=self.cancel_event,
-        )
+        ) as result:
+            self.video = result.video.read_text(encoding="utf-8")
+        return result
 
 
 @pytest.fixture
 def stitch(tmp_path: Path) -> _Stitch:
-    folder = tmp_path / "project"
-    folder.mkdir()
-    return _Stitch(folder)
+    return _Stitch(tmp_path / "temp")
 
 
 @pytest.fixture
@@ -83,9 +68,8 @@ def test_clips_become_one_video_with_a_map_of_measured_durations(
 
     result = stitch.run(*clips)
 
-    joined = "1-період.MOV;3-період(ч-1).MOV;3-період(ч-2).MOV;"
-    assert stitch.review_video.read_text(encoding="utf-8") == joined
-    assert os.listdir(stitch.folder) == [REVIEW_VIDEO_FILENAME]
+    assert stitch.video == "1-період.MOV;3-період(ч-1).MOV;3-період(ч-2).MOV;"
+    assert not stitch.temp_dir.exists()
     assert stitch.ffmpeg.joined_durations == [pytest.approx(24.5)]
     segment_map = result.segment_map
     assert segment_map.total_duration_sec == pytest.approx(24.5)
@@ -113,13 +97,11 @@ def test_concat_list_never_contains_a_source_path(
 
 
 def test_single_clip_needs_no_concatenation(stitch: _Stitch, clips: list[StudioPeriodClip]) -> None:
-    stitch.review_video.write_text("older review", encoding="utf-8")
-
     result = stitch.run(clips[0])
 
     assert stitch.ffmpeg.concat_lists == []
-    assert stitch.review_video.read_text(encoding="utf-8") == "1-період.MOV;"
-    assert os.listdir(stitch.folder) == [REVIEW_VIDEO_FILENAME]
+    assert stitch.video == "1-період.MOV;"
+    assert not stitch.temp_dir.exists()
     assert len(result.segment_map.segments) == 1
 
 
@@ -204,7 +186,7 @@ def test_nothing_is_written_without_clips_or_source_files(
     with pytest.raises(StudioSourceMissingError, match=r"3-період\(ч-1\)\.MOV"):
         stitch.run(*clips)
 
-    assert os.listdir(stitch.folder) == []
+    assert not stitch.temp_dir.exists()
 
 
 def _fail_to_transcode(stitch: _Stitch) -> type[Exception]:
@@ -228,80 +210,30 @@ def _produce_an_unreadable_video(stitch: _Stitch) -> type[Exception]:
 @pytest.mark.parametrize(
     "break_stitch", [_fail_to_transcode, _cancel_the_transcode, _produce_an_unreadable_video]
 )
-def test_unfinished_stitch_keeps_the_old_review_video(
+def test_unfinished_stitch_yields_no_video_and_cleans_up(
     stitch: _Stitch,
     clips: list[StudioPeriodClip],
     break_stitch: Callable[[_Stitch], type[Exception]],
 ) -> None:
-    stitch.review_video.write_text("older review", encoding="utf-8")
     expected_error = break_stitch(stitch)
 
     with pytest.raises(expected_error):
         stitch.run(*clips)
 
-    assert stitch.review_video.read_text(encoding="utf-8") == "older review"
-    assert os.listdir(stitch.folder) == [REVIEW_VIDEO_FILENAME]
+    assert stitch.video is None
+    assert not stitch.temp_dir.exists()
 
 
 def test_leftovers_of_a_crashed_stitch_are_removed_first(
     stitch: _Stitch, clips: list[StudioPeriodClip]
 ) -> None:
+    leftover = stitch.temp_dir / "seg_0009.mp4"
     stitch.temp_dir.mkdir()
-    (stitch.temp_dir / "seg_0009.mp4").write_bytes(b"old")
-
-    stitch.run(*clips)
-
-    assert not stitch.temp_dir.exists()
-
-
-# --------------------------------------------------------------------- video in use (Windows)
-
-
-def _lock_review_video(monkeypatch: pytest.MonkeyPatch, blocked_attempts: int) -> None:
-    """Behave like Windows while a player reads the old review video."""
-    real_replace, attempts = os.replace, []
-
-    def replace(source: Path, destination: Path) -> None:
-        attempts.append(destination)
-        if len(attempts) <= blocked_attempts:
-            raise PermissionError(32, "The process cannot access the file")
-        real_replace(source, destination)
-
-    monkeypatch.setattr(stitcher_module.os, "replace", replace)
-    monkeypatch.setattr(stitcher_module, "_PUBLISH_RETRY_SEC", 0.001)
-
-
-def test_new_video_waits_until_the_player_closes_the_old_one(
-    stitch: _Stitch, clips: list[StudioPeriodClip], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    stitch.review_video.write_text("older review", encoding="utf-8")
-    _lock_review_video(monkeypatch, blocked_attempts=4)
+    leftover.write_bytes(b"old")
+    found: list[bool] = []
+    stitch.ffmpeg.before_transcode = lambda _: found.append(leftover.exists())
 
     stitch.run(clips[0])
 
-    assert stitch.review_video.read_text(encoding="utf-8") == "1-період.MOV;"
-    assert [stage for stage, _ in stitch.progress].count(STAGE_WAITING_FOR_PLAYER) == 1
-
-
-def test_waiting_for_the_player_can_be_cancelled(
-    stitch: _Stitch, clips: list[StudioPeriodClip], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    stitch.review_video.write_text("older review", encoding="utf-8")
-    _lock_review_video(monkeypatch, blocked_attempts=1_000_000)
-    timer = threading.Timer(0.05, stitch.cancel_event.set)
-    timer.start()
-
-    with pytest.raises(FFmpegCancelledError, match="in use"):
-        stitch.run(clips[0])
-
-    assert stitch.review_video.read_text(encoding="utf-8") == "older review"
+    assert found == [False]
     assert not stitch.temp_dir.exists()
-
-
-def test_missing_write_permission_is_not_mistaken_for_a_player(
-    stitch: _Stitch, clips: list[StudioPeriodClip], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _lock_review_video(monkeypatch, blocked_attempts=1_000_000)
-
-    with pytest.raises(PermissionError):
-        stitch.run(clips[0])

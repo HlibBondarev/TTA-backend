@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import sys
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -18,6 +17,7 @@ from pydantic import ValidationError
 from tests.protocol_support import studio_payload
 from tests.studio_support import (
     create_request,
+    link_folder,
     make_clip,
     make_segment,
     make_segment_map,
@@ -62,16 +62,33 @@ def _set_stitch(store: StudioProjectStore, project_id: UUID, **changes: Any) -> 
     return store.update(project_id, lambda project: project.with_stitch(**changes))
 
 
-def _stitched_project(store: StudioProjectStore, *clips: StudioPeriodClip) -> StudioProject:
-    """Store a project whose review video was made from the given 10-second clips."""
-    project = store.create(create_request(clips))
+def _publish(store: StudioProjectStore, project: StudioProject, content: str) -> None:
+    """Publish a review video made from the clips of the project, 10 seconds each."""
     segments = [
         make_segment(clip, 10.0 * index, 10.0 * (index + 1), index)
         for index, clip in enumerate(project.period_clips)
     ]
-    return _set_stitch(
-        store, project.project_id, status="completed", segment_map=make_segment_map(*segments)
+    segment_map = make_segment_map(*segments)
+    video = store.project_dir(project.project_id).parent / "joined.mp4"
+    video.write_text(content, encoding="utf-8")
+    store.publish_review(
+        project.project_id,
+        video,
+        lambda current: current.with_stitch(status="completed", segment_map=segment_map),
     )
+
+
+def _stitched_project(store: StudioProjectStore, *clips: StudioPeriodClip) -> StudioProject:
+    """Store a project whose review video was made from the given clips."""
+    project = store.create(create_request(clips))
+    _publish(store, project, "first review")
+    return store.get(project.project_id)
+
+
+def _review_text(store: StudioProjectStore, project_id: UUID) -> str:
+    path = store.review_video(store.get(project_id))
+    assert path is not None
+    return path.read_text(encoding="utf-8")
 
 
 # --------------------------------------------------------------------- persistence
@@ -225,9 +242,11 @@ def test_patched_project_is_validated_as_a_whole(store: StudioProjectStore) -> N
 def test_new_mode_replaces_the_side_of_the_old_mode(store: StudioProjectStore) -> None:
     project_id = store.create(create_request(single_team_side="guest")).project_id
 
+    same = store.patch(project_id, _patch(mode="single_team", notes="checked"))
     both = store.patch(project_id, _patch(mode="dual_team"))
     home = store.patch(project_id, _patch(mode="single_team", single_team_side="home"))
 
+    assert (same.mode, same.single_team_side) == ("single_team", "guest")
     assert (both.mode, both.single_team_side) == ("dual_team", None)
     assert (home.mode, home.single_team_side) == ("single_team", "home")
 
@@ -281,6 +300,156 @@ def test_clips_are_locked_while_they_are_stitched(store: StudioProjectStore, sta
     assert store.patch(project_id, _patch(notes="allowed")).notes == "allowed"
 
 
+# --------------------------------------------------------------------- review video
+
+NEW_REVIEW_FILENAME = f"match_review_1080p.{'0a' * 16}.mp4"
+
+
+def test_review_video_and_its_map_are_switched_together(
+    store: StudioProjectStore, root: Path
+) -> None:
+    project = store.create(create_request([make_clip("a"), make_clip("b", 2)]))
+    folder = root.resolve() / str(project.project_id)
+    assert store.review_video(project) is None
+
+    for content in ("first review", "second review"):
+        _publish(store, project, content)
+
+        stitched = store.get(project.project_id)
+        assert _review_text(store, project.project_id) == content
+        assert store.review_video(stitched) == folder / "match_review_1080p.mp4"
+        assert stitched.stitch_state.review_video_filename == REVIEW_VIDEO_FILENAME
+        assert stitched.stitch_state.segment_map is not None
+        assert sorted(os.listdir(folder)) == [REVIEW_VIDEO_FILENAME, PROJECT_FILENAME]
+
+    (folder / REVIEW_VIDEO_FILENAME).unlink()
+    assert store.review_video(stitched) is None
+
+
+def test_unsaved_map_keeps_the_old_review_video(
+    store: StudioProjectStore, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _stitched_project(store, make_clip("a"))
+
+    def full_disk(*_: object) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(project_store, "_write_atomically", full_disk)
+    with pytest.raises(StudioProjectStorageError, match="No space left on device"):
+        _publish(store, project, "second review")
+    monkeypatch.undo()
+
+    assert store.get(project.project_id) == project
+    assert _review_text(store, project.project_id) == "first review"
+    assert len(os.listdir(root / str(project.project_id))) == 2
+
+
+@pytest.mark.parametrize(
+    ("named_in_project", "files", "expected"),
+    [
+        # The service stopped before the project file named the new video, ...
+        (REVIEW_VIDEO_FILENAME, {REVIEW_VIDEO_FILENAME: "old", NEW_REVIEW_FILENAME: "new"}, "old"),
+        # ... before the new video replaced the old one, ...
+        (NEW_REVIEW_FILENAME, {REVIEW_VIDEO_FILENAME: "old", NEW_REVIEW_FILENAME: "new"}, "new"),
+        # ... or right after that.
+        (NEW_REVIEW_FILENAME, {REVIEW_VIDEO_FILENAME: "new"}, "new"),
+    ],
+)
+def test_crash_during_the_switch_leaves_the_video_that_fits_the_map(
+    store: StudioProjectStore,
+    root: Path,
+    named_in_project: str,
+    files: dict[str, str],
+    expected: str,
+) -> None:
+    project_id = _stitched_project(store, make_clip("a")).project_id
+    _set_stitch(store, project_id, review_video_filename=named_in_project)
+    for name, content in files.items():
+        (root / str(project_id) / name).write_text(content, encoding="utf-8")
+
+    assert _review_text(store, project_id) == expected
+    restarted = StudioProjectStore(root)
+
+    assert _review_text(restarted, project_id) == expected
+    state = restarted.get(project_id).stitch_state
+    assert state.review_video_filename == REVIEW_VIDEO_FILENAME
+    assert sorted(os.listdir(root / str(project_id))) == [REVIEW_VIDEO_FILENAME, PROJECT_FILENAME]
+
+
+def _keep_open(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    """Behave like Windows while a player reads a file: it cannot be replaced or deleted."""
+    real_replace, real_unlink = os.replace, Path.unlink
+
+    def replace(source: Path, destination: Path) -> None:
+        if destination.name == name:
+            raise PermissionError(13, "Access is denied")
+        real_replace(source, destination)
+
+    def unlink(path: Path, missing_ok: bool = False) -> None:
+        if path.name == name:
+            raise PermissionError(32, "The process cannot access the file")
+        real_unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(project_store.os, "replace", replace)
+    monkeypatch.setattr(Path, "unlink", unlink)
+    monkeypatch.setattr(project_store, "_REPLACE_RETRY_SEC", 0.0)
+
+
+def test_new_review_video_does_not_wait_for_a_player(
+    store: StudioProjectStore, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _stitched_project(store, make_clip("a"))
+    old_video = root / str(project.project_id) / REVIEW_VIDEO_FILENAME
+    _keep_open(monkeypatch, old_video.name)
+
+    _publish(store, project, "second review")
+
+    assert _review_text(store, project.project_id) == "second review"
+    assert old_video.read_text(encoding="utf-8") == "first review"
+    # The next start tidies up once the player has closed the old video.
+    monkeypatch.undo()
+    StudioProjectStore(root)
+    assert old_video.read_text(encoding="utf-8") == "second review"
+    assert sorted(os.listdir(old_video.parent)) == [REVIEW_VIDEO_FILENAME, PROJECT_FILENAME]
+
+
+def test_replaced_video_that_is_still_open_is_deleted_later(
+    store: StudioProjectStore,
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    project = _stitched_project(store, make_clip("a"))
+    old_video = root / str(project.project_id) / NEW_REVIEW_FILENAME
+    old_video.write_text("older review", encoding="utf-8")
+    _keep_open(monkeypatch, old_video.name)
+
+    with caplog.at_level(logging.WARNING):
+        _publish(store, project, "second review")
+    monkeypatch.undo()
+
+    assert "are still there" in caplog.text
+    assert old_video.is_file()
+    assert _review_text(store, project.project_id) == "second review"
+    StudioProjectStore(root)
+    assert not old_video.exists()
+
+
+def test_open_review_video_can_be_read_to_its_end(store: StudioProjectStore, root: Path) -> None:
+    project = _stitched_project(store, make_clip("a"))
+    review_video = store.review_video(project)
+    assert review_video is not None
+
+    with review_video.open(encoding="utf-8") as player:
+        _publish(store, project, "second review")
+        assert _review_text(store, project.project_id) == "second review"
+        assert player.read() == "first review"
+    StudioProjectStore(root)
+
+    assert review_video.read_text(encoding="utf-8") == "second review"
+    assert len(os.listdir(review_video.parent)) == 2
+
+
 # --------------------------------------------------------------------- delete
 
 
@@ -288,8 +457,7 @@ def test_delete_removes_the_project_but_never_the_source_clips(
     store: StudioProjectStore, root: Path, tmp_path: Path
 ) -> None:
     source = source_file(tmp_path, "1-період.MOV")
-    project_id = store.create(create_request([make_clip(source)])).project_id
-    store.review_video_path(project_id).write_bytes(b"review")
+    project_id = _stitched_project(store, make_clip(source)).project_id
 
     store.delete(project_id)
 
@@ -299,6 +467,19 @@ def test_delete_removes_the_project_but_never_the_source_clips(
         store.get(project_id)
     with pytest.raises(StudioProjectNotFoundError):
         store.delete(project_id)
+
+
+def test_folder_with_other_files_is_not_deleted(store: StudioProjectStore, root: Path) -> None:
+    project = _stitched_project(store, make_clip("a"))
+    footage = source_file(root / str(project.project_id), "1-період.MOV")
+
+    with pytest.raises(StudioProjectBusyError, match="other files: 1-період.MOV"):
+        store.delete(project.project_id)
+
+    assert store.get(project.project_id) == project
+    footage = footage.rename(root / footage.name)
+    store.delete(project.project_id)
+    assert os.listdir(root) == [footage.name]
 
 
 def test_project_with_an_open_file_stays_complete(
@@ -392,7 +573,7 @@ def test_interrupted_stitch_is_failed_after_a_restart(
     assert INTERRUPTED_STITCH_MESSAGE == (
         "Stitch was interrupted by a service restart; start stitch again."
     )
-    assert state.is_stale is has_review
+    assert not state.is_stale
     assert (state.segment_map is not None) is has_review
     assert not leftovers.exists()
 
@@ -434,23 +615,13 @@ def test_only_uuids_name_a_project_folder(store: StudioProjectStore, project_id:
         store.project_dir(project_id)  # type: ignore[arg-type]
 
 
-def _link_folder(link: Path, target: Path) -> None:
-    """Create a folder link; on Windows a junction, which needs no administrator rights."""
-    if sys.platform == "win32":
-        import _winapi
-
-        _winapi.CreateJunction(str(target), str(link))
-    else:
-        link.symlink_to(target, target_is_directory=True)
-
-
 def test_link_out_of_the_root_folder_is_not_followed(
     store: StudioProjectStore, root: Path, tmp_path: Path
 ) -> None:
     outside = StudioProjectStore(tmp_path / "outside")
     project = outside.create(create_request())
     root.mkdir()
-    _link_folder(root / str(project.project_id), outside.project_dir(project.project_id))
+    link_folder(root / str(project.project_id), outside.project_dir(project.project_id))
 
     with pytest.raises(StudioProjectNotFoundError):
         store.get(project.project_id)
@@ -461,13 +632,37 @@ def test_link_out_of_the_root_folder_is_not_followed(
     assert outside.get(project.project_id) == project
 
 
-def test_review_video_lies_in_the_project_folder(store: StudioProjectStore, root: Path) -> None:
-    project_id = uuid4()
+@pytest.mark.parametrize("name", [PROJECT_FILENAME, REVIEW_VIDEO_FILENAME, STITCH_TMP_DIRNAME])
+def test_links_inside_a_project_folder_are_not_followed(
+    store: StudioProjectStore, root: Path, tmp_path: Path, name: str
+) -> None:
+    project = _stitched_project(store, make_clip("a"))
+    footage = source_file(tmp_path / "outside", "1-період.MOV")
+    link = root / str(project.project_id) / name
+    link.unlink(missing_ok=True)
+    link_folder(link, footage.parent)
 
-    path = store.review_video_path(project_id)
+    def use_every_path() -> None:
+        store.review_video(store.get(project.project_id))
+        store.stitch_tmp_dir(project.project_id)
 
-    assert path == root.resolve() / str(project_id) / REVIEW_VIDEO_FILENAME
-    assert path.name == "match_review_1080p.mp4"
+    with pytest.raises(StudioProjectStorageError, match=f"'{name}' .* is a link"):
+        use_every_path()
+
+    store.delete(project.project_id)
+    assert os.listdir(root) == []
+    assert footage.is_file()
+
+
+@pytest.mark.parametrize("name", ["../secret.mp4", "clips/secret.mp4", "C:/secret.mp4", ".."])
+def test_edited_project_file_cannot_name_a_foreign_review_video(
+    store: StudioProjectStore, name: str
+) -> None:
+    project_id = _stitched_project(store, make_clip("a")).project_id
+    edited = _set_stitch(store, project_id, review_video_filename=name)
+
+    with pytest.raises(StudioProjectStorageError, match="outside its folder"):
+        store.review_video(edited)
 
 
 def test_timestamps_are_utc(store: StudioProjectStore) -> None:

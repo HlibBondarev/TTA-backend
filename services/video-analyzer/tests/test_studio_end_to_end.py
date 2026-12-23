@@ -112,7 +112,9 @@ def match(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_StitchedMatch]:
         store = app.state.studio_services.store
         state = wait_for_stitch(store, UUID(project_id))
         assert state.status == "completed", state.error_message
-        yield _StitchedMatch(client, url, state, store.review_video_path(UUID(project_id)))
+        review_video = store.review_video(store.get(UUID(project_id)))
+        assert review_video is not None
+        yield _StitchedMatch(client, url, state, review_video)
 
 
 def _stream_durations(path: Path) -> dict[str, float]:

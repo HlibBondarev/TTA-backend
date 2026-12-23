@@ -24,6 +24,7 @@ from tests.studio_support import (
 from video_analyzer.studio import loupe as loupe_module
 from video_analyzer.studio.errors import (
     StudioCropError,
+    StudioLoupeBusyError,
     StudioSourceMissingError,
     StudioTimeRangeError,
 )
@@ -213,6 +214,37 @@ def test_number_of_parallel_decoders_is_limited(segment_map: StudioSegmentMap) -
 
     assert len(crops) == 6
     assert peak == 2
+
+
+def test_crop_is_refused_when_too_many_are_waiting(
+    segment_map: StudioSegmentMap, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    decoding, decoded = threading.Event(), threading.Event()
+
+    class BlockedFFmpeg(FakeFFmpeg):
+        def extract_cropped_frame_at(self, *args: Any, **options: Any) -> np.ndarray | None:
+            decoding.set()
+            decoded.wait(10)
+            return super().extract_cropped_frame_at(*args, **options)
+
+    monkeypatch.setattr(loupe_module, "MAX_WAITING_CROPS", 0)
+    loupe = StudioLoupe(BlockedFFmpeg(), max_crops_at_once=1)  # type: ignore[arg-type]
+    request = StudioCropRequest(video_time_sec=1.0, w=0.1, h=0.1)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        running = executor.submit(loupe.crop, segment_map, request)
+        assert decoding.wait(5)
+
+        with pytest.raises(StudioLoupeBusyError, match="retry in a moment"):
+            loupe.crop(segment_map, request)
+        decoded.set()
+
+    # Finished crops make room for new ones, failed ones too.
+    assert running.result().period_number == 1
+    late = StudioCropRequest(video_time_sec=99.0)
+    for _ in range(2):
+        with pytest.raises(StudioTimeRangeError):
+            loupe.crop(segment_map, late)
+    assert loupe.crop(segment_map, request).period_number == 1
 
 
 @pytest.mark.parametrize(
