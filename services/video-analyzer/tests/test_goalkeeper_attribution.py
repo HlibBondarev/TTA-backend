@@ -17,6 +17,7 @@ from tests.support import (
     load_sample_snapshot,
     make_candidate,
     make_context,
+    with_penalty_duration,
 )
 from tests.test_orchestrator_and_api import MockPass1Analyzer, _orchestrator_with
 from tests.test_verification_pipeline import _raw_event, _SingleChunkPass1
@@ -75,6 +76,7 @@ def _goalkeeper_context(
     starting_cap: int | None = None,
     exclusions: tuple[tuple[float, int, int], ...] | list[tuple[float, int, int]] = (),
     stoppages: dict[int, list[tuple[float, float]]] | None = None,
+    lookback_sec: float | None = None,
 ) -> GoalkeeperContext:
     """``exclusions`` are ``(time, period, cap)`` triples attributed to that lineup entry."""
     rules = GoalkeeperRules.for_profile(context.profile)
@@ -89,6 +91,7 @@ def _goalkeeper_context(
         starting_goalkeeper_cap=starting_cap,
         exclusions=collect_attributed_exclusions(resolved, rules),
         stoppage_intervals=stoppages or {},
+        exclusion_lookback_sec=lookback_sec,
     )
 
 
@@ -115,7 +118,18 @@ def test_water_polo_exclusion_events_and_lookback() -> None:
     profile = WaterPoloProfile()
 
     assert profile.goalkeeper_exclusion_event_ids == frozenset({wp.EXCLUSION, wp.RED_CARD})
-    assert profile.goalkeeper_exclusion_lookback_sec == pytest.approx(20.0)
+    assert profile.goalkeeper_exclusion_lookback_sec == pytest.approx(18.0)
+
+
+@pytest.mark.parametrize(("override", "expected"), [(None, 18.0), (15.0, 15.0), (22.0, 22.0)])
+def test_the_duration_of_the_match_replaces_the_default_lookback(
+    override: float | None, expected: float
+) -> None:
+    rules = GoalkeeperRules.for_profile(WaterPoloProfile(), override)
+
+    assert rules.exclusion_lookback_sec == pytest.approx(expected)
+    assert rules.is_exclusion(wp.EXCLUSION)
+    assert rules.applies_to(wp.SAVE)
 
 
 def test_neutral_profile_attributes_nothing() -> None:
@@ -166,17 +180,25 @@ def test_single_goalkeeper_recently_excluded_goes_to_review() -> None:
 
 
 @pytest.mark.parametrize(
-    ("exclusion_time", "expected"),
+    ("exclusion_time", "lookback_sec", "expected"),
     [
-        (40.0, True),  # exactly 20.0 s before: inclusive
-        (39.5, False),  # 20.5 s before
-        (60.0, True),  # same timestamp
-        (60.5, False),  # after the event
+        (42.0, None, True),  # exactly 18.0 s before: inclusive
+        (41.9, None, False),  # 18.1 s before
+        (60.0, None, True),  # same timestamp
+        (60.5, None, False),  # after the event
+        (45.0, 15.0, True),
+        (44.9, 15.0, False),
+        (38.0, 22.0, True),
+        (37.9, 22.0, False),
     ],
 )
-def test_exclusion_window_boundaries(exclusion_time: float, expected: bool) -> None:
+def test_exclusion_window_boundaries(
+    exclusion_time: float, lookback_sec: float | None, expected: bool
+) -> None:
     context = _context([1, 7])
-    goalkeeper_ctx = _goalkeeper_context(context, exclusions=[(exclusion_time, 1, 1)])
+    goalkeeper_ctx = _goalkeeper_context(
+        context, exclusions=[(exclusion_time, 1, 1)], lookback_sec=lookback_sec
+    )
 
     assert recently_excluded(_entry(context.snapshot, 1), _conceded(context), goalkeeper_ctx) is (
         expected
@@ -556,8 +578,10 @@ def _run(
     caps: list[int],
     resolver: BaseCapResolver,
     debug_dir: Path | None = None,
+    exclusion_sec: int | None = 18,
 ) -> Any:
-    request = sample_job_request.model_copy(update={"match_snapshot": _snapshot_with_caps(caps)})
+    snapshot = with_penalty_duration(_snapshot_with_caps(caps), exclusion_sec)
+    request = sample_job_request.model_copy(update={"match_snapshot": snapshot})
     pass1 = _SingleChunkPass1(Pass1ChunkResult(period_events=events))
     orchestrator = _orchestrator_with(tmp_path, pass1=pass1, cap_resolver=resolver)
     return orchestrator.run(request, debug_dir=debug_dir)
@@ -603,6 +627,31 @@ def test_pipeline_sends_the_goalkeeper_to_review_after_its_exclusion(
     assert save.match_lineup_id is None
     assert save.needs_review is True
     assert save.review_reasons == [_RECENTLY_EXCLUDED]
+
+
+@pytest.mark.parametrize(
+    ("exclusion_sec", "reasons"),
+    [(22, [_RECENTLY_EXCLUDED]), (15, []), (None, [])],
+    ids=["longer", "shorter", "default"],
+)
+def test_pipeline_takes_the_exclusion_duration_from_the_snapshot(
+    sample_job_request: AnalyzeJobRequest,
+    tmp_path: Path,
+    exclusion_sec: int | None,
+    reasons: list[str],
+) -> None:
+    # The save comes 20 s of active play after the exclusion of the goalkeeper.
+    events = [
+        _raw_event(CODE_EXCLUSION, 40.0, actor_bbox_normalized=[0.45, 0.35, 0.55, 0.65]),
+        _raw_event(CODE_SAVE, 60.0),
+    ]
+    resolver = _ScriptedCapResolver(1)
+
+    draft = _run(
+        sample_job_request, tmp_path, events, [1, 7], resolver, exclusion_sec=exclusion_sec
+    )
+
+    assert draft.events[1].review_reasons == reasons
 
 
 def test_pipeline_ignores_an_exclusion_of_a_field_player(

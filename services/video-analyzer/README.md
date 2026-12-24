@@ -296,7 +296,9 @@ Without a protocol the draft only has the events that were seen, and doubtful go
 **Players in the water**
 
 - A player is in the water while one of the project's `presences` covers the moment. If a team has no presences in a period, its whole lineup counts.
-- An excluded player is out for 20 seconds of active play, or until the other team scores. A player with a red card, or with the maximum of personal fouls, does not return.
+- An excluded player is out for the `penaltyDurationSeconds` of the `Exclusion` in the snapshot's `eventDefinitions`, measured in active play time. Without that value the default of the sport counts, 18 s in water polo.
+- The player may return earlier: after a goal of the other team, or as soon as the player's own team wins the ball. That is a `Steal` of the player's team, or a `Turnover`, `Offensive Foul`, `Bad Pass` or `Ball Under` of the other team, in the same period and later than the exclusion. An event with the same timestamp as the exclusion does not end it. A `Save`, `Shot Blocked` or `Missed Shot` does not end it either, because the attackers often keep the ball with a corner throw or a rebound.
+- A player with a red card, or with the maximum of personal fouls, does not return.
 - The cap reading only confirms a player who was in the water and may play the role of the event. All others stay in review with up to seven candidates.
 - `Goal Conceded` and `Save` go to the goalkeeper of the period (`goalkeepersByPeriod`). If that player was excluded or disqualified, the event gets `GOALKEEPER_EXCLUDED_OR_DQ` and the other goalkeeper in the water, if there is one. Without an entry for the period the lineup decides, as in [Goalkeeper attribution](#goalkeeper-attribution).
 - A timeout has no player in the protocol, but TTA needs a `matchLineupId`: it is the goalkeeper in the water, else the captain, else the field player with the lowest cap number.
@@ -790,10 +792,12 @@ A conceded goal and a save are always credited to the tracked team's goalkeeper 
 
 | Goalkeepers in the lineup | Result |
 |---|---|
-| One | Auto-confirmed to that goalkeeper, unless an Exclusion or Red Card attributed to that goalkeeper lies within 20 s of active play time before the event (verified stoppages subtracted, same period): `needsReview = true`, `GOALKEEPER_RECENTLY_EXCLUDED` |
+| One | Auto-confirmed to that goalkeeper, unless an Exclusion or Red Card attributed to that goalkeeper lies within the exclusion duration (see below) of active play time before the event (verified stoppages subtracted, same period): `needsReview = true`, `GOALKEEPER_RECENTLY_EXCLUDED` |
 | Two or more, no hint | Goalkeeper-only candidates in lineup order, no cap resolved, `needsReview = true`, `MULTIPLE_GOALKEEPERS_IN_LINEUP` |
-| Two or more, `--starting-gk-cap` | The hinted goalkeeper is ranked first and resolved (`matchLineupId`, `resolvedCapNumber`), the others stay as lower-ranked candidates, `needsReview = true`, `STARTING_GOALKEEPER_ASSUMED` + `MULTIPLE_GOALKEEPERS_IN_LINEUP`. Not resolved when the hinted goalkeeper was recently excluded (same 20 s rule as above, `GOALKEEPER_RECENTLY_EXCLUDED`) or on an `OPPONENT_GOALKEEPER_SIDE` violation |
+| Two or more, `--starting-gk-cap` | The hinted goalkeeper is ranked first and resolved (`matchLineupId`, `resolvedCapNumber`), the others stay as lower-ranked candidates, `needsReview = true`, `STARTING_GOALKEEPER_ASSUMED` + `MULTIPLE_GOALKEEPERS_IN_LINEUP`. Not resolved when the hinted goalkeeper was recently excluded (same rule as above, `GOALKEEPER_RECENTLY_EXCLUDED`) or on an `OPPONENT_GOALKEEPER_SIDE` violation |
 | None | `needsReview = true`, `NO_GOALKEEPER_IN_LINEUP`, no candidates |
+
+The exclusion duration is `eventDefinitions.penaltyDurationSeconds` of the `Exclusion` in the snapshot, or 18 s (water polo) when the snapshot has no value. `analyze`, Match Studio and `replay-goalkeepers` all use it. This check only sends an event to review, so it always looks back over the full duration, even if a goal or a change of possession ended the exclusion early.
 
 With two or more goalkeepers the event is never auto-confirmed: the lineup has no starter flag and goalkeepers may rotate, so the hinted starter is only an assumption for the reviewer. Event-level review reasons (low event confidence, verifier notes) and the `OPPONENT_GOALKEEPER_SIDE` check still apply. The per-event debug JSON carries the decision under `goalkeeperAttribution`.
 

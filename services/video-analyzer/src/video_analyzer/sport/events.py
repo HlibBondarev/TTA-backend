@@ -35,6 +35,14 @@ class EventDefinition:
     penalty_duration_seconds: int | None
     is_team_event: bool = False
 
+    @property
+    def is_disqualifying(self) -> bool:
+        """Whether the player of this event may not return to the match."""
+        return self.foul_impact in (
+            FoulImpact.DISQUALIFICATION_WITH_SUB,
+            FoulImpact.DISQUALIFICATION_NO_SUB,
+        )
+
 
 def _short_code(short_name: str) -> str:
     cleaned = _NON_ALNUM.sub("", short_name.upper())

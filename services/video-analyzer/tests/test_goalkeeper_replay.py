@@ -10,7 +10,12 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from tests.support import SAMPLE_SNAPSHOT_PATH, load_sample_snapshot
+from tests.support import (
+    SAMPLE_SNAPSHOT_PATH,
+    load_sample_snapshot,
+    make_context,
+    with_penalty_duration,
+)
 from video_analyzer.cli import main as cli_main
 from video_analyzer.eval.goalkeeper_replay import GoalkeeperReplay, replay_goalkeepers
 from video_analyzer.eval.schema import FullMatchGroundTruth
@@ -326,6 +331,52 @@ def test_single_goalkeeper_review_when_a_stoppage_shrinks_the_active_gap() -> No
 
     assert replay.rows[0].reason_code == "GOALKEEPER_RECENTLY_EXCLUDED"
     assert replay.draft["events"][1]["matchLineupId"] is None
+
+
+# The save comes 20 s of active play after the exclusion of the only goalkeeper.
+_EXCLUSION_DURATIONS = pytest.mark.parametrize(
+    ("exclusion_sec", "expected"),
+    [(22, "GOALKEEPER_RECENTLY_EXCLUDED"), (15, None), (None, None)],
+    ids=["longer", "shorter", "default"],
+)
+
+
+@_EXCLUSION_DURATIONS
+def test_the_event_catalog_tells_how_long_an_exclusion_lasts(
+    exclusion_sec: int | None, expected: str | None
+) -> None:
+    snapshot = with_penalty_duration(load_sample_snapshot(), exclusion_sec)
+    draft = _single_goalkeeper_draft(None)
+    draft["events"][0]["videoTimeSec"] = 40.0
+
+    replay = replay_goalkeepers(
+        draft, _lineup([1, 7]), PROFILE, event_catalog=make_context(snapshot).event_catalog
+    )
+
+    assert replay.rows[0].reason_code == expected
+
+
+@_EXCLUSION_DURATIONS
+def test_cli_reads_the_exclusion_duration_from_the_snapshot(
+    tmp_path: Path, exclusion_sec: int | None, expected: str | None
+) -> None:
+    snapshot = with_penalty_duration(load_sample_snapshot(), exclusion_sec)
+    snapshot = snapshot.model_copy(update={"lineup": _lineup([1, 7])})
+    draft = _single_goalkeeper_draft(None)
+    draft["events"][0]["videoTimeSec"] = 40.0
+    draft_path, snapshot_path = tmp_path / "draft.json", tmp_path / "snapshot.json"
+    draft_path.write_text(json.dumps(draft), encoding="utf-8")
+    snapshot_path.write_text(snapshot.model_dump_json(by_alias=True), encoding="utf-8")
+    json_out = tmp_path / "summary.json"
+
+    code = cli_main(
+        ["replay-goalkeepers", "--draft", str(draft_path), "--snapshot", str(snapshot_path)]
+        + ["--json-out", str(json_out)]
+    )
+
+    assert code == 0
+    rows = json.loads(json_out.read_text(encoding="utf-8"))["rows"]
+    assert [row["reasonCode"] for row in rows] == [expected]
 
 
 def _stale_save_draft(*event_reasons: str) -> dict[str, Any]:

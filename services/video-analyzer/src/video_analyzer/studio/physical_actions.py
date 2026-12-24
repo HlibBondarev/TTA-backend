@@ -113,7 +113,8 @@ ACTION_RULES: Mapping[PhysicalAction, ActionRule] = MappingProxyType(
         ),
         PhysicalAction.EXCLUSION: ActionRule(
             wp.EXCLUSION,
-            "the referee excludes a player for 20 seconds; acting: the excluded player",
+            "the referee excludes a player temporarily to the re-entry area; acting: the "
+            "excluded player",
             mirrored=wp.EXCLUSION_EARNED,
             secondary="the player who was fouled, or null if nobody was (a technical exclusion)",
             mirror_needs_secondary=True,

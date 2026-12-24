@@ -140,6 +140,12 @@ def test_shot_event_ids_are_the_seeded_shot_definitions() -> None:
     assert WaterPoloProfile().shot_event_ids == shots
 
 
+def test_the_default_exclusion_duration_is_the_seeded_one() -> None:
+    seeded = _seed_rows()[str(wp.EXCLUSION)]["penaltyDurationSeconds"]
+
+    assert WaterPoloProfile().goalkeeper_exclusion_lookback_sec == pytest.approx(seeded)
+
+
 def test_penalty_missed_is_seeded_as_an_unscored_shot_without_a_foul() -> None:
     assert _seed_rows()[str(wp.PENALTY_MISSED)] == {
         "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f86",

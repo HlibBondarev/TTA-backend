@@ -6,13 +6,15 @@ import json
 from pathlib import Path
 
 from video_analyzer.pass1.models import Pass1EventCandidate
-from video_analyzer.schemas.request import MatchSnapshot, RuntimeHints
+from video_analyzer.schemas.request import MatchSnapshot, MatchStudioSnapshot, RuntimeHints
 from video_analyzer.sport import (
     AnalysisContext,
     EventDefinition,
     SportProfile,
     build_analysis_context,
 )
+from video_analyzer.sport import water_polo_ids as wp
+from video_analyzer.sport.ids import EventDefinitionId
 
 SAMPLE_SNAPSHOT_PATH = (
     Path(__file__).resolve().parents[1] / "sample_snapshots" / "waterpolo_default_snapshot.json"
@@ -25,6 +27,19 @@ def load_sample_snapshot() -> MatchSnapshot:
     """Parse the committed water polo analysis-snapshot fixture."""
     raw = json.loads(SAMPLE_SNAPSHOT_PATH.read_text(encoding="utf-8"))
     return MatchSnapshot.model_validate(raw)
+
+
+def with_penalty_duration[SnapshotT: (MatchSnapshot, MatchStudioSnapshot)](
+    snapshot: SnapshotT, seconds: int | None, event_id: EventDefinitionId = wp.EXCLUSION
+) -> SnapshotT:
+    """Return the snapshot with another ``penaltyDurationSeconds`` of one event definition."""
+    definitions = [
+        item.model_copy(update={"penalty_duration_seconds": seconds})
+        if item.id == event_id
+        else item
+        for item in snapshot.event_definitions
+    ]
+    return snapshot.model_copy(update={"event_definitions": definitions})
 
 
 def make_context(

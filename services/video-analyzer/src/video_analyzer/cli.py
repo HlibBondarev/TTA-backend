@@ -1551,13 +1551,15 @@ def _replay_goalkeepers(args: argparse.Namespace) -> GoalkeeperReplay:
     ensure_starting_goalkeeper_hint(snapshot, hints)
     draft = json.loads(Path(args.draft).resolve().read_text(encoding="utf-8"))
     truth = _load_full_match_truth(Path(args.labels).resolve() if args.labels else None)
+    profile = resolve_sport_profile(snapshot.sport.id)
     return replay_goalkeepers(
         draft,
         snapshot.lineup,
-        resolve_sport_profile(snapshot.sport.id),
+        profile,
         starting_goalkeeper_cap=args.starting_gk_cap,
         truth=truth,
         tolerance_sec=args.tolerance_sec,
+        event_catalog=profile.build_event_catalog(snapshot.event_definitions),
     )
 
 

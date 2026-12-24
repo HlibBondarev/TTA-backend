@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import pytest
 
-from tests.support import load_sample_snapshot, make_context
+from tests.support import load_sample_snapshot, make_context, with_penalty_duration
 from video_analyzer.pass1.models import Pass1EventCandidate
 from video_analyzer.pass2.lineup_matcher import LineupMatcher
 from video_analyzer.schemas.draft import CandidateLineup
@@ -23,6 +23,7 @@ from video_analyzer.sport import (
     resolve_sport_profile,
 )
 from video_analyzer.sport import water_polo_ids as wp
+from video_analyzer.sport.profile import resolve_exclusion_duration_sec
 
 
 def _definition(name: str, short: str, positive: bool = True) -> EventDefinitionSnapshot:
@@ -108,6 +109,35 @@ def _unresolved_fallback(name: str, profile: SportProfile) -> list[CandidateLine
     )
     outcome = LineupMatcher().resolve(candidate, None, make_context(snapshot, profile=profile), 0.8)
     return outcome.candidate_lineup_ids
+
+
+@pytest.mark.parametrize(("seconds", "expected"), [(15, 15.0), (22, 22.0), (None, 18.0)])
+def test_the_snapshot_tells_how_long_an_exclusion_lasts(
+    seconds: int | None, expected: float
+) -> None:
+    context = make_context(with_penalty_duration(load_sample_snapshot(), seconds))
+
+    duration = resolve_exclusion_duration_sec(context.profile, context.event_catalog)
+
+    assert duration == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(("seconds", "expected"), [(15, 15.0), (None, 18.0)])
+def test_a_red_card_does_not_change_the_duration_of_an_exclusion(
+    seconds: int | None, expected: float
+) -> None:
+    snapshot = with_penalty_duration(load_sample_snapshot(), seconds)
+    context = make_context(with_penalty_duration(snapshot, 240, wp.RED_CARD))
+
+    duration = resolve_exclusion_duration_sec(context.profile, context.event_catalog)
+
+    assert duration == pytest.approx(expected)
+
+
+def test_a_sport_without_exclusions_has_no_exclusion_duration() -> None:
+    catalog = make_context().event_catalog
+
+    assert resolve_exclusion_duration_sec(DefaultProfile(), catalog) == pytest.approx(0.0)
 
 
 def test_goalkeeper_fallback_ranking_depends_on_the_profile() -> None:
