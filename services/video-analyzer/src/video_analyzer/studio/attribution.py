@@ -42,6 +42,8 @@ from video_analyzer.schemas.draft import CandidateLineup, FoulImpact
 from video_analyzer.schemas.request import AnalysisOptions, LineupEntry
 from video_analyzer.sport import water_polo_ids as wp
 from video_analyzer.sport.context import AnalysisContext
+from video_analyzer.sport.ids import EventDefinitionId
+from video_analyzer.sport.profile import resolve_exclusion_duration_sec
 from video_analyzer.studio.active_roster import ActiveRoster, MatchMoment, PlayerStatus
 from video_analyzer.studio.draft_entry import DraftEntry, candidate_of, index_catalog
 from video_analyzer.studio.draft_models import (
@@ -68,6 +70,12 @@ _CERTAIN_SCORE = 1.0
 _UNLIKELY_SCORE = 0.3
 _HINT_BOOST = 0.3
 _HINT_SCORE = 0.5
+
+# The other team has the ball after these. A save, a block and a miss are left out on purpose: the
+# attackers often keep the ball with a corner throw or a rebound (#282).
+_POSSESSION_LOSS_IDS: frozenset[EventDefinitionId] = frozenset(
+    {wp.TURNOVER, wp.OFFENSIVE_FOUL, wp.BAD_PASS, wp.BALL_UNDER}
+)
 
 _SUBSTITUTION_REASONS: Mapping[PlayerStatus, OffCameraSubstitutionReason] = {
     PlayerStatus.ON_BENCH: OffCameraSubstitutionReason.ON_BENCH,
@@ -133,6 +141,7 @@ class StudioAttributor:
         }
         self._profile = next(iter(contexts.values())).profile
         self._catalog = index_catalog(next(iter(contexts.values())).event_catalog)
+        self._exclusion_sec = resolve_exclusion_duration_sec(self._profile, self._catalog.values())
         self._stoppages: dict[int, Sequence[Interval]] = {
             period: clock.stoppages for period, clock in clocks.items()
         }
@@ -146,7 +155,7 @@ class StudioAttributor:
             {HOME: snapshot.home_lineup, GUEST: snapshot.guest_lineup},
             self._project.presences,
             self._clocks,
-            self._profile.goalkeeper_exclusion_lookback_sec,
+            self._exclusion_sec,
             snapshot.sport_configuration.max_personal_fouls,
         )
 
@@ -341,6 +350,7 @@ class StudioAttributor:
                 profile=self._profile,
                 exclusions=self._suspected[side],
                 stoppage_intervals=self._stoppages,
+                exclusion_lookback_sec=self._exclusion_sec,
             ),
         )
         return _Decision(
@@ -430,6 +440,10 @@ class StudioAttributor:
             self._roster.add_goal(event.team_side, moment)
         elif definition_id in (wp.GOAL_CONCEDED, wp.OWN_GOAL):
             self._roster.add_goal(opponent, moment)
+        elif definition_id == wp.STEAL:
+            self._roster.add_possession_change(event.team_side, moment)
+        elif definition_id in _POSSESSION_LOSS_IDS:
+            self._roster.add_possession_change(opponent, moment)
         elif definition_id in self._profile.goalkeeper_exclusion_event_ids:
             self._suspect_exclusion(entry, decision)
         if decision.player is not None and not event.is_team_event:
@@ -446,15 +460,12 @@ class StudioAttributor:
 
     def _punish(self, lineup_id: UUID, entry: DraftEntry, moment: MatchMoment) -> None:
         definition_id = entry.event.event_definition_id
-        impact = self._catalog[definition_id].foul_impact
+        definition = self._catalog[definition_id]
         if definition_id == wp.EXCLUSION:
-            self._roster.exclude(lineup_id, moment)
-        if definition_id == wp.RED_CARD or impact in (
-            FoulImpact.DISQUALIFICATION_WITH_SUB,
-            FoulImpact.DISQUALIFICATION_NO_SUB,
-        ):
+            self._roster.exclude(lineup_id, moment, definition.penalty_duration_seconds)
+        if definition_id in self._profile.disqualifying_event_ids or definition.is_disqualifying:
             self._roster.disqualify(lineup_id, moment)
-        elif impact == FoulImpact.PERSONAL_FOUL:
+        elif definition.foul_impact == FoulImpact.PERSONAL_FOUL:
             self._roster.add_personal_foul(lineup_id, moment)
 
 

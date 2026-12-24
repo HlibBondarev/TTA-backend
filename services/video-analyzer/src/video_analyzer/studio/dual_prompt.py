@@ -153,6 +153,9 @@ def _clip_lines(periods: MatchPeriods, chunk: VideoChunk) -> str:
 
 
 def _action_line(action: EventDefinition) -> str:
+    """Describe one action; the duration of its penalty comes from the match snapshot."""
     rule = ACTION_RULES[PhysicalAction(action.prompt_code)]
+    seconds = action.penalty_duration_seconds
+    duration = f" ({seconds}s)" if seconds is not None else ""
     second = f"; second player: {rule.secondary}" if rule.secondary else ""
-    return f"- `{action.prompt_code}`: {rule.description}{second}"
+    return f"- `{action.prompt_code}`: {rule.description}{duration}{second}"

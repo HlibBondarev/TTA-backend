@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal
@@ -33,9 +33,10 @@ _WATER_POLO_ENDS_SWAP_AFTER_PERIOD: int = 2
 # delays, the 5 m penalty setup and Pass 1 timestamp jitter.
 _WATER_POLO_LIVE_PLAY_LEAD_SEC: float = 12.0
 _WATER_POLO_DISCIPLINARY_LEAD_SEC: float = 25.0
-# An excluded player sits out 20 s of active play; a goalkeeper excluded that recently is not
-# the one guarding the goal, so its conceded goals and saves go to review (#180).
-_WATER_POLO_EXCLUSION_LOOKBACK_SEC: float = 20.0
+# World Aquatics: an excluded player sits out 18 s of active play. A goalkeeper excluded that
+# recently is not the one guarding the goal, so its conceded goals and saves go to review (#180).
+# Only the fallback for a snapshot without penaltyDurationSeconds (#282).
+_WATER_POLO_EXCLUSION_LOOKBACK_SEC: float = 18.0
 # Verifier clip windows (#181). Generic clips: events are judged mostly by what led up to them,
 # anchors by what follows.
 _DEFAULT_EVENT_PRE_SEC: float = 3.0
@@ -862,6 +863,11 @@ class SportProfile(ABC):
         return frozenset()
 
     @property
+    def disqualifying_event_ids(self) -> frozenset[EventDefinitionId]:
+        """Ids of events whose actor never returns to the match, whatever ``foulImpact`` says."""
+        return frozenset()
+
+    @property
     def ball_action_event_ids(self) -> frozenset[EventDefinitionId]:
         """Ids of possession events whose actor holds or releases the ball (#183).
 
@@ -913,7 +919,11 @@ class SportProfile(ABC):
 
     @property
     def goalkeeper_exclusion_lookback_sec(self) -> float:
-        """Active play time after an exclusion of the goalkeeper during which it is not credited."""
+        """Active play time after an exclusion of the goalkeeper during which it is not credited.
+
+        Only the default for snapshots that do not tell the duration of an exclusion; callers use
+        :func:`resolve_exclusion_duration_sec`.
+        """
         return 0.0
 
     @property
@@ -1311,6 +1321,7 @@ class WaterPoloProfile(SportProfile):
     _GOALKEEPER_EXCLUSION_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
         {wp.EXCLUSION, wp.RED_CARD}
     )
+    _DISQUALIFYING_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.RED_CARD})
     _CONCEDED_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.GOAL_CONCEDED})
     # Possession events whose actor holds or releases the ball (#183 event-time refinement).
     _BALL_ACTION_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
@@ -1816,6 +1827,10 @@ class WaterPoloProfile(SportProfile):
         return self._GOALKEEPER_EXCLUSION_EVENT_IDS
 
     @property
+    def disqualifying_event_ids(self) -> frozenset[EventDefinitionId]:
+        return self._DISQUALIFYING_EVENT_IDS
+
+    @property
     def ball_action_event_ids(self) -> frozenset[EventDefinitionId]:
         return self._BALL_ACTION_EVENT_IDS
 
@@ -2044,6 +2059,33 @@ def resolve_sport_profile(sport_id: SportId) -> SportProfile:
             f"sport.id {sport_id} is not a supported system sport (supported: {supported})."
         )
     return factory()
+
+
+def resolve_exclusion_duration_sec(
+    profile: SportProfile, event_catalog: Iterable[EventDefinition]
+) -> float:
+    """Return how much active play time an excluded player misses (#282).
+
+    The match snapshot decides. The duration of a disqualifying event, such as a red card, does
+    not count: it tells how long the team is a player short, but the player never returns.
+
+    Args:
+        profile: Names the exclusion events and the default duration.
+        event_catalog: Event definitions of the match snapshot.
+
+    Returns:
+        The longest ``penalty_duration_seconds`` of the exclusion events, or the default of the
+        profile when the snapshot has none.
+    """
+    temporary_ids = profile.goalkeeper_exclusion_event_ids - profile.disqualifying_event_ids
+    durations = [
+        definition.penalty_duration_seconds
+        for definition in event_catalog
+        if definition.event_definition_id in temporary_ids
+        and not definition.is_disqualifying
+        and definition.penalty_duration_seconds is not None
+    ]
+    return float(max(durations, default=profile.goalkeeper_exclusion_lookback_sec))
 
 
 def find_non_system_event_definition_ids(

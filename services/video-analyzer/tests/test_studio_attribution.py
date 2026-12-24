@@ -10,8 +10,9 @@ from uuid import UUID, uuid4
 import pytest
 
 from tests.cap_ocr_support import gemini_reply
-from tests.protocol_support import lineup_id, studio_payload
+from tests.protocol_support import lineup_id, studio_payload, studio_snapshot
 from tests.studio_analysis_support import ACTOR_BOX, presence, studio_context, studio_project
+from tests.support import with_penalty_duration
 from video_analyzer.sport import water_polo_ids as wp
 from video_analyzer.studio.active_roster import ActiveRoster, MatchMoment, PlayerStatus
 from video_analyzer.studio.attribution import AttributionReport, StudioAttributor
@@ -130,7 +131,7 @@ def roster(presences: Sequence[Any] = (), max_personal_fouls: int | None = 3) ->
         {HOME: snapshot.home_lineup, GUEST: snapshot.guest_lineup},
         presences,
         CLOCKS,
-        exclusion_sec=20.0,
+        exclusion_sec=18.0,
         max_personal_fouls=max_personal_fouls,
     )
 
@@ -167,15 +168,15 @@ def test_an_event_that_the_video_does_not_show_may_belong_to_anybody() -> None:
     assert len(roster(in_water(1, 2)).players(HOME, at(None, clean_sec=100.0))) == 15
 
 
-def test_an_exclusion_lasts_twenty_seconds_of_play() -> None:
+def test_an_exclusion_lasts_eighteen_seconds_of_play() -> None:
     water = roster()
     water.exclude(home(4), at(190.0))
 
-    # Ten seconds are left when the game stops from 200 to 260 seconds.
+    # Eight seconds are left when the game stops from 200 to 260 seconds.
     assert water.status(HOME, home(4), at(190.0)) == PlayerStatus.ACTIVE
     assert water.status(HOME, home(4), at(230.0)) == PlayerStatus.EXCLUDED
-    assert water.status(HOME, home(4), at(269.9)) == PlayerStatus.EXCLUDED
-    assert water.status(HOME, home(4), at(270.0)) == PlayerStatus.ACTIVE
+    assert water.status(HOME, home(4), at(267.9)) == PlayerStatus.EXCLUDED
+    assert water.status(HOME, home(4), at(268.0)) == PlayerStatus.ACTIVE
     assert water.status(HOME, home(5), at(230.0)) == PlayerStatus.ACTIVE
 
 
@@ -183,8 +184,21 @@ def test_the_match_clock_decides_about_an_exclusion_when_both_times_are_known() 
     water = roster()
     water.exclude(home(4), at(100.0, clean_sec=80))
 
-    assert water.status(HOME, home(4), at(124.0, clean_sec=99)) == PlayerStatus.EXCLUDED
-    assert water.status(HOME, home(4), at(110.0, clean_sec=100)) == PlayerStatus.ACTIVE
+    assert water.status(HOME, home(4), at(124.0, clean_sec=97.9)) == PlayerStatus.EXCLUDED
+    assert water.status(HOME, home(4), at(110.0, clean_sec=98)) == PlayerStatus.ACTIVE
+
+
+@pytest.mark.parametrize("duration_sec", [15, 22])
+def test_an_exclusion_can_have_a_duration_of_its_own(duration_sec: int) -> None:
+    water = roster()
+    water.exclude(home(4), at(100.0), duration_sec)
+    water.exclude(home(5), at(100.0))
+
+    end_sec = 100.0 + duration_sec
+    assert water.status(HOME, home(4), at(end_sec - 0.1)) == PlayerStatus.EXCLUDED
+    assert water.status(HOME, home(4), at(end_sec)) == PlayerStatus.ACTIVE
+    assert water.status(HOME, home(5), at(117.9)) == PlayerStatus.EXCLUDED
+    assert water.status(HOME, home(5), at(118.0)) == PlayerStatus.ACTIVE
 
 
 def test_a_goal_of_the_other_team_ends_an_exclusion() -> None:
@@ -196,6 +210,40 @@ def test_a_goal_of_the_other_team_ends_an_exclusion() -> None:
     assert water.status(HOME, home(4), at(106.0)) == PlayerStatus.EXCLUDED
     assert water.status(HOME, home(4), at(110.0)) == PlayerStatus.EXCLUDED
     assert water.status(HOME, home(4), at(111.0)) == PlayerStatus.ACTIVE
+
+
+def test_winning_the_ball_ends_the_exclusions_of_a_team() -> None:
+    water = roster()
+    water.exclude(home(4), at(100.0))
+    water.exclude(guest(4), at(100.0))
+    water.add_possession_change(HOME, at(105.0))
+
+    assert water.status(HOME, home(4), at(105.0)) == PlayerStatus.EXCLUDED
+    assert water.status(HOME, home(4), at(105.1)) == PlayerStatus.ACTIVE
+    assert water.status(GUEST, guest(4), at(105.1)) == PlayerStatus.EXCLUDED
+
+
+@pytest.mark.parametrize(
+    "change",
+    [at(95.0), at(100.0), at(105.0, period=2)],
+    ids=["before the exclusion", "at the same time", "in another period"],
+)
+def test_only_a_later_change_of_possession_ends_an_exclusion(change: MatchMoment) -> None:
+    water = roster()
+    water.exclude(home(4), at(100.0))
+    water.add_possession_change(HOME, change)
+
+    assert water.status(HOME, home(4), at(110.0)) == PlayerStatus.EXCLUDED
+
+
+def test_an_exclusion_after_a_change_of_possession_is_served() -> None:
+    water = roster()
+    water.exclude(home(4), at(100.0))
+    water.add_possession_change(HOME, at(105.0))
+    water.exclude(home(4), at(107.0))
+
+    assert water.status(HOME, home(4), at(106.0)) == PlayerStatus.ACTIVE
+    assert water.status(HOME, home(4), at(110.0)) == PlayerStatus.EXCLUDED
 
 
 def test_an_exclusion_without_a_known_length_removes_nobody() -> None:
@@ -288,14 +336,99 @@ def test_nothing_depends_on_an_earlier_attribution() -> None:
 
 
 def test_an_excluded_player_cannot_act_until_the_exclusion_is_over() -> None:
-    during = entry(wp.TURNOVER, 110.0, cap=4)
-    after = entry(wp.TURNOVER, 121.0, cap=4)
+    during = entry(wp.TURNOVER, 117.9, cap=4)
+    after = entry(wp.TURNOVER, 118.0, cap=4)
 
     attribute([entry(wp.EXCLUSION, 100.0, player=home(4)), during, after])
 
     assert during.event.match_lineup_id is None
     assert home(4) not in candidate_ids(during)
     assert after.event.match_lineup_id == home(4)
+
+
+@pytest.mark.parametrize(("exclusion_sec", "expected_sec"), [(15, 15.0), (22, 22.0), (None, 18.0)])
+def test_the_snapshot_tells_when_an_excluded_player_returns(
+    exclusion_sec: int | None, expected_sec: float
+) -> None:
+    during = entry(wp.TURNOVER, 100.0 + expected_sec - 0.1, cap=4)
+    after = entry(wp.TURNOVER, 100.0 + expected_sec, cap=4)
+
+    attribute(
+        [entry(wp.EXCLUSION, 100.0, player=home(4)), during, after],
+        studio_snapshot=with_penalty_duration(studio_snapshot(), exclusion_sec),
+    )
+
+    assert during.event.match_lineup_id is None
+    assert after.event.match_lineup_id == home(4)
+
+
+@pytest.mark.parametrize(
+    ("definition_id", "side"),
+    [
+        pytest.param(wp.STEAL, HOME, id="steal"),
+        pytest.param(wp.TURNOVER, GUEST, id="turnover"),
+        pytest.param(wp.OFFENSIVE_FOUL, GUEST, id="offensive foul"),
+        pytest.param(wp.BAD_PASS, GUEST, id="bad pass"),
+        pytest.param(wp.BALL_UNDER, GUEST, id="ball under"),
+    ],
+)
+def test_an_excluded_player_returns_when_the_attackers_lose_the_ball(
+    definition_id: UUID, side: TeamSide
+) -> None:
+    before = entry(wp.TURNOVER, 104.0, cap=4)
+    after = entry(wp.TURNOVER, 106.0, cap=4)
+
+    attribute(
+        [
+            entry(wp.EXCLUSION, 100.0, player=home(4)),
+            before,
+            entry(definition_id, 105.0, side),
+            after,
+        ]
+    )
+
+    assert before.event.match_lineup_id is None
+    assert after.event.match_lineup_id == home(4)
+
+
+@pytest.mark.parametrize(
+    ("definition_id", "side"),
+    [
+        pytest.param(wp.SAVE, HOME, id="save"),
+        pytest.param(wp.SHOT_ON_GOAL, GUEST, id="saved shot"),
+        pytest.param(wp.SHOT_BLOCKED, GUEST, id="shot blocked"),
+        pytest.param(wp.FIELD_BLOCK, HOME, id="field block"),
+        pytest.param(wp.MISSED_SHOT, GUEST, id="missed shot"),
+        pytest.param(wp.STEAL, GUEST, id="steal of the attackers"),
+        pytest.param(wp.TURNOVER, HOME, id="turnover of the short-handed team"),
+        pytest.param(wp.OFFENSIVE_FOUL, HOME, id="offensive foul of the short-handed team"),
+        pytest.param(wp.BAD_PASS, HOME, id="bad pass of the short-handed team"),
+        pytest.param(wp.BALL_UNDER, HOME, id="ball under of the short-handed team"),
+    ],
+)
+def test_an_exclusion_goes_on_while_the_attackers_may_keep_the_ball(
+    definition_id: UUID, side: TeamSide
+) -> None:
+    later = entry(wp.TURNOVER, 110.0, cap=4)
+
+    attribute(
+        [entry(wp.EXCLUSION, 100.0, player=home(4)), entry(definition_id, 105.0, side), later]
+    )
+
+    assert later.event.match_lineup_id is None
+    assert home(4) not in candidate_ids(later)
+
+
+@pytest.mark.parametrize("is_steal_first", [True, False])
+def test_a_steal_at_the_time_of_the_exclusion_does_not_end_it(is_steal_first: bool) -> None:
+    exclusion = entry(wp.EXCLUSION, 100.0, player=home(4))
+    steal = entry(wp.STEAL, 100.0, cap=5)
+    later = entry(wp.TURNOVER, 110.0, cap=4)
+
+    attribute([*([steal, exclusion] if is_steal_first else [exclusion, steal]), later])
+
+    assert later.event.match_lineup_id is None
+    assert home(4) not in candidate_ids(later)
 
 
 def test_personal_fouls_of_all_kinds_count_together() -> None:
@@ -587,6 +720,29 @@ def test_a_recent_exclusion_of_the_only_goalkeeper_needs_a_review() -> None:
 
     assert save.event.match_lineup_id is None
     assert "GOALKEEPER_RECENTLY_EXCLUDED" in save.event.review_reasons
+
+
+@pytest.mark.parametrize(
+    ("exclusion_sec", "keeper", "reasons"),
+    [(22, None, ["GOALKEEPER_RECENTLY_EXCLUDED"]), (15, home(1), []), (None, home(1), [])],
+    ids=["longer", "shorter", "default"],
+)
+def test_the_snapshot_tells_how_long_a_doubtful_exclusion_of_the_goalkeeper_counts(
+    exclusion_sec: int | None, keeper: UUID | None, reasons: list[str]
+) -> None:
+    # The cap reading alone does not confirm the exclusion, so the roster does not know of it.
+    exclusion = entry(wp.EXCLUSION, 80.0, cap=1)
+    save = entry(wp.SAVE, 100.0)
+
+    attribute(
+        [exclusion, save],
+        presences=in_water(*STARTING_SEVEN),
+        studio_snapshot=with_penalty_duration(studio_snapshot(), exclusion_sec),
+    )
+
+    assert exclusion.event.match_lineup_id is None
+    assert save.event.match_lineup_id == keeper
+    assert save.event.review_reasons == reasons
 
 
 def test_a_disqualified_goalkeeper_leaves_the_goal_to_the_other_one() -> None:

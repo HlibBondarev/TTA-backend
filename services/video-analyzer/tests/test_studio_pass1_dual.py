@@ -29,9 +29,11 @@ from tests.studio_analysis_support import (
     studio_context,
 )
 from tests.studio_support import create_request, video_probe
+from tests.support import load_sample_snapshot, make_context, with_penalty_duration
 from video_analyzer.media.ffmpeg_client import FFmpegCancelledError, VideoChunk
 from video_analyzer.pass1.models import Pass1EventCandidate
 from video_analyzer.pass1.period_segmenter import PERIOD_BOUNDARY_INFERRED
+from video_analyzer.sport import AnalysisContext
 from video_analyzer.sport import water_polo_ids as wp
 from video_analyzer.sport.profile import StoppageReason
 from video_analyzer.studio.draft_models import StudioCapColors
@@ -85,8 +87,10 @@ def _watch(
 # --------------------------------------------------------------------- prompt and schema
 
 
-def _prompt(chunk: VideoChunk, periods: MatchPeriods) -> str:
-    context = studio_context()
+def _prompt(
+    chunk: VideoChunk, periods: MatchPeriods, context: AnalysisContext | None = None
+) -> str:
+    context = context or studio_context()
     actions = build_action_catalog(context.event_catalog)
     return build_dual_prompt(studio_snapshot(), context.profile, actions, periods, chunk)
 
@@ -101,6 +105,27 @@ def test_prompt_is_neutral_and_names_every_action() -> None:
     assert "valid range 0.0 to 120)" in prompt
     for action in PhysicalAction:
         assert f"- `{action.value}`: " in prompt
+
+
+@pytest.mark.parametrize(
+    ("seconds", "acting"),
+    [
+        (18, "the excluded player (18s); second player"),
+        (22, "the excluded player (22s); second player"),
+        (None, "the excluded player; second player"),
+    ],
+)
+def test_prompt_takes_the_duration_of_an_exclusion_from_the_snapshot(
+    seconds: int | None, acting: str
+) -> None:
+    context = make_context(with_penalty_duration(load_sample_snapshot(), seconds))
+
+    prompt = _prompt(VideoChunk(0, 0.0, 120.0, Path("c.mp4")), match_periods((1, 600.0)), context)
+
+    lines = [line for line in prompt.splitlines() if line.startswith("- `EXCLUSION`: ")]
+    assert len(lines) == 1
+    assert f"temporarily to the re-entry area; acting: {acting}: " in lines[0]
+    assert "20 seconds" not in prompt
 
 
 def test_prompt_tells_where_a_period_begins_and_a_recording_was_interrupted() -> None:

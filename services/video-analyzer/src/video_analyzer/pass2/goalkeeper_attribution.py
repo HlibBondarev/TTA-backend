@@ -4,10 +4,11 @@ A conceded goal and a save are always credited to the tracked team's goalkeeper,
 comes from the lineup role, not from spatial matching, crops or cap OCR:
 
 * **One goalkeeper** in the lineup: auto-confirm that goalkeeper, unless an exclusion-class
-  event attributed to that goalkeeper lies within the profile's look-back window of *active*
-  play time before the event (``GOALKEEPER_RECENTLY_EXCLUDED``): another player then guards the
-  goal, so a person has to decide. Exclusions themselves always stay in review (#235); see
-  :func:`exclusion_actor_id` for the player such an exclusion counts against.
+  event attributed to that goalkeeper lies within the look-back window of *active* play time
+  before the event (``GOALKEEPER_RECENTLY_EXCLUDED``): another player then guards the goal, so a
+  person has to decide. The window is as long as an exclusion of the match (#282). Exclusions
+  themselves always stay in review (#235); see :func:`exclusion_actor_id` for the player such an
+  exclusion counts against.
 * **Two or more goalkeepers**: the candidates are the goalkeepers only and the event stays in
   review (``MULTIPLE_GOALKEEPERS_IN_LINEUP``). The lineup has no starter flag and goalkeepers
   may rotate, so the event is never auto-confirmed. Without a starting-goalkeeper hint no cap is
@@ -77,12 +78,23 @@ class GoalkeeperRules:
     exclusion_lookback_sec: float = 0.0
 
     @classmethod
-    def for_profile(cls, profile: SportProfile) -> GoalkeeperRules:
-        """Read the strict goalkeeper and exclusion definitions of ``profile``."""
+    def for_profile(
+        cls, profile: SportProfile, exclusion_lookback_sec: float | None = None
+    ) -> GoalkeeperRules:
+        """Read the strict goalkeeper and exclusion definitions of ``profile``.
+
+        Args:
+            profile: Supplies the definitions.
+            exclusion_lookback_sec: Duration of an exclusion in this match, see
+                :func:`~video_analyzer.sport.profile.resolve_exclusion_duration_sec`; ``None``
+                for the default of the profile.
+        """
+        if exclusion_lookback_sec is None:
+            exclusion_lookback_sec = profile.goalkeeper_exclusion_lookback_sec
         return cls(
             strict_event_ids=profile.strict_goalkeeper_event_ids,
             exclusion_event_ids=profile.goalkeeper_exclusion_event_ids,
-            exclusion_lookback_sec=profile.goalkeeper_exclusion_lookback_sec,
+            exclusion_lookback_sec=exclusion_lookback_sec,
         )
 
     def applies_to(self, event_definition_id: EventDefinitionId) -> bool:
@@ -112,10 +124,12 @@ class GoalkeeperContext:
     starting_goalkeeper_cap: int | None = None
     exclusions: Sequence[AttributedExclusion] = ()
     stoppage_intervals: Mapping[int, Sequence[Interval]] = field(default_factory=dict)
+    exclusion_lookback_sec: float | None = None
+    """Duration of an exclusion in this match, ``None`` for the default of the profile."""
 
     @property
     def rules(self) -> GoalkeeperRules:
-        return GoalkeeperRules.for_profile(self.profile)
+        return GoalkeeperRules.for_profile(self.profile, self.exclusion_lookback_sec)
 
 
 @dataclass(frozen=True, slots=True)

@@ -144,7 +144,7 @@ from video_analyzer.schemas.draft import (
 )
 from video_analyzer.schemas.request import AnalyzeJobRequest
 from video_analyzer.sport.context import AnalysisContext, build_analysis_context
-from video_analyzer.sport.profile import Pass2Window
+from video_analyzer.sport.profile import Pass2Window, resolve_exclusion_duration_sec
 from video_analyzer.usage import build_gemini_usage_diagnostics
 from video_analyzer.verifier.base import BaseEventVerifier
 from video_analyzer.verifier.goal_stoppage import (
@@ -1094,6 +1094,9 @@ class VideoAnalysisOrchestrator:
                 resolved, GoalkeeperRules.for_profile(analysis.profile)
             ),
             stoppage_intervals=ctx.stoppage_intervals,
+            exclusion_lookback_sec=resolve_exclusion_duration_sec(
+                analysis.profile, analysis.event_catalog
+            ),
         )
 
     def _finish_goalkeeper_event(

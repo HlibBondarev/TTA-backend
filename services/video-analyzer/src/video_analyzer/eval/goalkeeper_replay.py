@@ -62,8 +62,9 @@ from video_analyzer.pass2.goalkeeper_attribution import (
     goalkeeper_entries,
 )
 from video_analyzer.schemas.request import LineupEntry
+from video_analyzer.sport.events import EventDefinition
 from video_analyzer.sport.ids import EventDefinitionId
-from video_analyzer.sport.profile import SportProfile
+from video_analyzer.sport.profile import SportProfile, resolve_exclusion_duration_sec
 
 DEFAULT_TOLERANCE_SEC: float = 5.0
 
@@ -277,8 +278,20 @@ def replay_goalkeepers(
     starting_goalkeeper_cap: int | None = None,
     truth: FullMatchGroundTruth | None = None,
     tolerance_sec: float = DEFAULT_TOLERANCE_SEC,
+    event_catalog: Sequence[EventDefinition] = (),
 ) -> GoalkeeperReplay:
-    """Re-attribute the strict goalkeeper rows of ``draft`` (the input is not mutated)."""
+    """Re-attribute the strict goalkeeper rows of ``draft`` (the input is not mutated).
+
+    Args:
+        draft: Draft of an earlier run.
+        lineup: Lineup of the tracked team.
+        profile: Sport profile of the match.
+        starting_goalkeeper_cap: Cap of the starting goalkeeper, if it is known.
+        truth: Labels to score the replayed rows against.
+        tolerance_sec: Largest time difference between a row and its label.
+        event_catalog: Event definitions of the snapshot, which tell how long an exclusion
+            lasts; without them the default of the profile counts.
+    """
     validate_draft(draft)
     replayed = copy.deepcopy(draft)
     items: list[dict[str, Any]] = replayed.get("events", [])
@@ -295,6 +308,7 @@ def replay_goalkeepers(
         stoppage_intervals=build_stoppage_intervals(
             draft_anchor_candidates(replayed), include_unverified_trailing=False
         ),
+        exclusion_lookback_sec=resolve_exclusion_duration_sec(profile, event_catalog),
     )
     replay = GoalkeeperReplay(
         goalkeeper_caps=tuple(entry.number for entry in goalkeeper_entries(lineup, profile)),
