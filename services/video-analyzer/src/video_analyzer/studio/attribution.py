@@ -463,7 +463,7 @@ class StudioAttributor:
         definition = self._catalog[definition_id]
         if definition_id == wp.EXCLUSION:
             self._roster.exclude(lineup_id, moment, definition.penalty_duration_seconds)
-        if definition_id == wp.RED_CARD or definition.is_disqualifying:
+        if definition_id in self._profile.disqualifying_event_ids or definition.is_disqualifying:
             self._roster.disqualify(lineup_id, moment)
         elif definition.foul_impact == FoulImpact.PERSONAL_FOUL:
             self._roster.add_personal_foul(lineup_id, moment)

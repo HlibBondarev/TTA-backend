@@ -863,6 +863,11 @@ class SportProfile(ABC):
         return frozenset()
 
     @property
+    def disqualifying_event_ids(self) -> frozenset[EventDefinitionId]:
+        """Ids of events whose actor never returns to the match, whatever ``foulImpact`` says."""
+        return frozenset()
+
+    @property
     def ball_action_event_ids(self) -> frozenset[EventDefinitionId]:
         """Ids of possession events whose actor holds or releases the ball (#183).
 
@@ -1316,6 +1321,7 @@ class WaterPoloProfile(SportProfile):
     _GOALKEEPER_EXCLUSION_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
         {wp.EXCLUSION, wp.RED_CARD}
     )
+    _DISQUALIFYING_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.RED_CARD})
     _CONCEDED_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.GOAL_CONCEDED})
     # Possession events whose actor holds or releases the ball (#183 event-time refinement).
     _BALL_ACTION_EVENT_IDS: frozenset[EventDefinitionId] = frozenset(
@@ -1821,6 +1827,10 @@ class WaterPoloProfile(SportProfile):
         return self._GOALKEEPER_EXCLUSION_EVENT_IDS
 
     @property
+    def disqualifying_event_ids(self) -> frozenset[EventDefinitionId]:
+        return self._DISQUALIFYING_EVENT_IDS
+
+    @property
     def ball_action_event_ids(self) -> frozenset[EventDefinitionId]:
         return self._BALL_ACTION_EVENT_IDS
 
@@ -2067,10 +2077,11 @@ def resolve_exclusion_duration_sec(
         The longest ``penalty_duration_seconds`` of the exclusion events, or the default of the
         profile when the snapshot has none.
     """
+    temporary_ids = profile.goalkeeper_exclusion_event_ids - profile.disqualifying_event_ids
     durations = [
         definition.penalty_duration_seconds
         for definition in event_catalog
-        if definition.event_definition_id in profile.goalkeeper_exclusion_event_ids
+        if definition.event_definition_id in temporary_ids
         and not definition.is_disqualifying
         and definition.penalty_duration_seconds is not None
     ]

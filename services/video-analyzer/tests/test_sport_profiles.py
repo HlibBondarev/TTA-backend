@@ -10,7 +10,7 @@ import pytest
 from tests.support import load_sample_snapshot, make_context, with_penalty_duration
 from video_analyzer.pass1.models import Pass1EventCandidate
 from video_analyzer.pass2.lineup_matcher import LineupMatcher
-from video_analyzer.schemas.draft import CandidateLineup
+from video_analyzer.schemas.draft import CandidateLineup, FoulImpact
 from video_analyzer.schemas.request import EventDefinitionSnapshot, LineupEntry
 from video_analyzer.sport import (
     DefaultProfile,
@@ -132,6 +132,22 @@ def test_a_red_card_does_not_change_the_duration_of_an_exclusion(
     duration = resolve_exclusion_duration_sec(context.profile, context.event_catalog)
 
     assert duration == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("seconds", [18, None], ids=["snapshot", "default"])
+def test_a_red_card_without_a_foul_impact_is_still_no_exclusion(seconds: int | None) -> None:
+    snapshot = with_penalty_duration(load_sample_snapshot(), seconds)
+    snapshot = with_penalty_duration(snapshot, 240, wp.RED_CARD)
+    definitions = [
+        item.model_copy(update={"foul_impact": FoulImpact.NONE}) if item.id == wp.RED_CARD else item
+        for item in snapshot.event_definitions
+    ]
+    context = make_context(snapshot.model_copy(update={"event_definitions": definitions}))
+
+    duration = resolve_exclusion_duration_sec(context.profile, context.event_catalog)
+
+    assert context.profile.disqualifying_event_ids == {wp.RED_CARD}
+    assert duration == pytest.approx(18.0)
 
 
 def test_a_sport_without_exclusions_has_no_exclusion_duration() -> None:
