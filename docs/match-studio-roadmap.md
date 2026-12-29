@@ -52,6 +52,7 @@ This contract extends the canonical coordinate system of [`README.md`, Section 8
   - **Auto-synced on the field** (with an opt-out toggle in the UI): `Goal <-> Goal Conceded`, `Shot on Goal <-> Save`, `Penalty Committed <-> Penalty Earned`, `Exclusion <-> Exclusion Earned` (when linked and non-disciplinary), and `Turnover <-> Steal`.
   - **Explicitly NOT auto-synced on the field:** `Shot Blocked <-> Field Block`. A field block can happen near the `2 m` line while the shot is taken from `6 m`, so the two field positions stay independent.
 - **Goal shot map coordinates (`ShotLocationX / ShotLocationY`, `0.00..100.00%`):** identical `(X, Y)` for `Goal <-> Goal Conceded` and `Shot on Goal <-> Save`, because both are viewed from the field facing into the goal.
+  - **`Save` persistence prerequisite:** `sync_match_batch` stores `ShotLocationX / ShotLocationY` only for definitions with `isshot = true` and replaces them with `NULL` otherwise; `MatchShotMap` applies the same filter. The seeded `Save` (`ASV`, `6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f55`) still has `isshot = false`, so PR 4.5.1 changes it to `isshot = true` before this contract is relied on.
 - **Deterministic automatic field coordinates (`$0` API):**
   - **Penalty goals (`П` + `Г`) and `Penalty Missed` (`П` + `НР`):** `5 m` from the center of the opponent's goal, i.e. `LocationX = ((fieldLength - 5) / fieldLength) * 100` (`80.00%` on a `25 m` pool) and `LocationY = 50.00%`. The mirrored `Goal Conceded` is at `LocationX = (5 / fieldLength) * 100` (`20.00%` on a `25 m` pool) and `LocationY = 50.00%`.
   - **`Sprint Won` / `Sprint Lost`:** the exact center of the pool, `(50.00%, 50.00%)`.
@@ -203,7 +204,7 @@ This contract extends the canonical coordinate system of [`README.md`, Section 8
   | Analyst time, total | `~150 min` vs. the `15–25 min` target |
 
 - **Root causes observed:**
-  - (a) [`protocol_aligner.py`](../services/video-analyzer/src/video_analyzer/studio/protocol_aligner.py) falsely pruned 4 real goals and their goal stoppages in P2 and P4.
+  - (a) 4 real goals and their goal stoppages in P2 and P4 were falsely lost. [`protocol_aligner.py`](../services/video-analyzer/src/video_analyzer/studio/protocol_aligner.py) dropped the 4 goals and pruned 3 of the 4 stoppages; the 4th stoppage (`1374.0 s`) had already been dropped earlier as an unpaired `StoppageStart`.
   - (b) [`team_classifier.py`](../services/video-analyzer/src/video_analyzer/pass2/team_classifier.py) over-excluded `188` blue-cap (`Guest`) tracklets, because the detector frequently labels blue caps as `"White team"`.
   - (c) Linear interpolation shifted `ESTIMATED TIME` exclusions and penalties by up to `~17 s`.
   - (d) Step 3 lacked the `4K/6.2K Loupe` and substitution hints.
@@ -217,9 +218,11 @@ This contract extends the canonical coordinate system of [`README.md`, Section 8
 
 #### PR 4.5.1 — `video-analyzer` Accuracy, Spatial Proposals & Speed (`TTA-backend`)
 - **Goal alignment:** harden the order-preserving (DP) protocol goal alignment in [`protocol_aligner.py`](../services/video-analyzer/src/video_analyzer/studio/protocol_aligner.py) so that real goals and goal stoppages are never falsely pruned.
+- **Unpaired goal-stoppage recovery:** recover goal stoppages whose `StoppageStart` has no matching `StoppageEnd` (such as `1374.0 s` in `Match-1`) instead of dropping them in [`anchor_reconciler.py`](../services/video-analyzer/src/video_analyzer/pass1/anchor_reconciler.py) before the protocol alignment runs.
 - **Blue-cap attribution:** fix the over-exclusion of blue-cap (`Guest`) tracklets in [`team_classifier.py`](../services/video-analyzer/src/video_analyzer/pass2/team_classifier.py) when the detector mislabels blue caps as `"White team"`.
 - **Timestamp refinement:** refine `ESTIMATED TIME` protocol exclusions and penalties within a targeted local window (`±25 s`) to eliminate the `±15–17 s` drift.
 - **Spatial proposals:** set the deterministic coordinates of Section 2.5 (`5 m` penalty and `(50%, 50%)` sprint), and add editable approximate `LocationX/Y` and `ShotLocationX/Y` proposals from Pass 1 for open play and shots.
+- **`Save` shot-map persistence:** change the seeded `Save` (`ASV`, `6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f55`) system definition from `isshot = false` to `isshot = true` in [`03-Infrastructure-and-Seed.sql`](../TTA.DataAccess/SQLScripts/03-Infrastructure-and-Seed.sql), and sync [`WaterpoloSeedDataTests.cs`](../TTA.Tests.Integration/Repository/WaterpoloSeedDataTests.cs), [`waterpolo_default_snapshot.json`](../services/video-analyzer/sample_snapshots/waterpolo_default_snapshot.json), the shot definitions in [`profile.py`](../services/video-analyzer/src/video_analyzer/sport/profile.py), and [`test_system_catalog_ids.py`](../services/video-analyzer/tests/test_system_catalog_ids.py). `sync_match_batch` then retains `ShotLocationX / ShotLocationY` on synced `Save` events, and `MatchShotMap` displays goalkeeper saves alongside conceded goals.
 - **Soft substitution hints for Step 3:** surface confident Pass 2 visual cap readings of players currently marked on the bench (and optional Pass 1 visible re-entry hints).
 - **Speed and resilience:** batch Pass 2 4K crop extraction (a single seek per event window instead of per-frame seeks), and checkpoint completed Pass 1 chunks to disk so that a run can resume after transient `429` or network failures without losing progress.
 
@@ -230,7 +233,7 @@ This contract extends the canonical coordinate system of [`README.md`, Section 8
   - Show soft `"Seen in video while on bench"` hints from confident Pass 2 cap sightings alongside the protocol `MISSED SUBSTITUTIONS`.
 - **Step 4 (`Final Review & Publish`):**
   - Auto-sync mirrored coordinates per Section 2.5 with an opt-out toggle; never auto-sync `Shot Blocked <-> Field Block` on the field.
-  - Provide layout-independent shortcuts via `event.code` (`BracketLeft` / `BracketRight` working in both UA and EN keyboard layouts, plus a quick confirm / accept-top-candidate shortcut).
+  - Add a quick confirm / accept-top-candidate shortcut and clear keycap hints. `usePlayerShortcuts.ts` already falls back to `event.code` (`BracketLeft` / `BracketRight`) for both UA and EN keyboard layouts, so only audit any remaining focus or UA-layout edge case.
   - Show clear `401` Auth0 session-expired guidance in `PublishDialog`, reassuring the analyst that edits remain safely persisted in `localStorage`.
 - **Report polish:** format clean timestamps concisely (`MM:SS` / `HH:MM:SS`) in `PlayerDetailedReportView` instead of raw 7-digit fractional ticks.
 
