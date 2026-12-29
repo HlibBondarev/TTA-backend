@@ -46,6 +46,16 @@ Every implementation PR follows the repository rules and workflows in [`.agents/
 - If an open-play (non-protocol) event's actor cannot be identified even on video via the `6.2K Loupe`, the event is deleted during review rather than persisted with a guess.
 - Events recorded in the official paper protocol (`Goal`, `Exclusion`, `Red Card`, `Penalty`) receive exact player attribution from the confirmed protocol.
 
+### 2.5 Spatial Coordinates & Mirrored-Pair Contract
+This contract extends the canonical coordinate system of [`README.md`, Section 8.1](../README.md#81-canonical-field--shot-map-coordinate-contract) to the mirrored event pairs of a dual-team match.
+- **Field coordinates (`LocationX / LocationY`, `0.00..100.00%`):** `X` runs along the pool length from the own goal line (`0%`) to the opponent goal line (`100%`), and `Y` runs left-to-right when facing the direction of attack (`0%..100%`). Because both teams attack in opposite directions, co-located mirrored pairs mirror their field coordinates as `(100 - X, 100 - Y)`:
+  - **Auto-synced on the field** (with an opt-out toggle in the UI): `Goal <-> Goal Conceded`, `Shot on Goal <-> Save`, `Penalty Committed <-> Penalty Earned`, `Exclusion <-> Exclusion Earned` (when linked and non-disciplinary), and `Turnover <-> Steal`.
+  - **Explicitly NOT auto-synced on the field:** `Shot Blocked <-> Field Block`. A field block can happen near the `2 m` line while the shot is taken from `6 m`, so the two field positions stay independent.
+- **Goal shot map coordinates (`ShotLocationX / ShotLocationY`, `0.00..100.00%`):** identical `(X, Y)` for `Goal <-> Goal Conceded` and `Shot on Goal <-> Save`, because both are viewed from the field facing into the goal.
+- **Deterministic automatic field coordinates (`$0` API):**
+  - **Penalty goals (`П` + `Г`) and `Penalty Missed` (`П` + `НР`):** `5 m` from the center of the opponent's goal, i.e. `LocationX = ((fieldLength - 5) / fieldLength) * 100` (`80.00%` on a `25 m` pool) and `LocationY = 50.00%`. The mirrored `Goal Conceded` is at `LocationX = (5 / fieldLength) * 100` (`20.00%` on a `25 m` pool) and `LocationY = 50.00%`.
+  - **`Sprint Won` / `Sprint Lost`:** the exact center of the pool, `(50.00%, 50.00%)`.
+
 ---
 
 ## 3. Open GitHub Issues Backlog Disposition (`#221`, `#233`–`#237`)
@@ -63,7 +73,11 @@ Every implementation PR follows the repository rules and workflows in [`.agents/
 
 ## 4. Phased Implementation Plan
 
+> **Status (December 2026):** Stages 1, 2, 3, and 4 are implemented and merged into `dev`, and the first full real match has been published end-to-end (Milestone 1a). Next is Stage 4.5, followed by Milestone 1b and Stage 5.
+
 ### Stage 1 — `video-analyzer` Hygiene & Core Accuracy (2–3 days)
+
+**Status: ✅ Completed** — PR 1.1 (`#262`, `#263`, `#264`) and PR 1.2 (`#266`) are merged.
 
 > **Goal:** Eliminate known pipeline bugs and restore the 75% of Pass 1 video frames currently discarded by default Gemini 1 fps sampling before building Studio features.
 
@@ -81,6 +95,8 @@ Every implementation PR follows the repository rules and workflows in [`.agents/
 ---
 
 ### Stage 2 — PostgreSQL & `.NET` Backend Updates for Block 1 & Block 2 (3–4 days)
+
+**Status: ✅ Completed** — PR 2.1 (`#268`), PR 2.2 (`#270`), and PR 2.3 (`#272`) are merged.
 
 > **Goal:** Establish video timecode columns for both Match Studio and future Block 2 video-linked reports, streamline the system event catalog, and expose dual-team Studio endpoints.
 
@@ -108,6 +124,8 @@ Every implementation PR follows the repository rules and workflows in [`.agents/
 ---
 
 ### Stage 3 — Local Python `Match Studio` Engine (`services/video-analyzer`, 1.5–2 weeks)
+
+**Status: ✅ Completed** — PR 3.1 (`#274`), PR 3.1b (`#276`), PR 3.2 (`#278`), and PR 3.3 (`#280`) are merged.
 
 > **Goal:** Support multi-file period recordings, parse FWP Ukraine paper protocol scans with deterministic validation, analyze both teams in a single run, and instantaneously re-attribute players after substitutions are entered.
 
@@ -144,6 +162,8 @@ Every implementation PR follows the repository rules and workflows in [`.agents/
 
 ### Stage 4 — Desktop `Match Studio` in `TTA-frontend` (1.5–2 weeks)
 
+**Status: ✅ Completed** — `TTA-frontend` pull requests PR 4.1 (`#199` / `#198`), PR 4.2 (`#201`), and PR 4.3 (`#203`) are merged.
+
 > **Goal:** Deliver a desktop-only analyst workbench (initially gated to `isGlobalAdmin === true`) guiding the user through the 5-step dual-team workflow.
 
 #### PR 4.1 — OpenAPI/Dexie Sync, `isTeamEvent`, Admin Navigation & Match/Protocol Setup (Steps 1–2)
@@ -169,8 +189,63 @@ Every implementation PR follows the repository rules and workflows in [`.agents/
 - **Left pane:** `1080p` player with highlighted actor bounding box, interactive **`4K/6.2K Loupe`** (on-demand native zoom requested **only while paused** due to `0.8–1.7 s` HDR crop latency + persisted cap crop sheet viewer via `GET .../events/{eventId}/crop-sheet`), and embedded `InteractivePlayground` and `InteractiveShotMap`.
 - **Right pane:** Unified chronological timeline for both teams (`TimeAnchors`, `Substitutions`, `TTAs`, with clean `isTeamEvent` badges on `Timeout` rows). Selecting any row seeks video to `videoTimeSec - 2s`; 1-click player attribution restricted to active players in the water; `Delete` removes unidentifiable non-protocol events; 1-click manual TTA creation at the current frame; **"Publish Match to TTA"** commits atomically to `.NET`.
 
-#### Milestone 1 — End-to-End Validation
-- Process all 3 real December Super League matches (`Match-1`, `Match-2`, `Match-3`) together with their 3 paper protocol scans end-to-end through `Match Studio`, verify both teams' generated reports, and measure actual analyst turnaround time per match.
+#### Milestone 1a — First Full Real Match Baseline (`Match-1`, ✅ Completed)
+- **Match:** `SHVSM VC "Mariupol"` vs `Kharkiv Oblast Team`, `18-11`, `52:25` of video stitched into a `2.46 GB` `1080p` review file.
+- **Result:** the end-to-end publish to PostgreSQL succeeded with `205` events, `120` anchors, and `141` presences; the reports show exactly `18` goals and `700%` total play time.
+- **Measured baseline:**
+
+  | Metric | `Match-1` result |
+  |---|---|
+  | Gemini analysis cost | `~$2.65` (`+$0.04` for the rescan of unresolved crops) |
+  | Background analysis time | `~48 min`, dominated by 4K crop extraction |
+  | Analyst time, Step 3 (`Substitutions`) | `~90 min` |
+  | Analyst time, Step 4 (`Final Review & Publish`) | `~60 min` |
+  | Analyst time, total | `~150 min` vs. the `15–25 min` target |
+
+- **Root causes observed:**
+  - (a) [`protocol_aligner.py`](../services/video-analyzer/src/video_analyzer/studio/protocol_aligner.py) falsely pruned 4 real goals and their goal stoppages in P2 and P4.
+  - (b) [`team_classifier.py`](../services/video-analyzer/src/video_analyzer/pass2/team_classifier.py) over-excluded `188` blue-cap (`Guest`) tracklets, because the detector frequently labels blue caps as `"White team"`.
+  - (c) Linear interpolation shifted `ESTIMATED TIME` exclusions and penalties by up to `~17 s`.
+  - (d) Step 3 lacked the `4K/6.2K Loupe` and substitution hints.
+  - (e) Pass 2 4K crop extraction took `~20 min` due to per-frame cold seeks, and Pass 1 did not checkpoint completed chunks.
+
+---
+
+### Stage 4.5 — Post-Match #1 Optimization & Block 2 Video Reports (3 PRs)
+
+> **Goal:** Remove the root causes measured in Milestone 1a, bring analyst time down toward the `15–25 min` target, and deliver video-linked coach and player reports (Block 2) before the next two matches are processed.
+
+#### PR 4.5.1 — `video-analyzer` Accuracy, Spatial Proposals & Speed (`TTA-backend`)
+- **Goal alignment:** harden the order-preserving (DP) protocol goal alignment in [`protocol_aligner.py`](../services/video-analyzer/src/video_analyzer/studio/protocol_aligner.py) so that real goals and goal stoppages are never falsely pruned.
+- **Blue-cap attribution:** fix the over-exclusion of blue-cap (`Guest`) tracklets in [`team_classifier.py`](../services/video-analyzer/src/video_analyzer/pass2/team_classifier.py) when the detector mislabels blue caps as `"White team"`.
+- **Timestamp refinement:** refine `ESTIMATED TIME` protocol exclusions and penalties within a targeted local window (`±25 s`) to eliminate the `±15–17 s` drift.
+- **Spatial proposals:** set the deterministic coordinates of Section 2.5 (`5 m` penalty and `(50%, 50%)` sprint), and add editable approximate `LocationX/Y` and `ShotLocationX/Y` proposals from Pass 1 for open play and shots.
+- **Soft substitution hints for Step 3:** surface confident Pass 2 visual cap readings of players currently marked on the bench (and optional Pass 1 visible re-entry hints).
+- **Speed and resilience:** batch Pass 2 4K crop extraction (a single seek per event window instead of per-frame seeks), and checkpoint completed Pass 1 chunks to disk so that a run can resume after transient `429` or network failures without losing progress.
+
+#### PR 4.5.2 — Step 3 Speedups, Step 4 Spatial Sync & UX Polish (`TTA-frontend`, `< 80` changed files)
+- **Step 3 (`Substitutions`):**
+  - Embed the pause-only `4K/6.2K Loupe` (`Select Loupe Area`, plus an optional saved 1-click re-entry corner box).
+  - Add protocol-goal and timeout fallback jump buttons to `QuickJumpStrip`, available even when stoppages are unpaired.
+  - Show soft `"Seen in video while on bench"` hints from confident Pass 2 cap sightings alongside the protocol `MISSED SUBSTITUTIONS`.
+- **Step 4 (`Final Review & Publish`):**
+  - Auto-sync mirrored coordinates per Section 2.5 with an opt-out toggle; never auto-sync `Shot Blocked <-> Field Block` on the field.
+  - Provide layout-independent shortcuts via `event.code` (`BracketLeft` / `BracketRight` working in both UA and EN keyboard layouts, plus a quick confirm / accept-top-candidate shortcut).
+  - Show clear `401` Auth0 session-expired guidance in `PublishDialog`, reassuring the analyst that edits remain safely persisted in `localStorage`.
+- **Report polish:** format clean timestamps concisely (`MM:SS` / `HH:MM:SS`) in `PlayerDetailedReportView` instead of raw 7-digit fractional ticks.
+
+#### PR 4.5.3 — Block 2: Video-Linked Coach & Player Reports (`TTA-frontend`, `< 80` changed files)
+- Add a reusable `VideoClipModal` (built on `ModalDialog` with `inert` on the background) supporting all three `reviewVideoUrl` sources:
+  1. Unlisted YouTube links (`youtube.com` / `youtu.be`).
+  2. Direct `.mp4` / Cloudflare R2 / CDN URLs (HTML5 `<video>` with speed and `±5 s` controls).
+  3. Local Match Studio engine URLs.
+- Add a clickable **Play Video** trigger (starting at `videoTimeSec - 2 s`) to every timed event in `PlayerDetailedReportView`, `MatchSpatialReportView`, and `MatchShotMap`.
+- Check the `.NET` report DTOs and extend them only if an endpoint omits `reviewVideoUrl`.
+
+#### Milestone 1b — Upgraded End-to-End Validation (`Match-2` & `Match-3`)
+- Process `Match-2` (`12-10`) and `Match-3` (`22-8`) end-to-end on the upgraded pipeline.
+- Measure actual analyst turnaround time per match against the `15–25 min` goal.
+- Validate Block 2 video playback from the published dual-team reports.
 
 ---
 
@@ -185,10 +260,11 @@ Every implementation PR follows the repository rules and workflows in [`.agents/
 #### PR 5.1 — Static 6.2K Pipeline, Lens Undistortion & Automatic `LocationX / LocationY`
 - Calibrate and remove Viltrox 9mm `>8%` complex/mustache distortion (`undistort`) and support 4-corner pool homography in Match Studio to populate **`LocationX / LocationY` (`0..100%`)** automatically for open-play TTAs of both teams.
 - Crop a tight `Pool ROI` directly inside FFmpeg before mezzanine encoding (`1920x640` water-only frame without ceiling/stands), disable `SparseOpticalFlowGMC` for tripod-mounted video, and introduce **2-tile (left/right half-pool) detector inference** to eliminate the `6240 -> 1280 -> 640` double downscale.
+- Add motion/player detection in a static re-entry corner ROI for automatic `$0` substitution hints on tripod-mounted 6.2K footage.
 
 ---
 
 ### Stage 6 — Future Queue (Post-February 2027 Tour)
 
-1. **Block 2 — Video Playback in Coach & Player Reports:** Leverage `matches.reviewvideourl` and `videotimesec` already stored since Stage 2 to add a clickable `Play Video` button across `PlayerDetailedReportView`, `MatchSpatialReportView`, and shot maps, opening `ModalDialog` at `videoTimeSec - 2s` on the `1080p` review video.
-2. **Fine-Tuned Local ONNX Detector (`YOLO11s/m`):** Train on 300–500 real Fujifilm X-M5 pool frames to eliminate external Roboflow API latency and cost.
+1. **Fine-Tuned Local ONNX Detector (`YOLO11s/m`):** Train on 300–500 real Fujifilm X-M5 pool frames to eliminate external Roboflow API latency and cost.
+2. **Deferred `#237` Re-Evaluation:** Revisit conceded-goal and center-feed assist back-tracking recall only if gaps remain after Milestone 1b (see Section 3).
