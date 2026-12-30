@@ -29,6 +29,10 @@ def _no_studio_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         "STUDIO_ALLOWED_ORIGINS",
         "STUDIO_MEDIA_TOKEN_TTL_SEC",
         "STUDIO_REVIEW_MAX_BITRATE_MBPS",
+        "STUDIO_PROTOCOL_REFINEMENT_ENABLED",
+        "STUDIO_PROTOCOL_REFINEMENT_HALF_WINDOW_SEC",
+        "STUDIO_PROTOCOL_REFINEMENT_MAX_ROWS",
+        "STUDIO_PROTOCOL_REFINEMENT_MIN_CONFIDENCE",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -135,6 +139,28 @@ def test_review_bitrate_ceiling_has_a_default_and_bounds(monkeypatch: pytest.Mon
     monkeypatch.setenv("STUDIO_REVIEW_MAX_BITRATE_MBPS", "25")
 
     assert _settings().studio_review_max_bitrate_mbps == 25
+
+
+@pytest.mark.parametrize(
+    ("name", "default", "allowed", "outside"),
+    [
+        ("half_window_sec", 25.0, (2.0, 60.0), (1.9, 60.1)),
+        ("max_rows", 30, (0, 200), (-1, 201)),
+        ("min_confidence", 0.65, (0.0, 1.0), (-0.1, 1.1)),
+    ],
+)
+def test_the_limits_of_the_closer_look_have_defaults_and_bounds(
+    name: str, default: float, allowed: tuple[float, float], outside: tuple[float, float]
+) -> None:
+    field = f"studio_protocol_refinement_{name}"
+
+    assert _settings().studio_protocol_refinement_enabled
+    assert getattr(_settings(), field) == default
+    for value in allowed:
+        assert getattr(_settings(**{field: value}), field) == value
+    for value in outside:
+        with pytest.raises(ValidationError):
+            _settings(**{field: value})
 
 
 @pytest.mark.parametrize(

@@ -96,6 +96,7 @@ class AnchorReconciler:
         min_confidence: float = 0.5,
         period_rules: PeriodRules | None = None,
         stoppage_clock_rule: StoppageClockRule | None = None,
+        period_label: int | None = None,
     ) -> AnchorReconciliationResult:
         """Like :meth:`reconcile`, additionally returning every input and its decision.
 
@@ -111,6 +112,8 @@ class AnchorReconciler:
             stoppage_clock_rule: The sport's stoppage clock rule (#211). A ``StoppageStart``
                 whose reported reason never stops the clock is ignored before pairing with
                 ``STOPPAGE_REASON_NOT_CLOCK_STOPPING``; ``None`` disables the filter.
+            period_label: Period that the warnings name, for a caller that passes the anchors of
+                one known period; ``None`` names the chronological period.
 
         Returns:
             The reconciled anchors, warnings, inputs and one decision per input.
@@ -126,7 +129,7 @@ class AnchorReconciler:
         absorbed_into: dict[int, Pass1AnchorCandidate] = {}
         for period_num in sorted(by_period):
             period_anchors = self._reconcile_period(
-                period_num=period_num,
+                period_num=period_num if period_label is None else period_label,
                 indexed_anchors=by_period[period_num],
                 chunk_bounds=chunk_bounds,
                 warnings=warnings,

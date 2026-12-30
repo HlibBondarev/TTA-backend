@@ -104,6 +104,7 @@ class StudioReattributor:
             update={
                 "updated_at": datetime.now(UTC),
                 "off_camera_substitution_warnings": report.substitution_warnings,
+                "visual_substitution_hints": report.substitution_hints,
                 "diagnostics": self._with_usage(diagnostics, rescan),
             }
         )

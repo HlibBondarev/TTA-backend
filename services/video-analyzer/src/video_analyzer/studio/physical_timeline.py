@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from video_analyzer.media.ffmpeg_client import VideoChunk
 from video_analyzer.pass1.anchor_reconciler import AnchorReconciler
 from video_analyzer.pass1.bbox import normalize_bbox
-from video_analyzer.pass1.chunk_time import normalize_chunk_result
+from video_analyzer.pass1.chunk_time import normalize_chunk_result, restore_minute_offsets
 from video_analyzer.pass1.deduplicator import (
     DeduplicationResult,
     EventDeduplicator,
@@ -40,13 +40,17 @@ from video_analyzer.studio.dual_vision import (
     PhysicalChunkResult,
     PhysicalObservation,
 )
+from video_analyzer.studio.goal_stoppages import GoalStoppageRecovery, SeenPlay
 from video_analyzer.studio.match_clock import MatchPeriods, PeriodSpan
 from video_analyzer.studio.physical_actions import (
+    DEAD_TIME_ACTIONS,
+    GOAL_ACTIONS,
     ONE_TEAM_ACTIONS,
     PhysicalAction,
     PhysicalEvent,
 )
 from video_analyzer.studio.protocol_models import BLUE, WHITE, CapColor
+from video_analyzer.studio.spatial_coords import EventPlace, first_known, seen_place
 from video_analyzer.verifier.duplicate_suppression import EventPairCheck, suppress_duplicates
 
 ChunkAnswer = tuple[VideoChunk, PhysicalChunkResult]
@@ -67,6 +71,8 @@ class MergedAnswers:
     merged: DeduplicationResult
     # Boxes of the second players, in the order of the merged candidates.
     secondary_boxes: list[list[float] | None]
+    # Where the actions happened, in the same order.
+    places: list[EventPlace]
     anchors: list[Pass1AnchorCandidate]
     warnings: list[str] = field(default_factory=list)
 
@@ -94,20 +100,22 @@ def merge_answers(
     duration_sec = periods.spans[-1].end_sec
     merged = EventDeduplicator().process_detailed(results, actions, duration_sec, min_confidence)
     warnings.extend(merged.warnings)
-    sprints = [
-        candidate.video_time_sec
-        for candidate in merged.candidates
-        if candidate.definition.prompt_code == PhysicalAction.SPRINT_WON
-    ]
-    merger = _AnchorMerger(results, sprints, profile, warnings)
+    merger = _AnchorMerger(results, merged.candidates, profile, warnings)
     anchors = [anchor for span in periods.spans for anchor in merger.period(span)]
     observations = {
         (chunk.index, index): observation
         for chunk, answer in answers
         for index, observation in enumerate(answer.physical_events)
     }
-    boxes = [_secondary_box(item, observations) for item in merged.provenance]
-    return MergedAnswers(results, merged, boxes, anchors, warnings)
+    reports = [_reports_of(item, observations) for item in merged.provenance]
+    return MergedAnswers(
+        results=results,
+        merged=merged,
+        secondary_boxes=[_secondary_box(items) for items in reports],
+        places=[_place_of(items) for items in reports],
+        anchors=anchors,
+        warnings=warnings,
+    )
 
 
 def _to_pass1(
@@ -118,18 +126,17 @@ def _to_pass1(
     if periods.at(chunk.start_sec) != periods.at(math.nextafter(chunk.end_sec, 0.0)):
         # The teams may have changed ends inside the clip.
         direction = ATTACK_DIRECTION_UNKNOWN
-    result, notes = normalize_chunk_result(
-        chunk,
-        Pass1ChunkResult(
-            tracked_attack_direction=direction,
-            period_events=[_to_raw_event(item) for item in answer.physical_events],
-            time_anchors=[
-                Pass1RawAnchor(period_number=_PLACEHOLDER_PERIOD, **item.model_dump())
-                for item in answer.time_anchors
-            ],
-        ),
+    result = Pass1ChunkResult(
+        tracked_attack_direction=direction,
+        period_events=[_to_raw_event(item) for item in answer.physical_events],
+        time_anchors=[
+            Pass1RawAnchor(period_number=_PLACEHOLDER_PERIOD, **item.model_dump())
+            for item in answer.time_anchors
+        ],
     )
-    warnings.extend(notes)
+    for repair in (restore_minute_offsets, normalize_chunk_result):
+        result, notes = repair(chunk, result)
+        warnings.extend(notes)
     for item in (*result.period_events, *result.time_anchors):
         item.period_number = periods.at(chunk.start_sec + item.time_sec).period_number
     return result
@@ -148,20 +155,26 @@ def _to_raw_event(item: PhysicalObservation) -> Pass1RawEvent:
     )
 
 
-def _secondary_box(
+def _reports_of(
     provenance: MergeProvenance, observations: dict[tuple[int, int], PhysicalObservation]
-) -> list[float] | None:
-    """Return the box of the second player from the most certain observation that has one."""
+) -> list[PhysicalObservation]:
+    """Return the observations that were merged into one action, the most certain one first."""
     members = sorted(provenance.members, key=lambda member: -member.confidence)
-    boxes = (
-        normalize_bbox(
-            observations[
-                member.key.chunk_index, member.key.event_index
-            ].secondary_actor_bbox_normalized
-        )
-        for member in members
-    )
+    return [observations[member.key.chunk_index, member.key.event_index] for member in members]
+
+
+def _secondary_box(reports: Iterable[PhysicalObservation]) -> list[float] | None:
+    """Return the box of the second player from the first observation that has one."""
+    boxes = (normalize_bbox(report.secondary_actor_bbox_normalized) for report in reports)
     return next((box for box in boxes if box is not None), None)
+
+
+def _place_of(reports: Iterable[PhysicalObservation]) -> EventPlace:
+    """Return the place of an action from the first observations that tell it."""
+    return first_known(
+        seen_place(report.location_x, report.location_y, report.shot_target_x, report.shot_target_y)
+        for report in reports
+    )
 
 
 # --------------------------------------------------------------------- anchors
@@ -173,37 +186,64 @@ class _AnchorMerger:
     def __init__(
         self,
         results: Sequence[ChunkResult],
-        sprints_sec: Sequence[float],
+        candidates: Sequence[Pass1EventCandidate],
         profile: SportProfile,
         warnings: list[str],
     ) -> None:
         self._results = results
-        self._sprints_sec = sprints_sec
+        self._times_of = _times_by_action(candidates)
         self._rule = profile.stoppage_clock_rule
+        self._recovery = GoalStoppageRecovery(profile)
         self._warnings = warnings
 
     def period(self, span: PeriodSpan) -> list[Pass1AnchorCandidate]:
         """Return exactly one start and one end, and the complete stoppages between them."""
-        boundaries = self._merged(span, _BOUNDARY_TYPES, -math.inf, math.inf)
+        boundaries, _ = self._merged(span, _BOUNDARY_TYPES, -math.inf, math.inf)
         start = self._boundary(span, boundaries, TimeAnchorType.PERIOD_START)
         end = self._boundary(span, boundaries, TimeAnchorType.PERIOD_END)
-        stoppages = self._merged(span, _STOPPAGE_TYPES, start.video_time_sec, end.video_time_sec)
+        stoppages, unpaired = self._merged(
+            span, _STOPPAGE_TYPES, start.video_time_sec, end.video_time_sec
+        )
         for prune in (prune_superseded_stoppage_starts, prune_orphan_stoppage_ends):
             stoppages, notes = prune(stoppages)
             self._warnings.extend(notes)
-        if stoppages and stoppages[-1].type == TimeAnchorType.STOPPAGE_START:
-            # Without its end it would turn the rest of the period into dead time.
-            self._warnings.append(
-                f"Removed the StoppageStart at {stoppages[-1].video_time_sec}s (period "
-                f"{span.period_number}): no restart was found."
-            )
-            stoppages.pop()
+        # Without its end the last one would turn the rest of the period into dead time.
+        trailing = stoppages[-1:] if _is_open(stoppages) else []
+        stoppages, notes = self._recovery.recover(
+            stoppages[: len(stoppages) - len(trailing)],
+            [*unpaired, *trailing],
+            self._seen_play(start.video_time_sec, end.video_time_sec),
+        )
+        self._warnings.extend(notes)
+        self._warnings.extend(
+            f"Removed the StoppageStart at {lost.video_time_sec}s (period {span.period_number}): "
+            "no restart was found."
+            for lost in trailing
+            if not any(lost is stoppage for stoppage in stoppages)
+        )
         return [start, *stoppages, end]
+
+    def _seen_play(self, start_sec: float, end_sec: float) -> SeenPlay:
+        """Return what tells in a period whether play was stopped for a goal."""
+
+        def times_of(actions: Iterable[PhysicalAction]) -> list[float]:
+            times = (t for action in actions for t in self._times_of[action])
+            return [t for t in times if start_sec <= t <= end_sec]
+
+        return SeenPlay(
+            goals_sec=times_of(GOAL_ACTIONS),
+            live_sec=times_of(set(PhysicalAction) - DEAD_TIME_ACTIONS),
+            end_sec=end_sec,
+        )
 
     def _merged(
         self, span: PeriodSpan, kinds: frozenset[TimeAnchorType], first: float, last: float
-    ) -> list[Pass1AnchorCandidate]:
-        """Merge the anchors of some types strictly between two moments of a period."""
+    ) -> tuple[list[Pass1AnchorCandidate], list[Pass1AnchorCandidate]]:
+        """Merge the anchors of some types strictly between two moments of a period.
+
+        Returns:
+            The merged anchors, and the starts of stoppages that were dropped for lack of an end.
+        """
 
         def is_wanted(chunk: VideoChunk, anchor: Pass1RawAnchor) -> bool:
             return (
@@ -225,11 +265,13 @@ class _AnchorMerger:
             span.end_sec,
             period_rules=PeriodRules(periods_count=1),
             stoppage_clock_rule=self._rule,
+            period_label=span.period_number,
         )
         self._warnings.extend(merged.warnings)
-        for anchor in merged.anchors:
+        unpaired = merged.orphaned_starts()
+        for anchor in (*merged.anchors, *unpaired):
             anchor.period_number = span.period_number
-        return sorted(merged.anchors, key=lambda anchor: anchor.video_time_sec)
+        return sorted(merged.anchors, key=lambda anchor: anchor.video_time_sec), unpaired
 
     def _boundary(
         self,
@@ -260,9 +302,24 @@ class _AnchorMerger:
         if not is_start:
             return _inferred(span, boundary, math.floor(span.end_sec * _MILLISECONDS))
         # Recordings often begin long before the swim-off.
-        sprint_sec = next((t for t in self._sprints_sec if span.start_sec <= t <= middle), None)
+        sprints_sec = self._times_of[PhysicalAction.SPRINT_WON]
+        sprint_sec = next((t for t in sprints_sec if span.start_sec <= t <= middle), None)
         first_sec = span.start_sec if sprint_sec is None else sprint_sec
         return _inferred(span, boundary, math.ceil(first_sec * _MILLISECONDS))
+
+
+def _times_by_action(
+    candidates: Iterable[Pass1EventCandidate],
+) -> dict[PhysicalAction, list[float]]:
+    times: dict[PhysicalAction, list[float]] = defaultdict(list)
+    for candidate in candidates:
+        times[PhysicalAction(candidate.definition.prompt_code)].append(candidate.video_time_sec)
+    return times
+
+
+def _is_open(stoppages: Sequence[Pass1AnchorCandidate]) -> bool:
+    """Tell whether the last stoppage has no end."""
+    return bool(stoppages) and stoppages[-1].type == TimeAnchorType.STOPPAGE_START
 
 
 def _inferred(span: PeriodSpan, boundary: TimeAnchorType, time_ms: int) -> Pass1AnchorCandidate:
@@ -305,8 +362,16 @@ def build_physical_events(
     """
     candidates = answers.merged.candidates
     events = [
-        PhysicalEvent(PhysicalAction(candidate.definition.prompt_code), None, candidate, box)
-        for candidate, box in zip(candidates, answers.secondary_boxes, strict=True)
+        PhysicalEvent(
+            action=PhysicalAction(candidate.definition.prompt_code),
+            acting_color=None,
+            candidate=candidate,
+            secondary_bbox=box,
+            place=place,
+        )
+        for candidate, box, place in zip(
+            candidates, answers.secondary_boxes, answers.places, strict=True
+        )
     ]
     tell_teams(events, orientation, profile)
     kept, warnings = _without_duplicates(events, answers, profile)

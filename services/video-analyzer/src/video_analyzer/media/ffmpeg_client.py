@@ -11,10 +11,11 @@ import re
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from fractions import Fraction
+from itertools import pairwise
 from pathlib import Path
 from types import TracebackType
 from typing import Any, BinaryIO
@@ -113,6 +114,8 @@ _HDR_TO_SDR_REQUIRED_FILTERS: frozenset[str] = frozenset({"zscale", "tonemap"})
 _FILTER_PROBE_TIMEOUT_SEC: float = 30.0
 # A caller waits for a native crop, so a hanging drive must not block it for minutes.
 NATIVE_CROP_TIMEOUT_SEC: float = 60.0
+# How far after the last wanted frame a batch still looks for it.
+_BATCH_TAIL_SEC: float = 0.5
 _BT709_OUTPUT_ARGS: tuple[str, ...] = (
     "-colorspace",
     "bt709",
@@ -271,6 +274,21 @@ class ExtractedFrame:
         if decoded is None:
             raise RuntimeError(f"Failed to decode native copy of Pass 2 frame {self.index}.")
         return decoded
+
+
+def _require_even_rect(rect: PixelRect) -> None:
+    """Raise ``ValueError`` for a region that FFmpeg would round or cannot cut out."""
+    x, y, width, height = rect
+    is_too_small = min(width, height) < MIN_FRAME_SIZE
+    if is_too_small or min(x, y) < 0 or any(value % 2 for value in rect):
+        raise ValueError("crop_rect needs even, non-negative values and at least 2x2 pixels.")
+
+
+def _first_frames_filter(times_sec: Sequence[float]) -> str:
+    """Return the FFmpeg filter that keeps the first frame at or after each time."""
+    # ``prev_t`` is NaN for the very first frame, and comparisons with NaN are false.
+    picks = (f"gte(t,{t:.4f})*not(gte(prev_t,{t:.4f}))" for t in times_sec)
+    return f"select='{'+'.join(picks)}'"
 
 
 def compute_keyframe_interval(chunk_duration_sec: int, overlap_sec: int) -> int:
@@ -1631,10 +1649,8 @@ class FFmpegClient:
             ValueError: ``crop_rect`` is smaller than 2x2 pixels, odd or negative.
             RuntimeError: FFmpeg could not decode the clip.
         """
+        _require_even_rect(crop_rect)
         x, y, width, height = crop_rect
-        is_too_small = min(width, height) < MIN_FRAME_SIZE
-        if is_too_small or min(x, y) < 0 or any(value % 2 for value in crop_rect):
-            raise ValueError("crop_rect needs even, non-negative values and at least 2x2 pixels.")
         filters = [f"crop={width}:{height}:{x}:{y}"]
         if output_size is not None:
             filters.append(f"scale={output_size[0]}:{output_size[1]}")
@@ -1651,6 +1667,69 @@ class FFmpegClient:
             min(NATIVE_CROP_TIMEOUT_SEC, self._ffmpeg_timeout_sec),
             cancel_event,
         )
+
+    def extract_cropped_frames(
+        self,
+        video_path: Path,
+        times_sec: Sequence[float],
+        crop_rect: PixelRect,
+        *,
+        color_transfer: str | None = None,
+        video_stream_index: int | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> list[np.ndarray]:
+        """Decode one native-resolution region of several frames with a single seek.
+
+        Every frame is the one that :meth:`extract_cropped_frame_at` returns for its time. The
+        clip is decoded once from the first to the last of them, so times that are close together
+        cost hardly more than one.
+
+        Args:
+            video_path: Source clip.
+            times_sec: Positions in the source clip, in rising order.
+            crop_rect: See :meth:`extract_cropped_frame_at`.
+            color_transfer: See :meth:`extract_cropped_frame_at`.
+            video_stream_index: Stream index selected by :meth:`probe`; mapped explicitly.
+            cancel_event: Stops FFmpeg as soon as it is set.
+
+        Returns:
+            The regions as BGR arrays. There are fewer than times if the video ends before the
+            last one or shows one frame at two of them.
+
+        Raises:
+            ValueError: There are no times, they do not rise, or ``crop_rect`` is not valid.
+            RuntimeError: FFmpeg could not decode the clip.
+        """
+        _require_even_rect(crop_rect)
+        if not times_sec or any(second <= first for first, second in pairwise(times_sec)):
+            raise ValueError("times_sec needs at least one time, in rising order.")
+        x, y, width, height = crop_rect
+        start_sec = round(max(0.0, times_sec[0]), 3)
+        filters = [_first_frames_filter([t - start_sec for t in times_sec])]
+        filters.append(f"crop={width}:{height}:{x}:{y}")
+        if self._needs_tone_mapping(color_transfer, cancel_event):
+            filters.append(HDR_TO_SDR_FILTER)
+        cmd = [self._ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin"]
+        # Without its own end the search for a missing frame would decode the rest of the clip.
+        cmd += ["-ss", f"{start_sec:.3f}"]
+        cmd += ["-t", f"{times_sec[-1] - start_sec + _BATCH_TAIL_SEC:.3f}", "-i", str(video_path)]
+        cmd += [*self._video_map_args(video_stream_index), "-an", "-sn"]
+        # The frames are far apart; FFmpeg would fill the gaps with copies.
+        cmd += ["-fps_mode", "passthrough", "-frames:v", str(len(times_sec))]
+        cmd += ["-vf", ",".join(filters), *_RAW_BGR_OUTPUT_ARGS]
+        images: list[np.ndarray] = []
+        with _RawFrameStream(
+            cmd,
+            frame_bytes=width * height * 3,
+            stage_name="ffmpeg native crop batch",
+            timeout_sec=min(NATIVE_CROP_TIMEOUT_SEC, self._ffmpeg_timeout_sec),
+            cancel_event=cancel_event,
+        ) as stream:
+            while (raw := stream.read_frame()) is not None:
+                frame = np.frombuffer(raw, dtype=np.uint8).reshape(height, width, 3)
+                images.append(frame.copy())
+            stream.finish()
+        return images
 
     @staticmethod
     def _read_single_frame(

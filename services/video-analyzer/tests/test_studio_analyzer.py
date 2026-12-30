@@ -46,10 +46,11 @@ from video_analyzer.studio.draft_models import (
     StudioDraftEvent,
 )
 from video_analyzer.studio.errors import StudioReviewNotReadyError
-from video_analyzer.studio.loupe import NativeCrop, StudioLoupe
+from video_analyzer.studio.loupe import StudioLoupe
 from video_analyzer.studio.pass1_dual import DualPass1
 from video_analyzer.studio.pass2_dual import CapResolvers, DualPass2
 from video_analyzer.studio.project_models import StudioSegmentMap
+from video_analyzer.studio.protocol_refiner import ProtocolRefiner
 
 REVIEW_NAME = "match_review_1080p.mp4"
 
@@ -84,6 +85,7 @@ class Stage:
         self.progress: list[tuple[str, int]] = []
         self.on_progress: Callable[[str, int], None] = lambda *_: None
         self.load_detector: Callable[[Settings], BaseObjectDetector] = self._load_detector
+        self.refiner: ProtocolRefiner | None = None
         self.create_resolvers: Callable[[Settings], CapResolvers] = lambda _: (self.resolver, None)
 
     def _load_detector(self, _: Settings) -> FakeDetector:
@@ -101,6 +103,7 @@ class Stage:
             ffmpeg,
             DualPass1(ffmpeg, self.vision),
             DualPass2(self.settings, ffmpeg, self.load_detector, self.create_resolvers),
+            self.refiner,
         )
         job = StudioAnalysisJob(
             project=self.project,
@@ -326,14 +329,16 @@ def test_cap_crops_come_from_the_source_clip(tmp_path: Path) -> None:
 
     result = stage.analyze()
 
-    assert stage.ffmpeg.crops
-    for crop in stage.ffmpeg.crops:
-        assert crop["path"].name == "p1-0.mov"
-        assert 97.0 < crop["time"] < 103.0
-        x, y, width, height = crop["rect"]
-        # The box of the player covers 5 % of the 3840 pixels, and the cap a part of it.
-        assert 0.38 * 3840 < x < x + width < 0.47 * 3840
-        assert 0.35 * 2160 < y < y + height < 0.52 * 2160
+    # One decoder cuts all crops of the player.
+    (batch,) = stage.ffmpeg.batches
+    assert stage.ffmpeg.crops == []
+    assert batch["path"].name == "p1-0.mov"
+    assert len(batch["times"]) > 1
+    assert all(97.0 < time_sec < 103.0 for time_sec in batch["times"])
+    x, y, width, height = batch["rect"]
+    # The box of the player covers 5 % of the 3840 pixels, and the cap a part of it.
+    assert 0.38 * 3840 < x < x + width < 0.47 * 3840
+    assert 0.35 * 2160 < y < y + height < 0.52 * 2160
     (call,) = stage.resolver.calls
     # The fake FFmpeg paints every native crop in one color.
     assert all((crop.crop_bgr == 90).all() for crop in call["crops"])
@@ -345,7 +350,7 @@ def test_the_review_video_replaces_a_missing_source_clip(tmp_path: Path) -> None
 
     result = stage.analyze()
 
-    assert stage.ffmpeg.crops == []
+    assert stage.ffmpeg.crops == stage.ffmpeg.batches == []
     (call,) = stage.resolver.calls
     assert call["crops"]
     assert events_of(result, wp.STEAL)[0].has_crop_sheet
@@ -359,7 +364,7 @@ def test_a_source_clip_without_more_pixels_is_not_opened(tmp_path: Path) -> None
 
     stage.analyze()
 
-    assert stage.ffmpeg.crops == []
+    assert stage.ffmpeg.crops == stage.ffmpeg.batches == []
     assert len(stage.resolver.calls) == 1
 
 
@@ -374,7 +379,7 @@ def test_a_track_over_two_clips_keeps_the_review_crops(tmp_path: Path) -> None:
 
     stage.analyze()
 
-    assert stage.ffmpeg.crops == []
+    assert stage.ffmpeg.crops == stage.ffmpeg.batches == []
 
 
 class CountingFFmpeg(FakeAnalysisFFmpeg):
@@ -412,10 +417,10 @@ class CountingFFmpeg(FakeAnalysisFFmpeg):
                 self._crop_started.wait(0.2)  # It only can if it does not need a free decoder.
             return super().extract_window_frames(*args, **options)
 
-    def extract_cropped_frame_at(self, *args: Any, **options: Any) -> Any:
+    def extract_cropped_frames(self, *args: Any, **options: Any) -> Any:
         with self._decoder():
             self._crop_started.set()
-            return super().extract_cropped_frame_at(*args, **options)
+            return super().extract_cropped_frames(*args, **options)
 
 
 @pytest.mark.parametrize("decoders", [1, 2])
@@ -424,13 +429,13 @@ def test_windows_and_native_crops_share_the_decoder_limit(
 ) -> None:
     source_file(tmp_path / "clips", "p1-0.mov")
     ffmpeg = CountingFFmpeg(decoders)
-    cut = StudioLoupe.crop
+    cut = StudioLoupe.crop_together
 
-    def announced_cut(*args: Any) -> NativeCrop:
+    def announced_cut(*args: Any) -> list[np.ndarray]:
         ffmpeg.crop_wanted.set()
         return cut(*args)
 
-    monkeypatch.setattr(StudioLoupe, "crop", announced_cut)
+    monkeypatch.setattr(StudioLoupe, "crop_together", announced_cut)
     steals = [seen(10.0 * number, "STEAL") for number in range(1, 17)]
     stage = open_play(tmp_path, *steals, sources=tmp_path / "clips", ffmpeg=ffmpeg)
     stage.settings = app_settings(
@@ -441,6 +446,7 @@ def test_windows_and_native_crops_share_the_decoder_limit(
 
     assert 0 < ffmpeg.peak <= decoders
     assert len(ffmpeg.windows) == 16
+    assert ffmpeg.crops == []
     # However many crops have to wait, none is refused and replaced by one of the review video.
     assert len(stage.resolver.calls) == 16
     crops = [crop.crop_bgr for call in stage.resolver.calls for crop in call["crops"]]

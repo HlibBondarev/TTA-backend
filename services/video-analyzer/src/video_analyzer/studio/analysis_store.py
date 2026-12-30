@@ -25,6 +25,7 @@ from video_analyzer.studio.errors import (
     StudioProjectBusyError,
     StudioProjectStorageError,
 )
+from video_analyzer.studio.pass1_cache import Pass1Cache
 from video_analyzer.studio.pass1_dual import check_cancelled
 from video_analyzer.studio.project_files import (
     ANALYSIS_CROPS_DIRNAME,
@@ -123,6 +124,10 @@ class StudioAnalysisStore:
             raise StudioCropSheetNotFoundError(f"Event '{event_id}' has no crop sheet.")
         return path
 
+    def pass1_cache(self, project_id: UUID) -> Pass1Cache:
+        """Return the Pass 1 answers that an earlier analysis of the project left behind."""
+        return Pass1Cache(self._projects, project_id)
+
     @contextmanager
     def work_dir(self, project_id: UUID) -> Iterator[Path]:
         """Provide an empty folder for the files of one analysis and delete it afterwards.
@@ -187,6 +192,7 @@ class StudioAnalysisStore:
                     self._projects.update(project_id, change)
             finally:
                 self._delete_unused_files(project_id)
+            self._projects.drop_pass1_cache(project_id)
 
     def save_revision(
         self,

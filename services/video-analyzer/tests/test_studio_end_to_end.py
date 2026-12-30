@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,7 +30,9 @@ from tests.studio_analysis_support import (
     FakeCapResolver,
     FakeVision,
     heard,
+    match_periods,
     presence,
+    protocol_of,
     seen,
 )
 from tests.studio_support import (
@@ -44,9 +47,16 @@ from tests.test_orchestrator_and_api import _build_mock_orchestrator
 from video_analyzer.api.app import create_app
 from video_analyzer.config import INTERNAL_API_KEY_HEADER, Settings
 from video_analyzer.media.ffmpeg_client import FFmpegClient, VideoChunk
+from video_analyzer.studio.aligned_match import PlacedRow, Placement
 from video_analyzer.studio.draft_models import StudioReattributeRequest
 from video_analyzer.studio.dual_vision import PhysicalChunkResult
 from video_analyzer.studio.project_models import StudioStitchState
+from video_analyzer.studio.protocol_refiner import (
+    ProtocolRefiner,
+    RefinementJob,
+    RefinementOptions,
+)
+from video_analyzer.studio.row_locator import BaseRowLocator, RowSighting
 from video_analyzer.studio.stitcher import plan_review_layouts
 
 FFMPEG, FFPROBE = shutil.which("ffmpeg") or "", shutil.which("ffprobe") or ""
@@ -377,3 +387,43 @@ def test_stitched_clips_are_analysed_with_crops_of_the_source(tmp_path: Path) ->
         assert {crop.crop_bgr.shape[1] for crop in calls[color]["crops"]} == {108}
     stitches.shutdown()
     studio.manager.shutdown()
+
+
+def test_a_protocol_row_is_looked_for_in_a_real_clip_with_sound(tmp_path: Path) -> None:
+    mezzanine = tmp_path / "mezzanine.mp4"
+    _ffmpeg(
+        *("-f", "lavfi", "-i", "testsrc2=s=320x180:r=4:d=60"),
+        *("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=60"),
+        *("-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(mezzanine)),
+    )
+    streams: list[list[str]] = []
+
+    class WatchingLocator(BaseRowLocator):
+        model_name = "fake"
+
+        def locate(self, clip: bytes, *args: Any) -> RowSighting:
+            path = tmp_path / "seen.mp4"
+            path.write_bytes(clip)
+            streams.append(_ffprobe(path, "stream=codec_type,r_frame_rate,duration"))
+            return RowSighting(found=True, offset_sec=12.5, confidence=0.9)
+
+    (row,) = protocol_of([(1, "7:30", "white", 5, "В")]).events
+    rows = [PlacedRow(row, Placement.INTERPOLATED, 30.0)]
+    refiner = ProtocolRefiner(
+        FFmpegClient(video_encoder="libx264", hwaccel="none"),
+        WatchingLocator(),
+        RefinementOptions(half_window_sec=10.0),
+    )
+
+    report = refiner.refine(
+        rows,
+        RefinementJob(mezzanine, 4.0, match_periods((1, 60.0)), tmp_path, threading.Event()),
+    )
+
+    assert report.warnings == []
+    assert (rows[0].placement, rows[0].video_time_sec) == (Placement.MATCHED, 32.5)
+    ((video, audio),) = ([line.split(",") for line in lines] for lines in streams)
+    assert video[:2] == ["video", "4/1"]
+    assert audio[0] == "audio"
+    assert float(video[2]) == pytest.approx(20.0, abs=0.3)
+    assert float(audio[2]) == pytest.approx(20.0, abs=0.3)

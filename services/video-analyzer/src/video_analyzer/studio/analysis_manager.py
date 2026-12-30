@@ -137,6 +137,7 @@ class StudioAnalysisManager(StudioJobManager):
                 work_dir=work_dir,
                 cancel_event=cancel_event,
                 on_progress=partial(self._save_progress, project_id),
+                pass1_cache=self._analyses.pass1_cache(project_id),
             )
             findings = self._analyzer.analyze(job)
             # A change of the players has to wait until the draft that needs them is saved.

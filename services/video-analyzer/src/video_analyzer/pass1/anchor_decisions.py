@@ -80,6 +80,25 @@ class AnchorReconciliationResult:
     inputs: list[AnchorInput] = field(default_factory=list)
     decisions: list[AnchorDecision] = field(default_factory=list)
 
+    def orphaned_starts(self) -> list[Pass1AnchorCandidate]:
+        """Return every ``StoppageStart`` that was dropped because it has no end, in time order.
+
+        Several overlapping chunks may have reported the same one.
+        """
+        orphaned = {
+            decision.input_id
+            for decision in self.decisions
+            if decision.kind == AnchorDecisionKind.ORPHANED
+        }
+        starts = [
+            item.candidate
+            for item in self.inputs
+            if item.input_id in orphaned
+            and item.type == TimeAnchorType.STOPPAGE_START
+            and item.candidate is not None
+        ]
+        return sorted(starts, key=lambda start: start.video_time_sec)
+
 
 def classify_anchor_decisions(
     inputs: Sequence[AnchorInput],

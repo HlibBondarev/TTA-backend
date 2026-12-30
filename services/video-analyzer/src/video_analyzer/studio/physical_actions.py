@@ -14,6 +14,7 @@ from video_analyzer.sport.events import EventDefinition
 from video_analyzer.sport.ids import EventDefinitionId
 from video_analyzer.studio.draft_models import StudioReviewReason
 from video_analyzer.studio.protocol_models import CapColor
+from video_analyzer.studio.spatial_coords import NO_PLACE, EventPlace
 
 
 class PhysicalAction(StrEnum):
@@ -175,6 +176,16 @@ ACTION_RULES: Mapping[PhysicalAction, ActionRule] = MappingProxyType(
 
 GOAL_ACTIONS: frozenset[PhysicalAction] = frozenset({PhysicalAction.GOAL, PhysicalAction.OWN_GOAL})
 
+DEAD_TIME_ACTIONS: frozenset[PhysicalAction] = frozenset(
+    {
+        PhysicalAction.PENALTY_SAVED,
+        PhysicalAction.PENALTY_MISSED,
+        PhysicalAction.RED_CARD,
+        PhysicalAction.TIMEOUT,
+    }
+)
+"""These happen, or may happen, while the clock stands still."""
+
 ONE_TEAM_ACTIONS: frozenset[PhysicalAction] = frozenset(
     {
         *GOAL_ACTIONS,
@@ -204,6 +215,7 @@ class PhysicalEvent:
             ``None`` if the goal does not tell the team.
         is_team_disputed: Whether another report of the same action named the other team.
         hinted_lineup_ids: Players whose roster fouls without a protocol row this may be.
+        place: Where it happened, from the view of the acting team.
     """
 
     action: PhysicalAction
@@ -213,6 +225,7 @@ class PhysicalEvent:
     color_at_goal: CapColor | None = None
     is_team_disputed: bool = False
     hinted_lineup_ids: list[UUID] = field(default_factory=list)
+    place: EventPlace = NO_PLACE
 
     @property
     def video_time_sec(self) -> float:

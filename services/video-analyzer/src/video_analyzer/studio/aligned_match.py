@@ -11,19 +11,14 @@ from video_analyzer.pass1.models import Pass1AnchorCandidate
 from video_analyzer.schemas.draft import TimeAnchorType
 from video_analyzer.sport.profile import SportProfile
 from video_analyzer.studio.pass1_dual import PhysicalTimeline
-from video_analyzer.studio.physical_actions import PhysicalAction, PhysicalEvent
-from video_analyzer.studio.protocol_models import CapColor, ParsedProtocolEvent, opposite_color
-from video_analyzer.verifier.goal_stoppage import reconcile_post_refinement_goals
-
-# These happen, or may happen, while the clock stands still.
-_DEAD_TIME_ACTIONS = frozenset(
-    {
-        PhysicalAction.PENALTY_SAVED,
-        PhysicalAction.PENALTY_MISSED,
-        PhysicalAction.RED_CARD,
-        PhysicalAction.TIMEOUT,
-    }
+from video_analyzer.studio.physical_actions import (
+    DEAD_TIME_ACTIONS,
+    PhysicalAction,
+    PhysicalEvent,
 )
+from video_analyzer.studio.protocol_models import CapColor, ParsedProtocolEvent, opposite_color
+from video_analyzer.studio.spatial_coords import NO_PLACE, EventPlace
+from video_analyzer.verifier.goal_stoppage import reconcile_post_refinement_goals
 
 
 class Placement(StrEnum):
@@ -45,12 +40,55 @@ class PlacedRow:
         placement: How its time was found.
         video_time_sec: Time in the review video; ``None`` if the video does not show it.
         event: The same action as seen in the video.
+        is_penalty_throw: Whether the row is the goal or the miss of a penalty that another row of
+            the same clean time awards.
+        actor_bbox_normalized: Box of the player in a closer look at the video, which replaces
+            the one of ``event``.
     """
 
     row: ParsedProtocolEvent
     placement: Placement
     video_time_sec: float | None = None
     event: PhysicalEvent | None = None
+    is_penalty_throw: bool = False
+    actor_bbox_normalized: list[float] | None = None
+
+    def retimed(
+        self,
+        video_time_sec: float,
+        placement: Placement,
+        actor_bbox_normalized: list[float] | None = None,
+    ) -> PlacedRow:
+        """Return the row at another time of the video.
+
+        Args:
+            video_time_sec: New time in the review video.
+            placement: How that time was found.
+            actor_bbox_normalized: Box of the player at that time.
+        """
+        return PlacedRow(
+            row=self.row,
+            placement=placement,
+            video_time_sec=video_time_sec,
+            event=self.event,
+            is_penalty_throw=self.is_penalty_throw,
+            actor_bbox_normalized=actor_bbox_normalized,
+        )
+
+    @property
+    def bbox(self) -> list[float] | None:
+        """Box of the player at the time of the row, if the video shows that player."""
+        if self.actor_bbox_normalized is not None or self.event is None:
+            return self.actor_bbox_normalized
+        return self.event.candidate.actor_bbox_normalized
+
+    @property
+    def place(self) -> EventPlace:
+        """Where the video shows the row, from the view of the team that gets the credit."""
+        if self.event is None:
+            return NO_PLACE
+        is_own_goal = self.event.action == PhysicalAction.OWN_GOAL
+        return self.event.place.for_other_team() if is_own_goal else self.event.place
 
     @property
     def cap_color(self) -> CapColor | None:
@@ -94,6 +132,8 @@ class AlignedMatch:
     # Everything that only the video knows, in time order.
     events: list[PhysicalEvent]
     anchors: list[Pass1AnchorCandidate]
+    # Real goals whose team the video got wrong; they gave their time to a row of ``rows``.
+    misread_goals: list[PhysicalEvent] = field(default_factory=list)
     dropped_false_goals: int = 0
     dropped_events: int = 0
     pruned_goal_stoppages: int = 0
@@ -130,8 +170,8 @@ def match_without_protocol(timeline: PhysicalTimeline, profile: SportProfile) ->
 
 def drop_dead_time_events(match: AlignedMatch) -> None:
     """Remove actions that were seen while the clock stood still, for example in a warm-up."""
-    in_play = [e.candidate for e in match.events if e.action not in _DEAD_TIME_ACTIONS]
-    in_dead_time = [e.candidate for e in match.events if e.action in _DEAD_TIME_ACTIONS]
+    in_play = [e.candidate for e in match.events if e.action not in DEAD_TIME_ACTIONS]
+    in_dead_time = [e.candidate for e in match.events if e.action in DEAD_TIME_ACTIONS]
     kept, warnings = filter_dead_time_events(in_play, match.anchors)
     match.events = _events_of(match.events, [*kept, *in_dead_time])
     match.warnings.extend(warnings)

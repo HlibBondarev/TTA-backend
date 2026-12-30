@@ -42,7 +42,9 @@ from video_analyzer.studio.draft_models import (
 from video_analyzer.studio.dual_vision import GeminiDualPass1Analyzer
 from video_analyzer.studio.errors import StudioReviewNotReadyError
 from video_analyzer.studio.match_clock import MatchPeriods, clocks_of_draft
+from video_analyzer.studio.pass1_cache import Pass1Cache
 from video_analyzer.studio.pass1_dual import (
+    CHUNKS_DIRNAME,
     DualPass1,
     DualPass1Job,
     PhysicalTimeline,
@@ -55,6 +57,11 @@ from video_analyzer.studio.project_models import StudioProject, StudioSegmentMap
 from video_analyzer.studio.project_store import analysis_inputs
 from video_analyzer.studio.protocol_aligner import align_protocol
 from video_analyzer.studio.protocol_models import HOME, WHITE, TeamSide
+from video_analyzer.studio.protocol_refiner import (
+    ProtocolRefiner,
+    RefinementJob,
+    RefinementReport,
+)
 from video_analyzer.studio.protocol_timeline import period_duration_seconds
 from video_analyzer.studio.provider_errors import redact_provider_keys
 from video_analyzer.studio.team_context import team_context
@@ -85,6 +92,7 @@ class StudioAnalysisJob:
         work_dir: Empty folder for the files of the analysis.
         cancel_event: Stops the analysis.
         on_progress: Receives the stage and the progress in percent.
+        pass1_cache: Pass 1 answers of an analysis of the project that has not finished.
         started: When the analysis started, on the monotonic clock.
     """
 
@@ -94,6 +102,7 @@ class StudioAnalysisJob:
     work_dir: Path
     cancel_event: threading.Event
     on_progress: ProgressCallback
+    pass1_cache: Pass1Cache | None = None
     started: float = field(default_factory=time.monotonic)
 
     @property
@@ -120,6 +129,7 @@ class StudioFindings:
     timeline: PhysicalTimeline
     match: AlignedMatch
     entries: list[DraftEntry]
+    refinement: RefinementReport = field(default_factory=RefinementReport)
     pass2: DualPass2Report = field(default_factory=DualPass2Report)
     detector_info: Mapping[str, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
@@ -129,7 +139,12 @@ class StudioAnalyzer:
     """Runs the stages of the dual-team analysis one after the other."""
 
     def __init__(
-        self, settings: Settings, ffmpeg: FFmpegClient, pass1: DualPass1, pass2: DualPass2
+        self,
+        settings: Settings,
+        ffmpeg: FFmpegClient,
+        pass1: DualPass1,
+        pass2: DualPass2,
+        refiner: ProtocolRefiner | None = None,
     ) -> None:
         """Create the analyzer.
 
@@ -138,11 +153,13 @@ class StudioAnalyzer:
             ffmpeg: Probes the review video.
             pass1: Finds the actions and the time anchors.
             pass2: Finds the acting players.
+            refiner: Looks again for the protocol rows that Pass 1 did not see.
         """
         self._settings = settings
         self._ffmpeg = ffmpeg
         self._pass1 = pass1
         self._pass2 = pass2
+        self._refiner = refiner
 
     @classmethod
     def from_settings(cls, settings: Settings, ffmpeg: FFmpegClient) -> Self:
@@ -153,6 +170,7 @@ class StudioAnalyzer:
             ffmpeg,
             DualPass1(ffmpeg, vision, settings.pass1_max_concurrency),
             DualPass2(settings, ffmpeg),
+            ProtocolRefiner.from_settings(settings, ffmpeg),
         )
 
     def unavailable_reason(self, request: StudioAnalyzeRequest) -> str | None:
@@ -245,10 +263,14 @@ class StudioAnalyzer:
                 cancel_event=job.cancel_event,
                 white_defended_side=_white_defended_side(job.request, colors),
                 progress_callback=job.on_progress,
+                segment_map=segment_map,
+                cache=job.pass1_cache,
             )
         )
         job.on_progress("aligning_protocol", 52)
-        match = _corrected(project, timeline, periods, context)
+        match = _aligned(project, timeline, periods, context)
+        refinement = self._refine(job, match, periods)
+        drop_dead_time_events(match)
         video, warnings = _video_metadata(project, probe)
         if not timeline.orientation.is_resolved:
             warnings.append(_ORIENTATION_WARNING)
@@ -260,7 +282,26 @@ class StudioAnalyzer:
             timeline=timeline,
             match=match,
             entries=assembler.assemble(match),
+            refinement=refinement,
             warnings=warnings,
+        )
+
+    def _refine(
+        self, job: StudioAnalysisJob, match: AlignedMatch, periods: MatchPeriods
+    ) -> RefinementReport:
+        """Look again for the protocol rows whose time is only estimated."""
+        mezzanine = FFmpegClient.mezzanine_path(job.work_dir / CHUNKS_DIRNAME)
+        if self._refiner is None or not match.rows or not mezzanine.is_file():
+            return RefinementReport()
+        return self._refiner.refine(
+            match.rows,
+            RefinementJob(
+                mezzanine=mezzanine,
+                mezzanine_fps=self._pass1.mezzanine_fps,
+                periods=periods,
+                work_dir=job.work_dir,
+                cancel_event=job.cancel_event,
+            ),
         )
 
     def _find_players(
@@ -312,6 +353,7 @@ class StudioAnalyzer:
             events=[entry.event for entry in findings.entries],
             time_anchors=anchors,
             off_camera_substitution_warnings=report.substitution_warnings,
+            visual_substitution_hints=report.substitution_hints,
             unplaced_roster_hints=protocol.unplaced_roster_hints if protocol else [],
             diagnostics=self._diagnostics_of(findings).with_attribution(
                 [entry.event for entry in findings.entries], report.warnings
@@ -320,28 +362,39 @@ class StudioAnalyzer:
 
     def _diagnostics_of(self, findings: StudioFindings) -> StudioDraftDiagnostics:
         timeline, match, pass2 = findings.timeline, findings.match, findings.pass2
+        refinement = findings.refinement
         pass2_model = self._settings.gemini_pass2_model
         prices = self._settings.resolved_gemini_model_pricing
-        warnings = [*findings.warnings, *timeline.warnings, *match.warnings, *pass2.warnings]
+        warnings = [
+            *findings.warnings,
+            *timeline.warnings,
+            *match.warnings,
+            *refinement.warnings,
+            *pass2.warnings,
+        ]
         return StudioDraftDiagnostics(
             pass1_chunks_processed=timeline.chunk_count,
+            pass1_cached_chunks=timeline.cached_chunk_count,
             pass1_raw_observation_count=timeline.observation_count,
             physical_event_count=len(timeline.events),
             pass2_windows_processed=pass2.windows_processed,
             protocol_matched_count=match.count(Placement.MATCHED),
             protocol_interpolated_count=match.count(Placement.INTERPOLATED),
             protocol_outside_coverage_count=match.count(Placement.OUTSIDE),
+            protocol_refined_count=refinement.refined_count,
             protocol_dropped_false_goals=match.dropped_false_goals,
             protocol_dropped_visual_events=match.dropped_events,
             pruned_goal_stoppages=match.pruned_goal_stoppages,
             warnings=[self.redact(warning) for warning in warnings],
-            timings_sec=timeline.timings_sec | pass2.timings_sec,
+            timings_sec=timeline.timings_sec | refinement.timings_sec | pass2.timings_sec,
             gemini_usage=build_gemini_usage_diagnostics(
                 pass1_model=self._settings.gemini_pass1_model,
                 pass1_usages=timeline.usages,
                 pass2_model=pass2_model,
                 pass2_usages=pass2.usages,
                 pricing_table=prices,
+                verifier_model=refinement.model_name,
+                verifier_usages=refinement.usages,
             ),
             pass2_runs=usage_by_model(pass2_model, pass2.usages, prices),
         )
@@ -355,7 +408,7 @@ def _white_defended_side(request: StudioAnalyzeRequest, colors: StudioCapColors)
     return opposite_side(home_side)
 
 
-def _corrected(
+def _aligned(
     project: StudioProject,
     timeline: PhysicalTimeline,
     periods: MatchPeriods,
@@ -363,12 +416,9 @@ def _corrected(
 ) -> AlignedMatch:
     """Combine what was seen with the protocol, if there is one."""
     if project.protocol is None:
-        match = match_without_protocol(timeline, context.profile)
-    else:
-        nominal_sec = period_duration_seconds(project.studio_snapshot)
-        match = align_protocol(project.protocol, timeline, periods, nominal_sec, context.profile)
-    drop_dead_time_events(match)
-    return match
+        return match_without_protocol(timeline, context.profile)
+    nominal_sec = period_duration_seconds(project.studio_snapshot)
+    return align_protocol(project.protocol, timeline, periods, nominal_sec, context.profile)
 
 
 def _video_metadata(

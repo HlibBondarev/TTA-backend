@@ -65,6 +65,24 @@ _RULES: tuple[PromptRuleBlock, ...] = (
         ),
     ),
     PromptRuleBlock(
+        title="Places",
+        rules=(
+            "`location_x` and `location_y` tell where in the pool the acting player was, in "
+            "percent and from the view of the ACTING team. `location_x` is 0 at the goal line "
+            "that this team defends and 100 at the goal line that it attacks, whichever side of "
+            "the frame that is: a shot from close range has a `location_x` of about 90. "
+            "`location_y` is 0 at the left and 100 at the right side of the pool for a swimmer "
+            "who faces the attacked goal.",
+            "For shots, goals and penalty throws `shot_target_x` and `shot_target_y` tell where "
+            "the ball reached the goal, as seen from the field: `shot_target_x` is 0.0 at the "
+            "left post, 0.5 in the middle and 1.0 at the right post; `shot_target_y` is 0.0 at "
+            "the water and 1.0 at the crossbar. A ball that goes wide or over the goal has a "
+            "value below 0.0 or above 1.0. Use null for every other action.",
+            "A careful estimate is enough. Always give both values of a pair, or null for both "
+            "when the place cannot be seen.",
+        ),
+    ),
+    PromptRuleBlock(
         title="Dead Time",
         rules=(
             "Do NOT report actions during dead time: between a goal and the restart, during a "

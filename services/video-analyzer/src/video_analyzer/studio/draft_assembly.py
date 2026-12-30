@@ -15,6 +15,7 @@ from video_analyzer.pipeline.orientation import opposite_side
 from video_analyzer.pipeline.timestamp_aligner import to_utc_timestamp
 from video_analyzer.sport import water_polo_ids as wp
 from video_analyzer.sport.context import AnalysisContext
+from video_analyzer.sport.ids import EventDefinitionId
 from video_analyzer.studio.aligned_match import AlignedMatch, PlacedRow, Placement
 from video_analyzer.studio.draft_entry import DraftEntry, candidate_of, index_catalog
 from video_analyzer.studio.draft_models import (
@@ -29,7 +30,7 @@ from video_analyzer.studio.draft_models import (
 from video_analyzer.studio.event_times import times_outside_video
 from video_analyzer.studio.match_clock import MatchPeriods
 from video_analyzer.studio.pass1_dual import TeamView, analysed_sides, project_action
-from video_analyzer.studio.physical_actions import PhysicalEvent
+from video_analyzer.studio.physical_actions import ACTION_RULES, PhysicalEvent
 from video_analyzer.studio.project_models import StudioProject
 from video_analyzer.studio.protocol_models import (
     GUEST,
@@ -38,6 +39,12 @@ from video_analyzer.studio.protocol_models import (
     ParsedProtocolEvent,
     ProtocolActionCode,
     TeamSide,
+)
+from video_analyzer.studio.spatial_coords import (
+    EventPlace,
+    EventPlacer,
+    coordinates_of,
+    share_turnover_places,
 )
 
 _PLACEMENT_REASONS = {
@@ -54,6 +61,14 @@ class _Moment:
     video_time_sec: float | None
     timestamp: datetime
     clean_sec: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Deed:
+    """What the acting team did, and where."""
+
+    definition_id: EventDefinitionId
+    place: EventPlace
 
 
 class DraftAssembler:
@@ -82,6 +97,7 @@ class DraftAssembler:
         self._colors = colors
         self._profile = context.profile
         self._catalog = index_catalog(context.event_catalog)
+        self._placer = EventPlacer(project.studio_snapshot.sport_configuration.field_length)
         self._periods = periods
         self._video_start_utc = to_utc_timestamp(video_start_utc, 0.0)
 
@@ -104,6 +120,7 @@ class DraftAssembler:
             own = [entry for entry in entries if entry.event.team_side == side]
             self._link_goals(own, match.anchors)
             _mark_conflicts(own)
+        share_turnover_places([entry.event for entry in entries])
         return entries
 
     # ------------------------------------------------------------- protocol
@@ -125,25 +142,28 @@ class DraftAssembler:
             row.normalized_match_time_sec,
         )
         side = self._colors.side_of(color)
-        bbox = placed.event.candidate.actor_bbox_normalized if placed.event else None
-        view = TeamView(side=side, definition=definition, is_acting=True, bbox=bbox)
+        view = TeamView(side=side, definition=definition, is_acting=True, bbox=placed.bbox)
+        deed = self._deed(
+            definition.event_definition_id, placed.place, is_penalty_throw=placed.is_penalty_throw
+        )
         reasons = _row_reasons(placed)
         entries = [
             self._entry(
                 view,
                 moment,
                 self._row_evidence(placed, reasons),
+                deed,
                 source=SOURCE_PROTOCOL,
                 protocol_row_index=row.row_index,
                 action_code=row.action_code,
             )
         ]
         if row.action_code == ProtocolActionCode.GOAL:
-            entries += self._conceded(row, side, moment, reasons)
+            entries += self._conceded(row, side, moment, reasons, deed)
         elif placed.event is not None:
             event = placed.event
             seen = PhysicalEvent(event.action, color, event.candidate, event.secondary_bbox)
-            entries += self._mirrored(seen, moment, reasons)
+            entries += self._mirrored(seen, moment, reasons, deed)
         return _linked([e for e in entries if e.event.team_side in self._sides])
 
     def _row_evidence(self, placed: PlacedRow, reasons: list[str]) -> dict[str, Any]:
@@ -157,7 +177,12 @@ class DraftAssembler:
         }
 
     def _conceded(
-        self, row: ParsedProtocolEvent, scorer: TeamSide, moment: _Moment, reasons: list[str]
+        self,
+        row: ParsedProtocolEvent,
+        scorer: TeamSide,
+        moment: _Moment,
+        reasons: list[str],
+        goal: _Deed,
     ) -> list[DraftEntry]:
         """Return the goal as the other team sees it."""
         definition = self._catalog.get(wp.GOAL_CONCEDED)
@@ -171,6 +196,7 @@ class DraftAssembler:
                 view,
                 moment,
                 {"event_review_reasons": list(reasons)},
+                goal,
                 source=SOURCE_PROTOCOL_MIRRORED,
                 protocol_row_index=row.row_index,
                 action_code=row.action_code,
@@ -178,7 +204,7 @@ class DraftAssembler:
         ]
 
     def _mirrored(
-        self, event: PhysicalEvent, moment: _Moment, reasons: list[str]
+        self, event: PhysicalEvent, moment: _Moment, reasons: list[str], deed: _Deed
     ) -> list[DraftEntry]:
         """Return what the video adds to a row: who earned the penalty, or who made the save.
 
@@ -191,6 +217,7 @@ class DraftAssembler:
                 view,
                 moment,
                 {"event_review_reasons": list(reasons)} | box_time | self._sides_of(event, view),
+                deed,
                 source=SOURCE_VISUAL,
                 event_confidence=event.candidate.confidence,
             )
@@ -205,6 +232,7 @@ class DraftAssembler:
             warnings.append(f"Left out {event.describe()}.")
             return []
         candidate = event.candidate
+        deed = self._deed(ACTION_RULES[event.action].acting, event.place)
         moment = self._moment(candidate.period_number, candidate.video_time_sec)
         reasons = list(candidate.review_reasons)
         if event.team_doubt is not None:
@@ -221,6 +249,7 @@ class DraftAssembler:
                     doubts
                     | self._sides_of(event, view)
                     | {"hinted_lineup_ids": event.hinted_lineup_ids if view.is_acting else []},
+                    deed,
                     source=SOURCE_VISUAL,
                     event_confidence=candidate.confidence,
                 )
@@ -256,8 +285,26 @@ class DraftAssembler:
         timestamp = self._video_start_utc + timedelta(seconds=time_sec or 0.0)
         return _Moment(period_number, video_time_sec, timestamp, clean_sec)
 
+    def _deed(
+        self, definition_id: EventDefinitionId, seen: EventPlace, *, is_penalty_throw: bool = False
+    ) -> _Deed:
+        place = self._placer.acting(definition_id, seen, is_penalty_throw=is_penalty_throw)
+        return _Deed(definition_id, place)
+
+    def _place_for(self, view: TeamView, deed: _Deed) -> EventPlace:
+        """Return the place of an action from the view of one team."""
+        if view.is_acting:
+            return deed.place
+        other_id = view.definition.event_definition_id
+        return self._placer.reacting(deed.definition_id, other_id, deed.place)
+
     def _entry(
-        self, view: TeamView, moment: _Moment, evidence: dict[str, Any], **values: Any
+        self,
+        view: TeamView,
+        moment: _Moment,
+        evidence: dict[str, Any],
+        deed: _Deed,
+        **values: Any,
     ) -> DraftEntry:
         definition = view.definition
         event = StudioDraftEvent(
@@ -282,6 +329,7 @@ class DraftAssembler:
                     "team_id": self._team_ids[view.side],
                     "cap_color": self._colors.color_of(view.side),
                 }
+                | coordinates_of(definition, self._place_for(view, deed))
                 | values
             )
         )

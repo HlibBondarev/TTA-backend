@@ -189,10 +189,36 @@ class OffCameraSubstitutionWarning(CamelCaseModel):
     message: str
 
 
+class VisualSubstitutionHintReason(StrEnum):
+    """What in the video speaks for a substitution that nobody has entered."""
+
+    VISUAL_CAP_ON_BENCH = "VISUAL_CAP_ON_BENCH"
+
+
+class VisualSubstitutionHint(CamelCaseModel):
+    """The video clearly shows a player who, by the entered data, was on the bench.
+
+    It is only a hint: neither the event nor the presences are changed because of it.
+    """
+
+    event_id: UUID
+    team_side: TeamSide
+    match_lineup_id: UUID
+    cap_number: int = Field(ge=0)
+    period_number: int = Field(ge=1)
+    video_time_sec: float = Field(ge=0.0)
+    event_name: str
+    cap_confidence: float = Field(ge=0.0, le=1.0)
+    reason: VisualSubstitutionHintReason
+    message: str
+
+
 class StudioDraftDiagnostics(CamelCaseModel):
     """What the analysis counted, dropped and could not decide."""
 
     pass1_chunks_processed: int = 0
+    # Chunks whose answer was left over from an analysis that had not finished.
+    pass1_cached_chunks: int = 0
     pass1_raw_observation_count: int = 0
     physical_event_count: int = 0
     pass2_windows_processed: int = 0
@@ -202,6 +228,8 @@ class StudioDraftDiagnostics(CamelCaseModel):
     protocol_matched_count: int = 0
     protocol_interpolated_count: int = 0
     protocol_outside_coverage_count: int = 0
+    # Matched events that only a closer look at the video found.
+    protocol_refined_count: int = 0
     # Goals seen in the video that the protocol does not know (#236).
     protocol_dropped_false_goals: int = 0
     # Exclusions, penalties, red cards and timeouts that the protocol does not know.
@@ -253,6 +281,8 @@ class StudioAnalysisDraft(CamelCaseModel):
     off_camera_substitution_warnings: list[OffCameraSubstitutionWarning] = Field(
         default_factory=list
     )
+    # Players seen in the water who are on the bench by the entered presences.
+    visual_substitution_hints: list[VisualSubstitutionHint] = Field(default_factory=list)
     # Roster fouls of the protocol without a row; the reviewer has to find them.
     unplaced_roster_hints: list[ProtocolUnplacedRosterHint] = Field(default_factory=list)
     diagnostics: StudioDraftDiagnostics = Field(default_factory=StudioDraftDiagnostics)

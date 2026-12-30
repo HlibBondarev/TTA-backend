@@ -241,6 +241,52 @@ def test_a_goal_with_the_wrong_team_helps_to_estimate_its_row() -> None:
     assert _kinds(match) == ["matched", "interpolated", "matched"]
 
 
+def test_a_goal_with_the_wrong_team_is_not_called_false() -> None:
+    (period,) = film(GOALS)
+    mistaken = physical(Action.GOAL, "white", period.time_of(1))
+    timeline = timeline_of([period], mistaken, without=[1])
+
+    match = _align(protocol_of(GOALS), timeline, periods_of([period]))
+
+    assert match.misread_goals == [mistaken]
+    assert (match.dropped_false_goals, match.pruned_goal_stoppages) == (0, 0)
+    assert len(match.anchors) == len(period.anchors())
+    assert any("for a goal of the other team" in warning for warning in match.warnings)
+
+
+@pytest.mark.parametrize("delay_sec", [60.0, 150.0, 240.0])
+def test_a_long_delay_that_nobody_announced_does_not_drop_a_goal(delay_sec: float) -> None:
+    (period,) = film(GOALS)
+    timeline = timeline_of([period])
+    border = period.time_of(1) - 30.0
+    for thing in (*(event.candidate for event in timeline.events), *timeline.anchors):
+        if thing.video_time_sec > border:
+            thing.video_time_sec += delay_sec
+
+    match = _align(protocol_of(GOALS), timeline, match_periods((1, period.end_sec + delay_sec)))
+
+    expected = [period.time_of(0), *(period.time_of(i) + delay_sec for i in (1, 2))]
+    assert _times(match) == expected
+    assert set(_kinds(match)) == {"matched"}
+    assert (match.dropped_false_goals, match.pruned_goal_stoppages) == (0, 0)
+
+
+def test_goals_that_are_too_close_for_the_clean_time_never_match_together() -> None:
+    rows = ((1, "6:00", "white", 2, "Г"), (1, "4:00", "white", 5, "Г"))
+    (period,) = film(rows)
+    too_early = physical(Action.GOAL, "white", period.time_of(0) + 60.0)
+    timeline = timeline_of([period], too_early, without=[1])
+    timeline.anchors += [
+        anchor(too_early.video_time_sec + 0.5, STOPPAGE_START, 1, StoppageReason.GOAL),
+        anchor(too_early.video_time_sec + 30.5, STOPPAGE_END),
+    ]
+
+    match = _align(protocol_of(rows), timeline, periods_of([period]))
+
+    assert match.rows[0].video_time_sec == period.time_of(0)
+    assert too_early not in [row.event for row in match.rows]
+
+
 def test_mistaken_teams_do_not_shift_the_goals_of_a_period() -> None:
     # What Gemini saw in the third period of a real match: all goals, but often the wrong team.
     rows = (

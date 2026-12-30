@@ -12,11 +12,9 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from uuid import UUID
 
-from pydantic import ValidationError
-
 from video_analyzer.pass1.goal_linker import Interval
 from video_analyzer.pass1.models import Pass1EventCandidate
-from video_analyzer.pass2.cap_resolver import CapResolutionResult, cap_result_from_raw_response
+from video_analyzer.pass2.cap_resolver import CapResolutionResult
 from video_analyzer.pass2.event_attribution import AttributionInputs, resolve_attribution
 from video_analyzer.pass2.failure_reasons import (
     REVIEW_ASSIST_SAME_AS_SCORER,
@@ -45,6 +43,7 @@ from video_analyzer.sport.context import AnalysisContext
 from video_analyzer.sport.ids import EventDefinitionId
 from video_analyzer.sport.profile import resolve_exclusion_duration_sec
 from video_analyzer.studio.active_roster import ActiveRoster, MatchMoment, PlayerStatus
+from video_analyzer.studio.cap_readings import read_caps
 from video_analyzer.studio.draft_entry import DraftEntry, candidate_of, index_catalog
 from video_analyzer.studio.draft_models import (
     SOURCE_PROTOCOL,
@@ -52,10 +51,12 @@ from video_analyzer.studio.draft_models import (
     OffCameraSubstitutionWarning,
     StudioEventEvidence,
     StudioReviewReason,
+    VisualSubstitutionHint,
 )
 from video_analyzer.studio.match_clock import PeriodClock
 from video_analyzer.studio.project_models import StudioProject
 from video_analyzer.studio.protocol_models import GUEST, HOME, TeamSide
+from video_analyzer.studio.substitution_hints import visual_substitution_hint
 
 MAX_ACTIVE_PLAYERS = 7
 """Players of one team in the water; the reviewer can choose among all of them."""
@@ -94,6 +95,8 @@ class AttributionReport:
     """What the reviewer has to know besides the events themselves."""
 
     substitution_warnings: list[OffCameraSubstitutionWarning] = field(default_factory=list)
+    # In the order of the video.
+    substitution_hints: list[VisualSubstitutionHint] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     # Players in the water at every event whose player follows from the cap.
     possible_actors: dict[UUID, list[LineupEntry]] = field(default_factory=dict)
@@ -177,7 +180,11 @@ class StudioAttributor:
         for entry in sorted(entries, key=self._order):
             decision = self._decide(entry, report)
             _apply(entry, decision)
+            hint = visual_substitution_hint(entry, self._roster, self._profile)
+            if hint is not None:
+                report.substitution_hints.append(hint)
             self._record(entry, decision)
+        report.substitution_hints.sort(key=lambda hint: hint.video_time_sec)
         return report
 
     def _order(self, entry: DraftEntry) -> tuple[bool, datetime]:
@@ -492,28 +499,6 @@ def _narrowed(context: AnalysisContext, players: Sequence[LineupEntry]) -> Analy
     """Return the view of a team whose lineup is only the given players."""
     snapshot = context.snapshot.model_copy(update={"lineup": list(players)})
     return AnalysisContext(snapshot, context.profile, context.event_catalog, context.hints)
-
-
-def read_caps(
-    evidence: StudioEventEvidence, allowed_caps: Collection[int]
-) -> CapResolutionResult | None:
-    """Score the stored cap reading of an event against the caps that are possible.
-
-    A later reading replaces the one of the analysis only as long as its resolver could choose
-    each of these caps. After a correction of the presences the first reading counts again.
-
-    Returns:
-        The reading, or ``None`` if there is none or it cannot be used.
-    """
-    rescan, raw_response = evidence.rescan, evidence.raw_response
-    if rescan is not None and set(allowed_caps) <= set(rescan.allowed_caps):
-        raw_response = rescan.raw_response
-    if raw_response is None:
-        return None
-    try:
-        return cap_result_from_raw_response(raw_response, allowed_caps)
-    except ValidationError:
-        return None
 
 
 def _shows(

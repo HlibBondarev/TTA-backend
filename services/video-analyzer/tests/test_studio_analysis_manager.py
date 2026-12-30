@@ -46,6 +46,7 @@ from video_analyzer.studio.project_files import (
     ANALYSIS_CROPS_DIRNAME,
     ANALYSIS_TMP_DIRNAME,
     DRAFT_FILENAME,
+    PASS1_CACHE_DIRNAME,
     PROJECT_FILENAME,
     evidence_name,
 )
@@ -397,7 +398,11 @@ def test_a_cancellation_just_before_the_end_keeps_the_old_draft(
     assert cancellation.error is None
     assert (state.status, state.has_draft) == ("cancelled", True)
     assert studio.analyses.draft_with_evidence(project_id) == old
-    assert _files(studio, project_id) == before
+    # Only the paid answers of Pass 1 stay for the next analysis.
+    left_behind = _files(studio, project_id) - before
+    assert left_behind
+    assert all(name.startswith(PASS1_CACHE_DIRNAME) for name in left_behind)
+    assert before <= _files(studio, project_id)
 
 
 def test_a_cancellation_after_the_end_is_refused(

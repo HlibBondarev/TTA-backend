@@ -66,8 +66,13 @@ GOAL_REASON = StoppageReason.GOAL
 API_KEY = "secret-gemini-key"
 
 
-def _watch(
-    vision: FakeVision, periods: MatchPeriods, tmp_path: Path, **job: Any
+def watch(
+    vision: FakeVision,
+    periods: MatchPeriods,
+    tmp_path: Path,
+    *,
+    max_concurrency: int = 2,
+    **job: Any,
 ) -> PhysicalTimeline:
     duration = periods.spans[-1].end_sec
     values: dict[str, Any] = {
@@ -79,7 +84,7 @@ def _watch(
         "work_dir": tmp_path,
         "cancel_event": threading.Event(),
     }
-    return DualPass1(FakeAnalysisFFmpeg(), vision, max_concurrency=2).run(
+    return DualPass1(FakeAnalysisFFmpeg(), vision, max_concurrency=max_concurrency).run(
         DualPass1Job(**(values | job))
     )
 
@@ -233,7 +238,7 @@ def test_one_action_seen_in_two_chunks_is_one_event(tmp_path: Path) -> None:
     block = seen(110.0, "SHOT_BLOCKED", secondary_actor_bbox_normalized=OTHER_BOX)
     vision = FakeVision([block, seen(200.0, "STEAL", "blue")])
 
-    timeline = _watch(vision, match_periods((1, 300.0)), tmp_path)
+    timeline = watch(vision, match_periods((1, 300.0)), tmp_path)
 
     assert [event.action for event in timeline.events] == ["SHOT_BLOCKED", "STEAL"]
     assert timeline.events[0].video_time_sec == 110.0
@@ -250,7 +255,7 @@ def test_actions_before_and_after_a_break_are_two_events(
 ) -> None:
     vision = FakeVision([seen(99.5, "STEAL"), seen(100.5, "STEAL")], [whistle])
 
-    timeline = _watch(vision, match_periods((1, 100.0), (2, 300.0)), tmp_path)
+    timeline = watch(vision, match_periods((1, 100.0), (2, 300.0)), tmp_path)
 
     steals = [(event.video_time_sec, event.candidate.period_number) for event in timeline.events]
     assert steals == [(99.5, 1), (100.5, 2)]
@@ -268,7 +273,7 @@ def test_a_report_between_two_actions_does_not_join_them(tmp_path: Path) -> None
         [heard(100.3, PERIOD_START)],
     )
 
-    timeline = _watch(vision, match_periods((1, 100.0), (2, 300.0)), tmp_path)
+    timeline = watch(vision, match_periods((1, 100.0), (2, 300.0)), tmp_path)
 
     steals = [(event.video_time_sec, event.candidate.period_number) for event in timeline.events]
     assert steals == [(99.5, 1), (100.1, 2)]
@@ -288,7 +293,7 @@ def test_one_action_reported_on_both_sides_of_a_border_is_one_event(tmp_path: Pa
     # Nobody saw a break between the reports of the two chunks, at 109.8 s and at 110.2 s.
     vision = _LateSecondView([seen(109.8, "STEAL")])
 
-    timeline = _watch(vision, match_periods((1, 110.0), (2, 300.0)), tmp_path)
+    timeline = watch(vision, match_periods((1, 110.0), (2, 300.0)), tmp_path)
 
     (steal,) = timeline.events
     assert (steal.video_time_sec, steal.candidate.period_number) == (109.8, 1)
@@ -306,7 +311,7 @@ def test_the_recordings_tell_the_periods(tmp_path: Path) -> None:
         ],
     )
 
-    timeline = _watch(vision, match_periods((2, 300.0), (3, 300.0)), tmp_path)
+    timeline = watch(vision, match_periods((2, 300.0), (3, 300.0)), tmp_path)
 
     assert [event.candidate.period_number for event in timeline.events] == [2, 3]
     boundaries = [(a.period_number, a.type) for a in timeline.anchors]
@@ -314,7 +319,7 @@ def test_the_recordings_tell_the_periods(tmp_path: Path) -> None:
 
 
 def test_missing_boundaries_become_the_edges_of_the_recording(tmp_path: Path) -> None:
-    timeline = _watch(FakeVision(), match_periods((1, 200.0), (2, 100.0)), tmp_path)
+    timeline = watch(FakeVision(), match_periods((1, 200.0), (2, 100.0)), tmp_path)
 
     assert [(a.period_number, a.video_time_sec) for a in timeline.anchors] == [
         (1, 0.0),
@@ -329,7 +334,7 @@ def test_missing_boundaries_become_the_edges_of_the_recording(tmp_path: Path) ->
 def test_a_restart_in_the_second_half_is_not_a_period_start(tmp_path: Path) -> None:
     vision = FakeVision(anchors=[heard(400.0, PERIOD_START), heard(580.0, PERIOD_END)])
 
-    timeline = _watch(vision, match_periods((1, 600.0)), tmp_path)
+    timeline = watch(vision, match_periods((1, 600.0)), tmp_path)
 
     assert [a.video_time_sec for a in timeline.anchors] == [0.0, 580.0]
     assert any("Ignored a PeriodStart at 400.0s" in warning for warning in timeline.warnings)
@@ -346,7 +351,7 @@ def test_stoppages_outside_the_period_are_dropped(tmp_path: Path) -> None:
         ]
     )
 
-    timeline = _watch(vision, match_periods((1, 600.0)), tmp_path)
+    timeline = watch(vision, match_periods((1, 600.0)), tmp_path)
 
     kinds = [a.type for a in timeline.anchors]
     assert kinds == [PERIOD_START, STOPPAGE_START, STOPPAGE_END, PERIOD_END]
@@ -355,7 +360,7 @@ def test_stoppages_outside_the_period_are_dropped(tmp_path: Path) -> None:
 def test_a_stoppage_without_a_restart_does_not_end_the_period(tmp_path: Path) -> None:
     vision = FakeVision(anchors=[heard(100.0, STOPPAGE_START, StoppageReason.TIMEOUT)])
 
-    timeline = _watch(vision, match_periods((1, 600.0)), tmp_path)
+    timeline = watch(vision, match_periods((1, 600.0)), tmp_path)
 
     assert [a.type for a in timeline.anchors] == [PERIOD_START, PERIOD_END]
     assert any("no restart was found" in warning for warning in timeline.warnings)
@@ -364,7 +369,7 @@ def test_a_stoppage_without_a_restart_does_not_end_the_period(tmp_path: Path) ->
 def test_the_sprint_sets_the_period_start(tmp_path: Path) -> None:
     vision = FakeVision([seen(28.0, "SPRINT_WON", "blue")], [heard(20.0, PERIOD_START)])
 
-    timeline = _watch(vision, match_periods((1, 600.0)), tmp_path)
+    timeline = watch(vision, match_periods((1, 600.0)), tmp_path)
 
     assert timeline.anchors[0].video_time_sec == 28.0
 
@@ -378,7 +383,7 @@ def test_an_unknown_team_follows_from_the_goal(tmp_path: Path) -> None:
         ]
     )
 
-    timeline = _watch(vision, match_periods((1, 120.0)), tmp_path, white_defended_side="left")
+    timeline = watch(vision, match_periods((1, 120.0)), tmp_path, white_defended_side="left")
 
     assert [event.acting_color for event in timeline.events] == ["white", "blue", None]
     doubts = [event.team_doubt for event in timeline.events]
@@ -395,8 +400,8 @@ def test_a_team_that_scores_in_its_own_goal_is_in_doubt(tmp_path: Path) -> None:
     )
     periods = match_periods((1, 120.0))
 
-    known = _watch(vision, periods, tmp_path / "known", white_defended_side="left").events
-    unknown = _watch(vision, periods, tmp_path / "unknown").events
+    known = watch(vision, periods, tmp_path / "known", white_defended_side="left").events
+    unknown = watch(vision, periods, tmp_path / "unknown").events
 
     assert [event.acting_color for event in known] == ["white", "blue", "blue"]
     assert [event.color_at_goal for event in known] == ["white", "white", "white"]
@@ -415,7 +420,7 @@ def test_the_teams_change_ends_after_the_second_period(tmp_path: Path) -> None:
         ]
     )
 
-    timeline = _watch(
+    timeline = watch(
         vision, match_periods((2, 100.0), (3, 100.0)), tmp_path, white_defended_side="left"
     )
 
@@ -425,8 +430,8 @@ def test_the_teams_change_ends_after_the_second_period(tmp_path: Path) -> None:
 def test_the_timeline_knows_the_goals_of_the_white_team(tmp_path: Path) -> None:
     periods = match_periods((1, 100.0))
 
-    known = _watch(FakeVision(), periods, tmp_path / "known", white_defended_side="right")
-    unknown = _watch(FakeVision(), periods, tmp_path / "unknown")
+    known = watch(FakeVision(), periods, tmp_path / "known", white_defended_side="right")
+    unknown = watch(FakeVision(), periods, tmp_path / "unknown")
 
     assert known.orientation.period1_defended_side == "right"
     assert not unknown.orientation.is_resolved
@@ -442,7 +447,7 @@ def test_a_goal_of_both_teams_at_once_is_one_goal_in_doubt(tmp_path: Path) -> No
         ]
     )
 
-    timeline = _watch(vision, match_periods((1, 120.0)), tmp_path)
+    timeline = watch(vision, match_periods((1, 120.0)), tmp_path)
 
     assert [(event.action, event.acting_color) for event in timeline.events] == [
         ("GOAL", "white"),
@@ -457,7 +462,7 @@ def test_a_cancelled_analysis_asks_nothing(tmp_path: Path) -> None:
     cancelled.set()
 
     with pytest.raises(FFmpegCancelledError):
-        _watch(vision, match_periods((1, 100.0)), tmp_path, cancel_event=cancelled)
+        watch(vision, match_periods((1, 100.0)), tmp_path, cancel_event=cancelled)
 
     assert vision.prompts == {}
 
@@ -465,7 +470,7 @@ def test_a_cancelled_analysis_asks_nothing(tmp_path: Path) -> None:
 def test_progress_grows_with_every_chunk(tmp_path: Path) -> None:
     reported: list[tuple[str, int]] = []
 
-    _watch(
+    watch(
         FakeVision(),
         match_periods((1, 330.0)),
         tmp_path,
