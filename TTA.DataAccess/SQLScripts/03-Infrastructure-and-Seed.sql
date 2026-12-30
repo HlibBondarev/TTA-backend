@@ -50,14 +50,17 @@ BEGIN
     VALUES (wp_sport_id, 'Waterpolo', 'WP', wp_config_id)
     ON CONFLICT DO NOTHING;
 
-    INSERT INTO playerpositiondefinitions (id, sportid, name, shortname) VALUES 
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f61', wp_sport_id, 'Goalkeeper', 'GK'),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f62', wp_sport_id, 'Center Forward', 'CF'),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f63', wp_sport_id, 'Center Back', 'CB'),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f64', wp_sport_id, 'Driver', 'D'),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f65', wp_sport_id, 'Wing', 'W'),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f66', wp_sport_id, 'Utility', 'UTL')
-    ON CONFLICT DO NOTHING;
+    INSERT INTO playerpositiondefinitions (id, sportid, name, shortname, isgoalkeeper) VALUES
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f61', wp_sport_id, 'Goalkeeper', 'GK', true),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f62', wp_sport_id, 'Center Forward', 'CF', false),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f63', wp_sport_id, 'Center Back', 'CB', false),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f64', wp_sport_id, 'Driver', 'D', false),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f65', wp_sport_id, 'Wing', 'W', false),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f66', wp_sport_id, 'Utility', 'UTL', false)
+    ON CONFLICT (id) DO UPDATE SET
+        name = EXCLUDED.name,
+        shortname = EXCLUDED.shortname,
+        isgoalkeeper = EXCLUDED.isgoalkeeper;
 
     -- Standard Waterpolo Configuration (25x20 m)
     INSERT INTO sportconfigurations (
@@ -112,36 +115,37 @@ BEGIN
       AND id IN ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f83', '6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f84')
       AND issoftdeleted = FALSE;
 
-    -- Waterpolo Event Definitions (11 Positive, 15 Negative)
-    INSERT INTO eventdefinitions (id, sportid, ownerid, name, shortname, ispositive, isshot, score, defaultposition, foulimpact, penaltydurationseconds, isteamevent, issoftdeleted, createdat) VALUES 
+    -- Waterpolo Event Definitions (11 Positive, 16 Negative)
+    INSERT INTO eventdefinitions (id, sportid, ownerid, name, shortname, ispositive, isshot, score, defaultposition, foulimpact, penaltydurationseconds, isteamevent, possessionchange, isowngoal, issoftdeleted, createdat) VALUES
     -- Positive Actions (1..11)
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f57', wp_sport_id, NULL, 'Goal', 'G', true, true, 1, 1, 0, NULL, false, false, NOW()),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f54', wp_sport_id, NULL, 'Shot on Goal', 'SOG', true, true, 0, 2, 0, NULL, false, false, NOW()),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f51', wp_sport_id, NULL, 'Steal', 'ST', true, false, 0, 3, 0, NULL, false, false, NOW()),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f58', wp_sport_id, NULL, 'Assist', 'A', true, false, 0, 4, 0, NULL, false, false, NOW()),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f60', wp_sport_id, NULL, 'Exclusion Earned', 'EE', true, false, 0, 5, 0, NULL, false, false, NOW()),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f52', wp_sport_id, NULL, 'Key Pass', 'SP', true, false, 0, 6, 0, NULL, false, false, NOW()),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f55', wp_sport_id, NULL, 'Save', 'ASV', true, true, 0, 7, 0, NULL, false, false, NOW()),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f56', wp_sport_id, NULL, 'Field Block', 'FB', true, false, 0, 8, 0, NULL, false, false, NOW()),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f62', wp_sport_id, NULL, 'Sprint Won', 'SW', true, false, 0, 9, 0, NULL, false, false, NOW()),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f63', wp_sport_id, NULL, 'Penalty Earned', 'PE', true, false, 0, 10, 0, NULL, false, false, NOW()),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f85', wp_sport_id, NULL, 'Timeout', 'TA', true, false, 0, 11, 0, NULL, true, false, NOW()),
-    -- Negative Actions (1..15)
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f72', wp_sport_id, NULL, 'Goal', 'GC', false, true, 1, 1, 0, NULL, false, false, NOW()),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f70', wp_sport_id, NULL, 'Missed Shot', 'MS', false, true, 0, 2, 0, NULL, false, false, NOW()),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f64', wp_sport_id, NULL, 'Turnover', 'TO', false, false, 0, 3, 0, NULL, false, false, NOW()),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f73', wp_sport_id, NULL, 'Exclusion', 'E', false, false, 0, 4, 1, 18, false, false, NOW()),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f65', wp_sport_id, NULL, 'Bad Pass', 'BP', false, false, 0, 5, 0, NULL, false, false, NOW()),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f68', wp_sport_id, NULL, 'Player Beaten', 'PB', false, false, 0, 6, 0, NULL, false, false, NOW()),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f69', wp_sport_id, NULL, 'Offensive Foul', 'OF', false, false, 0, 7, 0, NULL, false, false, NOW()),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f71', wp_sport_id, NULL, 'Shot Blocked', 'SB', false, false, 0, 8, 0, NULL, false, false, NOW()),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f81', wp_sport_id, NULL, 'Goalkeeper Error', 'GKE', false, false, 0, 9, 0, NULL, false, false, NOW()),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f77', wp_sport_id, NULL, 'Ball Under', 'BU', false, false, 0, 10, 0, NULL, false, false, NOW()),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f78', wp_sport_id, NULL, 'Sprint Lost', 'SL', false, false, 0, 11, 0, NULL, false, false, NOW()),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f79', wp_sport_id, NULL, 'Penalty Committed', 'PC', false, false, 0, 12, 1, NULL, false, false, NOW()),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f80', wp_sport_id, NULL, 'Red Card', 'RC', false, false, 0, 13, 2, NULL, false, false, NOW()),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f82', wp_sport_id, NULL, 'Own Goal', 'OG', false, true, 1, 14, 0, NULL, false, false, NOW()),
-    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f86', wp_sport_id, NULL, 'Penalty Missed', 'PM', false, true, 0, 15, 0, NULL, false, false, NOW())
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f57', wp_sport_id, NULL, 'Goal', 'G', true, true, 1, 1, 0, NULL, false, 0, false, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f54', wp_sport_id, NULL, 'Shot on Goal', 'SOG', true, true, 0, 2, 0, NULL, false, 0, false, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f51', wp_sport_id, NULL, 'Steal', 'ST', true, false, 0, 3, 0, NULL, false, 1, false, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f58', wp_sport_id, NULL, 'Assist', 'A', true, false, 0, 4, 0, NULL, false, 0, false, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f60', wp_sport_id, NULL, 'Exclusion Earned', 'EE', true, false, 0, 5, 0, NULL, false, 0, false, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f52', wp_sport_id, NULL, 'Key Pass', 'SP', true, false, 0, 6, 0, NULL, false, 0, false, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f55', wp_sport_id, NULL, 'Save', 'ASV', true, true, 0, 7, 0, NULL, false, 0, false, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f56', wp_sport_id, NULL, 'Field Block', 'FB', true, false, 0, 8, 0, NULL, false, 0, false, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f62', wp_sport_id, NULL, 'Sprint Won', 'SW', true, false, 0, 9, 0, NULL, false, 1, false, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f63', wp_sport_id, NULL, 'Penalty Earned', 'PE', true, false, 0, 10, 0, NULL, false, 0, false, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f85', wp_sport_id, NULL, 'Timeout', 'TA', true, false, 0, 11, 0, NULL, true, 0, false, false, NOW()),
+    -- Negative Actions (1..16)
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f72', wp_sport_id, NULL, 'Goal', 'GC', false, true, 1, 1, 0, NULL, false, 0, false, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f70', wp_sport_id, NULL, 'Missed Shot', 'MS', false, true, 0, 2, 0, NULL, false, 0, false, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f64', wp_sport_id, NULL, 'Turnover', 'TO', false, false, 0, 3, 0, NULL, false, 2, false, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f73', wp_sport_id, NULL, 'Exclusion', 'E', false, false, 0, 4, 1, 18, false, 0, false, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f65', wp_sport_id, NULL, 'Bad Pass', 'BP', false, false, 0, 5, 0, NULL, false, 2, false, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f68', wp_sport_id, NULL, 'Player Beaten', 'PB', false, false, 0, 6, 0, NULL, false, 0, false, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f69', wp_sport_id, NULL, 'Offensive Foul', 'OF', false, false, 0, 7, 0, NULL, false, 2, false, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f71', wp_sport_id, NULL, 'Shot Blocked', 'SB', false, false, 0, 8, 0, NULL, false, 0, false, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f81', wp_sport_id, NULL, 'Goalkeeper Error', 'GKE', false, false, 0, 9, 0, NULL, false, 0, false, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f77', wp_sport_id, NULL, 'Ball Under', 'BU', false, false, 0, 10, 0, NULL, false, 2, false, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f78', wp_sport_id, NULL, 'Sprint Lost', 'SL', false, false, 0, 11, 0, NULL, false, 2, false, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f79', wp_sport_id, NULL, 'Penalty Committed', 'PC', false, false, 0, 12, 1, NULL, false, 0, false, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f80', wp_sport_id, NULL, 'Red Card', 'RC', false, false, 0, 13, 2, NULL, false, 0, false, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f82', wp_sport_id, NULL, 'Own Goal', 'OG', false, true, 1, 14, 0, NULL, false, 0, true, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f86', wp_sport_id, NULL, 'Penalty Missed', 'PM', false, true, 0, 15, 0, NULL, false, 0, false, false, NOW()),
+    ('6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f87', wp_sport_id, NULL, 'Weak Shot on Goal', 'WSG', false, true, 0, 16, 0, NULL, false, 0, false, false, NOW())
     ON CONFLICT (id) DO UPDATE SET
         name = EXCLUDED.name,
         shortname = EXCLUDED.shortname,
@@ -152,8 +156,36 @@ BEGIN
         foulimpact = EXCLUDED.foulimpact,
         penaltydurationseconds = EXCLUDED.penaltydurationseconds,
         isteamevent = EXCLUDED.isteamevent,
+        possessionchange = EXCLUDED.possessionchange,
+        isowngoal = EXCLUDED.isowngoal,
         issoftdeleted = FALSE
     WHERE eventdefinitions.ownerid IS NULL;
+
+    -- Waterpolo Event Definition Pairs (9), each in canonical order (first id < second id)
+    INSERT INTO eventdefinitionpairs (sportid, firsteventdefinitionid, secondeventdefinitionid, syncfieldmirrored, syncshotlocation, inferbyproximity) VALUES
+    -- Goal <-> Goal Conceded
+    (wp_sport_id, '6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f57', '6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f72', true, true, false),
+    -- Shot on Goal <-> Save
+    (wp_sport_id, '6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f54', '6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f55', true, true, false),
+    -- Save <-> Weak Shot on Goal
+    (wp_sport_id, '6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f55', '6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f87', true, true, false),
+    -- Save <-> Penalty Missed
+    (wp_sport_id, '6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f55', '6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f86', true, true, false),
+    -- Penalty Earned <-> Penalty Committed
+    (wp_sport_id, '6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f63', '6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f79', true, false, false),
+    -- Exclusion Earned <-> Exclusion
+    (wp_sport_id, '6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f60', '6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f73', true, false, false),
+    -- Sprint Won <-> Sprint Lost
+    (wp_sport_id, '6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f62', '6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f78', true, false, false),
+    -- Steal <-> Turnover: two separate reports of one moment, matched by proximity
+    (wp_sport_id, '6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f51', '6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f64', true, false, true),
+    -- Field Block <-> Shot Blocked: paired, but the blocker may be far from the shooter
+    (wp_sport_id, '6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f56', '6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f71', false, false, false)
+    ON CONFLICT (firsteventdefinitionid, secondeventdefinitionid) DO UPDATE SET
+        sportid = EXCLUDED.sportid,
+        syncfieldmirrored = EXCLUDED.syncfieldmirrored,
+        syncshotlocation = EXCLUDED.syncshotlocation,
+        inferbyproximity = EXCLUDED.inferbyproximity;
 
     /*
     -- B. FOOTBALL SEEDING

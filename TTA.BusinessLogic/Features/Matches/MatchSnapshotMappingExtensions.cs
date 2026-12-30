@@ -84,7 +84,8 @@ internal static class MatchSnapshotMappingExtensions
             player.Number,
             player.PositionId,
             player.PositionName,
-            player.PositionShortName))];
+            player.PositionShortName,
+            player.IsGoalkeeper))];
 
     /// <summary>
     /// Maps the system-level event definitions, preserving their order.
@@ -102,5 +103,21 @@ internal static class MatchSnapshotMappingExtensions
             definition.Score,
             definition.FoulImpact,
             definition.PenaltyDurationSeconds,
-            definition.IsTeamEvent))];
+            definition.IsTeamEvent,
+            definition.PossessionChange,
+            definition.IsOwnGoal))];
+
+    /// <summary>
+    /// Maps the allowed event definition pairs, preserving their order.
+    /// </summary>
+    /// <param name="pairs">The event definition pair projections.</param>
+    /// <returns>The event definition pairs (empty when the sport has none).</returns>
+    public static IReadOnlyList<MatchAnalysisEventDefinitionPairResponse> ToEventDefinitionPairsResponse(
+        this IEnumerable<MatchAnalysisEventDefinitionPairProjection> pairs) =>
+        [.. pairs.Select(pair => new MatchAnalysisEventDefinitionPairResponse(
+            pair.FirstEventDefinitionId,
+            pair.SecondEventDefinitionId,
+            pair.SyncFieldMirrored,
+            pair.SyncShotLocation,
+            pair.InferByProximity))];
 }

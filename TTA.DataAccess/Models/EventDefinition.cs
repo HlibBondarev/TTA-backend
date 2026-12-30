@@ -65,6 +65,17 @@ public class EventDefinition : IKeyedEntity<Guid>
     public bool IsTeamEvent { get; set; }
 
     /// <summary>
+    /// Gets or sets how the ball possession changes after the event, from the view of the team of the event.
+    /// </summary>
+    public PossessionChange PossessionChange { get; set; } = PossessionChange.None;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the event is a standalone own goal: its score counts for the opponent,
+    /// who records no goal event. A passive conceded goal is not an own goal.
+    /// </summary>
+    public bool IsOwnGoal { get; set; }
+
+    /// <summary>
     /// Gets or sets the default frequency rank position for system default event definitions.
     /// </summary>
     public int? DefaultPosition { get; set; }

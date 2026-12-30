@@ -20,16 +20,29 @@ _SEED_PATH = _REPO_ROOT / "TTA.DataAccess" / "SQLScripts" / "03-Infrastructure-a
 _SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "video_analyzer"
 
 _SPORT_ID_PATTERN = re.compile(r"wp_sport_id\s+uuid\s*:=\s*'([0-9a-f-]{36})'")
-_POSITION_PATTERN = re.compile(r"\('([0-9a-f-]{36})',\s*wp_sport_id,\s*'([^']*)',\s*'([^']*)'\)")
+_POSITION_PATTERN = re.compile(
+    r"\('([0-9a-f-]{36})',\s*wp_sport_id,\s*'([^']*)',\s*'([^']*)',\s*(true|false)\)"
+)
 _EVENT_PATTERN = re.compile(
     r"\('([0-9a-f-]{36})',\s*wp_sport_id,\s*NULL,\s*'([^']*)',\s*'([^']*)',\s*(true|false),"
 )
 _EVENT_ROW_PATTERN = re.compile(r"\('([0-9a-f-]{36})',\s*wp_sport_id,\s*NULL,\s*(.+), NOW\(\)\)")
 _SEED_COLUMNS = (
     *("name", "shortName", "isPositive", "isShot", "score", "defaultPosition"),
-    *("foulImpact", "penaltyDurationSeconds", "isTeamEvent", "isSoftDeleted"),
+    *("foulImpact", "penaltyDurationSeconds", "isTeamEvent", "possessionChange", "isOwnGoal"),
+    "isSoftDeleted",
+)
+_PAIR_PATTERN = re.compile(
+    r"\(wp_sport_id,\s*'([0-9a-f-]{36})',\s*'([0-9a-f-]{36})',"
+    r"\s*(true|false),\s*(true|false),\s*(true|false)\)"
+)
+_PAIR_COLUMNS = (
+    *("firstEventDefinitionId", "secondEventDefinitionId"),
+    *("syncFieldMirrored", "syncShotLocation", "inferByProximity"),
 )
 _SQL_LITERALS = {"true": True, "false": False, "NULL": None}
+# The database stores the number of ``PossessionChange``, the snapshot its name.
+_POSSESSION_CHANGES = ("None", "Gained", "Lost")
 
 # Module constant -> seed ``shortname`` (unique within the water polo seed).
 _EVENT_CONSTANT_SHORT_NAMES: dict[str, str] = {
@@ -59,6 +72,7 @@ _EVENT_CONSTANT_SHORT_NAMES: dict[str, str] = {
     "RED_CARD": "RC",
     "OWN_GOAL": "OG",
     "PENALTY_MISSED": "PM",
+    "WEAK_SHOT_ON_GOAL": "WSG",
 }
 
 
@@ -83,16 +97,37 @@ def _sql_value(text: str) -> object:
 
 def _seed_rows() -> dict[str, dict[str, object]]:
     """Map seed event id -> all seeded columns, named like the .NET snapshot fields."""
-    return {
+    rows = {
         event_id: dict(
             zip(_SEED_COLUMNS, map(_sql_value, columns.split(", ")), strict=True), id=event_id
         )
         for event_id, columns in _EVENT_ROW_PATTERN.findall(_seed_text())
     }
+    for row in rows.values():
+        row["possessionChange"] = _POSSESSION_CHANGES[row["possessionChange"]]
+    return rows
+
+
+def _seed_pairs() -> list[dict[str, object]]:
+    """Return the seeded event definition pairs, named like the .NET snapshot fields."""
+    return [
+        dict(zip(_PAIR_COLUMNS, (*ids, *map(_sql_value, flags)), strict=True))
+        for *ids, sync_field, sync_shot, proximity in _PAIR_PATTERN.findall(_seed_text())
+        for flags in [(sync_field, sync_shot, proximity)]
+    ]
+
+
+def _short_names_with(field: str, value: object) -> set[object]:
+    return {row["shortName"] for row in _seed_rows().values() if row[field] == value}
 
 
 def _seed_position_ids_by_short_name() -> dict[str, UUID]:
-    return {short: UUID(raw_id) for raw_id, _, short in _POSITION_PATTERN.findall(_seed_text())}
+    rows = _POSITION_PATTERN.findall(_seed_text())
+    return {short: UUID(raw_id) for raw_id, _, short, _ in rows}
+
+
+def _sample_snapshot() -> dict[str, list[dict[str, object]]]:
+    return json.loads(SAMPLE_SNAPSHOT_PATH.read_text(encoding="utf-8"))
 
 
 # ---------------------------------------------------------------------- seed drift guard
@@ -111,7 +146,7 @@ def test_seed_event_allowlist_matches_the_water_polo_profile() -> None:
     negative = {event_id for event_id, is_positive in events.values() if not is_positive}
 
     assert len(positive) == 11
-    assert len(negative) == 15
+    assert len(negative) == 16
     assert wp.POSITIVE_EVENT_DEFINITION_IDS == positive
     assert wp.NEGATIVE_EVENT_DEFINITION_IDS == negative
     assert WaterPoloProfile().system_event_definition_ids == positive | negative
@@ -132,6 +167,45 @@ def test_sample_snapshot_carries_the_seeded_definitions_field_by_field() -> None
     for definition in snapshot:
         row = seeded[definition["id"]]
         assert definition == {field: row[field] for field in definition}
+
+
+def test_the_seed_tells_which_team_has_the_ball_afterwards() -> None:
+    assert _short_names_with("possessionChange", "Gained") == {"ST", "SW"}
+    assert _short_names_with("possessionChange", "Lost") == {"TO", "BP", "OF", "BU", "SL"}
+    assert _short_names_with("isOwnGoal", True) == {"OG"}
+
+
+def test_sample_snapshot_carries_the_seeded_pairs() -> None:
+    seeded = _seed_pairs()
+
+    assert len(seeded) == 9
+    assert _sample_snapshot()["eventDefinitionPairs"] == sorted(
+        seeded, key=lambda pair: [str(pair[column]) for column in _PAIR_COLUMNS[:2]]
+    )
+
+
+def test_seeded_pairs_are_stored_once_in_canonical_order() -> None:
+    pairs = [
+        (UUID(str(pair["firstEventDefinitionId"])), UUID(str(pair["secondEventDefinitionId"])))
+        for pair in _seed_pairs()
+    ]
+
+    assert all(first < second for first, second in pairs)
+    assert len(set(pairs)) == len(pairs)
+    assert {item for pair in pairs for item in pair} <= wp.SYSTEM_EVENT_DEFINITION_IDS
+
+
+def test_the_seed_and_the_sample_snapshot_mark_the_same_goalkeeper_position() -> None:
+    rows = _POSITION_PATTERN.findall(_seed_text())
+    seeded = {raw_id: is_goalkeeper == "true" for raw_id, _, _, is_goalkeeper in rows}
+    lineup = _sample_snapshot()["lineup"]
+
+    assert {UUID(raw_id) for raw_id, is_keeper in seeded.items() if is_keeper} == {
+        wp.GOALKEEPER_POSITION_ID
+    }
+    assert [player["isGoalkeeper"] for player in lineup] == [
+        seeded[str(player["positionId"])] for player in lineup
+    ]
 
 
 def test_shot_event_ids_are_the_seeded_shot_definitions() -> None:
@@ -170,9 +244,30 @@ def test_penalty_missed_is_seeded_as_an_unscored_shot_without_a_foul() -> None:
         "foulImpact": 0,
         "penaltyDurationSeconds": None,
         "isTeamEvent": False,
+        "possessionChange": "None",
+        "isOwnGoal": False,
         "isSoftDeleted": False,
     }
     assert WaterPoloProfile().event_polarity(wp.PENALTY_MISSED) is False
+
+
+def test_weak_shot_on_goal_is_seeded_as_an_unscored_negative_shot() -> None:
+    assert _seed_rows()[str(wp.WEAK_SHOT_ON_GOAL)] == {
+        "id": "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f87",
+        "name": "Weak Shot on Goal",
+        "shortName": "WSG",
+        "isPositive": False,
+        "isShot": True,
+        "score": 0,
+        "defaultPosition": 16,
+        "foulImpact": 0,
+        "penaltyDurationSeconds": None,
+        "isTeamEvent": False,
+        "possessionChange": "None",
+        "isOwnGoal": False,
+        "isSoftDeleted": False,
+    }
+    assert WaterPoloProfile().event_polarity(wp.WEAK_SHOT_ON_GOAL) is False
 
 
 def test_every_role_id_is_a_system_event_definition() -> None:

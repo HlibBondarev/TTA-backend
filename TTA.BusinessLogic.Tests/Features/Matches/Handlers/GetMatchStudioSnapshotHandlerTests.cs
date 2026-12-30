@@ -5,6 +5,7 @@ using TTA.BusinessLogic.Features.Matches.DTOs;
 using TTA.BusinessLogic.Features.Matches.Handlers;
 using TTA.BusinessLogic.Features.Matches.Queries;
 using TTA.Common.Exceptions;
+using TTA.DataAccess.Enums;
 using TTA.DataAccess.Repository.Api;
 using TTA.DataAccess.Repository.Projections;
 
@@ -30,7 +31,7 @@ public class GetMatchStudioSnapshotHandlerTests
     }
 
     /// <summary>
-    /// Verifies that the context, both lineups and the event definitions are mapped to the response,
+    /// Verifies that the context, both lineups, the event definitions and their pairs are mapped to the response,
     /// and that the cancellation token reaches the repository.
     /// </summary>
     [Fact]
@@ -40,11 +41,18 @@ public class GetMatchStudioSnapshotHandlerTests
         using var cts = new CancellationTokenSource();
         var context = BuildContext();
         var homePlayer = BuildPlayer(7);
-        var guestPlayers = new[] { BuildPlayer(1), BuildPlayer(13) };
-        var definition = new MatchAnalysisEventDefinitionProjection(Guid.NewGuid(), "Timeout", "TA", true, false, 0, 0, null, IsTeamEvent: true);
+        var guestPlayers = new[] { BuildPlayer(1) with { IsGoalkeeper = true }, BuildPlayer(13) };
+        var definition = new MatchAnalysisEventDefinitionProjection(
+            Guid.NewGuid(), "Own Goal", "OG", false, true, 1, 0, null, IsTeamEvent: true, PossessionChange.Lost, IsOwnGoal: true);
+        var pairs = new[]
+        {
+            new MatchAnalysisEventDefinitionPairProjection(Guid.NewGuid(), definition.Id, true, false, false),
+            new MatchAnalysisEventDefinitionPairProjection(definition.Id, Guid.NewGuid(), false, true, false),
+            new MatchAnalysisEventDefinitionPairProjection(Guid.NewGuid(), Guid.NewGuid(), false, false, true)
+        };
         _matchRepositoryMock
             .Setup(r => r.GetMatchStudioSnapshotAsync(_query.MatchId, cts.Token))
-            .ReturnsAsync(new MatchStudioSnapshotProjection(context, [homePlayer], guestPlayers, [definition]));
+            .ReturnsAsync(new MatchStudioSnapshotProjection(context, [homePlayer], guestPlayers, [definition], pairs));
 
         // Act
         var result = await _handler.Handle(_query, cts.Token);
@@ -59,10 +67,12 @@ public class GetMatchStudioSnapshotHandlerTests
         result.SportConfiguration.Should().Be(new MatchAnalysisSportConfigurationResponse(
             context.ConfigurationId, true, 4, 8, "25x20 sq.m.", 16, 15, 7, 25m, 20m, 3, "<svg>playground</svg>", "<svg>shotmap</svg>"));
         result.HomeLineup.Should().Equal(new MatchAnalysisLineupPlayerResponse(
-            homePlayer.Id, homePlayer.PlayerRosterId, "First7", "Last7", 7, homePlayer.PositionId, "Driver", "D"));
-        result.GuestLineup.Select(p => p.Id).Should().Equal(guestPlayers.Select(p => p.Id));
+            homePlayer.Id, homePlayer.PlayerRosterId, "First7", "Last7", 7, homePlayer.PositionId, "Driver", "D", IsGoalkeeper: false));
+        result.GuestLineup.Select(p => (p.Id, p.IsGoalkeeper)).Should().Equal((guestPlayers[0].Id, true), (guestPlayers[1].Id, false));
         result.EventDefinitions.Should().Equal(new MatchAnalysisEventDefinitionResponse(
-            definition.Id, "Timeout", "TA", true, false, 0, 0, null, IsTeamEvent: true));
+            definition.Id, "Own Goal", "OG", false, true, 1, 0, null, IsTeamEvent: true, PossessionChange.Lost, IsOwnGoal: true));
+        result.EventDefinitionPairs.Should().Equal(pairs.Select(p => new MatchAnalysisEventDefinitionPairResponse(
+            p.FirstEventDefinitionId, p.SecondEventDefinitionId, p.SyncFieldMirrored, p.SyncShotLocation, p.InferByProximity)));
     }
 
     /// <summary>
@@ -83,6 +93,7 @@ public class GetMatchStudioSnapshotHandlerTests
                 BuildContext(),
                 [.. Enumerable.Range(1, homeCount).Select(BuildPlayer)],
                 [.. Enumerable.Range(1, guestCount).Select(BuildPlayer)],
+                [],
                 []));
 
         // Act
@@ -119,5 +130,5 @@ public class GetMatchStudioSnapshotHandlerTests
         "<svg>playground</svg>", "<svg>shotmap</svg>", 25m, 20m, 3, ReviewVideoUrl);
 
     private static MatchAnalysisLineupProjection BuildPlayer(int number) =>
-        new(Guid.NewGuid(), Guid.NewGuid(), $"First{number}", $"Last{number}", number, Guid.NewGuid(), "Driver", "D");
+        new(Guid.NewGuid(), Guid.NewGuid(), $"First{number}", $"Last{number}", number, Guid.NewGuid(), "Driver", "D", IsGoalkeeper: false);
 }

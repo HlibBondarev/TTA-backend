@@ -423,7 +423,7 @@ class LineupMatcher:
         """Return True when a goalkeeper-only event would be confirmed on a field player."""
         return profile.is_goalkeeper_event(
             candidate.definition.event_definition_id
-        ) and not profile.is_goalkeeper(chosen.position_id)
+        ) and not profile.is_goalkeeper_entry(chosen)
 
     @staticmethod
     def _is_field_only_event_on_goalkeeper(
@@ -434,7 +434,7 @@ class LineupMatcher:
         """Return True when an event a goalkeeper can never perform would be confirmed on one."""
         return profile.is_field_only_event(
             candidate.definition.event_definition_id
-        ) and profile.is_goalkeeper(chosen.position_id)
+        ) and profile.is_goalkeeper_entry(chosen)
 
     def _no_cap_outcome(
         self,
@@ -529,17 +529,17 @@ class LineupMatcher:
             goalkeepers = goalkeeper_entries(team_lineup, profile)
             return ranked_goalkeeper_candidates(goalkeepers, None)[:max_candidates]
         if profile.is_goalkeeper_event(event_id):
-            gks = [e for e in team_lineup if profile.is_goalkeeper(e.position_id)]
-            others = [e for e in team_lineup if not profile.is_goalkeeper(e.position_id)]
+            gks = goalkeeper_entries(team_lineup, profile)
+            others = [e for e in team_lineup if not profile.is_goalkeeper_entry(e)]
             ordered = gks + others
             return [
                 CandidateLineup(
                     match_lineup_id=e.id,
                     cap_number=e.number,
-                    score=0.45 if profile.is_goalkeeper(e.position_id) else 0.1,
+                    score=0.45 if profile.is_goalkeeper_entry(e) else 0.1,
                     reason=(
                         "Goalkeeper role heuristic"
-                        if profile.is_goalkeeper(e.position_id)
+                        if profile.is_goalkeeper_entry(e)
                         else "Roster fallback"
                     ),
                 )

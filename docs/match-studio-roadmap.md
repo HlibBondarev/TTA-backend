@@ -99,6 +99,11 @@ TTA is a multi-sport platform, so the meaning of an event is data, not code. PR 
 
 - **Add the composite uniqueness `CONSTRAINT uix_eventdefinitions_id_sport UNIQUE (id, sportid)`**, which the same-sport foreign keys of `eventdefinitionpairs` reference.
 
+#### Goalkeeper Position Metadata (`playerpositiondefinitions`)
+- **Add `isgoalkeeper BOOLEAN NOT NULL DEFAULT FALSE`.** The water polo seed sets it for the position `Goalkeeper` (`GK`) only. No client may recognize a goalkeeper by a position UUID, name, or short name.
+- **API contract:** both snapshot endpoints return the flag per player as `isGoalkeeper` (`MatchAnalysisLineupPlayerResponse.IsGoalkeeper`): in `lineup` of `analysis-snapshot`, and in `homeLineup` / `guestLineup` of `studio-snapshot`.
+- **`video-analyzer`** decides by the flag first. The goalkeeper positions of its sport profile only count for an older snapshot without the flag.
+
 #### Paired Event Rules (`eventdefinitionpairs`)
 The table is many-to-many because one event can belong to several pairs: `Save` pairs with the positive `Shot on Goal`, the negative `Weak Shot on Goal`, and `Penalty Missed`.
 
@@ -113,15 +118,16 @@ CREATE TABLE IF NOT EXISTS eventdefinitionpairs (
 
     PRIMARY KEY (firsteventdefinitionid, secondeventdefinitionid),
     CHECK (firsteventdefinitionid < secondeventdefinitionid),
-    FOREIGN KEY (firsteventdefinitionid, sportid) REFERENCES eventdefinitions (id, sportid),
-    FOREIGN KEY (secondeventdefinitionid, sportid) REFERENCES eventdefinitions (id, sportid)
+    FOREIGN KEY (firsteventdefinitionid, sportid) REFERENCES eventdefinitions (id, sportid) ON DELETE CASCADE,
+    FOREIGN KEY (secondeventdefinitionid, sportid) REFERENCES eventdefinitions (id, sportid) ON DELETE CASCADE
 );
 ```
 
 - **Canonical order:** `firsteventdefinitionid < secondeventdefinitionid` guarantees that each unordered pair exists at most once. The order carries no meaning about which team acted.
 - **Same-sport integrity:** both composite foreign keys share the `sportid` of the row, so PostgreSQL itself rejects a pair of events from different sports.
+- **Deletion:** both composite foreign keys use `ON DELETE CASCADE`, like the foreign key to `sports`. Deleting an event definition or a whole sport therefore removes its pairs instead of failing on them. A soft-deleted definition keeps its rows, but the pairs of soft-deleted definitions are not returned.
 - **`syncfieldmirrored` / `syncshotlocation`:** the coordinate sync rules of Section 2.5, which also lists the water polo seed.
-- **`inferbyproximity`:** permits matching unlinked events of opposite teams in the same period within `<= 2.0 s` when `mirroredEventId` is absent (e.g., `Turnover <-> Steal`).
+- **`inferbyproximity`:** permits matching unlinked events of opposite teams in the same period within `<= 2.0 s` when `mirroredEventId` is absent (e.g., `Turnover <-> Steal`). Two events match only if each is the closest possible partner of the other, so an event never takes the closer partner of another one.
 - **Allowed, not mandatory:** a row defines an allowed pair, not a 100% linkage requirement. A saved `Penalty Missed` pairs with `Save`, whereas a wide or post `Penalty Missed` stands alone; `Missed Shot` never pairs with `Save`.
 
 #### `video-analyzer` Multi-Sport Boundary
@@ -322,20 +328,24 @@ Keep a single `services/video-analyzer` service, split cleanly into a sport-agno
 - **Schema ([`01-Tables.sql`](../TTA.DataAccess/SQLScripts/01-Tables.sql)):** implement the contract of Section 2.6.
   - Add the `TTA.DataAccess.Enums.PossessionChange` enum (`None = 0`, `Gained = 1`, `Lost = 2`).
   - Add `possessionchange`, `isowngoal` (with its `CHECK` invariant), and `uix_eventdefinitions_id_sport` to `eventdefinitions`.
-  - Add the `eventdefinitionpairs` table.
+  - Add the `eventdefinitionpairs` table with `ON DELETE CASCADE` on both composite foreign keys.
+  - Add `isgoalkeeper` to `playerpositiondefinitions`.
 - **Seed ([`03-Infrastructure-and-Seed.sql`](../TTA.DataAccess/SQLScripts/03-Infrastructure-and-Seed.sql)):**
   - Add the negative system event `Weak Shot on Goal` (`WSG`, `isShot = true`, `score = 0`).
   - Add all 9 water polo pairs of Section 2.5, including `Weak Shot on Goal <-> Save`, `Shot Blocked <-> Field Block` (`false / false / false`), and `Turnover <-> Steal` (`inferbyproximity = true`).
   - Populate `possessionchange` (`Gained`: `Steal`, `Sprint Won`; `Lost`: `Turnover`, `Bad Pass`, `Offensive Foul`, `Ball Under`, `Sprint Lost`) and `isowngoal` (`Own Goal`).
-- **`.NET` propagation:** carry `possessionChange`, `isOwnGoal`, and `eventDefinitionPairs` through [`02-Storage-procedures.sql`](../TTA.DataAccess/SQLScripts/02-Storage-procedures.sql), `SqlStatements` / `SqlParameters`, repositories, MediatR handlers and validators, the EventDefinition DTOs, and `GET /api/matches/{matchId}/studio-snapshot`.
+  - Set `isgoalkeeper` for the position `Goalkeeper`.
+- **`.NET` propagation:** carry `possessionChange`, `isOwnGoal`, `eventDefinitionPairs`, and `isGoalkeeper` (`MatchAnalysisLineupPlayerResponse.IsGoalkeeper`) through [`02-Storage-procedures.sql`](../TTA.DataAccess/SQLScripts/02-Storage-procedures.sql), `SqlStatements` / `SqlParameters`, repositories, MediatR handlers and validators, the EventDefinition DTOs, `GET /api/matches/{matchId}/teams/{teamId}/analysis-snapshot`, and `GET /api/matches/{matchId}/studio-snapshot`.
 - **`video-analyzer`:**
   - Consume `eventDefinitionPairs`, `possessionChange`, and `isOwnGoal` from `studioSnapshot` in [`spatial_coords.py`](../services/video-analyzer/src/video_analyzer/studio/spatial_coords.py), [`active_roster.py`](../services/video-analyzer/src/video_analyzer/studio/active_roster.py) together with its caller [`attribution.py`](../services/video-analyzer/src/video_analyzer/studio/attribution.py) (which holds the hardcoded possession and own-goal rules today), and [`sport/events.py`](../services/video-analyzer/src/video_analyzer/sport/events.py).
+  - Recognize goalkeepers by `isGoalkeeper` of the lineup before the sport profile is asked.
+  - Take the timed exclusion from `penaltyDurationSeconds`: an event that has it and does not disqualify removes its player for that time.
   - Sync `Weak Shot on Goal` (`WSG`) in [`waterpolo_default_snapshot.json`](../services/video-analyzer/sample_snapshots/waterpolo_default_snapshot.json) and [`test_system_catalog_ids.py`](../services/video-analyzer/tests/test_system_catalog_ids.py), keeping the AI default on the positive `Shot on Goal`.
 
 #### PR 4.5.2b — Remove Sport-Specific Hardcoding from Match Studio (`TTA-frontend`, `< 80` changed files)
-- Sync `src/api/swagger.json` and regenerate `src/api/types.ts` with `PossessionChange`, `isOwnGoal`, `eventDefinitionPairs`, and `Weak Shot on Goal`.
+- Sync `src/api/swagger.json` and regenerate `src/api/types.ts` with `PossessionChange`, `isOwnGoal`, `eventDefinitionPairs`, `isGoalkeeper`, and `Weak Shot on Goal`.
 - Update `StudioEventDefinition`, `StudioSnapshot`, and the Dexie and EventDefinition configurator types as needed.
-- Replace the hardcoded `WATER_POLO_EVENT_IDS` logic in `spatialSyncUtils.ts`, `rosterStatusUtils.ts`, `deadTimeSkipUtils.ts`, `publishReadinessUtils.ts`, `reviewEditUtils.ts`, `EventInspector.tsx`, and `eventDefinitionIds.ts` with database-driven metadata: `eventDefinitionPairs`, `possessionChange`, `isOwnGoal`, `score`, `isPositive`, `foulImpact`, `penaltyDurationSeconds`, and `isTeamEvent`.
+- Replace the hardcoded `WATER_POLO_EVENT_IDS` logic in `spatialSyncUtils.ts`, `rosterStatusUtils.ts`, `deadTimeSkipUtils.ts`, `publishReadinessUtils.ts`, `reviewEditUtils.ts`, `EventInspector.tsx`, and `eventDefinitionIds.ts` with database-driven metadata: `eventDefinitionPairs`, `possessionChange`, `isOwnGoal`, `isGoalkeeper` (instead of a goalkeeper position ID or name), `score`, `isPositive`, `foulImpact`, `penaltyDurationSeconds`, and `isTeamEvent`.
 - Leave only the federation-specific FWP Ukraine paper protocol code mapping in `protocolConstants.ts`.
 
 #### PR 4.5.3 — Block 2: Video-Linked Coach & Player Reports (`TTA-frontend`, `< 80` changed files)

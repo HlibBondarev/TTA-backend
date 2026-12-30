@@ -49,7 +49,8 @@ public class GetMatchAnalysisSnapshotHandler(
             context.ToSportResponse(),
             context.ToSportConfigurationResponse(),
             snapshot.Lineup.ToLineupResponse(),
-            snapshot.EventDefinitions.ToEventDefinitionsResponse());
+            snapshot.EventDefinitions.ToEventDefinitionsResponse(),
+            snapshot.EventDefinitionPairs.ToEventDefinitionPairsResponse());
     }
 
     private static MatchAnalysisTeamsResponse MapTeams(MatchAnalysisContextProjection context, Guid trackedTeamId)

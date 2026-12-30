@@ -36,11 +36,10 @@ from video_analyzer.pass2.lineup_matcher import (
 )
 from video_analyzer.pass2.roster_filter import role_allowed_caps
 from video_analyzer.pass2.team_classifier import TeamClass
-from video_analyzer.schemas.draft import CandidateLineup, FoulImpact
+from video_analyzer.schemas.draft import CandidateLineup, FoulImpact, PossessionChange
 from video_analyzer.schemas.request import AnalysisOptions, LineupEntry
-from video_analyzer.sport import water_polo_ids as wp
 from video_analyzer.sport.context import AnalysisContext
-from video_analyzer.sport.ids import EventDefinitionId
+from video_analyzer.sport.events import EventDefinition
 from video_analyzer.sport.profile import resolve_exclusion_duration_sec
 from video_analyzer.studio.active_roster import ActiveRoster, MatchMoment, PlayerStatus
 from video_analyzer.studio.cap_readings import read_caps
@@ -71,12 +70,6 @@ _CERTAIN_SCORE = 1.0
 _UNLIKELY_SCORE = 0.3
 _HINT_BOOST = 0.3
 _HINT_SCORE = 0.5
-
-# The other team has the ball after these. A save, a block and a miss are left out on purpose: the
-# attackers often keep the ball with a corner throw or a rebound (#282).
-_POSSESSION_LOSS_IDS: frozenset[EventDefinitionId] = frozenset(
-    {wp.TURNOVER, wp.OFFENSIVE_FOUL, wp.BAD_PASS, wp.BALL_UNDER}
-)
 
 _SUBSTITUTION_REASONS: Mapping[PlayerStatus, OffCameraSubstitutionReason] = {
     PlayerStatus.ON_BENCH: OffCameraSubstitutionReason.ON_BENCH,
@@ -441,21 +434,28 @@ class StudioAttributor:
         """Tell the roster what the event means for the players in the water."""
         event = entry.event
         moment = MatchMoment.of(event)
-        definition_id = event.event_definition_id
-        opponent = GUEST if event.team_side == HOME else HOME
-        if definition_id == wp.GOAL:
-            self._roster.add_goal(event.team_side, moment)
-        elif definition_id in (wp.GOAL_CONCEDED, wp.OWN_GOAL):
-            self._roster.add_goal(opponent, moment)
-        elif definition_id == wp.STEAL:
-            self._roster.add_possession_change(event.team_side, moment)
-        elif definition_id in _POSSESSION_LOSS_IDS:
-            self._roster.add_possession_change(opponent, moment)
-        elif definition_id in self._profile.goalkeeper_exclusion_event_ids:
+        self._release(self._catalog[event.event_definition_id], event.team_side, moment)
+        if event.event_definition_id in self._profile.goalkeeper_exclusion_event_ids:
             self._suspect_exclusion(entry, decision)
         if decision.player is not None and not event.is_team_event:
             self._players_of_events[event.id] = decision.player
             self._punish(decision.player.id, entry, moment)
+
+    def _release(self, definition: EventDefinition, side: TeamSide, moment: MatchMoment) -> None:
+        """Record what may end an exclusion: a goal or the ball for one of the teams.
+
+        A negative event with a score, such as an own goal or a conceded goal, is a goal of the
+        opponent. The database tells which events decide who has the ball. In water polo a save, a
+        block and a miss do not: the attackers often keep the ball with a corner throw or a
+        rebound (#282).
+        """
+        opponent = GUEST if side == HOME else HOME
+        if definition.score > 0:
+            self._roster.add_goal(side if definition.is_positive else opponent, moment)
+        if definition.possession_change == PossessionChange.GAINED:
+            self._roster.add_possession_change(side, moment)
+        elif definition.possession_change == PossessionChange.LOST:
+            self._roster.add_possession_change(opponent, moment)
 
     def _suspect_exclusion(self, entry: DraftEntry, decision: _Decision) -> None:
         event = entry.event
@@ -468,7 +468,8 @@ class StudioAttributor:
     def _punish(self, lineup_id: UUID, entry: DraftEntry, moment: MatchMoment) -> None:
         definition_id = entry.event.event_definition_id
         definition = self._catalog[definition_id]
-        if definition_id == wp.EXCLUSION:
+        # The time of a disqualifying foul tells how long the team is a player short.
+        if definition.penalty_duration_seconds is not None and not definition.is_disqualifying:
             self._roster.exclude(lineup_id, moment, definition.penalty_duration_seconds)
         if definition_id in self._profile.disqualifying_event_ids or definition.is_disqualifying:
             self._roster.disqualify(lineup_id, moment)

@@ -14,6 +14,8 @@ from tests.protocol_support import lineup_id, studio_payload, studio_snapshot
 from tests.studio_analysis_support import ACTOR_BOX, presence, studio_context, studio_project
 from tests.support import with_penalty_duration
 from video_analyzer.sport import water_polo_ids as wp
+from video_analyzer.sport.events import EventDefinition
+from video_analyzer.sport.ids import EventDefinitionId
 from video_analyzer.studio.active_roster import ActiveRoster, MatchMoment, PlayerStatus
 from video_analyzer.studio.attribution import AttributionReport, StudioAttributor
 from video_analyzer.studio.draft_entry import DraftEntry, index_catalog
@@ -68,10 +70,11 @@ def entry(
     order_sec: float | None = None,
     leads_to: DraftEntry | None = None,
     source: str | None = None,
+    catalog: Mapping[EventDefinitionId, EventDefinition] = CATALOG,
     **evidence: Any,
 ) -> DraftEntry:
     """Return an event: of the protocol with a ``player``, or with a clear reading of a ``cap``."""
-    definition = CATALOG[definition_id]
+    definition = catalog[EventDefinitionId(definition_id)]
     is_protocol = player is not None or source == "protocol"
     event = StudioDraftEvent(
         id=uuid4(),
@@ -346,12 +349,10 @@ def test_an_excluded_player_cannot_act_until_the_exclusion_is_over() -> None:
     assert after.event.match_lineup_id == home(4)
 
 
-@pytest.mark.parametrize(("exclusion_sec", "expected_sec"), [(15, 15.0), (22, 22.0), (None, 18.0)])
-def test_the_snapshot_tells_when_an_excluded_player_returns(
-    exclusion_sec: int | None, expected_sec: float
-) -> None:
-    during = entry(wp.TURNOVER, 100.0 + expected_sec - 0.1, cap=4)
-    after = entry(wp.TURNOVER, 100.0 + expected_sec, cap=4)
+@pytest.mark.parametrize("exclusion_sec", [15, 22])
+def test_the_snapshot_tells_when_an_excluded_player_returns(exclusion_sec: int) -> None:
+    during = entry(wp.TURNOVER, 100.0 + exclusion_sec - 0.1, cap=4)
+    after = entry(wp.TURNOVER, 100.0 + exclusion_sec, cap=4)
 
     attribute(
         [entry(wp.EXCLUSION, 100.0, player=home(4)), during, after],
@@ -360,6 +361,17 @@ def test_the_snapshot_tells_when_an_excluded_player_returns(
 
     assert during.event.match_lineup_id is None
     assert after.event.match_lineup_id == home(4)
+
+
+def test_a_foul_without_a_duration_in_the_snapshot_removes_nobody() -> None:
+    later = entry(wp.TURNOVER, 101.0, cap=4)
+
+    attribute(
+        [entry(wp.EXCLUSION, 100.0, player=home(4)), later],
+        studio_snapshot=with_penalty_duration(studio_snapshot(), None),
+    )
+
+    assert later.event.match_lineup_id == home(4)
 
 
 @pytest.mark.parametrize(

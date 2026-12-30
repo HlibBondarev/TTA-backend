@@ -10,6 +10,7 @@ namespace TTA.BusinessLogic.Features.Matches.DTOs;
 /// <param name="HomeLineup">The lineup of the home team (empty when no lineup entries exist).</param>
 /// <param name="GuestLineup">The lineup of the guest team (empty when no lineup entries exist).</param>
 /// <param name="EventDefinitions">Active system-level event definitions of the match sport (custom definitions excluded).</param>
+/// <param name="EventDefinitionPairs">The allowed pairs of these event definitions with their coordinate sharing rules.</param>
 public record MatchStudioSnapshotResponse(
     MatchAnalysisMatchResponse Match,
     MatchStudioTeamsResponse Teams,
@@ -17,7 +18,8 @@ public record MatchStudioSnapshotResponse(
     MatchAnalysisSportConfigurationResponse SportConfiguration,
     IReadOnlyList<MatchAnalysisLineupPlayerResponse> HomeLineup,
     IReadOnlyList<MatchAnalysisLineupPlayerResponse> GuestLineup,
-    IReadOnlyList<MatchAnalysisEventDefinitionResponse> EventDefinitions);
+    IReadOnlyList<MatchAnalysisEventDefinitionResponse> EventDefinitions,
+    IReadOnlyList<MatchAnalysisEventDefinitionPairResponse> EventDefinitionPairs);
 
 /// <summary>
 /// Participating teams of a match studio snapshot.

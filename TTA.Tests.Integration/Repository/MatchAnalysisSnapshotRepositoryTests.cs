@@ -1,4 +1,5 @@
 using FluentAssertions;
+using TTA.DataAccess.Enums;
 using TTA.DataAccess.Repository;
 using TTA.Tests.Integration.Infrastructure;
 
@@ -154,7 +155,67 @@ public class MatchAnalysisSnapshotRepositoryTests(DatabaseFixture fixture) : Bas
 
         // Assert
         result!.EventDefinitions.Select(e => (e.ShortName, e.IsTeamEvent))
-            .Should().BeEquivalentTo([("TA", true), ("G", false), ("E", false)]);
+            .Should().BeEquivalentTo([("TA", true), ("G", false), ("E", false), ("OG", false)]);
+    }
+
+    /// <summary>
+    /// Verifies that the possession change and the own goal flag of every definition reach the projection.
+    /// </summary>
+    [Fact]
+    public async Task GetMatchAnalysisSnapshotAsync_ShouldReturnPossessionChangeAndIsOwnGoal()
+    {
+        // Arrange
+        var seeded = await MatchAnalysisSnapshotSeeder.SeedAsync(Fixture.ConnectionFactory);
+
+        // Act
+        var result = await _repository.GetMatchAnalysisSnapshotAsync(seeded.MatchId, seeded.HomeTeamId);
+
+        // Assert
+        result!.EventDefinitions.Select(e => (e.ShortName, e.PossessionChange, e.IsOwnGoal)).Should().BeEquivalentTo(
+        [
+            ("G", PossessionChange.Lost, false),
+            ("E", PossessionChange.None, false),
+            ("TA", PossessionChange.None, false),
+            ("OG", PossessionChange.Gained, true)
+        ]);
+    }
+
+    /// <summary>
+    /// Verifies that both snapshots mark exactly the goalkeeper entries of a lineup.
+    /// </summary>
+    [Fact]
+    public async Task GetSnapshots_ShouldReturnIsGoalkeeper_ForEveryLineupEntry()
+    {
+        // Arrange
+        var seeded = await MatchAnalysisSnapshotSeeder.SeedAsync(Fixture.ConnectionFactory, homeLineupCount: 3, guestLineupCount: 1);
+
+        // Act
+        var analysis = await _repository.GetMatchAnalysisSnapshotAsync(seeded.MatchId, seeded.HomeTeamId);
+        var studio = await _repository.GetMatchStudioSnapshotAsync(seeded.MatchId);
+
+        // Assert
+        analysis!.Lineup.Select(p => (p.PositionShortName, p.IsGoalkeeper)).Should().Equal(("CF", false), ("D", false), ("GK", true));
+        studio!.HomeLineup.Should().Equal(analysis.Lineup);
+        studio.GuestLineup.Should().ContainSingle().Which.IsGoalkeeper.Should().BeFalse();
+    }
+
+    /// <summary>
+    /// Verifies that both snapshots return the pairs of active system definitions in canonical order, and leave out every
+    /// pair with a soft-deleted or custom definition.
+    /// </summary>
+    [Fact]
+    public async Task GetSnapshots_ShouldReturnOnlyPairsOfActiveSystemDefinitions()
+    {
+        // Arrange
+        var seeded = await MatchAnalysisSnapshotSeeder.SeedAsync(Fixture.ConnectionFactory);
+
+        // Act
+        var analysis = await _repository.GetMatchAnalysisSnapshotAsync(seeded.MatchId, seeded.HomeTeamId);
+        var studio = await _repository.GetMatchStudioSnapshotAsync(seeded.MatchId);
+
+        // Assert
+        analysis!.EventDefinitionPairs.Should().Equal(seeded.EventDefinitionPairs);
+        studio!.EventDefinitionPairs.Should().Equal(seeded.EventDefinitionPairs);
     }
 
     /// <summary>

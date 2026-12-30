@@ -14,7 +14,7 @@ from video_analyzer.sport.events import EventDefinition, build_event_catalog
 from video_analyzer.sport.ids import EventDefinitionId, PositionId, SportId
 
 if TYPE_CHECKING:
-    from video_analyzer.schemas.request import EventDefinitionSnapshot
+    from video_analyzer.schemas.request import EventDefinitionSnapshot, LineupEntry
 
 
 _DEFAULT_PERIOD_BREAK_SEC: float = 120.0
@@ -868,6 +868,14 @@ class SportProfile(ABC):
         return frozenset()
 
     @property
+    def reviewer_only_event_ids(self) -> frozenset[EventDefinitionId]:
+        """Ids of events that only a reviewer chooses.
+
+        They are neither offered to the vision model nor accepted from it.
+        """
+        return frozenset()
+
+    @property
     def ball_action_event_ids(self) -> frozenset[EventDefinitionId]:
         """Ids of possession events whose actor holds or releases the ball (#183).
 
@@ -1200,6 +1208,16 @@ class SportProfile(ABC):
         """Return True when ``position_id`` is the goalkeeper position."""
         return position_id in self.goalkeeper_position_ids
 
+    def is_goalkeeper_entry(self, entry: LineupEntry) -> bool:
+        """Return True when a player of a lineup is a goalkeeper.
+
+        The database decides. The positions known to the profile only count for a snapshot that
+        does not carry the flag yet.
+        """
+        if entry.is_goalkeeper is not None:
+            return entry.is_goalkeeper
+        return self.is_goalkeeper(entry.position_id)
+
     def is_goalkeeper_event(self, event_definition_id: EventDefinitionId) -> bool:
         """Return True when the event is normally performed by the goalkeeper."""
         return event_definition_id in self.goalkeeper_event_ids
@@ -1377,8 +1395,12 @@ class WaterPoloProfile(SportProfile):
             wp.GOAL_CONCEDED,
             wp.OWN_GOAL,
             wp.PENALTY_MISSED,
+            wp.WEAK_SHOT_ON_GOAL,
         }
     )
+    # Whether a saved shot was weak is a judgement of the reviewer (#288). The analysis reports
+    # every saved shot as Shot on Goal.
+    _REVIEWER_ONLY_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.WEAK_SHOT_ON_GOAL})
     # A save is on the shot map, but its goalkeeper never releases the ball (#285).
     _SHOT_STOP_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.SAVE})
     # The shooter of a blocked shot held and released the ball, so Pass 2 handles it as a shot.
@@ -1390,9 +1412,9 @@ class WaterPoloProfile(SportProfile):
         {wp.SPRINT_WON, wp.SPRINT_LOST}
     )
     # A save, a conceded goal, a field block or a committed penalty happens at the goal the tracked
-    # team defends; a shot on goal, a scored goal, a blocked or missed shot, an earned penalty or a
-    # missed penalty at the goal it attacks. A missed shot or a missed penalty at the tracked team's
-    # own goal is an opponent shot and is dropped.
+    # team defends; a shot on goal (weak or not), a scored goal, a blocked or missed shot, an earned
+    # penalty or a missed penalty at the goal it attacks. A missed shot or a missed penalty at the
+    # tracked team's own goal is an opponent shot and is dropped.
     _GOAL_SIDE_RULES: Mapping[EventDefinitionId, GoalSideRule] = {
         wp.SAVE: GoalSideRule("defended", wp.SHOT_ON_GOAL),
         wp.SHOT_ON_GOAL: GoalSideRule("attacked", wp.SAVE),
@@ -1404,6 +1426,7 @@ class WaterPoloProfile(SportProfile):
         wp.PENALTY_EARNED: GoalSideRule("attacked", wp.PENALTY_COMMITTED),
         wp.PENALTY_COMMITTED: GoalSideRule("defended", wp.PENALTY_EARNED),
         wp.PENALTY_MISSED: GoalSideRule("attacked", None),
+        wp.WEAK_SHOT_ON_GOAL: GoalSideRule("attacked", None),
     }
     _TWIN_PAIRS: tuple[tuple[EventDefinitionId, EventDefinitionId], ...] = (
         (wp.GOAL, wp.GOAL_CONCEDED),
@@ -1487,6 +1510,7 @@ class WaterPoloProfile(SportProfile):
         wp.GOAL_CONCEDED: _SHOT_PASS2_WINDOW,
         wp.OWN_GOAL: _SHOT_PASS2_WINDOW,
         wp.PENALTY_MISSED: _SHOT_PASS2_WINDOW,
+        wp.WEAK_SHOT_ON_GOAL: _SHOT_PASS2_WINDOW,
     }
     _GOAL_BACKTRACK_WINDOW = ClipWindow(
         _WATER_POLO_GOAL_BACKTRACK_PRE_SEC, _WATER_POLO_GOAL_BACKTRACK_POST_SEC
@@ -1851,6 +1875,10 @@ class WaterPoloProfile(SportProfile):
     @property
     def disqualifying_event_ids(self) -> frozenset[EventDefinitionId]:
         return self._DISQUALIFYING_EVENT_IDS
+
+    @property
+    def reviewer_only_event_ids(self) -> frozenset[EventDefinitionId]:
+        return self._REVIEWER_ONLY_EVENT_IDS
 
     @property
     def ball_action_event_ids(self) -> frozenset[EventDefinitionId]:

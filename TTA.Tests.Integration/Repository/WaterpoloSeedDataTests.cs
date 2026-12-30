@@ -8,8 +8,9 @@ using TTA.Tests.Integration.Infrastructure;
 namespace TTA.Tests.Integration.Repository;
 
 /// <summary>
-/// Integration tests verifying the Waterpolo system event definition catalog (26 definitions, their
-/// <c>defaultposition</c> ordering, the <c>isteamevent</c> flag and disciplinary attributes <c>maxpersonalfouls</c>,
+/// Integration tests verifying the Waterpolo system event definition catalog (27 definitions, their
+/// <c>defaultposition</c> ordering, the <c>isteamevent</c>, <c>possessionchange</c> and <c>isowngoal</c> columns, the nine event
+/// definition pairs), the goalkeeper position and the disciplinary attributes <c>maxpersonalfouls</c>,
 /// <c>foulimpact</c> and <c>penaltydurationseconds</c>) produced by <c>03-Infrastructure-and-Seed.sql</c>,
 /// including the in-place upgrade of databases seeded with the legacy split red card definitions.
 /// </summary>
@@ -23,12 +24,31 @@ public class WaterpoloSeedDataTests(DatabaseFixture fixture) : BaseIntegrationTe
     private static readonly Guid LegacyRedCardPenaltyId = Guid.Parse("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f84");
     private static readonly Guid TimeoutId = Guid.Parse("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f85");
     private static readonly Guid PenaltyMissedId = Guid.Parse("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f86");
+    private static readonly Guid WeakShotOnGoalId = Guid.Parse("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f87");
 
     private static readonly string[] ExpectedPositiveShortNamesInOrder =
         ["G", "SOG", "ST", "A", "EE", "SP", "ASV", "FB", "SW", "PE", "TA"];
 
     private static readonly string[] ExpectedNegativeShortNamesInOrder =
-        ["GC", "MS", "TO", "E", "BP", "PB", "OF", "SB", "GKE", "BU", "SL", "PC", "RC", "OG", "PM"];
+        ["GC", "MS", "TO", "E", "BP", "PB", "OF", "SB", "GKE", "BU", "SL", "PC", "RC", "OG", "PM", "WSG"];
+
+    private static readonly string[] ExpectedGainedShortNames = ["ST", "SW"];
+
+    private static readonly string[] ExpectedLostShortNames = ["TO", "BP", "OF", "BU", "SL"];
+
+    /// <summary>The expected pairs: first and second short name, mirrored field, shared shot map, matched by proximity.</summary>
+    private static readonly (string First, string Second, bool Field, bool Shot, bool Proximity)[] ExpectedPairs =
+    [
+        ("G", "GC", true, true, false),
+        ("SOG", "ASV", true, true, false),
+        ("ASV", "WSG", true, true, false),
+        ("ASV", "PM", true, true, false),
+        ("PE", "PC", true, false, false),
+        ("EE", "E", true, false, false),
+        ("SW", "SL", true, false, false),
+        ("ST", "TO", true, false, true),
+        ("FB", "SB", false, false, false)
+    ];
 
     private static readonly string[] RemovedShortNames =
         ["DA", "FT", "CAS", "PEO", "PED", "STO", "STD", "CAC", "RC18", "RC4M", "RCP"];
@@ -44,6 +64,8 @@ public class WaterpoloSeedDataTests(DatabaseFixture fixture) : BaseIntegrationTe
         int? PenaltyDurationSeconds,
         int? DefaultPosition,
         bool IsTeamEvent,
+        int PossessionChange,
+        bool IsOwnGoal,
         bool IsSoftDeleted);
 
     /// <summary>
@@ -105,8 +127,8 @@ public class WaterpoloSeedDataTests(DatabaseFixture fixture) : BaseIntegrationTe
         var others = definitions.Where(d => !disciplinaryShortNames.Contains(d.ShortName) || d.IsPositive).ToList();
 
         // Assert
-        definitions.Should().HaveCount(26);
-        others.Should().HaveCount(23);
+        definitions.Should().HaveCount(27);
+        others.Should().HaveCount(24);
         others.Should().OnlyContain(d => d.FoulImpact == (int)FoulImpact.None && d.PenaltyDurationSeconds == null);
 
         definitions.Where(d => d.IsPositive)
@@ -192,12 +214,12 @@ public class WaterpoloSeedDataTests(DatabaseFixture fixture) : BaseIntegrationTe
 
         // Assert
         definitions.Should().ContainSingle(d => d.IsTeamEvent).Which.Should().Be(ExpectedTimeout);
-        definitions.Where(d => !d.IsTeamEvent).Should().HaveCount(25);
+        definitions.Where(d => !d.IsTeamEvent).Should().HaveCount(26);
     }
 
     /// <summary>
     /// Verifies that <c>Penalty Missed</c> (<c>PM</c>) is seeded as a negative, unscored shot without a personal foul,
-    /// at the last negative position.
+    /// right before the last negative position.
     /// </summary>
     [Fact]
     public async Task Seed_ShouldContainPenaltyMissedAsUnscoredShot()
@@ -210,6 +232,94 @@ public class WaterpoloSeedDataTests(DatabaseFixture fixture) : BaseIntegrationTe
 
         // Assert
         definitions.Should().ContainSingle(d => d.Id == PenaltyMissedId).Which.Should().Be(ExpectedPenaltyMissed);
+    }
+
+    /// <summary>
+    /// Verifies that <c>Weak Shot on Goal</c> (<c>WSG</c>) is seeded as a negative, unscored shot at the last negative position.
+    /// </summary>
+    [Fact]
+    public async Task Seed_ShouldContainWeakShotOnGoalAsNegativeUnscoredShot()
+    {
+        // Arrange
+        await ReapplySeedAsync();
+
+        // Act
+        var definitions = await GetWaterpoloDefinitionsAsync();
+
+        // Assert
+        definitions.Should().ContainSingle(d => d.Id == WeakShotOnGoalId).Which.Should().Be(ExpectedWeakShotOnGoal);
+    }
+
+    /// <summary>
+    /// Verifies which definitions win or lose the ball, and that only <c>Own Goal</c> (<c>OG</c>) scores for the opponent.
+    /// </summary>
+    [Fact]
+    public async Task Seed_ShouldAssignPossessionChangeAndOwnGoal()
+    {
+        // Arrange
+        await ReapplySeedAsync();
+
+        // Act
+        var definitions = await GetWaterpoloDefinitionsAsync();
+
+        // Assert
+        AssertPossessionAndOwnGoal(definitions);
+    }
+
+    /// <summary>
+    /// Verifies that exactly the nine expected event definition pairs are seeded with their coordinate sharing rules.
+    /// </summary>
+    [Fact]
+    public async Task Seed_ShouldContainNineEventDefinitionPairs()
+    {
+        // Arrange
+        await ReapplySeedAsync();
+
+        // Act
+        var pairs = await GetWaterpoloPairsAsync();
+
+        // Assert
+        pairs.Should().BeEquivalentTo(ExpectedPairs);
+    }
+
+    /// <summary>
+    /// Verifies that <c>Goalkeeper</c> (<c>GK</c>) is the only one of the six positions flagged as goalkeeper.
+    /// </summary>
+    [Fact]
+    public async Task Seed_ShouldFlagOnlyGoalkeeperPosition()
+    {
+        // Arrange
+        await ReapplySeedAsync();
+
+        // Act
+        var positions = await GetWaterpoloPositionsAsync();
+
+        // Assert
+        AssertPositions(positions);
+    }
+
+    /// <summary>
+    /// Verifies that re-running the seed fills the data-driven event rules of a database that was seeded before they existed,
+    /// and corrects a changed pair. The seed is applied twice to prove that the upgrade is idempotent.
+    /// </summary>
+    [Fact]
+    public async Task Seed_ShouldUpgradeDataDrivenEventRules_WhenDatabaseHoldsLegacyCatalog()
+    {
+        // Arrange
+        await ReapplySeedAsync();
+        await RestoreCatalogWithoutEventRulesAsync();
+
+        // Act
+        await ApplySeedAsync();
+        await ApplySeedAsync();
+
+        // Assert
+        var definitions = await GetWaterpoloDefinitionsAsync();
+        definitions.Should().HaveCount(ExpectedPositiveShortNamesInOrder.Length + ExpectedNegativeShortNamesInOrder.Length);
+        definitions.Should().ContainSingle(d => d.Id == WeakShotOnGoalId).Which.Should().Be(ExpectedWeakShotOnGoal);
+        AssertPossessionAndOwnGoal(definitions);
+        (await GetWaterpoloPairsAsync()).Should().BeEquivalentTo(ExpectedPairs);
+        AssertPositions(await GetWaterpoloPositionsAsync());
     }
 
     /// <summary>
@@ -233,7 +343,7 @@ public class WaterpoloSeedDataTests(DatabaseFixture fixture) : BaseIntegrationTe
 
         // Assert
         var all = (await GetWaterpoloDefinitionsAsync(includeSoftDeleted: true)).ToDictionary(d => d.Id);
-        all.Values.Count(d => !d.IsSoftDeleted).Should().Be(26);
+        all.Values.Count(d => !d.IsSoftDeleted).Should().Be(27);
         all[RedCardId].Should().Be(ExpectedRedCard);
         all[TimeoutId].Should().Be(ExpectedTimeout);
         all[PenaltyMissedId].Should().Be(ExpectedPenaltyMissed);
@@ -265,7 +375,7 @@ public class WaterpoloSeedDataTests(DatabaseFixture fixture) : BaseIntegrationTe
 
         // Assert
         var definitions = await GetWaterpoloDefinitionsAsync();
-        definitions.Should().HaveCount(26);
+        definitions.Should().HaveCount(27);
         definitions.Should().ContainSingle(d => d.ShortName == "ASV").Which.Should().Be(ExpectedSave);
     }
 
@@ -307,19 +417,23 @@ public class WaterpoloSeedDataTests(DatabaseFixture fixture) : BaseIntegrationTe
 
     private static SeededDefinition ExpectedSave => new(
         SaveId, "Save", "ASV", IsPositive: true, IsShot: true, Score: 0, (int)FoulImpact.None,
-        PenaltyDurationSeconds: null, DefaultPosition: 7, IsTeamEvent: false, IsSoftDeleted: false);
+        PenaltyDurationSeconds: null, DefaultPosition: 7, IsTeamEvent: false, (int)PossessionChange.None, IsOwnGoal: false, IsSoftDeleted: false);
 
     private static SeededDefinition ExpectedRedCard => new(
         RedCardId, "Red Card", "RC", IsPositive: false, IsShot: false, Score: 0, (int)FoulImpact.DisqualificationWithSub,
-        PenaltyDurationSeconds: null, DefaultPosition: 13, IsTeamEvent: false, IsSoftDeleted: false);
+        PenaltyDurationSeconds: null, DefaultPosition: 13, IsTeamEvent: false, (int)PossessionChange.None, IsOwnGoal: false, IsSoftDeleted: false);
 
     private static SeededDefinition ExpectedTimeout => new(
         TimeoutId, "Timeout", "TA", IsPositive: true, IsShot: false, Score: 0, (int)FoulImpact.None,
-        PenaltyDurationSeconds: null, DefaultPosition: 11, IsTeamEvent: true, IsSoftDeleted: false);
+        PenaltyDurationSeconds: null, DefaultPosition: 11, IsTeamEvent: true, (int)PossessionChange.None, IsOwnGoal: false, IsSoftDeleted: false);
 
     private static SeededDefinition ExpectedPenaltyMissed => new(
         PenaltyMissedId, "Penalty Missed", "PM", IsPositive: false, IsShot: true, Score: 0, (int)FoulImpact.None,
-        PenaltyDurationSeconds: null, DefaultPosition: 15, IsTeamEvent: false, IsSoftDeleted: false);
+        PenaltyDurationSeconds: null, DefaultPosition: 15, IsTeamEvent: false, (int)PossessionChange.None, IsOwnGoal: false, IsSoftDeleted: false);
+
+    private static SeededDefinition ExpectedWeakShotOnGoal => new(
+        WeakShotOnGoalId, "Weak Shot on Goal", "WSG", IsPositive: false, IsShot: true, Score: 0, (int)FoulImpact.None,
+        PenaltyDurationSeconds: null, DefaultPosition: 16, IsTeamEvent: false, (int)PossessionChange.None, IsOwnGoal: false, IsSoftDeleted: false);
 
     /// <summary>
     /// Rewrites the seeded catalog to its legacy state: three split red cards, <c>Own Goal</c> at position 16,
@@ -350,6 +464,56 @@ public class WaterpoloSeedDataTests(DatabaseFixture fixture) : BaseIntegrationTe
         using var conn = Fixture.ConnectionFactory.CreateConnection();
         await conn.ExecuteAsync(
             "UPDATE public.eventdefinitions SET isshot = false WHERE id = @SaveId", new { SaveId });
+    }
+
+    /// <summary>
+    /// Rewrites the seeded catalog to its state before the data-driven event rules: no <c>Weak Shot on Goal</c>, neutral
+    /// rule columns, no goalkeeper position, and one leftover pair with wrong sharing rules.
+    /// </summary>
+    private async Task RestoreCatalogWithoutEventRulesAsync()
+    {
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        await conn.ExecuteAsync(@"
+            DELETE FROM public.eventdefinitions WHERE id = @WeakShotOnGoalId;
+            UPDATE public.eventdefinitions SET possessionchange = 0, isowngoal = false WHERE sportid = @WaterpoloSportId;
+            UPDATE public.playerpositiondefinitions SET isgoalkeeper = false WHERE sportid = @WaterpoloSportId;
+            DELETE FROM public.eventdefinitionpairs WHERE firsteventdefinitionid <> @SaveId;
+            UPDATE public.eventdefinitionpairs
+            SET syncfieldmirrored = false, syncshotlocation = false, inferbyproximity = true;",
+            new { WeakShotOnGoalId, WaterpoloSportId, SaveId });
+    }
+
+    private static void AssertPossessionAndOwnGoal(IReadOnlyCollection<SeededDefinition> definitions)
+    {
+        definitions.Where(d => d.PossessionChange == (int)PossessionChange.Gained).Select(d => d.ShortName)
+            .Should().BeEquivalentTo(ExpectedGainedShortNames);
+        definitions.Where(d => d.PossessionChange == (int)PossessionChange.Lost).Select(d => d.ShortName)
+            .Should().BeEquivalentTo(ExpectedLostShortNames);
+        definitions.Count(d => d.PossessionChange == (int)PossessionChange.None).Should().Be(20);
+        definitions.Should().ContainSingle(d => d.IsOwnGoal).Which.Id.Should().Be(OwnGoalId);
+    }
+
+    private static void AssertPositions(IReadOnlyCollection<(string ShortName, bool IsGoalkeeper)> positions) =>
+        positions.Should().BeEquivalentTo(
+            [("GK", true), ("CF", false), ("CB", false), ("D", false), ("W", false), ("UTL", false)]);
+
+    private async Task<List<(string First, string Second, bool Field, bool Shot, bool Proximity)>> GetWaterpoloPairsAsync()
+    {
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        return [.. await conn.QueryAsync<(string, string, bool, bool, bool)>(@"
+            SELECT f.shortname, s.shortname, p.syncfieldmirrored, p.syncshotlocation, p.inferbyproximity
+            FROM public.get_event_definition_pairs_by_sport(@sportId) p
+            JOIN public.eventdefinitions f ON f.id = p.firsteventdefinitionid
+            JOIN public.eventdefinitions s ON s.id = p.secondeventdefinitionid",
+            new { sportId = WaterpoloSportId })];
+    }
+
+    private async Task<List<(string ShortName, bool IsGoalkeeper)>> GetWaterpoloPositionsAsync()
+    {
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        return [.. await conn.QueryAsync<(string, bool)>(
+            "SELECT shortname, isgoalkeeper FROM public.playerpositiondefinitions WHERE sportid = @sportId",
+            new { sportId = WaterpoloSportId })];
     }
 
     /// <summary>
@@ -406,7 +570,8 @@ public class WaterpoloSeedDataTests(DatabaseFixture fixture) : BaseIntegrationTe
             SELECT id AS Id, name AS Name, shortname AS ShortName, ispositive AS IsPositive,
                    isshot AS IsShot, score AS Score,
                    foulimpact AS FoulImpact, penaltydurationseconds AS PenaltyDurationSeconds,
-                   defaultposition AS DefaultPosition, isteamevent AS IsTeamEvent, issoftdeleted AS IsSoftDeleted
+                   defaultposition AS DefaultPosition, isteamevent AS IsTeamEvent,
+                   possessionchange AS PossessionChange, isowngoal AS IsOwnGoal, issoftdeleted AS IsSoftDeleted
             FROM public.eventdefinitions
             WHERE sportid = @sportId AND ownerid IS NULL AND (@includeSoftDeleted OR issoftdeleted = FALSE)",
             new { sportId = WaterpoloSportId, includeSoftDeleted });

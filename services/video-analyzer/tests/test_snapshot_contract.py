@@ -17,8 +17,13 @@ from video_analyzer.api.app import create_app
 from video_analyzer.config import Settings
 from video_analyzer.media.ffmpeg_client import VideoChunk
 from video_analyzer.pass1.prompt_builder import Pass1PromptBuilder
-from video_analyzer.schemas.draft import FoulImpact
-from video_analyzer.schemas.request import AnalyzeJobRequest, MatchSnapshot, RuntimeHints
+from video_analyzer.schemas.draft import FoulImpact, PossessionChange
+from video_analyzer.schemas.request import (
+    AnalyzeJobRequest,
+    EventDefinitionSnapshot,
+    MatchSnapshot,
+    RuntimeHints,
+)
 from video_analyzer.sport import water_polo_ids as wp
 from video_analyzer.sport.events import build_event_catalog
 
@@ -40,11 +45,12 @@ def test_sample_fixture_matches_net_contract_shape() -> None:
         "sportConfiguration",
         "lineup",
         "eventDefinitions",
+        "eventDefinitionPairs",
     }
     assert set(raw["teams"]) == {"home", "guest", "tracked", "opponent"}
     # The .NET contract carries no legacy fields.
     assert "promptCode" not in raw["eventDefinitions"][0]
-    assert "isGoalkeeper" not in raw["lineup"][0]
+    assert raw["lineup"][0]["isGoalkeeper"] is True
     assert "capColorHint" not in raw["teams"]["tracked"]
 
 
@@ -81,6 +87,63 @@ def test_numeric_foul_impact_from_net_is_mapped_to_enum() -> None:
     assert impacts["Red Card"] == FoulImpact.DISQUALIFICATION_WITH_SUB
     assert impacts["Exclusion"] == FoulImpact.PERSONAL_FOUL
     assert impacts["Steal"] == FoulImpact.NONE
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("None", PossessionChange.NONE),
+        ("Gained", PossessionChange.GAINED),
+        ("Lost", PossessionChange.LOST),
+        (0, PossessionChange.NONE),
+        (1, PossessionChange.GAINED),
+        (2, PossessionChange.LOST),
+    ],
+)
+def test_possession_change_is_accepted_by_name_and_by_number(
+    value: str | int, expected: PossessionChange
+) -> None:
+    raw = _raw_sample()["eventDefinitions"][0] | {"possessionChange": value}
+
+    assert EventDefinitionSnapshot.model_validate(raw).possession_change == expected
+
+
+@pytest.mark.parametrize("value", [3, -1, True, "gained", None])
+def test_an_unknown_possession_change_is_rejected(value: object) -> None:
+    raw = _raw_sample()["eventDefinitions"][0] | {"possessionChange": value}
+
+    with pytest.raises(ValidationError, match="possessionChange"):
+        EventDefinitionSnapshot.model_validate(raw)
+
+
+def test_a_snapshot_without_the_event_rules_still_parses() -> None:
+    raw = _raw_sample()
+    del raw["eventDefinitionPairs"]
+    for definition in raw["eventDefinitions"]:
+        del definition["possessionChange"], definition["isOwnGoal"]
+    for player in raw["lineup"]:
+        del player["isGoalkeeper"]
+
+    parsed = MatchSnapshot.model_validate(raw)
+
+    assert parsed.event_definition_pairs == []
+    assert {d.possession_change for d in parsed.event_definitions} == {PossessionChange.NONE}
+    assert not any(d.is_own_goal for d in parsed.event_definitions)
+    assert {player.is_goalkeeper for player in parsed.lineup} == {None}
+
+
+def test_the_event_catalog_carries_the_rules_of_the_snapshot(
+    sample_snapshot: MatchSnapshot,
+) -> None:
+    catalog = build_event_catalog(sample_snapshot.event_definitions)
+
+    rules = {d.event_definition_id: (d.possession_change, d.is_own_goal) for d in catalog}
+    assert rules == {
+        d.id: (d.possession_change, d.is_own_goal) for d in sample_snapshot.event_definitions
+    }
+    assert rules[wp.STEAL] == (PossessionChange.GAINED, False)
+    assert rules[wp.TURNOVER] == (PossessionChange.LOST, False)
+    assert rules[wp.OWN_GOAL] == (PossessionChange.NONE, True)
 
 
 def test_only_timeout_is_parsed_as_a_team_event(sample_snapshot: MatchSnapshot) -> None:

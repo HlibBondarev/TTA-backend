@@ -46,6 +46,16 @@ class AnalysisContext:
         return self.snapshot.lineup
 
     @property
+    def detectable_events(self) -> tuple[EventDefinition, ...]:
+        """Event definitions that the vision model may report; the others are for reviewers."""
+        reviewer_only = self.profile.reviewer_only_event_ids
+        return tuple(
+            definition
+            for definition in self.event_catalog
+            if definition.event_definition_id not in reviewer_only
+        )
+
+    @property
     def tracked_side(self) -> Literal["Home", "Guest"]:
         return "Home" if self.tracked_team.id == self.snapshot.teams.home.id else "Guest"
 
@@ -114,7 +124,7 @@ def ensure_starting_goalkeeper_hint(snapshot: MatchSnapshot, hints: RuntimeHints
         return
     profile = ensure_system_snapshot(snapshot)
     goalkeeper_caps = sorted(
-        {entry.number for entry in snapshot.lineup if profile.is_goalkeeper(entry.position_id)}
+        {entry.number for entry in snapshot.lineup if profile.is_goalkeeper_entry(entry)}
     )
     if cap_number not in goalkeeper_caps:
         listed = ", ".join(f"#{cap}" for cap in goalkeeper_caps) or "none"

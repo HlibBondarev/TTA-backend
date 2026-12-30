@@ -477,4 +477,72 @@ public class CreateCustomEventDefinitionHandlerTests
         new CreateCustomEventDefinitionCommand(Guid.NewGuid(), Guid.NewGuid(), "u", "n", "s", true)
             .IsTeamEvent.Should().BeFalse();
     }
+
+    /// <summary>
+    /// Verifies that <see cref="CreateCustomEventDefinitionHandler.Handle"/> passes <c>PossessionChange</c> and
+    /// <c>IsOwnGoal</c> from the command to the repository entity and maps the repository-returned values into the
+    /// response DTO independently.
+    /// </summary>
+    [Fact]
+    public async Task Handle_ShouldMapPossessionChangeAndIsOwnGoal_ToEntityAndResponse()
+    {
+        // Arrange
+        var command = new CreateCustomEventDefinitionCommand(
+            Id: Guid.NewGuid(),
+            SportId: Guid.NewGuid(),
+            OwnerId: "auth0|user123",
+            Name: "Deflected Own Goal",
+            ShortName: "DOG",
+            IsPositive: false,
+            Score: 1,
+            PossessionChange: PossessionChange.Lost,
+            IsOwnGoal: true);
+
+        EventDefinition? captured = null;
+        _repositoryMock
+            .Setup(r => r.UpsertCustomAsync(It.IsAny<EventDefinition>(), It.IsAny<CancellationToken>()))
+            .Callback<EventDefinition, CancellationToken>((e, _) => captured = e)
+            .ReturnsAsync(new EventDefinition
+            {
+                Id = command.Id,
+                SportId = command.SportId,
+                OwnerId = command.OwnerId,
+                Name = command.Name,
+                ShortName = command.ShortName,
+                PossessionChange = PossessionChange.Gained,
+                IsOwnGoal = false
+            });
+
+        // Act
+        var result = await _handler.Handle(command, CancellationToken.None);
+
+        // Assert
+        captured.Should().NotBeNull();
+        captured!.PossessionChange.Should().Be(PossessionChange.Lost);
+        captured.IsOwnGoal.Should().BeTrue();
+        result.PossessionChange.Should().Be(PossessionChange.Gained);
+        result.IsOwnGoal.Should().BeFalse();
+    }
+
+    /// <summary>
+    /// Verifies that the request-to-command mapping preserves <c>PossessionChange</c> and <c>IsOwnGoal</c>, and that both
+    /// default to neutral values so that existing clients keep working unchanged.
+    /// </summary>
+    [Fact]
+    public void ToCommand_ShouldPreservePossessionChangeAndIsOwnGoal_AndDefaultToNeutralValues()
+    {
+        // Arrange
+        var defaultRequest = new CreateCustomEventDefinitionRequest(Guid.NewGuid(), "Custom", "C", false, Score: 1);
+        var ownGoalRequest = defaultRequest with { PossessionChange = PossessionChange.Lost, IsOwnGoal = true };
+
+        // Act
+        var defaultCommand = defaultRequest.ToCommand(Guid.NewGuid(), "auth0|user123");
+        var ownGoalCommand = ownGoalRequest.ToCommand(Guid.NewGuid(), "auth0|user123");
+
+        // Assert
+        (defaultCommand.PossessionChange, defaultCommand.IsOwnGoal).Should().Be((PossessionChange.None, false));
+        (ownGoalCommand.PossessionChange, ownGoalCommand.IsOwnGoal).Should().Be((PossessionChange.Lost, true));
+        var command = new CreateCustomEventDefinitionCommand(Guid.NewGuid(), Guid.NewGuid(), "u", "n", "s", true);
+        (command.PossessionChange, command.IsOwnGoal).Should().Be((PossessionChange.None, false));
+    }
 }

@@ -346,6 +346,13 @@ public static class SqlStatements
             "SELECT * FROM public.get_system_event_definitions_by_sport(@p_sport_id)";
 
         /// <summary>
+        /// SQL to retrieve the allowed pairs of active system-level event definitions of a sport with their
+        /// coordinate sharing rules.
+        /// </summary>
+        public const string GetEventDefinitionPairsBySport =
+            "SELECT * FROM public.get_event_definition_pairs_by_sport(@p_sport_id)";
+
+        /// <summary>
         /// Executes the sport-agnostic storage function that creates a quick match on top of the seeded
         /// quick match sandbox (teams, JIT tournament and rosters) and tracks it for the user.
         /// </summary>
@@ -506,7 +513,7 @@ public static class SqlStatements
         /// </summary>
         public const string UpsertCustomEventDefinition = @"
             SELECT * FROM public.upsert_custom_event_definition(
-                @p_id, @p_sport_id, @p_owner_id, @p_name, @p_short_name, @p_is_positive, @p_is_shot, @p_score, @p_foulimpact, @p_penaltydurationseconds, @p_is_team_event
+                @p_id, @p_sport_id, @p_owner_id, @p_name, @p_short_name, @p_is_positive, @p_is_shot, @p_score, @p_foulimpact, @p_penaltydurationseconds, @p_is_team_event, @p_possession_change, @p_is_own_goal
             );";
 
         /// <summary>

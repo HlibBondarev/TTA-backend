@@ -49,7 +49,9 @@ CREATE TABLE playerpositiondefinitions (
     id UUID PRIMARY KEY,
     sportid UUID NOT NULL REFERENCES sports(id) ON DELETE CASCADE,
     name VARCHAR(50) NOT NULL,
-    shortname VARCHAR(5) NOT NULL
+    shortname VARCHAR(5) NOT NULL,
+    -- Marks the goalkeeper position of a sport, so that no client has to know its identifier or name
+    isgoalkeeper BOOLEAN NOT NULL DEFAULT FALSE
 );
 
 CREATE TABLE sportconfigurations (
@@ -283,7 +285,20 @@ CREATE TABLE eventdefinitions (
     -- from individual player statistics and personal action cards
     isteamevent BOOLEAN NOT NULL DEFAULT FALSE,
     issoftdeleted BOOLEAN NOT NULL DEFAULT FALSE,
-    createdat TIMESTAMPTZ NOT NULL
+    createdat TIMESTAMPTZ NOT NULL,
+    -- Ball possession after the event, from the view of the team of the event (PossessionChange Enum):
+    -- 0:None, 1:Gained, 2:Lost
+    possessionchange INT NOT NULL DEFAULT 0
+        CONSTRAINT chk_eventdefinitions_possessionchange CHECK (possessionchange BETWEEN 0 AND 2),
+    -- TRUE for a standalone own goal: its score counts for the opponent, who records no goal event.
+    -- A passive conceded goal keeps FALSE, because the goal event of the opponent already counts
+    isowngoal BOOLEAN NOT NULL DEFAULT FALSE,
+
+    CONSTRAINT chk_eventdefinitions_owngoal_negative_score
+        CHECK (NOT isowngoal OR (ispositive = FALSE AND score > 0)),
+
+    -- Target of the same-sport composite foreign keys of eventdefinitionpairs
+    CONSTRAINT uix_eventdefinitions_id_sport UNIQUE (id, sportid)
 );
 
 -- Partial unique index for active system event definitions (per sport and positivity)
@@ -300,6 +315,38 @@ WHERE (ownerid IS NOT NULL AND issoftdeleted = FALSE);
 CREATE INDEX ix_eventdefinitions_owner_active 
 ON eventdefinitions (sportid, ownerid) 
 WHERE (issoftdeleted = FALSE);
+
+-- Allowed pairs of event definitions that describe one action from the view of both teams.
+-- Many-to-many: one definition may belong to several pairs. A row allows a pair, it does not require one.
+CREATE TABLE IF NOT EXISTS eventdefinitionpairs (
+    sportid UUID NOT NULL REFERENCES sports(id) ON DELETE CASCADE,
+    firsteventdefinitionid UUID NOT NULL,
+    secondeventdefinitionid UUID NOT NULL,
+    -- Both events share one field position, mirrored as (100 - X, 100 - Y)
+    syncfieldmirrored BOOLEAN NOT NULL DEFAULT FALSE,
+    -- Both events share one shot map position, copied unchanged
+    syncshotlocation BOOLEAN NOT NULL DEFAULT FALSE,
+    -- Events without a link may be matched when they are close to each other in time
+    inferbyproximity BOOLEAN NOT NULL DEFAULT FALSE,
+
+    PRIMARY KEY (firsteventdefinitionid, secondeventdefinitionid),
+
+    -- Stores every unordered pair at most once; the order does not tell which team acted
+    CONSTRAINT chk_eventdefinitionpairs_canonical_order
+        CHECK (firsteventdefinitionid < secondeventdefinitionid),
+
+    -- Both keys share the sportid of the row, which rejects pairs of different sports
+    CONSTRAINT fk_eventdefinitionpairs_first
+        FOREIGN KEY (firsteventdefinitionid, sportid)
+        REFERENCES eventdefinitions (id, sportid) ON DELETE CASCADE,
+
+    CONSTRAINT fk_eventdefinitionpairs_second
+        FOREIGN KEY (secondeventdefinitionid, sportid)
+        REFERENCES eventdefinitions (id, sportid) ON DELETE CASCADE
+);
+
+-- Supports loading all pairs of a sport and the sports(id) foreign key
+CREATE INDEX IF NOT EXISTS ix_eventdefinitionpairs_sportid ON eventdefinitionpairs (sportid);
 
 -- Table storing active enabled TTA choices and custom layout order per user
 CREATE TABLE usereventpresets (

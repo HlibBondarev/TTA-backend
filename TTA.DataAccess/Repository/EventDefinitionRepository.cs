@@ -28,6 +28,8 @@ public class EventDefinitionRepository(IDbConnectionFactory connectionFactory)
         parameters.Add(SqlParameters.FoulImpact, (int)entity.FoulImpact);
         parameters.Add(SqlParameters.PenaltyDurationSeconds, entity.PenaltyDurationSeconds);
         parameters.Add(SqlParameters.IsTeamEvent, entity.IsTeamEvent);
+        parameters.Add(SqlParameters.PossessionChange, (int)entity.PossessionChange);
+        parameters.Add(SqlParameters.IsOwnGoal, entity.IsOwnGoal);
 
         using var connection = await OpenConnectionAsync(cancellationToken);
 

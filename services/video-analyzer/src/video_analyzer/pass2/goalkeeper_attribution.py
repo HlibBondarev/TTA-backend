@@ -161,7 +161,7 @@ class GoalkeeperAttribution:
 
 def goalkeeper_entries(lineup: Sequence[LineupEntry], profile: SportProfile) -> list[LineupEntry]:
     """Goalkeeper lineup entries, in lineup order."""
-    return [entry for entry in lineup if profile.is_goalkeeper(entry.position_id)]
+    return [entry for entry in lineup if profile.is_goalkeeper_entry(entry)]
 
 
 def ranked_goalkeeper_candidates(

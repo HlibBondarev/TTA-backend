@@ -64,6 +64,8 @@ public class GetEventDefinitionsForMatchHandlerTests
                 FoulImpact: FoulImpact.None,
                 PenaltyDurationSeconds: null,
                 IsTeamEvent: false,
+                PossessionChange: PossessionChange.None,
+                IsOwnGoal: false,
                 IsCustom: false,
                 IsEnabled: true,
                 SortOrder: 1
@@ -79,6 +81,8 @@ public class GetEventDefinitionsForMatchHandlerTests
                 FoulImpact: FoulImpact.None,
                 PenaltyDurationSeconds: null,
                 IsTeamEvent: false,
+                PossessionChange: PossessionChange.None,
+                IsOwnGoal: false,
                 IsCustom: true,
                 IsEnabled: false,
                 SortOrder: 2
@@ -144,11 +148,11 @@ public class GetEventDefinitionsForMatchHandlerTests
 
         var nonShotProjection = new UserEventDefinitionProjection(
             Id: Guid.NewGuid(), SportId: sportId, Name: "Exclusion", ShortName: "E",
-            IsPositive: false, IsShot: false, Score: 0, FoulImpact: FoulImpact.None, PenaltyDurationSeconds: null, IsTeamEvent: false, IsCustom: false, IsEnabled: true, SortOrder: 1);
+            IsPositive: false, IsShot: false, Score: 0, FoulImpact: FoulImpact.None, PenaltyDurationSeconds: null, IsTeamEvent: false, PossessionChange: PossessionChange.Lost, IsOwnGoal: true, IsCustom: false, IsEnabled: true, SortOrder: 1);
 
         var shotProjection = new UserEventDefinitionProjection(
             Id: Guid.NewGuid(), SportId: sportId, Name: "Shot on Target", ShortName: "SOT",
-            IsPositive: true, IsShot: true, Score: 0, FoulImpact: FoulImpact.None, PenaltyDurationSeconds: null, IsTeamEvent: false, IsCustom: false, IsEnabled: true, SortOrder: 2);
+            IsPositive: true, IsShot: true, Score: 0, FoulImpact: FoulImpact.None, PenaltyDurationSeconds: null, IsTeamEvent: false, PossessionChange: PossessionChange.Gained, IsOwnGoal: false, IsCustom: false, IsEnabled: true, SortOrder: 2);
 
         _eventDefinitionRepositoryMock
             .Setup(r => r.GetMatchEventDefinitionsAsync(matchId, null, It.IsAny<CancellationToken>()))
@@ -163,6 +167,8 @@ public class GetEventDefinitionsForMatchHandlerTests
         result.Should().HaveCount(2);
         result[0].IsShot.Should().BeFalse("non-shot definition must map IsShot as false");
         result[1].IsShot.Should().BeTrue("shot definition must map IsShot as true");
+        result.Select(d => (d.PossessionChange, d.IsOwnGoal))
+            .Should().Equal((PossessionChange.Lost, true), (PossessionChange.Gained, false));
     }
 
     /// <summary>
@@ -193,6 +199,8 @@ public class GetEventDefinitionsForMatchHandlerTests
                 FoulImpact: FoulImpact.None,
                 PenaltyDurationSeconds: null,
                 IsTeamEvent: false,
+                PossessionChange: PossessionChange.None,
+                IsOwnGoal: false,
                 IsCustom: false,
                 IsEnabled: true,
                 SortOrder: 1
@@ -208,6 +216,8 @@ public class GetEventDefinitionsForMatchHandlerTests
                 FoulImpact: FoulImpact.PersonalFoul,
                 PenaltyDurationSeconds: 18,
                 IsTeamEvent: false,
+                PossessionChange: PossessionChange.None,
+                IsOwnGoal: false,
                 IsCustom: false,
                 IsEnabled: true,
                 SortOrder: 2
@@ -341,8 +351,8 @@ public class GetEventDefinitionsForMatchHandlerTests
         var sportId = Guid.NewGuid();
         var projections = new List<UserEventDefinitionProjection>
         {
-            new(Guid.NewGuid(), sportId, "Timeout", "TA", true, false, 0, FoulImpact.None, null, true, false, true, 1),
-            new(Guid.NewGuid(), sportId, "Steal", "ST", true, false, 0, FoulImpact.None, null, false, false, true, 2)
+            new(Guid.NewGuid(), sportId, "Timeout", "TA", true, false, 0, FoulImpact.None, null, true, PossessionChange.None, false, false, true, 1),
+            new(Guid.NewGuid(), sportId, "Steal", "ST", true, false, 0, FoulImpact.None, null, false, PossessionChange.None, false, false, true, 2)
         };
 
         _matchRepositoryMock

@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using TTA.BusinessLogic.Features.Matches.DTOs;
 using TTA.Tests.Integration.Infrastructure;
 using TTA.WebAPI.Authorization;
@@ -49,6 +50,45 @@ public class MatchStudioSnapshotControllerTests(DatabaseFixture fixture, ITestOu
         result.HomeLineup.Select(p => p.Id).Should().NotIntersectWith(result.GuestLineup.Select(p => p.Id));
         result.EventDefinitions.Select(e => e.Id).Should().BeEquivalentTo(seeded.SystemEventDefinitionIds);
         result.EventDefinitions.Where(e => e.IsTeamEvent).Select(e => e.ShortName).Should().Equal("TA");
+    }
+
+    /// <summary>
+    /// Verifies the JSON contract of the data-driven event rules read by the video analyzer: the possession change is a
+    /// string while the foul impact stays a number, and the goalkeeper flag and the event definition pairs are present.
+    /// </summary>
+    [Fact]
+    public async Task GetMatchStudioSnapshot_ShouldSerializeDataDrivenEventRules()
+    {
+        // Arrange
+        var seeded = await MatchAnalysisSnapshotSeeder.SeedAsync(Fixture.ConnectionFactory, homeLineupCount: 3, guestLineupCount: 1);
+
+        // Act
+        var response = await GetSnapshotAsync(seeded.MatchId, TestInternalApiKey);
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var root = document.RootElement;
+
+        var definitions = root.GetProperty("eventDefinitions").EnumerateArray().ToDictionary(d => d.GetProperty("shortName").GetString()!);
+        definitions["G"].GetProperty("possessionChange").GetString().Should().Be("Lost");
+        definitions["E"].GetProperty("possessionChange").GetString().Should().Be("None");
+        definitions["OG"].GetProperty("possessionChange").GetString().Should().Be("Gained");
+        definitions["OG"].GetProperty("isOwnGoal").GetBoolean().Should().BeTrue();
+        definitions["G"].GetProperty("isOwnGoal").GetBoolean().Should().BeFalse();
+        definitions["E"].GetProperty("foulImpact").GetInt32().Should().Be(1);
+
+        root.GetProperty("homeLineup").EnumerateArray().Select(p => p.GetProperty("isGoalkeeper").GetBoolean())
+            .Should().Equal(false, false, true);
+
+        var pairs = root.GetProperty("eventDefinitionPairs").EnumerateArray().ToList();
+        pairs.Should().HaveCount(seeded.EventDefinitionPairs.Count);
+        var first = seeded.EventDefinitionPairs[0];
+        pairs[0].GetProperty("firstEventDefinitionId").GetGuid().Should().Be(first.FirstEventDefinitionId);
+        pairs[0].GetProperty("secondEventDefinitionId").GetGuid().Should().Be(first.SecondEventDefinitionId);
+        pairs[0].GetProperty("syncFieldMirrored").GetBoolean().Should().Be(first.SyncFieldMirrored);
+        pairs[0].GetProperty("syncShotLocation").GetBoolean().Should().Be(first.SyncShotLocation);
+        pairs[0].GetProperty("inferByProximity").GetBoolean().Should().Be(first.InferByProximity);
     }
 
     /// <summary>

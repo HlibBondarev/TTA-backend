@@ -25,17 +25,21 @@ def role_filtered_lineup(
     Goalkeeper events (``profile.is_goalkeeper_event``, which includes ``Goalkeeper Error``)
     keep only goalkeepers; every other event keeps only non-goalkeepers. When that leaves no
     entry (no goalkeeper in the lineup, or only goalkeepers) the full lineup is returned, so
-    the roster is never empty. A sport without goalkeeper positions is never restricted.
+    the roster is never empty. A sport profile without goalkeeper events is never restricted:
+    nothing would be left for a player whom the database marks as a goalkeeper.
 
     Exclusion-class events (``profile.goalkeeper_exclusion_event_ids``) keep the full lineup: a
     goalkeeper can be excluded, and the goalkeeper attribution (#180, #201) relies on resolving
     that exclusion to the goalkeeper to send its later saves and conceded goals to review.
     """
-    if event_definition_id in profile.goalkeeper_exclusion_event_ids:
+    if (
+        not profile.goalkeeper_event_ids
+        or event_definition_id in profile.goalkeeper_exclusion_event_ids
+    ):
         return list(lineup)
     wants_goalkeeper = profile.is_goalkeeper_event(event_definition_id)
     role_entries = [
-        entry for entry in lineup if profile.is_goalkeeper(entry.position_id) == wants_goalkeeper
+        entry for entry in lineup if profile.is_goalkeeper_entry(entry) == wants_goalkeeper
     ]
     return role_entries or list(lineup)
 

@@ -74,6 +74,12 @@ public static class SqlParameters
     /// <summary>Parameter name for the team-level event flag.</summary>
     public const string IsTeamEvent = "p_is_team_event";
 
+    /// <summary>Parameter name for the possession change integer value (<c>PossessionChange</c> enum).</summary>
+    public const string PossessionChange = "p_possession_change";
+
+    /// <summary>Parameter name for the standalone own goal flag.</summary>
+    public const string IsOwnGoal = "p_is_own_goal";
+
     /// <summary>Parameter name for the offset (seconds) on the review video at which players entered the field.</summary>
     public const string TimeInVideoSec = "p_time_in_video_sec";
 

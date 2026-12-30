@@ -48,6 +48,7 @@ def team_context(
             sport_configuration=snapshot.sport_configuration,
             lineup=snapshot.home_lineup if is_home else snapshot.guest_lineup,
             event_definitions=snapshot.event_definitions,
+            event_definition_pairs=snapshot.event_definition_pairs,
         ),
         RuntimeHints(tracked_cap_color_hint=color, opponent_cap_color_hint=opposite_color(color)),
     )

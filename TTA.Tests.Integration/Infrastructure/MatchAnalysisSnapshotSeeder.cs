@@ -1,6 +1,7 @@
 using Dapper;
 using Npgsql;
 using TTA.DataAccess.Repository.Base;
+using TTA.DataAccess.Repository.Projections;
 
 namespace TTA.Tests.Integration.Infrastructure;
 
@@ -15,6 +16,7 @@ namespace TTA.Tests.Integration.Infrastructure;
 /// <param name="DefaultConfigurationId">The sport default configuration (NOT used by the tournament).</param>
 /// <param name="SystemEventDefinitionIds">Active system event definitions that must be returned.</param>
 /// <param name="ExcludedEventDefinitionIds">Soft-deleted system and custom definitions that must be excluded.</param>
+/// <param name="EventDefinitionPairs">The pairs of active system definitions that must be returned, in the expected order.</param>
 /// <param name="ExternalTeamId">A team that does not participate in the match.</param>
 public sealed record SeededMatchAnalysis(
     Guid MatchId,
@@ -25,11 +27,12 @@ public sealed record SeededMatchAnalysis(
     Guid DefaultConfigurationId,
     IReadOnlyList<Guid> SystemEventDefinitionIds,
     IReadOnlyList<Guid> ExcludedEventDefinitionIds,
+    IReadOnlyList<MatchAnalysisEventDefinitionPairProjection> EventDefinitionPairs,
     Guid ExternalTeamId);
 
 /// <summary>
 /// Seeds a complete match analysis scenario (sport with two configurations, tournament bound to the non-default
-/// configuration, teams, lineups and mixed event definitions) in a single transaction.
+/// configuration, teams, lineups, mixed event definitions and their pairs) in a single transaction.
 /// </summary>
 public static class MatchAnalysisSnapshotSeeder
 {
@@ -56,6 +59,7 @@ public static class MatchAnalysisSnapshotSeeder
         var (sportId, defaultConfigId, tournamentConfigId) = await SeedSportAsync(conn, tx);
         var positionIds = await SeedPositionsAsync(conn, tx, sportId);
         var (systemIds, excludedIds) = await SeedEventDefinitionsAsync(conn, tx, sportId);
+        var pairs = await SeedEventDefinitionPairsAsync(conn, tx, sportId, systemIds, excludedIds);
 
         var clubId = Guid.NewGuid();
         await conn.ExecuteAsync(
@@ -84,7 +88,7 @@ public static class MatchAnalysisSnapshotSeeder
         await tx.CommitAsync();
 
         return new SeededMatchAnalysis(
-            matchId, homeTeamId, guestTeamId, sportId, tournamentConfigId, defaultConfigId, systemIds, excludedIds, externalTeamId);
+            matchId, homeTeamId, guestTeamId, sportId, tournamentConfigId, defaultConfigId, systemIds, excludedIds, pairs, externalTeamId);
     }
 
     private sealed record LineupSeed(
@@ -161,14 +165,16 @@ public static class MatchAnalysisSnapshotSeeder
     {
         var centerForward = Guid.NewGuid();
         var driver = Guid.NewGuid();
+        var goalkeeper = Guid.NewGuid();
 
         await conn.ExecuteAsync(@"
-            INSERT INTO public.playerpositiondefinitions (id, sportid, name, shortname) VALUES
-            (@centerForward, @sportId, 'Center Forward', 'CF'),
-            (@driver, @sportId, 'Driver', 'D')",
-            new { centerForward, driver, sportId }, tx);
+            INSERT INTO public.playerpositiondefinitions (id, sportid, name, shortname, isgoalkeeper) VALUES
+            (@centerForward, @sportId, 'Center Forward', 'CF', false),
+            (@driver, @sportId, 'Driver', 'D', false),
+            (@goalkeeper, @sportId, 'Goalkeeper', 'GK', true)",
+            new { centerForward, driver, goalkeeper, sportId }, tx);
 
-        return [centerForward, driver];
+        return [centerForward, driver, goalkeeper];
     }
 
     private static async Task<(IReadOnlyList<Guid> System, IReadOnlyList<Guid> Excluded)> SeedEventDefinitionsAsync(
@@ -177,21 +183,23 @@ public static class MatchAnalysisSnapshotSeeder
         var goal = Guid.NewGuid();
         var exclusion = Guid.NewGuid();
         var timeout = Guid.NewGuid();
+        var ownGoal = Guid.NewGuid();
         var softDeleted = Guid.NewGuid();
         var custom = Guid.NewGuid();
 
         const string sql = @"
             INSERT INTO public.eventdefinitions
-                (id, sportid, ownerid, name, shortname, ispositive, isshot, score, foulimpact, penaltydurationseconds, isteamevent, issoftdeleted, createdat)
-            VALUES (@id, @sportId, @ownerId, @name, @shortName, @isPositive, @isShot, @score, @foulImpact, @penalty, @isTeamEvent, @isSoftDeleted, NOW())";
+                (id, sportid, ownerid, name, shortname, ispositive, isshot, score, foulimpact, penaltydurationseconds, isteamevent, possessionchange, isowngoal, issoftdeleted, createdat)
+            VALUES (@id, @sportId, @ownerId, @name, @shortName, @isPositive, @isShot, @score, @foulImpact, @penalty, @isTeamEvent, @possessionChange, @isOwnGoal, @isSoftDeleted, NOW())";
 
         var rows = new[]
         {
-            new { id = goal, ownerId = (string?)null, name = "Goal", shortName = "G", isPositive = true, isShot = true, score = 1, foulImpact = 0, penalty = (int?)null, isTeamEvent = false, isSoftDeleted = false },
-            new { id = exclusion, ownerId = (string?)null, name = "Exclusion", shortName = "E", isPositive = false, isShot = false, score = 0, foulImpact = 1, penalty = (int?)18, isTeamEvent = false, isSoftDeleted = false },
-            new { id = timeout, ownerId = (string?)null, name = "Timeout", shortName = "TA", isPositive = true, isShot = false, score = 0, foulImpact = 0, penalty = (int?)null, isTeamEvent = true, isSoftDeleted = false },
-            new { id = softDeleted, ownerId = (string?)null, name = "Retired", shortName = "RET", isPositive = true, isShot = false, score = 0, foulImpact = 0, penalty = (int?)null, isTeamEvent = false, isSoftDeleted = true },
-            new { id = custom, ownerId = (string?)OwnerId, name = "Custom Action", shortName = "CUS", isPositive = true, isShot = false, score = 0, foulImpact = 0, penalty = (int?)null, isTeamEvent = false, isSoftDeleted = false }
+            new { id = goal, ownerId = (string?)null, name = "Goal", shortName = "G", isPositive = true, isShot = true, score = 1, foulImpact = 0, penalty = (int?)null, isTeamEvent = false, possessionChange = 2, isOwnGoal = false, isSoftDeleted = false },
+            new { id = exclusion, ownerId = (string?)null, name = "Exclusion", shortName = "E", isPositive = false, isShot = false, score = 0, foulImpact = 1, penalty = (int?)18, isTeamEvent = false, possessionChange = 0, isOwnGoal = false, isSoftDeleted = false },
+            new { id = timeout, ownerId = (string?)null, name = "Timeout", shortName = "TA", isPositive = true, isShot = false, score = 0, foulImpact = 0, penalty = (int?)null, isTeamEvent = true, possessionChange = 0, isOwnGoal = false, isSoftDeleted = false },
+            new { id = ownGoal, ownerId = (string?)null, name = "Own Goal", shortName = "OG", isPositive = false, isShot = true, score = 1, foulImpact = 0, penalty = (int?)null, isTeamEvent = false, possessionChange = 1, isOwnGoal = true, isSoftDeleted = false },
+            new { id = softDeleted, ownerId = (string?)null, name = "Retired", shortName = "RET", isPositive = true, isShot = false, score = 0, foulImpact = 0, penalty = (int?)null, isTeamEvent = false, possessionChange = 0, isOwnGoal = false, isSoftDeleted = true },
+            new { id = custom, ownerId = (string?)OwnerId, name = "Custom Action", shortName = "CUS", isPositive = true, isShot = false, score = 0, foulImpact = 0, penalty = (int?)null, isTeamEvent = false, possessionChange = 0, isOwnGoal = false, isSoftDeleted = false }
         };
 
         foreach (var row in rows)
@@ -199,12 +207,47 @@ public static class MatchAnalysisSnapshotSeeder
             await conn.ExecuteAsync(sql, new
             {
                 row.id, sportId, row.ownerId, row.name, row.shortName, row.isPositive, row.isShot,
-                row.score, row.foulImpact, row.penalty, row.isTeamEvent, row.isSoftDeleted
+                row.score, row.foulImpact, row.penalty, row.isTeamEvent, row.possessionChange, row.isOwnGoal, row.isSoftDeleted
             }, tx);
         }
 
-        return ([goal, exclusion, timeout], [softDeleted, custom]);
+        return ([goal, exclusion, timeout, ownGoal], [softDeleted, custom]);
     }
+
+    /// <summary>
+    /// Pairs the first active system definition with the next two of them, and with every excluded definition.
+    /// </summary>
+    private static async Task<IReadOnlyList<MatchAnalysisEventDefinitionPairProjection>> SeedEventDefinitionPairsAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid sportId, IReadOnlyList<Guid> systemIds, IReadOnlyList<Guid> excludedIds)
+    {
+        const string sql = @"
+            INSERT INTO public.eventdefinitionpairs
+                (sportid, firsteventdefinitionid, secondeventdefinitionid, syncfieldmirrored, syncshotlocation, inferbyproximity)
+            VALUES (@sportId, @FirstEventDefinitionId, @SecondEventDefinitionId, @SyncFieldMirrored, @SyncShotLocation, @InferByProximity)";
+
+        var returned = new[]
+        {
+            CreatePair(systemIds[0], systemIds[1]) with { SyncFieldMirrored = true, InferByProximity = true },
+            CreatePair(systemIds[0], systemIds[2]) with { SyncShotLocation = true }
+        };
+        var excluded = excludedIds.Select(id => CreatePair(systemIds[0], id) with { SyncFieldMirrored = true });
+
+        foreach (var pair in returned.Concat(excluded))
+        {
+            await conn.ExecuteAsync(sql, new
+            {
+                sportId, pair.FirstEventDefinitionId, pair.SecondEventDefinitionId,
+                pair.SyncFieldMirrored, pair.SyncShotLocation, pair.InferByProximity
+            }, tx);
+        }
+
+        return [.. returned.OrderBy(p => p.FirstEventDefinitionId).ThenBy(p => p.SecondEventDefinitionId)];
+    }
+
+    private static MatchAnalysisEventDefinitionPairProjection CreatePair(Guid one, Guid other) =>
+        one.CompareTo(other) < 0
+            ? new(one, other, SyncFieldMirrored: false, SyncShotLocation: false, InferByProximity: false)
+            : new(other, one, SyncFieldMirrored: false, SyncShotLocation: false, InferByProximity: false);
 
     private static async Task<Guid> SeedTeamAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid clubId, Guid sportId, string name)
     {

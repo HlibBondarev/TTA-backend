@@ -41,8 +41,8 @@ public interface IMatchRepository : IEntityRepositoryBase<Guid, Match>
 
     /// <summary>
     /// Retrieves everything required to build a match analysis snapshot for a match and a tracked team:
-    /// match context, participating teams, sport, the actual sport configuration, the tracked team lineup
-    /// and the active system-level event definitions of the sport.
+    /// match context, participating teams, sport, the actual sport configuration, the tracked team lineup,
+    /// the active system-level event definitions of the sport and their allowed pairs.
     /// </summary>
     /// <param name="matchId">The unique identifier of the match.</param>
     /// <param name="teamId">The unique identifier of the tracked team.</param>
@@ -58,7 +58,7 @@ public interface IMatchRepository : IEntityRepositoryBase<Guid, Match>
 
     /// <summary>
     /// Retrieves everything required to build a match studio snapshot: match context, sport, the actual sport configuration,
-    /// the lineups of both teams and the active system-level event definitions of the sport.
+    /// the lineups of both teams, the active system-level event definitions of the sport and their allowed pairs.
     /// </summary>
     /// <param name="matchId">The unique identifier of the match.</param>
     /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>

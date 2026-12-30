@@ -505,7 +505,7 @@ class VideoAnalysisOrchestrator:
 
             dedup = self._deduplicator.process_detailed(
                 chunk_results=chunk_results,
-                event_definitions=analysis.event_catalog,
+                event_definitions=analysis.detectable_events,
                 total_duration_sec=probe.duration_sec,
                 min_confidence=request.analysis_options.min_event_confidence,
                 profile=analysis.profile,

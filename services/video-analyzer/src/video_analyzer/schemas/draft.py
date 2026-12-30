@@ -46,6 +46,18 @@ class FoulImpact(StrEnum):
     DISQUALIFICATION_NO_SUB = "DisqualificationNoSub"
 
 
+class PossessionChange(StrEnum):
+    """Matches TTA.DataAccess.Enums.PossessionChange serialized as strings.
+
+    It is told from the view of the team of the event: after a steal that team has the ball
+    (``GAINED``), after a turnover the other one (``LOST``).
+    """
+
+    NONE = "None"
+    GAINED = "Gained"
+    LOST = "Lost"
+
+
 class CandidateLineup(CamelCaseModel):
     """Ranked candidate lineup suggestion when cap identity cannot be auto-confirmed."""
 

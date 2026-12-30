@@ -153,6 +153,7 @@ public class MatchesControllerStudioTests
             new MatchAnalysisSportConfigurationResponse(Guid.NewGuid(), true, 4, 8, "25x20", 15, 15, 7, 25m, 20m, 3, "<svg/>", null),
             [],
             [],
+            [],
             []);
     }
 }
