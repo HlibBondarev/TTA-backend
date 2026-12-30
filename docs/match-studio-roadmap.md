@@ -48,14 +48,89 @@ Every implementation PR follows the repository rules and workflows in [`.agents/
 
 ### 2.5 Spatial Coordinates & Mirrored-Pair Contract
 This contract extends the canonical coordinate system of [`README.md`, Section 8.1](../README.md#81-canonical-field--shot-map-coordinate-contract) to the mirrored event pairs of a dual-team match.
-- **Field coordinates (`LocationX / LocationY`, `0.00..100.00%`):** `X` runs along the pool length from the own goal line (`0%`) to the opponent goal line (`100%`), and `Y` runs left-to-right when facing the direction of attack (`0%..100%`). Because both teams attack in opposite directions, co-located mirrored pairs mirror their field coordinates as `(100 - X, 100 - Y)`:
-  - **Auto-synced on the field** (with an opt-out toggle in the UI): `Goal <-> Goal Conceded`, `Shot on Goal <-> Save`, `Penalty Committed <-> Penalty Earned`, `Exclusion <-> Exclusion Earned` (when linked and non-disciplinary), and `Turnover <-> Steal`.
-  - **Explicitly NOT auto-synced on the field:** `Shot Blocked <-> Field Block`. A field block can happen near the `2 m` line while the shot is taken from `6 m`, so the two field positions stay independent.
-- **Goal shot map coordinates (`ShotLocationX / ShotLocationY`, `0.00..100.00%`):** identical `(X, Y)` for `Goal <-> Goal Conceded` and `Shot on Goal <-> Save`, because both are viewed from the field facing into the goal.
+- **Field coordinates (`LocationX / LocationY`, `0.00..100.00%`):** `X` runs along the pool length from the own goal line (`0%`) to the opponent goal line (`100%`), and `Y` runs left-to-right when facing the direction of attack (`0%..100%`). Because both teams attack in opposite directions, co-located mirrored pairs mirror their field coordinates as `(100 - X, 100 - Y)`.
+- **Goal shot map coordinates (`ShotLocationX / ShotLocationY`, `0.00..100.00%`):** identical `(X, Y)` for both events of a shot pair, because both are viewed from the field facing into the goal.
   - **`Save` persistence prerequisite:** `sync_match_batch` stores `ShotLocationX / ShotLocationY` only for definitions with `isshot = true` and replaces them with `NULL` otherwise; `MatchShotMap` applies the same filter. The seeded `Save` (`ASV`, `6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f55`) therefore has `isshot = true` since PR 4.5.1.
+- **Pair rules come from the database:** the table `eventdefinitionpairs` (Section 2.6), returned in `studio-snapshot`, governs which pairs share their coordinates. Neither the frontend nor the analyzer may hardcode event IDs for this. `syncfieldmirrored` mirrors the field position, and `syncshotlocation` copies the shot map position; the UI keeps an opt-out toggle for both. PR 4.5.2a seeds these 9 water polo pairs:
+
+  | Pair | `syncfieldmirrored` | `syncshotlocation` | `inferbyproximity` |
+  |---|---|---|---|
+  | `Goal (G) <-> Goal Conceded (GC)` | `true` | `true` | `false` |
+  | `Shot on Goal (SOG) <-> Save (ASV)` | `true` | `true` | `false` |
+  | `Weak Shot on Goal (WSG) <-> Save (ASV)` | `true` | `true` | `false` |
+  | `Penalty Missed (PM) <-> Save (ASV)` | `true` | `true` | `false` |
+  | `Penalty Committed (PC) <-> Penalty Earned (PE)` | `true` | `false` | `false` |
+  | `Exclusion (E) <-> Exclusion Earned (EE)` | `true` | `false` | `false` |
+  | `Sprint Won (SW) <-> Sprint Lost (SL)` | `true` | `false` | `false` |
+  | `Turnover (TO) <-> Steal (ST)` | `true` | `false` | `true` |
+  | `Shot Blocked (SB) <-> Field Block (FB)` | `false` | `false` | `false` |
+
+  - **Saved shots:** `Shot on Goal`, `Weak Shot on Goal` (`WSG`, `isPositive = false`, `isShot = true`, `score = 0`), and `Penalty Missed` all pair with `Save`. `Penalty Missed` links to `Save` only when the goalkeeper saved the throw; a penalty that goes wide or hits the post has no `Save`.
+  - **`Exclusion <-> Exclusion Earned`** applies only when the two events are linked and the exclusion is non-disciplinary.
+  - **`Turnover <-> Steal`** is the only pair matched by proximity, because the video reports the two as separate actions without a link.
+  - **`Shot Blocked <-> Field Block`** is seeded explicitly with all three flags `false`, so the UI knows that the two actions are paired while their field positions remain independent: a field block can happen near the `2 m` line while the shot is taken from `6 m`.
+- **AI default for saved shots:** `video-analyzer` reports every saved open-play shot as the positive `Shot on Goal (SOG)`. Analysts and coaches can reclassify a poor shot (e.g., 1-on-1 straight into the goalkeeper) to the negative `Weak Shot on Goal (WSG)` during review or live tracking; both definitions pair with `Save`, so the coordinates stay in sync.
 - **Deterministic automatic field coordinates (`$0` API):**
   - **Penalty goals (`П` + `Г`) and `Penalty Missed` (`П` + `НР`):** `5 m` from the center of the opponent's goal, i.e. `LocationX = ((fieldLength - 5) / fieldLength) * 100` (`80.00%` on a `25 m` pool) and `LocationY = 50.00%`. The mirrored `Goal Conceded` is at `LocationX = (5 / fieldLength) * 100` (`20.00%` on a `25 m` pool) and `LocationY = 50.00%`.
   - **`Sprint Won` / `Sprint Lost`:** the exact center of the pool, `(50.00%, 50.00%)`.
+
+### 2.6 Multi-Sport Data-Driven Event Rules & Analyzer Architecture
+TTA is a multi-sport platform, so the meaning of an event is data, not code. PR 4.5.2a and PR 4.5.2b (Stage 4.5) introduce this contract and replace the water polo rules that are still hardcoded in `video-analyzer` and Match Studio.
+
+- **Core principle:** the `.NET` backend, the PostgreSQL routines, and `TTA-frontend` (including Match Studio UI logic) must **never** hardcode sport-specific event UUIDs or sport-specific event names (e.g., `'Goal'`, `Penalty Committed <-> Penalty Earned`, `Turnover <-> Steal`, `BALL_WINNING_TEAM`) for universal team-sport rules. All universal event semantics and inter-event pair rules belong in PostgreSQL and flow to clients via API contracts (`studio-snapshot` / `EventDefinitions`).
+
+#### Event Definition Metadata (`eventdefinitions`)
+- **Reuse the existing universal columns** of [`01-Tables.sql`](../TTA.DataAccess/SQLScripts/01-Tables.sql): `ispositive`, `isshot`, `score` (`>= 0`, never negative), `foulimpact` ([`TTA.DataAccess.Enums.FoulImpact`](../TTA.DataAccess/Enums/FoulImpact.cs): `0 = None`, `1 = PersonalFoul`, `2 = DisqualificationWithSub`, `3 = DisqualificationNoSub`), `penaltydurationseconds`, and `isteamevent`.
+- **Add `possessionchange INT NOT NULL DEFAULT 0 CHECK (possessionchange BETWEEN 0 AND 2)`**, backed by the strongly-typed C# enum `TTA.DataAccess.Enums.PossessionChange` and mirrored in Python and OpenAPI/TypeScript. The value is told from the view of the team of the event:
+
+  | `PossessionChange` | Water polo seed |
+  |---|---|
+  | `Gained = 1` | `Steal`, `Sprint Won` |
+  | `Lost = 2` | `Turnover`, `Bad Pass`, `Offensive Foul`, `Ball Under`, `Sprint Lost` |
+  | `None = 0` | All others, including `Save`, `Shot Blocked`, and `Missed Shot` |
+
+- **Add `isowngoal BOOLEAN NOT NULL DEFAULT FALSE`** with `CHECK (NOT isowngoal OR (ispositive = FALSE AND score > 0))`. This keeps `score` non-negative everywhere and still tells the two negative goal events apart:
+
+  | Event | `ispositive` | `score` | `isowngoal` | Effect on the score |
+  |---|---|---|---|---|
+  | Goal | `TRUE` | `> 0` | `FALSE` | Credits `+score` to the team of the event |
+  | Conceded goal (passive) | `FALSE` | `> 0` | `FALSE` | None: the opponent's `Goal` event already counts |
+  | Own goal (standalone) | `FALSE` | `> 0` | `TRUE` | Credits `+score` to the opponent, without an opponent `Goal` event |
+
+- **Add the composite uniqueness `CONSTRAINT uix_eventdefinitions_id_sport UNIQUE (id, sportid)`**, which the same-sport foreign keys of `eventdefinitionpairs` reference.
+
+#### Paired Event Rules (`eventdefinitionpairs`)
+The table is many-to-many because one event can belong to several pairs: `Save` pairs with the positive `Shot on Goal`, the negative `Weak Shot on Goal`, and `Penalty Missed`.
+
+```sql
+CREATE TABLE IF NOT EXISTS eventdefinitionpairs (
+    sportid UUID NOT NULL REFERENCES sports(id) ON DELETE CASCADE,
+    firsteventdefinitionid UUID NOT NULL,
+    secondeventdefinitionid UUID NOT NULL,
+    syncfieldmirrored BOOLEAN NOT NULL DEFAULT FALSE,
+    syncshotlocation BOOLEAN NOT NULL DEFAULT FALSE,
+    inferbyproximity BOOLEAN NOT NULL DEFAULT FALSE,
+
+    PRIMARY KEY (firsteventdefinitionid, secondeventdefinitionid),
+    CHECK (firsteventdefinitionid < secondeventdefinitionid),
+    FOREIGN KEY (firsteventdefinitionid, sportid) REFERENCES eventdefinitions (id, sportid),
+    FOREIGN KEY (secondeventdefinitionid, sportid) REFERENCES eventdefinitions (id, sportid)
+);
+```
+
+- **Canonical order:** `firsteventdefinitionid < secondeventdefinitionid` guarantees that each unordered pair exists at most once. The order carries no meaning about which team acted.
+- **Same-sport integrity:** both composite foreign keys share the `sportid` of the row, so PostgreSQL itself rejects a pair of events from different sports.
+- **`syncfieldmirrored` / `syncshotlocation`:** the coordinate sync rules of Section 2.5, which also lists the water polo seed.
+- **`inferbyproximity`:** permits matching unlinked events of opposite teams in the same period within `<= 2.0 s` when `mirroredEventId` is absent (e.g., `Turnover <-> Steal`).
+- **Allowed, not mandatory:** a row defines an allowed pair, not a 100% linkage requirement. A saved `Penalty Missed` pairs with `Save`, whereas a wide or post `Penalty Missed` stands alone; `Missed Shot` never pairs with `Save`.
+
+#### `video-analyzer` Multi-Sport Boundary
+Keep a single `services/video-analyzer` service, split cleanly into a sport-agnostic core and isolated sport plugins (profiles). Adding a second sport adds a new sport profile without duplicating the core service.
+
+| Part | Share | Contents |
+|---|---|---|
+| **Sport-agnostic core** | ~70% | API, jobs, FFmpeg stitcher, native `4K/6.2K` Loupe, disk project store, Gemini/cost client, chunk cache, and the generic database-driven pair, possession, and foul rules |
+| **Sport plugins / profiles** | ~30% | Water polo prompts, the cap-color HSV classifier, deterministic sport-specific spots (`5 m` penalty, center sprint), and federation-specific paper protocol OCR (e.g., FWP Ukraine `ПРОТОКОЛ ГРИ`) |
 
 ---
 
@@ -74,7 +149,7 @@ This contract extends the canonical coordinate system of [`README.md`, Section 8
 
 ## 4. Phased Implementation Plan
 
-> **Status (December 2026):** Stages 1, 2, 3, and 4 are implemented and merged into `dev`, and the first full real match has been published end-to-end (Milestone 1a). Next is Stage 4.5, followed by Milestone 1b and Stage 5.
+> **Status (December 2026):** Stages 1, 2, 3, and 4 are implemented and merged into `dev`, and the first full real match has been published end-to-end (Milestone 1a). Stage 4.5 is in progress: PR 4.5.1 and PR 4.5.2 are merged, and PR 4.5.2a is next. Milestone 1b and Stage 5 follow.
 
 ### Stage 1 — `video-analyzer` Hygiene & Core Accuracy (2–3 days)
 
@@ -212,11 +287,15 @@ This contract extends the canonical coordinate system of [`README.md`, Section 8
 
 ---
 
-### Stage 4.5 — Post-Match #1 Optimization & Block 2 Video Reports (3 PRs)
+### Stage 4.5 — Post-Match #1 Optimization & Block 2 Video Reports (5 PRs)
 
-> **Goal:** Remove the root causes measured in Milestone 1a, bring analyst time down toward the `15–25 min` target, and deliver video-linked coach and player reports (Block 2) before the next two matches are processed.
+**Status: 🚧 In progress** — PR 4.5.1 (`TTA-backend` `#286`) and PR 4.5.2 (`TTA-frontend` `#205`) are merged. PR 4.5.2a, PR 4.5.2b, PR 4.5.3, and Milestone 1b remain.
+
+> **Goal:** Remove the root causes measured in Milestone 1a, bring analyst time down toward the `15–25 min` target, move sport-specific event rules into PostgreSQL (Section 2.6), and deliver video-linked coach and player reports (Block 2) before the next two matches are processed.
 
 #### PR 4.5.1 — `video-analyzer` Accuracy, Spatial Proposals & Speed (`TTA-backend`)
+**Status: ✅ Completed** — `TTA-backend` PR `#286` (Issue `#285`) is merged into `dev`.
+
 - **Goal alignment:** harden the order-preserving (DP) protocol goal alignment in [`protocol_aligner.py`](../services/video-analyzer/src/video_analyzer/studio/protocol_aligner.py) so that real goals and goal stoppages are never falsely pruned.
 - **Unpaired goal-stoppage recovery:** recover goal stoppages whose `StoppageStart` has no matching `StoppageEnd` (such as `1374.0 s` in `Match-1`) instead of dropping them in [`anchor_reconciler.py`](../services/video-analyzer/src/video_analyzer/pass1/anchor_reconciler.py) before the protocol alignment runs.
 - **Blue-cap attribution:** fix the over-exclusion of blue-cap (`Guest`) tracklets in [`team_classifier.py`](../services/video-analyzer/src/video_analyzer/pass2/team_classifier.py) when the detector mislabels blue caps as `"White team"`.
@@ -227,6 +306,8 @@ This contract extends the canonical coordinate system of [`README.md`, Section 8
 - **Speed and resilience:** batch Pass 2 4K crop extraction (a single seek per event window instead of per-frame seeks), and checkpoint completed Pass 1 chunks to disk so that a run can resume after transient `429` or network failures without losing progress.
 
 #### PR 4.5.2 — Step 3 Speedups, Step 4 Spatial Sync & UX Polish (`TTA-frontend`, `< 80` changed files)
+**Status: ✅ Completed** — `TTA-frontend` PR `#205` (Issue `#204`) is merged into `dev`.
+
 - **Step 3 (`Substitutions`):**
   - Embed the pause-only `4K/6.2K Loupe` (`Select Loupe Area`, plus an optional saved 1-click re-entry corner box).
   - Add protocol-goal and timeout fallback jump buttons to `QuickJumpStrip`, available even when stoppages are unpaired.
@@ -236,6 +317,26 @@ This contract extends the canonical coordinate system of [`README.md`, Section 8
   - Add a quick confirm / accept-top-candidate shortcut and clear keycap hints. `usePlayerShortcuts.ts` already falls back to `event.code` (`BracketLeft` / `BracketRight`) for both UA and EN keyboard layouts, so only audit any remaining focus or UA-layout edge case.
   - Show clear `401` Auth0 session-expired guidance in `PublishDialog`, reassuring the analyst that edits remain safely persisted in `localStorage`.
 - **Report polish:** format clean timestamps concisely (`MM:SS` / `HH:MM:SS`) in `PlayerDetailedReportView` instead of raw 7-digit fractional ticks.
+
+#### PR 4.5.2a — Multi-Sport Data-Driven Event Rules & `Weak Shot on Goal` (`TTA-backend`)
+- **Schema ([`01-Tables.sql`](../TTA.DataAccess/SQLScripts/01-Tables.sql)):** implement the contract of Section 2.6.
+  - Add the `TTA.DataAccess.Enums.PossessionChange` enum (`None = 0`, `Gained = 1`, `Lost = 2`).
+  - Add `possessionchange`, `isowngoal` (with its `CHECK` invariant), and `uix_eventdefinitions_id_sport` to `eventdefinitions`.
+  - Add the `eventdefinitionpairs` table.
+- **Seed ([`03-Infrastructure-and-Seed.sql`](../TTA.DataAccess/SQLScripts/03-Infrastructure-and-Seed.sql)):**
+  - Add the negative system event `Weak Shot on Goal` (`WSG`, `isShot = true`, `score = 0`).
+  - Add all 9 water polo pairs of Section 2.5, including `Weak Shot on Goal <-> Save`, `Shot Blocked <-> Field Block` (`false / false / false`), and `Turnover <-> Steal` (`inferbyproximity = true`).
+  - Populate `possessionchange` (`Gained`: `Steal`, `Sprint Won`; `Lost`: `Turnover`, `Bad Pass`, `Offensive Foul`, `Ball Under`, `Sprint Lost`) and `isowngoal` (`Own Goal`).
+- **`.NET` propagation:** carry `possessionChange`, `isOwnGoal`, and `eventDefinitionPairs` through [`02-Storage-procedures.sql`](../TTA.DataAccess/SQLScripts/02-Storage-procedures.sql), `SqlStatements` / `SqlParameters`, repositories, MediatR handlers and validators, the EventDefinition DTOs, and `GET /api/matches/{matchId}/studio-snapshot`.
+- **`video-analyzer`:**
+  - Consume `eventDefinitionPairs`, `possessionChange`, and `isOwnGoal` from `studioSnapshot` in [`spatial_coords.py`](../services/video-analyzer/src/video_analyzer/studio/spatial_coords.py), [`active_roster.py`](../services/video-analyzer/src/video_analyzer/studio/active_roster.py) together with its caller [`attribution.py`](../services/video-analyzer/src/video_analyzer/studio/attribution.py) (which holds the hardcoded possession and own-goal rules today), and [`sport/events.py`](../services/video-analyzer/src/video_analyzer/sport/events.py).
+  - Sync `Weak Shot on Goal` (`WSG`) in [`waterpolo_default_snapshot.json`](../services/video-analyzer/sample_snapshots/waterpolo_default_snapshot.json) and [`test_system_catalog_ids.py`](../services/video-analyzer/tests/test_system_catalog_ids.py), keeping the AI default on the positive `Shot on Goal`.
+
+#### PR 4.5.2b — Remove Sport-Specific Hardcoding from Match Studio (`TTA-frontend`, `< 80` changed files)
+- Sync `src/api/swagger.json` and regenerate `src/api/types.ts` with `PossessionChange`, `isOwnGoal`, `eventDefinitionPairs`, and `Weak Shot on Goal`.
+- Update `StudioEventDefinition`, `StudioSnapshot`, and the Dexie and EventDefinition configurator types as needed.
+- Replace the hardcoded `WATER_POLO_EVENT_IDS` logic in `spatialSyncUtils.ts`, `rosterStatusUtils.ts`, `deadTimeSkipUtils.ts`, `publishReadinessUtils.ts`, `reviewEditUtils.ts`, `EventInspector.tsx`, and `eventDefinitionIds.ts` with database-driven metadata: `eventDefinitionPairs`, `possessionChange`, `isOwnGoal`, `score`, `isPositive`, `foulImpact`, `penaltyDurationSeconds`, and `isTeamEvent`.
+- Leave only the federation-specific FWP Ukraine paper protocol code mapping in `protocolConstants.ts`.
 
 #### PR 4.5.3 — Block 2: Video-Linked Coach & Player Reports (`TTA-frontend`, `< 80` changed files)
 - Add a reusable `VideoClipModal` (built on `ModalDialog` with `inert` on the background) supporting all three `reviewVideoUrl` sources:
