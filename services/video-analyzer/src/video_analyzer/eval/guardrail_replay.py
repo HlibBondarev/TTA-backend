@@ -267,7 +267,8 @@ def replay_guardrails(
     source = _EvidenceSource(profile, ball_filter)
     evidence = [source.evidence(records.get(index + 1), item) for index, item in enumerate(items)]
     draft_shot_ids = {e.definition.event_definition_id for e in events if e.definition.is_shot}
-    shot_ids = set(profile.shot_event_ids) | draft_shot_ids
+    # A labelled save next to a flagged shot does not prove that the shot was real.
+    shot_ids = (set(profile.shot_event_ids) | draft_shot_ids) - profile.shot_stop_event_ids
     for position, event in enumerate(events):
         row = _shot_row(position + 1, event, evidence[position], profile)
         if row is not None:

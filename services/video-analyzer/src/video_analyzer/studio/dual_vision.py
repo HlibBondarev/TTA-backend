@@ -34,6 +34,12 @@ class PhysicalObservation(BaseModel):
     goal_side: GoalSide | None = None
     actor_bbox_normalized: list[float] | None = None
     secondary_actor_bbox_normalized: list[float] | None = None
+    # Place in the pool in percent, from the view of the acting team.
+    location_x: float | None = None
+    location_y: float | None = None
+    # Place in the goal: 0 to 1 from post to post and from the water to the crossbar.
+    shot_target_x: float | None = None
+    shot_target_y: float | None = None
     confidence: float = Field(ge=0.0, le=1.0)
     evidence: str | None = None
 
@@ -64,6 +70,11 @@ class BaseDualPass1Analyzer(ABC):
     def unavailable_reason(self) -> str | None:
         """Why the model cannot be used with the current settings; ``None`` if it can."""
         return None
+
+    @property
+    def identity(self) -> dict[str, str | None]:
+        """What an answer depends on besides the clip and the prompt."""
+        return {}
 
     @abstractmethod
     def analyze(self, chunk: VideoChunk, prompt: str) -> PhysicalChunkResult:
@@ -98,6 +109,11 @@ class GeminiDualPass1Analyzer(GeminiChunkAnalyzer[PhysicalChunkResult], BaseDual
             return None
         return "GEMINI_API_KEY is not configured; the dual-team analysis is unavailable."
 
+    @property
+    def identity(self) -> dict[str, str | None]:
+        """See :attr:`BaseDualPass1Analyzer.identity`."""
+        return {"model": self._model_name, "thinkingLevel": self._thinking_level}
+
     def analyze(self, chunk: VideoChunk, prompt: str) -> PhysicalChunkResult:
         """See :meth:`BaseDualPass1Analyzer.analyze`."""
         try:
@@ -126,6 +142,7 @@ def build_dual_response_schema(types_module: Any) -> Any:
         return types_module.Schema(type=kinds.ARRAY, items=items, nullable=nullable)
 
     number = types_module.Schema(type=kinds.NUMBER)
+    maybe_number = types_module.Schema(type=kinds.NUMBER, nullable=True)
     note = types_module.Schema(type=kinds.STRING, nullable=True)
     event = record(
         {
@@ -135,6 +152,10 @@ def build_dual_response_schema(types_module: Any) -> Any:
             "goal_side": choice(get_args(GoalSide), nullable=True),
             "actor_bbox_normalized": listing(number, nullable=True),
             "secondary_actor_bbox_normalized": listing(number, nullable=True),
+            "location_x": maybe_number,
+            "location_y": maybe_number,
+            "shot_target_x": maybe_number,
+            "shot_target_y": maybe_number,
             "confidence": number,
             "evidence": note,
         },

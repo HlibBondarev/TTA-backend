@@ -6,6 +6,7 @@ action into the events of the acting team and, if the action counts for both, of
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -33,8 +34,9 @@ from video_analyzer.sport.ids import EventDefinitionId
 from video_analyzer.sport.profile import SportProfile
 from video_analyzer.studio.draft_models import StudioCapColors
 from video_analyzer.studio.dual_prompt import build_dual_prompt
-from video_analyzer.studio.dual_vision import BaseDualPass1Analyzer
+from video_analyzer.studio.dual_vision import BaseDualPass1Analyzer, PhysicalChunkResult
 from video_analyzer.studio.match_clock import MatchPeriods
+from video_analyzer.studio.pass1_cache import Pass1Cache, run_fingerprint
 from video_analyzer.studio.physical_actions import (
     ACTION_RULES,
     PhysicalEvent,
@@ -48,7 +50,7 @@ from video_analyzer.studio.physical_timeline import (
     merge_answers,
     tell_teams,
 )
-from video_analyzer.studio.project_models import StudioProject
+from video_analyzer.studio.project_models import StudioProject, StudioSegmentMap
 from video_analyzer.studio.protocol_models import (
     BLUE,
     GUEST,
@@ -59,7 +61,10 @@ from video_analyzer.studio.protocol_models import (
     opposite_color,
 )
 
-_CHUNKS_DIRNAME = "pass1_chunks"
+logger = logging.getLogger(__name__)
+
+CHUNKS_DIRNAME = "pass1_chunks"
+"""Folder of the chunks and of the mezzanine they are cut from."""
 _STAGE = "pass1_vlm"
 _PROGRESS_FIRST_PERCENT = 10
 _PROGRESS_SPAN_PERCENT = 40
@@ -84,6 +89,8 @@ class DualPass1Job:
         cancel_event: Stops the work between two requests.
         white_defended_side: Goal that the white team defends in period 1, if that is known.
         progress_callback: Receives the progress.
+        segment_map: Clips that the video was made of; only the cache needs it.
+        cache: Answers of an analysis that has not finished.
     """
 
     video_path: Path
@@ -95,6 +102,8 @@ class DualPass1Job:
     cancel_event: threading.Event
     white_defended_side: GoalSide | None = None
     progress_callback: ProgressCallback | None = None
+    segment_map: StudioSegmentMap | None = None
+    cache: Pass1Cache | None = None
 
 
 @dataclass(slots=True)
@@ -110,6 +119,8 @@ class PhysicalTimeline:
     # Stoppages that were too short to be real; they say something about the goal before them.
     short_stoppages: list[Pass1AnchorCandidate] = field(default_factory=list)
     chunk_count: int = 0
+    # Chunks whose answer came from the cache; they have no usage.
+    cached_chunk_count: int = 0
     observation_count: int = 0
     usages: list[GeminiTokenUsage | None] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -143,6 +154,11 @@ class DualPass1:
         """Why the vision model cannot be used; ``None`` if it can."""
         return self._analyzer.unavailable_reason
 
+    @property
+    def mezzanine_fps(self) -> float:
+        """Frame rate of the small copy of the video that the model watches."""
+        return self._options.mezzanine_fps
+
     def run(self, job: DualPass1Job) -> PhysicalTimeline:
         """Watch the video in overlapping chunks and merge what was seen.
 
@@ -156,7 +172,8 @@ class DualPass1:
         timings: dict[str, float] = {}
         chunks = self._cut(job, timings)
         started = time.monotonic()
-        answers = self._ask(job, chunks, actions)
+        cache = self._open_cache(job, len(chunks))
+        answers = self._ask(job, chunks, actions, cache)
         timings["pass1Vlm"] = round(time.monotonic() - started, _TIMING_DECIMALS)
         merged = merge_answers(
             answers, actions, job.periods, self._options.min_event_confidence, profile
@@ -172,6 +189,7 @@ class DualPass1:
             orientation=resolution.orientation,
             short_stoppages=refinement.plausibility.dropped,
             chunk_count=len(chunks),
+            cached_chunk_count=cache.hits if cache is not None else 0,
             observation_count=merged.merged.raw_count,
             usages=[answer.token_usage for _, answer in answers],
             warnings=[
@@ -188,7 +206,7 @@ class DualPass1:
         return self._ffmpeg.create_pass1_chunks(
             video_path=job.video_path,
             probe=job.probe,
-            output_dir=job.work_dir / _CHUNKS_DIRNAME,
+            output_dir=job.work_dir / CHUNKS_DIRNAME,
             chunk_duration_sec=options.pass1_chunk_duration_sec,
             overlap_sec=options.pass1_overlap_sec,
             target_height=options.pass1_target_height,
@@ -197,8 +215,44 @@ class DualPass1:
             timings=timings,
         )
 
+    def _open_cache(self, job: DualPass1Job, chunk_count: int) -> Pass1Cache | None:
+        """Prepare the cache for exactly this video and these requests."""
+        if job.cache is None or job.segment_map is None:
+            return None
+        options = self._options
+        request = {
+            **self._analyzer.identity,
+            "chunkDurationSec": options.pass1_chunk_duration_sec,
+            "overlapSec": options.pass1_overlap_sec,
+            "targetHeight": options.pass1_target_height,
+            "mezzanineFps": options.mezzanine_fps,
+        }
+        try:
+            fingerprint = run_fingerprint(job.video_path, job.probe, job.segment_map, request)
+        except OSError as exc:
+            logger.warning("Pass 1 works without its cache: %s", exc)
+            return None
+        job.cache.open(fingerprint, chunk_count)
+        return job.cache
+
+    def _answer(
+        self, chunk: VideoChunk, prompt: str, cache: Pass1Cache | None
+    ) -> PhysicalChunkResult:
+        """Return the stored answer for a chunk, or ask the model and store what it says."""
+        if cache is None:
+            return self._analyzer.analyze(chunk, prompt)
+        answer = cache.load(chunk, prompt)
+        if answer is None:
+            answer = self._analyzer.analyze(chunk, prompt)
+            cache.save(chunk, prompt, answer)
+        return answer
+
     def _ask(
-        self, job: DualPass1Job, chunks: Sequence[VideoChunk], actions: Sequence[EventDefinition]
+        self,
+        job: DualPass1Job,
+        chunks: Sequence[VideoChunk],
+        actions: Sequence[EventDefinition],
+        cache: Pass1Cache | None,
     ) -> list[ChunkAnswer]:
         progress = ProgressTracker(
             job.progress_callback,
@@ -212,7 +266,7 @@ class DualPass1:
             prompt = build_dual_prompt(
                 job.snapshot, job.context.profile, actions, job.periods, chunk
             )
-            answer = self._analyzer.analyze(chunk, prompt)
+            answer = self._answer(chunk, prompt, cache)
             progress.advance()
             return chunk, answer
 
@@ -236,7 +290,7 @@ class DualPass1:
             replace(job.context, hints=hints),
             merged.results,
             [anchor for anchor in merged.anchors if not is_inferred(anchor)],
-            FFmpegClient.mezzanine_path(job.work_dir / _CHUNKS_DIRNAME),
+            FFmpegClient.mezzanine_path(job.work_dir / CHUNKS_DIRNAME),
             # The recordings tell the periods, so their starts need no plausibility check.
             PeriodRules(nominal_period_sec=0.0),
             job.cancel_event,

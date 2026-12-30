@@ -105,6 +105,18 @@ def test_exclusion_rules_snapshot() -> None:
     )
 
 
+def test_the_prompt_does_not_call_a_save_a_shot(sample_context: AnalysisContext) -> None:
+    lines = _prompt(sample_context).splitlines()
+
+    save, shot = (
+        next(line for line in lines if f"short={short_name} " in line)
+        for short_name in ("ASV", "SOG")
+    )
+
+    assert "isShot=false" in save
+    assert "isShot=true" in shot
+
+
 def test_opponent_miss_rule_snapshot() -> None:
     disambiguation = _block(_prompt(), "Event Disambiguation")
 

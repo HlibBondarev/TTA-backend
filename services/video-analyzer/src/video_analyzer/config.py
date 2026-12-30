@@ -231,6 +231,12 @@ class Settings(BaseSettings):
     studio_media_token_ttl_sec: int = Field(default=14400, ge=60, le=86400)
     # Bitrate ceiling of the stitched review video: glittering water would need over 50 Mbit/s.
     studio_review_max_bitrate_mbps: int = Field(default=8, ge=2, le=25)
+    # A closer look at the protocol rows whose video time is only estimated: a fast model watches a
+    # clip of +/- HALF_WINDOW_SEC around each of at most MAX_ROWS of them.
+    studio_protocol_refinement_enabled: bool = Field(default=True)
+    studio_protocol_refinement_half_window_sec: float = Field(default=25.0, ge=2.0, le=60.0)
+    studio_protocol_refinement_max_rows: int = Field(default=30, ge=0, le=200)
+    studio_protocol_refinement_min_confidence: float = Field(default=0.65, ge=0.0, le=1.0)
 
     @field_validator(
         "gemini_pass1_thinking_level",
@@ -341,6 +347,17 @@ class Settings(BaseSettings):
     def resolved_verifier_fast_model(self) -> str | None:
         """Return the fast verifier model, or ``None`` when the verifier uses a single model."""
         return distinct_fast_model(self.gemini_verifier_fast_model, self.gemini_verifier_model)
+
+    @property
+    def resolved_protocol_refiner_model(self) -> str:
+        """Return the model that looks for protocol rows: the fast verifier or that of Pass 2."""
+        return self.gemini_verifier_fast_model or self.gemini_pass2_model
+
+    @property
+    def resolved_protocol_refiner_thinking_level(self) -> ThinkingLevelName | None:
+        """Return the thinking level of that model, or ``None`` if it rejects the field."""
+        model = normalize_gemini_model_name(self.resolved_protocol_refiner_model)
+        return None if model == _FLASH_LITE_MODEL else "LOW"
 
     @property
     def resolved_class_map(self) -> dict[str, str]:

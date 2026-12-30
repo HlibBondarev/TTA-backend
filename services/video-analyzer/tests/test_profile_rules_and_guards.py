@@ -474,8 +474,8 @@ def test_field_events_and_neutral_profile_are_not_restricted_by_the_goalkeeper_g
     field_outcome = LineupMatcher().resolve(field_event, cap, sample_context, 0.8)
 
     neutral_context = make_context(profile=DefaultProfile())
-    save = _candidate(neutral_context, "Save")
-    neutral_outcome = LineupMatcher().resolve(save, cap, neutral_context, 0.8)
+    mistake = _candidate(neutral_context, "Goalkeeper Error", positive=False)
+    neutral_outcome = LineupMatcher().resolve(mistake, cap, neutral_context, 0.8)
 
     assert field_outcome.match_lineup_id is not None
     assert neutral_outcome.match_lineup_id is not None

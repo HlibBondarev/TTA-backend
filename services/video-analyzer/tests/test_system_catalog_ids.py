@@ -140,6 +140,18 @@ def test_shot_event_ids_are_the_seeded_shot_definitions() -> None:
     assert WaterPoloProfile().shot_event_ids == shots
 
 
+def test_save_is_a_seeded_shot_whose_goalkeeper_never_releases_the_ball() -> None:
+    profile = WaterPoloProfile()
+    snapshot = json.loads(SAMPLE_SNAPSHOT_PATH.read_text(encoding="utf-8"))["eventDefinitions"]
+    save = next(definition for definition in snapshot if definition["id"] == str(wp.SAVE))
+
+    assert _seed_rows()[str(wp.SAVE)]["isShot"] is True
+    assert save["isShot"] is True
+    assert wp.SAVE in profile.shot_event_ids
+    assert profile.is_strict_goalkeeper_event(wp.SAVE)
+    assert profile.shot_stop_event_ids == {wp.SAVE}
+
+
 def test_the_default_exclusion_duration_is_the_seeded_one() -> None:
     seeded = _seed_rows()[str(wp.EXCLUSION)]["penaltyDurationSeconds"]
 

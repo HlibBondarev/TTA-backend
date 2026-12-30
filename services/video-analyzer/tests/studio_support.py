@@ -6,7 +6,7 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -161,6 +161,8 @@ class FakeFFmpeg:
         self.before_transcode: Callable[[threading.Event], None] = lambda _: None
         self.frames: list[np.ndarray | Exception | None] = []
         self.crops: list[dict[str, Any]] = []
+        self.batches: list[dict[str, Any]] = []
+        self.batch_result: list[np.ndarray] | Exception | None = None
 
     def probe(self, path: Path, cancel_event: threading.Event | None = None) -> VideoProbeResult:
         result = self.probes.get(path.name, video_probe())
@@ -220,8 +222,23 @@ class FakeFFmpeg:
             if isinstance(frame, Exception):
                 raise frame
             return frame
-        width, height = output_size or crop_rect[2:]
-        return np.full((height, width, 3), 90, dtype=np.uint8)
+        return _gray(*(output_size or crop_rect[2:]))
+
+    def extract_cropped_frames(
+        self, video_path: Path, times_sec: Sequence[float], crop_rect: PixelRect, **options: Any
+    ) -> list[np.ndarray]:
+        self.batches.append(
+            {"path": video_path, "times": list(times_sec), "rect": crop_rect} | options
+        )
+        if isinstance(self.batch_result, Exception):
+            raise self.batch_result
+        if self.batch_result is not None:
+            return self.batch_result
+        return [_gray(*crop_rect[2:]) for _ in times_sec]
+
+
+def _gray(width: int, height: int) -> np.ndarray:
+    return np.full((height, width, 3), 90, dtype=np.uint8)
 
 
 class OtherThread:

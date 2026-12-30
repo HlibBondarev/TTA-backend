@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import pairwise
@@ -15,11 +16,17 @@ _MIN_RATE = 1.0
 _MAX_RATE = 1.6
 _MIN_MEASURED_SEC = 60.0
 
+WHISTLE_WINDOW_SEC = 5.0
+"""Largest time between an event and the whistle for it."""
+UNSEEN_STOPPAGE_SEC = 45.0
+"""Usual length of a stoppage after a goal, a penalty foul or a timeout."""
 COST_SCALE = 10.0
 """Cost of a drift as large as the tolerance."""
 _BASE_TOLERANCE_SEC = 15.0
 _TOLERANCE_PER_CLEAN_SEC = 0.25
 _MAX_COST = 2.25 * COST_SCALE
+# Nobody announces every delay, so a long one alone does not disprove what play stopped for.
+_MAX_DELAY_COST = 1.0 * COST_SCALE
 _MAX_EDGE_COST = 0.8 * COST_SCALE
 _MAX_GAP_COST = 0.4 * COST_SCALE
 _GAP_COST_DIVISOR = 4.0
@@ -38,6 +45,16 @@ class Knot:
     video_sec: float
 
 
+def _tolerance(clean_sec: float) -> float:
+    """Return how much the play time may usually differ from what the clean time explains."""
+    return _BASE_TOLERANCE_SEC + _TOLERANCE_PER_CLEAN_SEC * clean_sec
+
+
+def _is_delayed(clean_sec: float, play_sec: float) -> bool:
+    """Tell whether play must have stood still for long without anybody announcing it."""
+    return play_sec - _DEFAULT_RATE * clean_sec > _tolerance(clean_sec)
+
+
 class PeriodPace:
     """Relates the clean time of one period to the time of the review video."""
 
@@ -50,6 +67,7 @@ class PeriodPace:
         sees_start: bool,
         sees_end: bool,
         known: Sequence[Knot] = (),
+        stops_clean_sec: Sequence[float] = (),
     ) -> None:
         """Measure how much play time a clean second takes.
 
@@ -61,6 +79,7 @@ class PeriodPace:
                 was recorded.
             sees_end: The same for the end of the period.
             known: Moments between them that are known already, in order.
+            stops_clean_sec: Clean times at which the protocol stops the play.
         """
         self._span = span
         self._clock = clock
@@ -68,6 +87,7 @@ class PeriodPace:
         self._last = Knot(nominal_sec, clock.end_sec)
         self._sees_start = sees_start
         self._sees_end = sees_end
+        self._stops_clean_sec = stops_clean_sec
         self.rate = self._measure(known)
 
     def _measure(self, known: Sequence[Knot]) -> float:
@@ -78,41 +98,79 @@ class PeriodPace:
             *([self._last] if self._sees_end else []),
         ]
         # The camera may have missed some of the play at a join.
-        whole_parts = [pair for pair in pairwise(knots) if not self._has_join(*pair)]
-        clean_sec = sum(second.clean_sec - first.clean_sec for first, second in whole_parts)
+        measured = [
+            (second.clean_sec - first.clean_sec, self._play_between(first, second))
+            for first, second in pairwise(knots)
+            if not self._has_join(first, second)
+        ]
+        # One long delay says nothing about the pace of the rest.
+        usual = [(clean, play) for clean, play in measured if not _is_delayed(clean, play)]
+        clean_sec = sum(clean for clean, _ in usual)
         if clean_sec >= _MIN_MEASURED_SEC:
-            play_sec = sum(self._active_between(first, second) for first, second in whole_parts)
-            return min(max(play_sec / clean_sec, _MIN_RATE), _MAX_RATE)
-        whole = self._clock.total_sec / self._last.clean_sec
+            return min(max(sum(play for _, play in usual) / clean_sec, _MIN_RATE), _MAX_RATE)
+        whole = self._play_between(self._first, self._last) / self._last.clean_sec
         # A recording that is long enough for the whole period probably shows all of it.
         return min(_DEFAULT_RATE, whole) if whole >= _MIN_RATE else _DEFAULT_RATE
 
+    def _play_between(self, first: Knot, second: Knot) -> float:
+        """Return the play time between two moments without the stoppages that nobody noticed.
+
+        A timeout without an anchor would otherwise make the whole period look slow.
+        """
+        expected = sum(first.clean_sec <= t < second.clean_sec for t in self._stops_clean_sec)
+        noticed = sum(
+            first.video_sec <= stopped_sec < second.video_sec
+            for stopped_sec, _ in self._clock.stoppages
+        )
+        unseen_sec = UNSEEN_STOPPAGE_SEC * max(0, expected - noticed)
+        return self._active_between(first, second) - unseen_sec
+
     # ------------------------------------------------------------- how likely are two moments
 
-    def cost_between(self, first: Knot, second: Knot, spare_sec: float = 0.0) -> float | None:
+    def cost_between(
+        self, first: Knot, second: Knot, spare_sec: float = 0.0, *, may_be_late: bool = False
+    ) -> float | None:
         """Return how much speaks against two moments of the period being right together.
 
         Args:
             first: Earlier moment.
             second: Later moment.
-            spare_sec: Dead time after the first moment that no anchor marks.
+            spare_sec: Dead time between them that no anchor marks.
+            may_be_late: The second moment is certain enough to believe in a long delay before
+                it. Play that is too short for the clean time still rules it out.
 
         Returns:
             A cost on the scale of :data:`COST_SCALE`, or ``None`` if it cannot be.
         """
         cost = self._cost(first, second, self._has_join(first, second), spare_sec)
+        if cost is not None and may_be_late and self._drift(first, second) > 0:
+            return min(cost, _MAX_DELAY_COST)
         return None if cost is None or cost > _MAX_COST else cost
 
-    def cost_from_start(self, knot: Knot) -> float | None:
+    def cost_from_start(self, knot: Knot, spare_sec: float = 0.0) -> float | None:
         """Return how much the start of the period speaks against a moment."""
-        return self._edge_cost(self._first, knot, self._sees_start)
+        return self._edge_cost(self._first, knot, self._sees_start, spare_sec)
 
-    def cost_to_end(self, knot: Knot) -> float | None:
+    def cost_to_end(self, knot: Knot, spare_sec: float = 0.0) -> float | None:
         """Return how much the end of the period speaks against a moment."""
-        return self._edge_cost(knot, self._last, self._sees_end)
+        return self._edge_cost(knot, self._last, self._sees_end, spare_sec)
 
-    def _edge_cost(self, first: Knot, second: Knot, sees_edge: bool) -> float | None:
-        cost = self._cost(first, second, not sees_edge or self._has_join(first, second))
+    def stoppages_between(self, first: Knot | None, second: Knot | None) -> int:
+        """Count the known stoppages that begin between two moments, and not right at them.
+
+        Args:
+            first: Earlier moment; ``None`` for the start of the period.
+            second: Later moment; ``None`` for the end of the period.
+        """
+        earliest = -math.inf if first is None else first.video_sec + WHISTLE_WINDOW_SEC
+        latest = math.inf if second is None else second.video_sec - WHISTLE_WINDOW_SEC
+        return sum(earliest < stopped_sec < latest for stopped_sec, _ in self._clock.stoppages)
+
+    def _edge_cost(
+        self, first: Knot, second: Knot, sees_edge: bool, spare_sec: float
+    ) -> float | None:
+        may_miss_footage = not sees_edge or self._has_join(first, second)
+        cost = self._cost(first, second, may_miss_footage, spare_sec)
         return None if cost is None else min(cost, _MAX_EDGE_COST)
 
     def _cost(
@@ -124,14 +182,18 @@ class PeriodPace:
             and second.video_sec - first.video_sec < clean_sec - _CLOCK_ERROR_SEC
         ):
             return None
-        drift = self._active_between(first, second) - self.rate * clean_sec
+        drift = self._drift(first, second)
         if drift > 0:
             drift = max(0.0, drift - spare_sec)
-        tolerance = _BASE_TOLERANCE_SEC + _TOLERANCE_PER_CLEAN_SEC * clean_sec
-        cost = COST_SCALE * (drift / tolerance) ** 2
+        cost = COST_SCALE * (drift / _tolerance(clean_sec)) ** 2
         if drift < 0 and may_miss_footage:
             return min(cost / _GAP_COST_DIVISOR, _MAX_GAP_COST)
         return cost
+
+    def _drift(self, first: Knot, second: Knot) -> float:
+        """Return how much more play the video shows than the clean time explains."""
+        expected = self.rate * (second.clean_sec - first.clean_sec)
+        return self._active_between(first, second) - expected
 
     def _has_join(self, first: Knot, second: Knot) -> bool:
         return bool(self._span.joins_between(first.video_sec, second.video_sec))

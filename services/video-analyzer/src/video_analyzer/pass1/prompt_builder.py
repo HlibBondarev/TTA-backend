@@ -13,14 +13,16 @@ from video_analyzer.sport.events import EventDefinition
 from video_analyzer.sport.profile import PromptRuleBlock, SportProfile
 
 
-def _format_definition_line(definition: EventDefinition) -> str:
+def _format_definition_line(definition: EventDefinition, profile: SportProfile) -> str:
     penalty = (
         f" ({definition.penalty_duration_seconds}s)" if definition.penalty_duration_seconds else ""
     )
+    # The prompt times every shot at the ball release, which a save does not have (#285).
+    is_shot = definition.is_shot and not profile.is_shot_stop_event(definition.event_definition_id)
     return (
         f"- `{definition.prompt_code}` | name={definition.name} | short={definition.short_name} "
         f"| polarity={'POSITIVE' if definition.is_positive else 'NEGATIVE'} "
-        f"| isShot={str(definition.is_shot).lower()} | score={definition.score} "
+        f"| isShot={str(is_shot).lower()} | score={definition.score} "
         f"| foulImpact={definition.foul_impact}{penalty}"
     )
 
@@ -149,7 +151,9 @@ class Pass1PromptBuilder:
             Decimal(str(chunk.end_sec)) - Decimal(str(chunk.start_sec)),
         )
         chunk_duration_str = f"{chunk_duration:f}"
-        definitions_block = "\n".join(_format_definition_line(d) for d in context.event_catalog)
+        definitions_block = "\n".join(
+            _format_definition_line(d, context.profile) for d in context.event_catalog
+        )
 
         return (
             f"You are an expert {snapshot.sport.name} video and audio analyst.\n"

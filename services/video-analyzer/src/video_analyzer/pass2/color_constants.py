@@ -48,6 +48,12 @@ tracklet the detector called ``opponent`` to ``TRACKED`` is not: a single splash
 must not be enough, so that case needs at least this many tracked HSV observations.
 """
 
+UNRELIABLE_LABEL_COLOR: str = "white"
+"""Team color that a label alone does not prove: the detector calls most blue caps white."""
+
+MIN_HSV_OBSERVATIONS_TO_DOUBT_LABEL: int = 2
+"""Sampled observations without one cap in the opponent's color that make such a label doubtful."""
+
 MIN_ZONE_SIDE_PX: int = 4
 """Smallest head-zone side, in pixels, that is still sampled for color."""
 

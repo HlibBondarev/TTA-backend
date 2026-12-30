@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -12,14 +13,14 @@ import cv2
 import numpy as np
 from pydantic import Field
 
-from video_analyzer.media.ffmpeg_client import FFmpegClient, PixelRect
+from video_analyzer.media.ffmpeg_client import FFmpegCancelledError, FFmpegClient, PixelRect
 from video_analyzer.schemas.draft import CamelCaseModel
 from video_analyzer.studio.errors import (
     StudioCropError,
     StudioLoupeBusyError,
     StudioSourceMissingError,
 )
-from video_analyzer.studio.geometry import downscaled_size, native_crop_rect
+from video_analyzer.studio.geometry import downscaled_size, native_crop_rect, union_rect
 from video_analyzer.studio.project_models import StudioSegmentEntry, StudioSegmentMap
 
 CropImageFormat = Literal["jpeg", "png"]
@@ -65,8 +66,30 @@ class NativeCrop:
     crop_rect: PixelRect
 
 
+@dataclass(frozen=True, slots=True)
+class _NativeSpot:
+    """Region of a source frame."""
+
+    segment: StudioSegmentEntry
+    frame_sec: float
+    rect: PixelRect
+
+    @property
+    def seek_sec(self) -> float:
+        """Time to search from: FFmpeg returns the first frame at or after it.
+
+        Aiming half a frame early keeps the rounded time from skipping the wanted frame.
+        """
+        return max(0.0, self.frame_sec - 0.5 / self.segment.source_fps)
+
+    @property
+    def source_path(self) -> Path:
+        """File of the source clip."""
+        return Path(self.segment.source_path)
+
+
 class StudioLoupe:
-    """Extracts native crops with one short FFmpeg call each."""
+    """Extracts native crops with short FFmpeg calls."""
 
     def __init__(
         self,
@@ -105,62 +128,143 @@ class StudioLoupe:
         finally:
             self._places.release()
 
+    def crop_together(
+        self,
+        segment_map: StudioSegmentMap,
+        requests: Sequence[StudioCropRequest],
+        cancel_event: threading.Event | None = None,
+    ) -> list[np.ndarray]:
+        """Return the regions of several moments that are close together, with a single decoder.
+
+        The clip is decoded once, and the images are never encoded. Every image has the pixels
+        that :meth:`crop` would return without a loss.
+
+        Args:
+            segment_map: Tells which source clip a moment of the review video comes from.
+            requests: Regions of one source clip; their image format is ignored.
+            cancel_event: Stops FFmpeg.
+
+        Returns:
+            One BGR image per request, in the same order.
+
+        Raises:
+            FFmpegCancelledError: ``cancel_event`` was set.
+            StudioCropError: The moments belong to several clips, or a frame could not be decoded.
+            StudioError: See :meth:`crop`.
+        """
+        if not self._places.acquire(blocking=False):
+            raise StudioLoupeBusyError("Too many native crops at once; retry in a moment.")
+        try:
+            return self._crop_together(segment_map, requests, cancel_event)
+        finally:
+            self._places.release()
+
+    def _crop_together(
+        self,
+        segment_map: StudioSegmentMap,
+        requests: Sequence[StudioCropRequest],
+        cancel_event: threading.Event | None,
+    ) -> list[np.ndarray]:
+        spots = [_spot_of(segment_map, request) for request in requests]
+        if len({spot.segment.segment_index for spot in spots}) != 1:
+            raise StudioCropError("Native crops of one batch must come from one source clip.")
+        area = union_rect([spot.rect for spot in spots])
+        times_sec = sorted({spot.seek_sec for spot in spots})
+        images = self._decode_together(spots[0], times_sec, area, cancel_event)
+        if len(images) != len(times_sec):
+            raise StudioCropError(
+                f"'{spots[0].source_path.name}' has only {len(images)} of {len(times_sec)} frames."
+            )
+        frames = dict(zip(times_sec, images, strict=True))
+        return [
+            _cut_out(frames[spot.seek_sec], area, spot.rect, request.max_output_size)
+            for spot, request in zip(spots, requests, strict=True)
+        ]
+
+    def _decode_together(
+        self,
+        spot: _NativeSpot,
+        times_sec: Sequence[float],
+        area: PixelRect,
+        cancel_event: threading.Event | None,
+    ) -> list[np.ndarray]:
+        try:
+            with self._slots:
+                return self._ffmpeg.extract_cropped_frames(
+                    spot.source_path,
+                    times_sec,
+                    area,
+                    color_transfer=spot.segment.source_color_transfer,
+                    video_stream_index=spot.segment.source_video_stream_index,
+                    cancel_event=cancel_event,
+                )
+        except FFmpegCancelledError:
+            raise
+        except (RuntimeError, TimeoutError) as exc:
+            raise StudioCropError(f"The native frames could not be decoded: {exc}") from exc
+
     def _crop(self, segment_map: StudioSegmentMap, request: StudioCropRequest) -> NativeCrop:
-        segment, offset_sec = segment_map.resolve(_within_duration(request, segment_map))
-        source_path = Path(segment.source_path)
-        if not source_path.is_file():
-            raise StudioSourceMissingError(f"Source clip not found: {source_path}")
-        # The review video shows the frame that started last, not one between two frames.
-        review_frame = math.floor(offset_sec * segment_map.review_fps + _FRAME_EPSILON)
-        frame_sec = review_frame / segment_map.review_fps
-        rect = native_crop_rect(
-            (request.x, request.y, request.w, request.h),
-            segment.content_box_normalized,
-            segment.source_width,
-            segment.source_height,
-        )
-        image = self._extract(segment, frame_sec, rect, request.max_output_size)
+        spot = _spot_of(segment_map, request)
+        image = self._extract(spot, request.max_output_size)
         height, width = image.shape[:2]
         return NativeCrop(
             image=_encode(image, request.format, request.quality),
             media_type=f"image/{request.format}",
             width=width,
             height=height,
-            source_path=source_path,
-            source_offset_sec=frame_sec,
-            period_number=segment.period_number,
-            crop_rect=rect,
+            source_path=spot.source_path,
+            source_offset_sec=spot.frame_sec,
+            period_number=spot.segment.period_number,
+            crop_rect=spot.rect,
         )
 
-    def _extract(
-        self, segment: StudioSegmentEntry, frame_sec: float, rect: PixelRect, max_size: int
-    ) -> np.ndarray:
-        # FFmpeg returns the first frame at or after the seek time. Aiming half a frame early
-        # keeps the rounded seek time from skipping the wanted frame.
-        seek_sec = max(0.0, frame_sec - 0.5 / segment.source_fps)
-        for time_sec in (seek_sec, max(0.0, seek_sec - _LAST_FRAME_BACKOFF_SEC)):
-            image = self._decode(segment, time_sec, rect, max_size)
+    def _extract(self, spot: _NativeSpot, max_size: int) -> np.ndarray:
+        for time_sec in (spot.seek_sec, max(0.0, spot.seek_sec - _LAST_FRAME_BACKOFF_SEC)):
+            image = self._decode(spot, time_sec, max_size)
             if image is not None:
                 return image
-        raise StudioCropError(
-            f"'{Path(segment.source_path).name}' has no frame at {frame_sec:.3f} s."
-        )
+        raise StudioCropError(f"'{spot.source_path.name}' has no frame at {spot.frame_sec:.3f} s.")
 
-    def _decode(
-        self, segment: StudioSegmentEntry, time_sec: float, rect: PixelRect, max_size: int
-    ) -> np.ndarray | None:
+    def _decode(self, spot: _NativeSpot, time_sec: float, max_size: int) -> np.ndarray | None:
         try:
             with self._slots:
                 return self._ffmpeg.extract_cropped_frame_at(
-                    Path(segment.source_path),
+                    spot.source_path,
                     time_sec,
-                    rect,
-                    downscaled_size(rect[2], rect[3], max_size),
-                    color_transfer=segment.source_color_transfer,
-                    video_stream_index=segment.source_video_stream_index,
+                    spot.rect,
+                    downscaled_size(spot.rect[2], spot.rect[3], max_size),
+                    color_transfer=spot.segment.source_color_transfer,
+                    video_stream_index=spot.segment.source_video_stream_index,
                 )
         except (RuntimeError, TimeoutError) as exc:
             raise StudioCropError(f"The native frame could not be decoded: {exc}") from exc
+
+
+def _spot_of(segment_map: StudioSegmentMap, request: StudioCropRequest) -> _NativeSpot:
+    """Return the region of the source frame that the review video shows."""
+    segment, offset_sec = segment_map.resolve(_within_duration(request, segment_map))
+    source_path = Path(segment.source_path)
+    if not source_path.is_file():
+        raise StudioSourceMissingError(f"Source clip not found: {source_path}")
+    # The review video shows the frame that started last, not one between two frames.
+    review_frame = math.floor(offset_sec * segment_map.review_fps + _FRAME_EPSILON)
+    rect = native_crop_rect(
+        (request.x, request.y, request.w, request.h),
+        segment.content_box_normalized,
+        segment.source_width,
+        segment.source_height,
+    )
+    return _NativeSpot(segment, review_frame / segment_map.review_fps, rect)
+
+
+def _cut_out(image: np.ndarray, area: PixelRect, rect: PixelRect, max_size: int) -> np.ndarray:
+    """Return a region of a source frame, of which ``image`` shows only ``area``."""
+    left, top = rect[0] - area[0], rect[1] - area[1]
+    region = image[top : top + rect[3], left : left + rect[2]]
+    size = downscaled_size(rect[2], rect[3], max_size)
+    if size is None:
+        return region.copy()
+    return cv2.resize(region, size, interpolation=cv2.INTER_AREA)
 
 
 def _within_duration(request: StudioCropRequest, segment_map: StudioSegmentMap) -> float:

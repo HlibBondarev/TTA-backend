@@ -7,7 +7,7 @@ import os
 import shutil
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,10 +26,12 @@ from video_analyzer.studio.project_files import (
     ANALYSIS_CROPS_DIRNAME,
     ANALYSIS_TMP_DIRNAME,
     DRAFT_FILENAME,
+    PASS1_CACHE_DIRNAME,
     PROJECT_FILENAME,
     REVIEW_VIDEO_FILENAME,
     STITCH_TMP_DIRNAME,
     evidence_name,
+    is_own_cache_name,
     is_own_crops_name,
     is_own_name,
     is_unique_review_name,
@@ -52,6 +54,11 @@ INTERRUPTED_ANALYSIS_MESSAGE = (
     "Analysis was interrupted by a service restart; start analysis again."
 )
 _DELETED_DIR_PREFIX = ".deleted-"
+# Folders of the service in which somebody may have put other files, and how to tell them apart.
+_SHARED_FOLDERS: tuple[tuple[str, Callable[[str], bool]], ...] = (
+    (ANALYSIS_CROPS_DIRNAME, is_own_crops_name),
+    (PASS1_CACHE_DIRNAME, is_own_cache_name),
+)
 # On Windows an antivirus or indexer can hold a file for a moment and block its replacement.
 _REPLACE_ATTEMPTS = 10
 _REPLACE_RETRY_SEC = 0.05
@@ -193,6 +200,34 @@ class StudioProjectStore:
                     new_video.unlink()
                 raise
             self._tidy_review(project)
+            # Its answers are about the old video.
+            self.drop_pass1_cache(project_id)
+
+    def drop_pass1_cache(self, project_id: UUID, keep: Collection[str] = ()) -> None:
+        """Delete stored Pass 1 answers that no analysis needs any more.
+
+        A foreign file or a source clip in the folder is never touched. This is only housekeeping:
+        problems are logged, and the next analysis tries again.
+
+        Args:
+            project_id: Project that the answers belong to.
+            keep: Names of answers that are still needed; without any, the folder goes as well.
+        """
+        try:
+            folder = self.own_path(project_id, PASS1_CACHE_DIRNAME)
+            if not folder.is_dir():
+                return
+            project = self.get(project_id)
+            for entry in sorted(folder.iterdir()):
+                is_unused = is_own_cache_name(entry.name) and entry.name not in keep
+                if is_unused and not is_source_clip(project, entry):
+                    entry.unlink()
+            if not keep and next(folder.iterdir(), None) is None:
+                folder.rmdir()
+        except (OSError, StudioError) as exc:
+            logger.warning(
+                "Old Pass 1 answers of Studio project %s are still there: %s", project_id, exc
+            )
 
     def review_video(self, project: StudioProject) -> Path | None:
         """Return the file of the review video, or ``None`` when the project has none.
@@ -505,10 +540,11 @@ def _source_clips_in(folder: Path, project: StudioProject) -> list[Path]:
 def _unknown_files(directory: Path) -> Iterator[Path]:
     """Yield the entries of a project folder that the service did not create."""
     yield from (entry for entry in directory.iterdir() if not is_own_name(entry.name))
-    crops = directory / ANALYSIS_CROPS_DIRNAME
-    # Deleting a link removes only the link, so nothing behind it needs protection.
-    if crops.is_dir() and crops.resolve() == crops:
-        yield from (entry for entry in crops.iterdir() if not is_own_crops_name(entry.name))
+    for folder_name, is_own in _SHARED_FOLDERS:
+        folder = directory / folder_name
+        # Deleting a link removes only the link, so nothing behind it needs protection.
+        if folder.is_dir() and folder.resolve() == folder:
+            yield from (entry for entry in folder.iterdir() if not is_own(entry.name))
 
 
 def _require_only_own_files(directory: Path, project: StudioProject | None) -> None:

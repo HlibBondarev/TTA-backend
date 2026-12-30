@@ -7,6 +7,7 @@ would silently round them, so the stored boxes would no longer match the picture
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 
 from video_analyzer.media.ffmpeg_client import MIN_FRAME_SIZE, PixelRect
 from video_analyzer.studio.project_models import NormalizedBox
@@ -74,6 +75,15 @@ def native_crop_rect(
     left, crop_width = _native_span(x, width, (x0, x1), source_width)
     top, crop_height = _native_span(y, height, (y0, y1), source_height)
     return left, top, crop_width, crop_height
+
+
+def union_rect(rects: Sequence[PixelRect]) -> PixelRect:
+    """Return the smallest rectangle that covers all others; even ones give an even one."""
+    left = min(x for x, _, _, _ in rects)
+    top = min(y for _, y, _, _ in rects)
+    right = max(x + width for x, _, width, _ in rects)
+    bottom = max(y + height for _, y, _, height in rects)
+    return left, top, right - left, bottom - top
 
 
 def _native_span(

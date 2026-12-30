@@ -13,6 +13,7 @@ REVIEW_VIDEO_FILENAME = f"{_REVIEW_VIDEO_STEM}.mp4"
 STITCH_TMP_DIRNAME = "_stitch_tmp"
 ANALYSIS_TMP_DIRNAME = "_analysis_tmp"
 ANALYSIS_CROPS_DIRNAME = "analysis_crops"
+PASS1_CACHE_DIRNAME = "_pass1_cache"
 _EVIDENCE_STEM = "analysis_evidence"
 
 _OWN_NAMES = frozenset(
@@ -23,6 +24,7 @@ _OWN_NAMES = frozenset(
         STITCH_TMP_DIRNAME,
         ANALYSIS_TMP_DIRNAME,
         ANALYSIS_CROPS_DIRNAME,
+        PASS1_CACHE_DIRNAME,
     }
 )
 _UNIQUE_PART = "[0-9a-f]{32}"
@@ -32,6 +34,10 @@ _TEMP_PROJECT_FILE_PATTERN = re.compile(
 )
 _EVIDENCE_PATTERN = re.compile(rf"{_EVIDENCE_STEM}\.{_UUID_PART}\.r[1-9][0-9]*\.json")
 _TEMP_EVIDENCE_PATTERN = re.compile(rf"\.{_EVIDENCE_STEM}\.json\.{_UNIQUE_PART}\.tmp")
+_FINGERPRINT_CHARS = 32
+_FINGERPRINT_PART = f"[0-9a-f]{{{_FINGERPRINT_CHARS}}}"
+_CACHED_CHUNK_PATTERN = re.compile(rf"{_FINGERPRINT_PART}\.[0-9]{{4,}}\.json")
+_TEMP_CACHED_CHUNK_PATTERN = re.compile(rf"\.{_FINGERPRINT_PART}\.json\.{_UNIQUE_PART}\.tmp")
 _CROP_SHEET_PATTERN = re.compile(rf"{_UUID_PART}(?:_retry)?\.jpg")
 # The name of a new review video until it has replaced the old one.
 _UNIQUE_REVIEW_PATTERN = re.compile(rf"{_REVIEW_VIDEO_STEM}\.{_UNIQUE_PART}\.mp4")
@@ -66,6 +72,16 @@ def evidence_name(draft_id: UUID, revision: int) -> str:
     return f"{_EVIDENCE_STEM}.{UUID(str(draft_id))}.r{revision:d}.json"
 
 
+def cached_chunk_name(fingerprint: str, chunk_index: int) -> str:
+    """Return the name of the stored Pass 1 answer for a chunk.
+
+    Args:
+        fingerprint: Hex digest of everything that all answers of one analysis depend on.
+        chunk_index: Number of the chunk.
+    """
+    return f"{fingerprint[:_FINGERPRINT_CHARS]}.{chunk_index:04d}.json"
+
+
 def is_own_name(name: str) -> bool:
     """Return whether the service creates files or folders of this name in a project folder."""
     return (
@@ -86,4 +102,12 @@ def is_own_crops_name(name: str) -> bool:
         is_crop_sheet_name(name)
         or _EVIDENCE_PATTERN.fullmatch(name) is not None
         or _TEMP_EVIDENCE_PATTERN.fullmatch(name) is not None
+    )
+
+
+def is_own_cache_name(name: str) -> bool:
+    """Return whether the service creates files of this name in the Pass 1 cache folder."""
+    return (
+        _CACHED_CHUNK_PATTERN.fullmatch(name) is not None
+        or _TEMP_CACHED_CHUNK_PATTERN.fullmatch(name) is not None
     )

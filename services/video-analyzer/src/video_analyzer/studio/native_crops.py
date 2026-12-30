@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import cv2
 import numpy as np
@@ -75,7 +75,7 @@ class NativeCropSelector(CropSelector):
         geometry = selection_context.geometry if selection_context else DEFAULT_CAP_ZONE_GEOMETRY
         boxes = _relative_boxes(tracklet, frames, geometry)
         try:
-            crops = [self._cut(crop, boxes[crop.frame_index]) for crop in selected.crops]
+            crops = self._cut_all(selected.crops, boxes)
         except StudioError as exc:
             logger.warning("The cap crops come from the review video: %s", exc)
             return selected
@@ -97,31 +97,49 @@ class NativeCropSelector(CropSelector):
         end_sec = self._segment_map.total_duration_sec
         return self._segment_map.resolve(min(video_time_sec, end_sec))[0]
 
-    def _cut(self, crop: CropCandidate, box: BBox) -> CropCandidate:
+    def _cut_all(
+        self, crops: Sequence[CropCandidate], boxes: Mapping[int, BBox]
+    ) -> list[CropCandidate]:
+        """Cut all crops with one decoder, or one after the other if that does not work."""
         check_cancelled(self._cancel_event)
+        requests = [self._request_of(crop, boxes[crop.frame_index]) for crop in crops]
+        try:
+            images = self._loupe.crop_together(self._segment_map, requests, self._cancel_event)
+        except StudioError as exc:
+            logger.info("The native crops are cut one by one: %s", exc)
+            images = [
+                self._cut(crop, request) for crop, request in zip(crops, requests, strict=True)
+            ]
+        return [
+            CropCandidate(
+                frame_index=crop.frame_index,
+                video_time_sec=crop.video_time_sec,
+                crop_bgr=image,
+                sharpness_score=crop.sharpness_score,
+                cap_ambiguous=crop.cap_ambiguous,
+            )
+            for crop, image in zip(crops, images, strict=True)
+        ]
+
+    def _request_of(self, crop: CropCandidate, box: BBox) -> StudioCropRequest:
         x0, y0, x1, y1 = box
-        native = self._loupe.crop(
-            self._segment_map,
-            StudioCropRequest(
-                video_time_sec=min(crop.video_time_sec, self._segment_map.total_duration_sec),
-                x=x0,
-                y=y0,
-                w=x1 - x0,
-                h=y1 - y0,
-                max_output_size=_MAX_CROP_SIZE_PX,
-                format="png",
-            ),
+        return StudioCropRequest(
+            video_time_sec=min(crop.video_time_sec, self._segment_map.total_duration_sec),
+            x=x0,
+            y=y0,
+            w=x1 - x0,
+            h=y1 - y0,
+            max_output_size=_MAX_CROP_SIZE_PX,
+            format="png",
         )
+
+    def _cut(self, crop: CropCandidate, request: StudioCropRequest) -> np.ndarray:
+        check_cancelled(self._cancel_event)
+        native = self._loupe.crop(self._segment_map, request)
         image = cv2.imdecode(np.frombuffer(native.image, dtype=np.uint8), cv2.IMREAD_COLOR)
         if image is None:
             raise StudioCropError(f"The native crop at {crop.video_time_sec:.3f} s is damaged.")
-        return CropCandidate(
-            frame_index=crop.frame_index,
-            video_time_sec=crop.video_time_sec,
-            crop_bgr=image,
-            sharpness_score=crop.sharpness_score,
-            cap_ambiguous=crop.cap_ambiguous,
-        )
+        return image
 
 
 def _relative_boxes(
