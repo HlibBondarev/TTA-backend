@@ -15,6 +15,9 @@ event time, so an anchored time cannot flip it. A vote split between both teams 
 With a :class:`~video_analyzer.sport.profile.CapColorVoteSpec` (#208), glare and local water
 pixels are masked before the HSV shares are computed, and label votes that contradict strong HSV
 evidence are down-weighted: the detector calls most blue caps white.
+
+For the same reason a label alone does not exclude a player once the cap color was sampled and
+speaks against it (#285): see :meth:`_VoteTally.is_exclusion_doubtful`.
 """
 
 from __future__ import annotations
@@ -37,6 +40,7 @@ from video_analyzer.pass2.color_constants import (
     HSV_VOTE_WEIGHT,
     LABEL_VOTE_WEIGHT,
     MIN_COLOR_PIXEL_SHARE,
+    MIN_HSV_OBSERVATIONS_TO_DOUBT_LABEL,
     MIN_HSV_VOTES_TO_OVERRIDE_OPPONENT_LABEL,
     MIN_MIXED_VOTE_OBSERVATIONS,
     MIN_ZONE_SIDE_PX,
@@ -45,6 +49,7 @@ from video_analyzer.pass2.color_constants import (
     TEAM_VOTE_MIXED_MAX_SHARE,
     TEAM_VOTE_MIXED_MIN_SHARE,
     TRACKED_CONFIRM_SHARE,
+    UNRELIABLE_LABEL_COLOR,
     canonical_color,
     colors_in_text,
     normalize_color_name,
@@ -329,6 +334,27 @@ class _VoteTally:
             and self.hsv_votes[TeamClass.TRACKED] < MIN_HSV_VOTES_TO_OVERRIDE_OPPONENT_LABEL
         )
 
+    def is_exclusion_doubtful(self, opponent_color: str | None) -> bool:
+        """Tell whether only labels call the player an opponent, against the sampled cap color.
+
+        An excluded player is lost for good, while an unknown one is still judged by position,
+        ball and the cap reading. So labels do not exclude a player (#285) if
+
+        * some observation shows a cap of the tracked team and none shows one of the opponent, or
+        * the opponent wears the color that the detector also gives to other caps, and several
+          sampled observations show no such cap.
+
+        Without frames nothing was sampled, and the labels alone decide.
+        """
+        if self.hsv_observations == 0 or self.hsv_votes[TeamClass.OPPONENT] > 0:
+            return False
+        if self.hsv_votes[TeamClass.TRACKED] > 0:
+            return True
+        return (
+            canonical_color(opponent_color) == UNRELIABLE_LABEL_COLOR
+            and self.hsv_observations >= MIN_HSV_OBSERVATIONS_TO_DOUBT_LABEL
+        )
+
     def class_weight(self, team_class: TeamClass) -> float:
         label_factor = self.down_weight_factor if team_class is self.down_weighted_label else 1.0
         return (
@@ -471,7 +497,7 @@ class TeamClassifier:
                 self._add_frame_hsv_votes(
                     frames_by_index.get(frame_index), by_frame[frame_index], palette, spec
                 )
-        return {track_id: self._resolve(tally, spec.vote) for track_id, tally in tallies.items()}
+        return {track_id: self._resolve(tally, spec) for track_id, tally in tallies.items()}
 
     def _add_frame_hsv_votes(
         self,
@@ -534,7 +560,8 @@ class TeamClassifier:
             team_class = TeamClass.GOALKEEPER
         return _HsvVote(team_class, panel_flag or team_class is TeamClass.GOALKEEPER, masked)
 
-    def _resolve(self, tally: _VoteTally, vote: CapColorVoteSpec | None = None) -> TeamEvidence:
+    def _resolve(self, tally: _VoteTally, spec: TeamClassificationSpec) -> TeamEvidence:
+        vote = spec.vote
         tally.down_weighted_label = tally.contradicted_label(vote)
         if vote is not None and tally.down_weighted_label is not None:
             tally.down_weight_factor = vote.contradicting_label_weight
@@ -543,7 +570,11 @@ class TeamClassifier:
         tracked_share = tally.class_weight(TeamClass.TRACKED) / team_total if team_total else 0.0
         goalkeeper_evidence = tally.goalkeeper_ratio >= self._tracked_share
         team_class, confidence = self._pick_class(
-            opponent_share, tracked_share, goalkeeper_evidence, tally.tracked_promotion_blocked
+            opponent_share,
+            tracked_share,
+            goalkeeper_evidence,
+            tracked_promotion_blocked=tally.tracked_promotion_blocked,
+            exclusion_doubtful=tally.is_exclusion_doubtful(spec.opponent_color),
         )
         return TeamEvidence(
             team_class=team_class,
@@ -564,7 +595,9 @@ class TeamClassifier:
         opponent_share: float,
         tracked_share: float,
         goalkeeper_evidence: bool,
+        *,
         tracked_promotion_blocked: bool = False,
+        exclusion_doubtful: bool = False,
     ) -> tuple[TeamClass, float]:
         """Resolve the class from team identity, with goalkeeper role as a separate signal.
 
@@ -580,8 +613,9 @@ class TeamClassifier:
 
         ``tracked_promotion_blocked`` keeps a tracklet the detector explicitly called
         ``opponent`` at ``UNKNOWN`` unless several HSV observations say tracked.
+        ``exclusion_doubtful`` keeps it there too when no sampled cap confirms these labels.
         """
-        if opponent_share >= self._opponent_share:
+        if opponent_share >= self._opponent_share and not exclusion_doubtful:
             return TeamClass.OPPONENT, opponent_share
         if tracked_share >= self._tracked_share and not tracked_promotion_blocked:
             team_class = TeamClass.GOALKEEPER if goalkeeper_evidence else TeamClass.TRACKED

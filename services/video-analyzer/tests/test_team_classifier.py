@@ -556,14 +556,16 @@ def test_one_hsv_tracked_frame_next_to_an_opponent_label_on_other_frames_stays_u
     assert evidence.tracked_share == pytest.approx(0.65)
 
 
-def test_many_opponent_labels_with_one_tracked_hsv_frame_remain_opponent() -> None:
+def test_many_opponent_labels_with_one_tracked_hsv_frame_are_unknown() -> None:
     labels = ["Blue team"] * 3
     frames = {0: _frame(0, WHITE), 1: _frame(1, None), 2: _frame(2, None)}
     tracklet = Tracklet(1, [_observation(i, label) for i, label in enumerate(labels)])
 
     evidence = TeamClassifier().classify(tracklet, frames, _spec())
 
-    assert evidence.team_class is TeamClass.OPPONENT
+    # Until #285 the labels excluded this player, although no cap of the opponent was seen.
+    assert evidence.opponent_share >= OPPONENT_EXCLUSION_SHARE
+    assert evidence.team_class is TeamClass.UNKNOWN
 
 
 def test_guard_does_not_apply_when_the_detector_also_voted_tracked() -> None:
@@ -672,3 +674,64 @@ def test_colors_in_text_resolves_aliases_and_ignores_other_words() -> None:
     assert colors_in_text("White Goalkeeper, red cap") == {"white", "red"}
     assert colors_in_text("Referee") == frozenset()
     assert colors_in_text(None) == frozenset()
+
+
+# --------------------------- blue caps that the detector calls white, seen by the guest (#285)
+
+
+def _guest_spec(**overrides) -> TeamClassificationSpec:
+    """The guest team is tracked: blue caps against white ones."""
+    return _spec(tracked_color="blue", opponent_color="white", **overrides)
+
+
+def _classify_sampled(caps, spec=None, labels=None) -> TeamEvidence:
+    """Classify a tracklet that the detector calls white; ``None`` is a frame without a cap."""
+    frames = {i: _frame(i, color) for i, color in enumerate(caps)}
+    labels = labels or ["White team"] * len(caps)
+    return TeamClassifier().classify(_tracklet(labels), frames, spec or _guest_spec())
+
+
+@pytest.mark.parametrize(
+    ("caps", "expected"),
+    [
+        pytest.param([BLUE, None, None, None], TeamClass.UNKNOWN, id="one blue cap"),
+        pytest.param([BLUE, BLUE, None, None], TeamClass.TRACKED, id="two blue caps"),
+        pytest.param([None, None], TeamClass.UNKNOWN, id="no cap color at all"),
+        pytest.param([None], TeamClass.OPPONENT, id="a single sample proves nothing"),
+        pytest.param([WHITE, None, None], TeamClass.OPPONENT, id="one white cap"),
+        pytest.param([BLUE, WHITE, WHITE, WHITE], TeamClass.OPPONENT, id="mostly white caps"),
+    ],
+)
+def test_a_blue_cap_that_the_detector_calls_white_is_not_excluded(caps, expected) -> None:
+    evidence = _classify_sampled(caps, _guest_spec(vote=WaterPoloProfile().cap_color_vote_spec))
+
+    assert evidence.team_class is expected
+    assert evidence.label_votes == {"opponent": len(caps)}
+
+
+@pytest.mark.parametrize("opponent", ["white", "White", "WHITE"])
+def test_labels_alone_still_exclude_a_white_opponent_without_frames(opponent) -> None:
+    spec = _spec(tracked_color="blue", opponent_color=opponent)
+
+    evidence = TeamClassifier().classify(_tracklet(["White team"] * 4), None, spec)
+
+    assert evidence.team_class is TeamClass.OPPONENT
+
+
+def test_frames_that_were_not_extracted_do_not_make_a_label_doubtful() -> None:
+    evidence = TeamClassifier().classify(_tracklet(["White team"] * 3), {}, _guest_spec())
+
+    assert evidence.team_class is TeamClass.OPPONENT
+
+
+def test_a_blue_label_still_excludes_a_player_whose_cap_was_not_seen() -> None:
+    evidence = _classify_sampled([None] * 3, _spec(), ["Blue team"] * 3)
+
+    assert evidence.team_class is TeamClass.OPPONENT
+
+
+def test_a_real_white_opponent_in_every_frame_stays_excluded_for_the_guest() -> None:
+    evidence = _classify_sampled([WHITE] * 4)
+
+    assert evidence.team_class is TeamClass.OPPONENT
+    assert evidence.confidence == pytest.approx(1.0)
