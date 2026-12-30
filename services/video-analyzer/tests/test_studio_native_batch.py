@@ -114,33 +114,37 @@ def test_an_incomplete_batch_is_a_crop_error(
 ) -> None:
     ffmpeg: Any = FakeFFmpeg()
     ffmpeg.batch_result = result
+    loupe, requests = StudioLoupe(ffmpeg), [_request(4.0), _request(5.0)]
 
     with pytest.raises(StudioCropError, match=message):
-        StudioLoupe(ffmpeg).crop_together(segment_map, [_request(4.0), _request(5.0)])
+        loupe.crop_together(segment_map, requests)
 
 
 def test_a_batch_has_to_stay_in_one_clip(segment_map: StudioSegmentMap) -> None:
     ffmpeg: Any = FakeFFmpeg()
+    loupe, requests = StudioLoupe(ffmpeg), [_request(9.0), _request(11.0)]
 
     with pytest.raises(StudioCropError, match="one source clip"):
-        StudioLoupe(ffmpeg).crop_together(segment_map, [_request(9.0), _request(11.0)])
+        loupe.crop_together(segment_map, requests)
     assert ffmpeg.batches == []
 
 
 def test_a_batch_needs_its_source_clip(segment_map: StudioSegmentMap) -> None:
     ffmpeg: Any = FakeFFmpeg()
+    loupe, requests = StudioLoupe(ffmpeg), [_request(4.0)]
     Path(segment_map.segments[0].source_path).unlink()
 
     with pytest.raises(StudioSourceMissingError):
-        StudioLoupe(ffmpeg).crop_together(segment_map, [_request(4.0)])
+        loupe.crop_together(segment_map, requests)
 
 
 def test_a_cancelled_batch_is_no_crop_error(segment_map: StudioSegmentMap) -> None:
     ffmpeg: Any = FakeFFmpeg()
     ffmpeg.batch_result = FFmpegCancelledError("cancelled")
+    loupe, requests = StudioLoupe(ffmpeg), [_request(4.0)]
 
     with pytest.raises(FFmpegCancelledError):
-        StudioLoupe(ffmpeg).crop_together(segment_map, [_request(4.0)])
+        loupe.crop_together(segment_map, requests)
 
 
 def test_a_batch_takes_one_slot_and_gives_it_back(segment_map: StudioSegmentMap) -> None:

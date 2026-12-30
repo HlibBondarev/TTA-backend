@@ -445,18 +445,20 @@ def test_a_spent_budget_ends_the_search_at_once(tmp_path: Path) -> None:
 def test_a_cancelled_analysis_does_not_go_on(tmp_path: Path) -> None:
     look = Look(tmp_path, _found(300.0))
     look.cancel_event.set()
+    rows = _rows(_exclusion("5:00", 300.0))
 
     with pytest.raises(FFmpegCancelledError):
-        look.at(_rows(_exclusion("5:00", 300.0)))
+        look.at(rows)
     assert look.locator.prompts == []
 
 
 def test_a_cancelled_cut_is_no_failure(tmp_path: Path) -> None:
     look = Look(tmp_path, _found(300.0))
     look.ffmpeg.error = FFmpegCancelledError("cancelled")
+    rows = _rows(_exclusion("5:00", 300.0))
 
     with pytest.raises(FFmpegCancelledError):
-        look.at(_rows(_exclusion("5:00", 300.0)))
+        look.at(rows)
 
 
 # --------------------------------------------------------------------- Gemini

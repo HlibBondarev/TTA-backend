@@ -135,6 +135,8 @@ _REVIEW_AUDIO_FILTER = "aresample=async=1:first_pts=0"
 _REVIEW_AUDIO_MARGIN_SEC: float = 1.0
 _REVIEW_SILENCE_SOURCE = f"anullsrc=channel_layout=mono:sample_rate={REVIEW_AUDIO_SAMPLE_RATE}"
 
+# Ends the output after this many video frames.
+_FRAME_COUNT_OPTION: str = "-frames:v"
 # Writes decoded frames as uncompressed BGR pixels to the standard output.
 _RAW_BGR_OUTPUT_ARGS: tuple[str, ...] = ("-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1")
 # Chroma-subsampled video stores colors for blocks of 2x2 pixels.
@@ -1608,7 +1610,7 @@ class FFmpegClient:
             raise ValueError("frame_width and frame_height must be at least 2 pixels.")
         cmd = [self._ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin"]
         cmd += ["-ss", f"{max(0.0, time_sec):.3f}", "-i", str(video_path)]
-        cmd += [*self._video_map_args(video_stream_index), "-an", "-sn", "-frames:v", "1"]
+        cmd += [*self._video_map_args(video_stream_index), "-an", "-sn", _FRAME_COUNT_OPTION, "1"]
         cmd += _RAW_BGR_OUTPUT_ARGS
         return self._read_single_frame(
             cmd,
@@ -1658,7 +1660,7 @@ class FFmpegClient:
             filters.append(HDR_TO_SDR_FILTER)
         cmd = [self._ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin"]
         cmd += ["-ss", f"{max(0.0, time_sec):.3f}", "-i", str(video_path)]
-        cmd += [*self._video_map_args(video_stream_index), "-an", "-sn", "-frames:v", "1"]
+        cmd += [*self._video_map_args(video_stream_index), "-an", "-sn", _FRAME_COUNT_OPTION, "1"]
         cmd += ["-vf", ",".join(filters), *_RAW_BGR_OUTPUT_ARGS]
         return self._read_single_frame(
             cmd,
@@ -1715,7 +1717,7 @@ class FFmpegClient:
         cmd += ["-t", f"{times_sec[-1] - start_sec + _BATCH_TAIL_SEC:.3f}", "-i", str(video_path)]
         cmd += [*self._video_map_args(video_stream_index), "-an", "-sn"]
         # The frames are far apart; FFmpeg would fill the gaps with copies.
-        cmd += ["-fps_mode", "passthrough", "-frames:v", str(len(times_sec))]
+        cmd += ["-fps_mode", "passthrough", _FRAME_COUNT_OPTION, str(len(times_sec))]
         cmd += ["-vf", ",".join(filters), *_RAW_BGR_OUTPUT_ARGS]
         images: list[np.ndarray] = []
         with _RawFrameStream(

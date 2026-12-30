@@ -270,10 +270,9 @@ def test_a_steal_and_its_turnover_share_their_place(knows_steal: bool) -> None:
 
     entries = _seen(turnover, steal)
 
-    places = {(40.0, 20.0, None, None), (60.0, 80.0, None, None)}
     known, other = (wp.STEAL, wp.TURNOVER) if knows_steal else (wp.TURNOVER, wp.STEAL)
     assert _coordinates(only(entries, known)) == (40.0, 20.0, None, None)
-    assert {_coordinates(only(entries, known)), _coordinates(only(entries, other))} == places
+    assert _coordinates(only(entries, other)) == (60.0, 80.0, None, None)
 
 
 @pytest.mark.parametrize(("color", "time_sec"), [("white", 100.5), ("blue", 103.0)])

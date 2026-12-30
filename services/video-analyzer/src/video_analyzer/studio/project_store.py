@@ -218,7 +218,7 @@ class StudioProjectStore:
             if not folder.is_dir():
                 return
             project = self.get(project_id)
-            for entry in list(folder.iterdir()):
+            for entry in sorted(folder.iterdir()):
                 is_unused = is_own_cache_name(entry.name) and entry.name not in keep
                 if is_unused and not is_source_clip(project, entry):
                     entry.unlink()
