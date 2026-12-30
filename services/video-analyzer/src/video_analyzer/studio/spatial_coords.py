@@ -6,14 +6,20 @@ The contract is in ``README.md``, Section 8.1, and in ``docs/match-studio-roadma
   line (0) to the attacked one (100), ``y`` from the left (0) to the right (100) when facing it. The
   teams attack in opposite directions, so for the other one it is ``(100 - x, 100 - y)``.
 * A place on the shot map is told from the view of the field, so it is the same for both teams.
+
+Which events of the two teams share their place is data: the event definition pairs of the match
+snapshot tell it for every sport.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Iterator, Sequence
+from collections import defaultdict
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import combinations
 
+from video_analyzer.schemas.request import EventDefinitionPairSnapshot
 from video_analyzer.sport import water_polo_ids as wp
 from video_analyzer.sport.events import EventDefinition
 from video_analyzer.sport.ids import EventDefinitionId
@@ -37,24 +43,8 @@ _CROSSBAR_HEIGHT = 90.0
 # A ball that misses the goal by more than this many goals was not measured but made up.
 _MAX_GOALS_AWAY = 5.0
 
-_GOAL_PAIR = frozenset({wp.GOAL, wp.GOAL_CONCEDED})
-_SAVED_SHOT_PAIR = frozenset({wp.SHOT_ON_GOAL, wp.SAVE})
-_SAVED_PENALTY_PAIR = frozenset({wp.PENALTY_MISSED, wp.SAVE})
-# Both players are at the same place. A field block is not among them: the blocking player may be
-# far from the shooter.
-_ONE_PLACE_PAIRS = frozenset(
-    {
-        _GOAL_PAIR,
-        _SAVED_SHOT_PAIR,
-        _SAVED_PENALTY_PAIR,
-        frozenset({wp.PENALTY_COMMITTED, wp.PENALTY_EARNED}),
-        frozenset({wp.EXCLUSION, wp.EXCLUSION_EARNED}),
-        frozenset({wp.SPRINT_WON, wp.SPRINT_LOST}),
-    }
-)
-_ONE_SHOT_PAIRS = frozenset({_GOAL_PAIR, _SAVED_SHOT_PAIR, _SAVED_PENALTY_PAIR})
 _SPRINTS = frozenset({wp.SPRINT_WON, wp.SPRINT_LOST})
-# A steal and the turnover that it caused are two reports of one moment.
+# Two reports of one moment, such as a steal and the turnover that it caused, are this close.
 _ONE_MOMENT_SEC = 2.0
 
 
@@ -127,16 +117,21 @@ def on_shot_map(target_x: float, target_y: float) -> Point:
 class EventPlacer:
     """Tells where the events of one action happened, for the team that did it and the other."""
 
-    def __init__(self, field_length_m: float) -> None:
-        """Prepare for a pool.
+    def __init__(self, field_length_m: float, pairs: Iterable[EventDefinitionPairSnapshot]) -> None:
+        """Prepare for a match.
 
         Args:
             field_length_m: Length of the field in meters.
+            pairs: Event definition pairs of the match snapshot.
         """
         has_room = math.isfinite(field_length_m) and field_length_m > PENALTY_DISTANCE_M
         length_m = field_length_m if has_room else _STANDARD_FIELD_LENGTH_M
         shooter_x = (length_m - PENALTY_DISTANCE_M) / length_m * _MAX_PERCENT
         self._penalty_spot = _rounded(shooter_x, _CENTER[1])
+        self._pairs = {
+            frozenset({pair.first_event_definition_id, pair.second_event_definition_id}): pair
+            for pair in pairs
+        }
 
     def acting(
         self, definition_id: EventDefinitionId, seen: EventPlace, *, is_penalty_throw: bool = False
@@ -155,22 +150,23 @@ class EventPlacer:
             location = self._penalty_spot
         return EventPlace(location, seen.shot_location)
 
-    @staticmethod
     def reacting(
-        acting_id: EventDefinitionId, other_id: EventDefinitionId, place: EventPlace
+        self, acting_id: EventDefinitionId, other_id: EventDefinitionId, place: EventPlace
     ) -> EventPlace:
-        """Return the place for the other team, if both events happen at the same one.
+        """Return the place for the other team, as far as the pair of both events shares it.
 
         Args:
             acting_id: Event of the team that acted.
             other_id: Event of the other team.
             place: Place for the team that acted.
         """
-        pair = frozenset({acting_id, other_id})
+        pair = self._pairs.get(frozenset({acting_id, other_id}))
+        if pair is None:
+            return NO_PLACE
         mirrored = place.for_other_team()
         return EventPlace(
-            location=mirrored.location if pair in _ONE_PLACE_PAIRS else None,
-            shot_location=mirrored.shot_location if pair in _ONE_SHOT_PAIRS else None,
+            location=mirrored.location if pair.sync_field_mirrored else None,
+            shot_location=mirrored.shot_location if pair.sync_shot_location else None,
         )
 
 
@@ -187,30 +183,64 @@ def coordinates_of(definition: EventDefinition, place: EventPlace) -> dict[str, 
     }
 
 
-def share_turnover_places(events: Sequence[StudioDraftEvent]) -> None:
-    """Let a steal and the turnover that it caused tell each other their place.
+def share_places_by_proximity(
+    events: Sequence[StudioDraftEvent], pairs: Iterable[EventDefinitionPairSnapshot]
+) -> None:
+    """Let two separate reports of one moment tell each other their place on the field.
 
-    The video reports them as two actions, so one of them may lack its place.
+    The video reports a steal and the turnover that it caused as two actions without a link, so
+    one of them may lack its place. The pairs tell which events may belong together like that.
 
     Args:
         events: Events of both teams, changed in place.
+        pairs: Event definition pairs of the match snapshot; only those that share the place on
+            the field and allow to be found by time count.
     """
-    for steal, turnover in _steals_with_turnovers(events):
-        for known, unknown in ((steal, turnover), (turnover, steal)):
+    for first, second in _reports_of_one_moment(events, _partner_ids(pairs)):
+        for known, unknown in ((first, second), (second, first)):
             if unknown.location_x is None and known.location_x is not None:
                 place = _mirrored((known.location_x, known.location_y or 0.0))
                 unknown.location_x, unknown.location_y = place
                 break
 
 
-def _steals_with_turnovers(
+def _partner_ids(
+    pairs: Iterable[EventDefinitionPairSnapshot],
+) -> Mapping[EventDefinitionId, set[EventDefinitionId]]:
+    """Map every event that may be found by time to the events that it may belong to."""
+    partners: dict[EventDefinitionId, set[EventDefinitionId]] = defaultdict(set)
+    for pair in pairs:
+        if pair.infer_by_proximity and pair.sync_field_mirrored:
+            partners[pair.first_event_definition_id].add(pair.second_event_definition_id)
+            partners[pair.second_event_definition_id].add(pair.first_event_definition_id)
+    return partners
+
+
+def _reports_of_one_moment(
     events: Sequence[StudioDraftEvent],
+    partners: Mapping[EventDefinitionId, set[EventDefinitionId]],
 ) -> Iterator[tuple[StudioDraftEvent, StudioDraftEvent]]:
-    turnovers = [e for e in events if e.event_definition_id == wp.TURNOVER]
-    for steal in (e for e in events if e.event_definition_id == wp.STEAL):
-        together = [turnover for turnover in turnovers if _is_one_moment(steal, turnover)]
-        if together:
-            yield steal, min(together, key=lambda turnover: _seconds_between(steal, turnover))
+    """Yield the events that are the closest possible partner of each other.
+
+    An event whose closest partner has a closer one itself stays alone. So every event belongs to
+    at most one other, and none gets the partner of another event.
+    """
+    unlinked = [e for e in events if e.event_definition_id in partners and not e.mirrored_event_id]
+    # Of two partners at the same distance both sides prefer the same, earlier pair.
+    links = sorted(
+        (_seconds_between(first, second), index, other_index)
+        for (index, first), (other_index, second) in combinations(enumerate(unlinked), 2)
+        if second.event_definition_id in partners[first.event_definition_id]
+        and _is_one_moment(first, second)
+    )
+    closest: dict[int, tuple[float, int, int]] = {}
+    for link in links:
+        for index in link[1:]:
+            closest.setdefault(index, link)
+    for link in links:
+        _, index, other_index = link
+        if closest[index] == closest[other_index] == link:
+            yield unlinked[index], unlinked[other_index]
 
 
 def _is_one_moment(first: StudioDraftEvent, second: StudioDraftEvent) -> bool:

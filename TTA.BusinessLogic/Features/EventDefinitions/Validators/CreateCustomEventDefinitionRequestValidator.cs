@@ -41,5 +41,13 @@ public class CreateCustomEventDefinitionRequestValidator : AbstractValidator<Cre
             .GreaterThan(0)
             .When(x => x.PenaltyDurationSeconds.HasValue)
             .WithMessage("Penalty duration must be greater than zero.");
+
+        RuleFor(x => x.PossessionChange)
+            .IsInEnum()
+            .WithMessage("Possession change must be a valid value.");
+
+        RuleFor(x => x.IsOwnGoal)
+            .Must((request, isOwnGoal) => !isOwnGoal || (!request.IsPositive && request.Score > 0))
+            .WithMessage("An own goal must be a negative event with a score greater than zero.");
     }
 }

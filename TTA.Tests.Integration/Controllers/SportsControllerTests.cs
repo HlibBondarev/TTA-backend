@@ -372,6 +372,65 @@ public class SportsControllerTests(DatabaseFixture fixture, ITestOutputHelper ou
     }
 
     /// <summary>
+    /// Verifies that <c>POST /api/sports/{sportId}/event-definitions/custom</c> accepts and returns the possession change as
+    /// a JSON string together with the own goal flag, and that the available definitions return the same values.
+    /// </summary>
+    [Fact]
+    public async Task CreateCustomEventDefinition_ShouldReturnPossessionChangeAndIsOwnGoal_WhenProvided()
+    {
+        // Arrange
+        var sportId = Guid.NewGuid();
+        await SeedSportWithConfigAsync(sportId, $"Sport_{Guid.NewGuid():N}", "SPT", Guid.NewGuid());
+        await SeedUserAsync(TestUserId, "creator@test.com", "Creator User");
+        var payload = new
+        {
+            id = Guid.NewGuid(),
+            name = "Custom Own Goal",
+            shortName = "COG",
+            isPositive = false,
+            score = 1,
+            possessionChange = "Lost",
+            isOwnGoal = true
+        };
+
+        // Act
+        var response = await Client.PostAsJsonAsync($"{BaseUrl}/{sportId}/event-definitions/custom", payload);
+        var available = await Client.GetFromJsonAsync<List<EventDefinitionResponse>>($"{BaseUrl}/{sportId}/event-definitions", JsonOptions);
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.Created);
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        document.RootElement.GetProperty("possessionChange").GetString().Should().Be(nameof(PossessionChange.Lost));
+        document.RootElement.GetProperty("isOwnGoal").GetBoolean().Should().BeTrue();
+
+        var stored = available.Should().ContainSingle(d => d.Id == payload.id).Subject;
+        stored.PossessionChange.Should().Be(PossessionChange.Lost);
+        stored.IsOwnGoal.Should().BeTrue();
+    }
+
+    /// <summary>
+    /// Verifies that <c>POST /api/sports/{sportId}/event-definitions/custom</c> rejects an own goal that is positive or
+    /// has no score.
+    /// </summary>
+    /// <param name="isPositive">Whether the event is positive.</param>
+    /// <param name="score">The score of the event.</param>
+    [Theory]
+    [InlineData(true, 1)]
+    [InlineData(false, 0)]
+    public async Task CreateCustomEventDefinition_ShouldReturnBadRequest_WhenOwnGoalIsInvalid(bool isPositive, int score)
+    {
+        // Arrange
+        var request = new CreateCustomEventDefinitionRequest(
+            Guid.NewGuid(), "Invalid Own Goal", "IOG", isPositive, Score: score, IsOwnGoal: true);
+
+        // Act
+        var response = await Client.PostAsJsonAsync($"{BaseUrl}/{Guid.NewGuid()}/event-definitions/custom", request, JsonOptions);
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+    }
+
+    /// <summary>
     /// Verifies that <c>POST /api/sports/{sportId}/event-definitions/custom</c> returns HTTP 400 Bad Request 
     /// when model validation fails due to empty parameters.
     /// </summary>

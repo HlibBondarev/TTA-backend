@@ -1,3 +1,5 @@
+using TTA.DataAccess.Enums;
+
 namespace TTA.DataAccess.Repository.Projections;
 
 /// <summary>
@@ -7,10 +9,12 @@ namespace TTA.DataAccess.Repository.Projections;
 /// <param name="Context">The match, teams, sport and actual sport configuration data.</param>
 /// <param name="Lineup">The lineup of the tracked team (may be empty).</param>
 /// <param name="EventDefinitions">Active system-level event definitions of the match sport.</param>
+/// <param name="EventDefinitionPairs">The allowed pairs of these event definitions.</param>
 public record MatchAnalysisSnapshotProjection(
     MatchAnalysisContextProjection Context,
     IReadOnlyList<MatchAnalysisLineupProjection> Lineup,
-    IReadOnlyList<MatchAnalysisEventDefinitionProjection> EventDefinitions);
+    IReadOnlyList<MatchAnalysisEventDefinitionProjection> EventDefinitions,
+    IReadOnlyList<MatchAnalysisEventDefinitionPairProjection> EventDefinitionPairs);
 
 /// <summary>
 /// Flat projection of the match, participating teams, sport and the actual (tournament) sport configuration.
@@ -88,6 +92,7 @@ public record MatchAnalysisContextProjection(
 /// <param name="PositionId">The position definition unique identifier.</param>
 /// <param name="PositionName">The position display name.</param>
 /// <param name="PositionShortName">The position short code.</param>
+/// <param name="IsGoalkeeper">Whether the position is the goalkeeper position of the sport.</param>
 public record MatchAnalysisLineupProjection(
     Guid Id,
     Guid PlayerRosterId,
@@ -96,7 +101,8 @@ public record MatchAnalysisLineupProjection(
     int Number,
     Guid PositionId,
     string PositionName,
-    string PositionShortName);
+    string PositionShortName,
+    bool IsGoalkeeper);
 
 /// <summary>
 /// Projection of a system-level event definition used by the match analysis snapshot.
@@ -110,6 +116,8 @@ public record MatchAnalysisLineupProjection(
 /// <param name="FoulImpact">The foul impact level (<c>FoulImpact</c> enum value).</param>
 /// <param name="PenaltyDurationSeconds">The optional penalty duration in seconds.</param>
 /// <param name="IsTeamEvent">Whether the event is a team-level event (e.g., a timeout) that is excluded from individual player statistics.</param>
+/// <param name="PossessionChange">How the ball possession changes after the event, from the view of the team of the event.</param>
+/// <param name="IsOwnGoal">Whether the event is a standalone own goal, whose score counts for the opponent.</param>
 public record MatchAnalysisEventDefinitionProjection(
     Guid Id,
     string Name,
@@ -119,4 +127,22 @@ public record MatchAnalysisEventDefinitionProjection(
     int Score,
     int FoulImpact,
     int? PenaltyDurationSeconds,
-    bool IsTeamEvent);
+    bool IsTeamEvent,
+    PossessionChange PossessionChange,
+    bool IsOwnGoal);
+
+/// <summary>
+/// Projection of an allowed pair of system-level event definitions that describe one action from the view of both teams.
+/// The pair is unordered: its first and second definition do not tell which team acted.
+/// </summary>
+/// <param name="FirstEventDefinitionId">The event definition of the pair with the lower identifier.</param>
+/// <param name="SecondEventDefinitionId">The event definition of the pair with the higher identifier.</param>
+/// <param name="SyncFieldMirrored">Whether both events share one field position, mirrored as (100 - X, 100 - Y).</param>
+/// <param name="SyncShotLocation">Whether both events share one shot map position, copied unchanged.</param>
+/// <param name="InferByProximity">Whether events without a link may be matched when they are close to each other in time.</param>
+public record MatchAnalysisEventDefinitionPairProjection(
+    Guid FirstEventDefinitionId,
+    Guid SecondEventDefinitionId,
+    bool SyncFieldMirrored,
+    bool SyncShotLocation,
+    bool InferByProximity);

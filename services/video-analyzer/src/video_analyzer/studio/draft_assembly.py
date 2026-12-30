@@ -44,7 +44,7 @@ from video_analyzer.studio.spatial_coords import (
     EventPlace,
     EventPlacer,
     coordinates_of,
-    share_turnover_places,
+    share_places_by_proximity,
 )
 
 _PLACEMENT_REASONS = {
@@ -97,7 +97,9 @@ class DraftAssembler:
         self._colors = colors
         self._profile = context.profile
         self._catalog = index_catalog(context.event_catalog)
-        self._placer = EventPlacer(project.studio_snapshot.sport_configuration.field_length)
+        snapshot = project.studio_snapshot
+        self._pairs = snapshot.event_definition_pairs
+        self._placer = EventPlacer(snapshot.sport_configuration.field_length, self._pairs)
         self._periods = periods
         self._video_start_utc = to_utc_timestamp(video_start_utc, 0.0)
 
@@ -117,7 +119,7 @@ class DraftAssembler:
             entries += self._from_video(event, match.warnings)
         entries.sort(key=lambda entry: entry.event.event_timestamp)
         # What the other team did may tell the place even if only one team is analysed.
-        share_turnover_places([entry.event for entry in entries])
+        share_places_by_proximity([entry.event for entry in entries], self._pairs)
         entries = self._of_analysed_teams(entries)
         for side in self._sides:
             own = [entry for entry in entries if entry.event.team_side == side]

@@ -1,3 +1,5 @@
+using TTA.DataAccess.Enums;
+
 namespace TTA.BusinessLogic.Features.Matches.DTOs;
 
 /// <summary>
@@ -9,13 +11,15 @@ namespace TTA.BusinessLogic.Features.Matches.DTOs;
 /// <param name="SportConfiguration">The actual sport configuration of the match tournament.</param>
 /// <param name="Lineup">The lineup of the tracked team only (empty when no lineup entries exist).</param>
 /// <param name="EventDefinitions">Active system-level event definitions of the match sport (custom definitions excluded).</param>
+/// <param name="EventDefinitionPairs">The allowed pairs of these event definitions with their coordinate sharing rules.</param>
 public record MatchAnalysisSnapshotResponse(
     MatchAnalysisMatchResponse Match,
     MatchAnalysisTeamsResponse Teams,
     MatchAnalysisSportResponse Sport,
     MatchAnalysisSportConfigurationResponse SportConfiguration,
     IReadOnlyList<MatchAnalysisLineupPlayerResponse> Lineup,
-    IReadOnlyList<MatchAnalysisEventDefinitionResponse> EventDefinitions);
+    IReadOnlyList<MatchAnalysisEventDefinitionResponse> EventDefinitions,
+    IReadOnlyList<MatchAnalysisEventDefinitionPairResponse> EventDefinitionPairs);
 
 /// <summary>
 /// Match context data of a match analysis snapshot.
@@ -112,6 +116,7 @@ public record MatchAnalysisSportConfigurationResponse(
 /// <param name="PositionId">The position definition unique identifier.</param>
 /// <param name="PositionName">The position display name.</param>
 /// <param name="PositionShortName">The position short code.</param>
+/// <param name="IsGoalkeeper">Whether the position is the goalkeeper position of the sport.</param>
 public record MatchAnalysisLineupPlayerResponse(
     Guid Id,
     Guid PlayerRosterId,
@@ -120,7 +125,8 @@ public record MatchAnalysisLineupPlayerResponse(
     int Number,
     Guid PositionId,
     string PositionName,
-    string PositionShortName);
+    string PositionShortName,
+    bool IsGoalkeeper);
 
 /// <summary>
 /// A system-level event definition of the match sport.
@@ -134,6 +140,8 @@ public record MatchAnalysisLineupPlayerResponse(
 /// <param name="FoulImpact">The foul impact level.</param>
 /// <param name="PenaltyDurationSeconds">The optional penalty duration in seconds.</param>
 /// <param name="IsTeamEvent">Whether the event is a team-level event (e.g., a timeout) that is excluded from individual player statistics.</param>
+/// <param name="PossessionChange">How the ball possession changes after the event, from the view of the team of the event.</param>
+/// <param name="IsOwnGoal">Whether the event is a standalone own goal, whose score counts for the opponent.</param>
 public record MatchAnalysisEventDefinitionResponse(
     Guid Id,
     string Name,
@@ -143,4 +151,22 @@ public record MatchAnalysisEventDefinitionResponse(
     int Score,
     int FoulImpact,
     int? PenaltyDurationSeconds,
-    bool IsTeamEvent);
+    bool IsTeamEvent,
+    PossessionChange PossessionChange,
+    bool IsOwnGoal);
+
+/// <summary>
+/// An allowed pair of system-level event definitions that describe one action from the view of both teams.
+/// The pair is unordered: its first and second definition do not tell which team acted.
+/// </summary>
+/// <param name="FirstEventDefinitionId">The event definition of the pair with the lower identifier.</param>
+/// <param name="SecondEventDefinitionId">The event definition of the pair with the higher identifier.</param>
+/// <param name="SyncFieldMirrored">Whether both events share one field position, mirrored as (100 - X, 100 - Y).</param>
+/// <param name="SyncShotLocation">Whether both events share one shot map position, copied unchanged.</param>
+/// <param name="InferByProximity">Whether events without a link may be matched when they are close to each other in time.</param>
+public record MatchAnalysisEventDefinitionPairResponse(
+    Guid FirstEventDefinitionId,
+    Guid SecondEventDefinitionId,
+    bool SyncFieldMirrored,
+    bool SyncShotLocation,
+    bool InferByProximity);

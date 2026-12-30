@@ -152,7 +152,7 @@ class Pass1PromptBuilder:
         )
         chunk_duration_str = f"{chunk_duration:f}"
         definitions_block = "\n".join(
-            _format_definition_line(d, context.profile) for d in context.event_catalog
+            _format_definition_line(d, context.profile) for d in context.detectable_events
         )
 
         return (
@@ -176,7 +176,7 @@ class Pass1PromptBuilder:
             "the time in the full match video.\n"
             "2. ALWAYS identify actions using the exact `promptCode` from the catalog below. "
             "NEVER invent codes or confuse positive vs negative definitions with the same name"
-            f"{_polarity_example(context.event_catalog, context.profile)}.\n"
+            f"{_polarity_example(context.detectable_events, context.profile)}.\n"
             f"3. Use BOTH visual action AND audio cues {text.audio_cues} to pinpoint "
             "timestamps.\n"
             "4. `actor_bbox_normalized` is REQUIRED for every event whenever the acting "

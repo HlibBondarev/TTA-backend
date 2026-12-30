@@ -17,6 +17,7 @@ from tests.protocol_support import LINEUP_SIZE, studio_payload
 from tests.support import load_sample_snapshot
 from video_analyzer.config import INTERNAL_API_KEY_HEADER
 from video_analyzer.schemas import (
+    EventDefinitionPairSnapshot,
     EventDefinitionSnapshot,
     LineupEntry,
     MatchInfoSnapshot,
@@ -99,6 +100,11 @@ def _record_fields(source: str, record: str) -> set[str]:
             "MatchAnalysisSnapshotResponse.cs",
             "MatchAnalysisEventDefinitionResponse",
             EventDefinitionSnapshot,
+        ),
+        (
+            "MatchAnalysisSnapshotResponse.cs",
+            "MatchAnalysisEventDefinitionPairResponse",
+            EventDefinitionPairSnapshot,
         ),
     ],
 )

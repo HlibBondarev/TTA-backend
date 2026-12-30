@@ -11,7 +11,7 @@ from uuid import UUID
 import pytest
 from google.genai import types as genai_types
 
-from tests.protocol_support import studio_payload
+from tests.protocol_support import studio_payload, studio_snapshot
 from tests.studio_analysis_support import (
     OTHER_BOX,
     FakeVision,
@@ -164,7 +164,7 @@ def test_reports_of_overlapping_chunks_complete_each_other(tmp_path: Path) -> No
 def test_a_penalty_is_thrown_from_five_meters(
     length_m: float, shooter_x: float, goalkeeper_x: float
 ) -> None:
-    placer = EventPlacer(length_m)
+    placer = EventPlacer(length_m, studio_snapshot().event_definition_pairs)
 
     shooter = placer.acting(wp.PENALTY_MISSED, PLACE)
     goalkeeper = placer.reacting(wp.PENALTY_MISSED, wp.SAVE, shooter)
@@ -309,6 +309,54 @@ def test_a_turnover_of_another_moment_or_team_stays_without_a_place(
     entries = _seen(steal, physical(Action.TURNOVER, color, time_sec))
 
     assert _coordinates(only(entries, wp.TURNOVER)) == (None, None, None, None)
+
+
+@pytest.mark.parametrize("is_far_one_first", [True, False])
+def test_a_steal_never_takes_the_turnover_of_a_closer_steal(is_far_one_first: bool) -> None:
+    far = _at(physical(Action.STEAL, "white", 99.0), EventPlace((40.0, 20.0)))
+    close = physical(Action.STEAL, "white", 100.6)
+    turnover = physical(Action.TURNOVER, "blue", 100.5)
+
+    entries = _seen(*([far, close] if is_far_one_first else [close, far]), turnover)
+
+    # The closer steal does not know its place either, so nobody tells it to the turnover.
+    assert _coordinates(only(entries, wp.TURNOVER)) == (None, None, None, None)
+
+
+def test_each_of_two_turnovers_gets_the_place_of_its_own_steal() -> None:
+    entries = _seen(
+        _at(physical(Action.STEAL, "white", 100.0), EventPlace((40.0, 20.0))),
+        physical(Action.TURNOVER, "blue", 100.4),
+        _at(physical(Action.STEAL, "white", 101.5), EventPlace((70.0, 90.0))),
+        physical(Action.TURNOVER, "blue", 101.2),
+    )
+
+    turnovers = [e for e in entries if e.event.event_definition_id == wp.TURNOVER]
+    assert [_coordinates(e)[:2] for e in turnovers] == [(60.0, 80.0), (30.0, 10.0)]
+
+
+@pytest.mark.parametrize("flag", ["inferByProximity", "syncFieldMirrored"])
+def test_only_pairs_that_the_snapshot_allows_are_found_by_time(flag: str) -> None:
+    payload = studio_payload()
+    for pair in payload["eventDefinitionPairs"]:
+        pair[flag] = False
+    steal = _at(physical(Action.STEAL, "white", 100.0), EventPlace((40.0, 20.0)))
+
+    entries = _seen(steal, physical(Action.TURNOVER, "blue", 100.0), studio_snapshot=payload)
+
+    assert _coordinates(only(entries, wp.TURNOVER)) == (None, None, None, None)
+
+
+def test_a_weak_shot_shares_both_places_with_its_save() -> None:
+    placer = EventPlacer(25.0, studio_snapshot().event_definition_pairs)
+
+    assert placer.reacting(wp.WEAK_SHOT_ON_GOAL, wp.SAVE, PLACE) == EventPlace(
+        MIRRORED, PLACE.shot_location
+    )
+
+
+def test_events_without_a_pair_share_nothing() -> None:
+    assert EventPlacer(25.0, []).reacting(wp.GOAL, wp.GOAL_CONCEDED, PLACE) == NO_PLACE
 
 
 def test_a_place_that_each_team_saw_itself_is_never_replaced() -> None:

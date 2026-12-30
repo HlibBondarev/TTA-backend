@@ -1600,6 +1600,190 @@ public class EventDefinitionRepositoryTests : BaseIntegrationTest
 
     #endregion
 
+    #region Possession Change & Own Goal Tests
+
+    private static EventDefinition BuildPossessionDefinition(
+        Guid sportId, string userId, PossessionChange possessionChange, bool isOwnGoal, Guid? id = null) => new()
+    {
+        Id = id ?? Guid.NewGuid(),
+        SportId = sportId,
+        OwnerId = userId,
+        Name = "Custom Own Goal",
+        ShortName = "COG",
+        IsPositive = false,
+        Score = 1,
+        PossessionChange = possessionChange,
+        IsOwnGoal = isOwnGoal,
+        CreatedAt = DateTime.UtcNow
+    };
+
+    /// <summary>
+    /// Verifies that <see cref="EventDefinitionRepository.UpsertCustomAsync"/> persists and returns the possession change
+    /// and the own goal flag, and that re-posting the same definition is idempotent.
+    /// </summary>
+    /// <param name="possessionChange">The possession change of the custom definition.</param>
+    /// <param name="isOwnGoal">The own goal flag of the custom definition.</param>
+    [Theory]
+    [InlineData(PossessionChange.None, false)]
+    [InlineData(PossessionChange.Gained, false)]
+    [InlineData(PossessionChange.Lost, true)]
+    public async Task UpsertCustomAsync_ShouldPersistPossessionChangeAndIsOwnGoal(PossessionChange possessionChange, bool isOwnGoal)
+    {
+        // Arrange
+        var (_, sportId, userId, _) = await SeedFullEnvironmentAsync(createSystemDefs: false);
+        var definition = BuildPossessionDefinition(sportId, userId, possessionChange, isOwnGoal);
+
+        // Act
+        var created = await _repository.UpsertCustomAsync(definition);
+        var rePosted = await _repository.UpsertCustomAsync(definition);
+
+        // Assert
+        (created!.PossessionChange, created.IsOwnGoal).Should().Be((possessionChange, isOwnGoal));
+        (rePosted!.PossessionChange, rePosted.IsOwnGoal).Should().Be((possessionChange, isOwnGoal));
+    }
+
+    /// <summary>
+    /// Verifies that the possession change and the own goal flag are immutable attributes of an existing custom definition.
+    /// </summary>
+    /// <param name="newChange">The possession change of the second request.</param>
+    /// <param name="newIsOwnGoal">The own goal flag of the second request.</param>
+    [Theory]
+    [InlineData(PossessionChange.Gained, true)]
+    [InlineData(PossessionChange.Lost, false)]
+    public async Task UpsertCustomAsync_ShouldThrowException_WhenChangingPossessionChangeOrIsOwnGoal(
+        PossessionChange newChange, bool newIsOwnGoal)
+    {
+        // Arrange
+        var (_, sportId, userId, _) = await SeedFullEnvironmentAsync(createSystemDefs: false);
+        var id = Guid.NewGuid();
+        await _repository.UpsertCustomAsync(BuildPossessionDefinition(sportId, userId, PossessionChange.Lost, isOwnGoal: true, id));
+
+        // Act
+        Func<Task> act = async () => await _repository.UpsertCustomAsync(
+            BuildPossessionDefinition(sportId, userId, newChange, newIsOwnGoal, id));
+
+        // Assert
+        await act.Should().ThrowAsync<Npgsql.PostgresException>()
+            .Where(ex => ex.SqlState == "P0001")
+            .WithMessage("*Modifying existing custom event definition attributes is prohibited.*");
+    }
+
+    /// <summary>
+    /// Verifies that the storage function rejects an undefined possession change with SQLSTATE P0001.
+    /// </summary>
+    /// <param name="rawValue">The undefined enum value.</param>
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(3)]
+    public async Task UpsertCustomAsync_ShouldThrowException_WhenPossessionChangeIsOutOfRange(int rawValue)
+    {
+        // Arrange
+        var (_, sportId, userId, _) = await SeedFullEnvironmentAsync(createSystemDefs: false);
+        var definition = BuildPossessionDefinition(sportId, userId, (PossessionChange)rawValue, isOwnGoal: false);
+
+        // Act
+        Func<Task> act = async () => await _repository.UpsertCustomAsync(definition);
+
+        // Assert
+        await act.Should().ThrowAsync<Npgsql.PostgresException>()
+            .Where(ex => ex.SqlState == "P0001")
+            .WithMessage("*Possession change must be between 0 and 2.*");
+    }
+
+    /// <summary>
+    /// Verifies that the storage function rejects an own goal that is positive or has no score with SQLSTATE P0001.
+    /// </summary>
+    /// <param name="isPositive">Whether the event is positive.</param>
+    /// <param name="score">The score of the event.</param>
+    [Theory]
+    [InlineData(true, 1)]
+    [InlineData(false, 0)]
+    public async Task UpsertCustomAsync_ShouldThrowException_WhenOwnGoalIsPositiveOrUnscored(bool isPositive, int score)
+    {
+        // Arrange
+        var (_, sportId, userId, _) = await SeedFullEnvironmentAsync(createSystemDefs: false);
+        var definition = BuildPossessionDefinition(sportId, userId, PossessionChange.None, isOwnGoal: true);
+        definition.IsPositive = isPositive;
+        definition.Score = score;
+
+        // Act
+        Func<Task> act = async () => await _repository.UpsertCustomAsync(definition);
+
+        // Assert
+        await act.Should().ThrowAsync<Npgsql.PostgresException>()
+            .Where(ex => ex.SqlState == "P0001")
+            .WithMessage("*An own goal must be a negative event with a score greater than zero.*");
+    }
+
+    /// <summary>
+    /// Verifies that the table itself rejects an invalid possession change and an invalid own goal with a check violation.
+    /// </summary>
+    /// <param name="possessionChange">The raw possession change value.</param>
+    /// <param name="isOwnGoal">Whether the event is an own goal.</param>
+    /// <param name="isPositive">Whether the event is positive.</param>
+    /// <param name="score">The score of the event.</param>
+    /// <param name="constraint">The constraint that must be violated.</param>
+    [Theory]
+    [InlineData(-1, false, false, 0, "chk_eventdefinitions_possessionchange")]
+    [InlineData(3, false, false, 0, "chk_eventdefinitions_possessionchange")]
+    [InlineData(0, true, true, 1, "chk_eventdefinitions_owngoal_negative_score")]
+    [InlineData(0, true, false, 0, "chk_eventdefinitions_owngoal_negative_score")]
+    public async Task Table_ShouldRejectInvalidPossessionChangeAndOwnGoal_WithCheckViolation(
+        int possessionChange, bool isOwnGoal, bool isPositive, int score, string constraint)
+    {
+        // Arrange
+        var (_, sportId, _, _) = await SeedFullEnvironmentAsync(createSystemDefs: false);
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+
+        // Act
+        Func<Task> act = async () => await conn.ExecuteAsync(@"
+            INSERT INTO public.eventdefinitions (id, sportid, name, shortname, ispositive, score, possessionchange, isowngoal, createdat)
+            VALUES (@id, @sportId, 'Invalid Event', 'INV', @isPositive, @score, @possessionChange, @isOwnGoal, NOW())",
+            new { id = Guid.NewGuid(), sportId, isPositive, score, possessionChange, isOwnGoal });
+
+        // Assert
+        await act.Should().ThrowAsync<Npgsql.PostgresException>()
+            .Where(ex => ex.SqlState == Npgsql.PostgresErrorCodes.CheckViolation && ex.ConstraintName == constraint);
+    }
+
+    /// <summary>
+    /// Verifies that the possession change and the own goal flag are projected by the available-definitions query and by
+    /// both match hydration branches, and that definitions created without them stay neutral.
+    /// </summary>
+    [Fact]
+    public async Task GetMatchEventDefinitionsAndAvailableForUser_ShouldProjectPossessionChangeAndIsOwnGoal()
+    {
+        // Arrange
+        var (matchId, sportId, userId, neutralIds) = await SeedFullEnvironmentAsync(createSystemDefs: true);
+        var custom = BuildPossessionDefinition(sportId, userId, PossessionChange.Lost, isOwnGoal: true);
+        await _repository.UpsertCustomAsync(custom);
+        var stealId = Guid.NewGuid();
+
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        await conn.ExecuteAsync(@"
+            INSERT INTO public.eventdefinitions (id, sportid, ownerid, name, shortname, ispositive, possessionchange, createdat)
+            VALUES (@stealId, @sportId, NULL, 'Steal', 'ST', true, 1, NOW())",
+            new { stealId, sportId });
+
+        // Act
+        var available = await _repository.GetAvailableForUserAsync(userId, sportId);
+        var systemDefaults = await _repository.GetMatchEventDefinitionsAsync(matchId);
+        await conn.ExecuteAsync(
+            "INSERT INTO public.usereventpresets (userid, eventdefinitionid, sortorder, createdat) VALUES (@userId, @customId, 0, NOW())",
+            new { userId, customId = custom.Id });
+        var preset = await _repository.GetMatchEventDefinitionsAsync(matchId, userId);
+
+        // Assert
+        var neutral = neutralIds.Select(id => (id, PossessionChange.None, false)).ToList();
+        available.Select(d => (d.Id, d.PossessionChange, d.IsOwnGoal)).Should().BeEquivalentTo(
+            [.. neutral, (stealId, PossessionChange.Gained, false), (custom.Id, PossessionChange.Lost, true)]);
+        systemDefaults.Select(d => (d.Id, d.PossessionChange, d.IsOwnGoal)).Should().BeEquivalentTo(
+            [.. neutral, (stealId, PossessionChange.Gained, false)]);
+        preset.Select(d => (d.Id, d.PossessionChange, d.IsOwnGoal)).Should().Equal((custom.Id, PossessionChange.Lost, true));
+    }
+
+    #endregion
+
     #region Seed Helpers
 
     private async Task<(Guid MatchId, Guid SportId, string UserId, List<Guid> DefinitionIds)> SeedFullEnvironmentAsync(bool createSystemDefs)

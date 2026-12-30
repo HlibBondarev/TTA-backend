@@ -44,6 +44,7 @@ public class GetMatchStudioSnapshotHandler(
             context.ToSportConfigurationResponse(),
             snapshot.HomeLineup.ToLineupResponse(),
             snapshot.GuestLineup.ToLineupResponse(),
-            snapshot.EventDefinitions.ToEventDefinitionsResponse());
+            snapshot.EventDefinitions.ToEventDefinitionsResponse(),
+            snapshot.EventDefinitionPairs.ToEventDefinitionPairsResponse());
     }
 }

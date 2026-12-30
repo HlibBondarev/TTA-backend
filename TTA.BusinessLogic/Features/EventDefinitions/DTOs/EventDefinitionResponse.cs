@@ -16,6 +16,8 @@ namespace TTA.BusinessLogic.Features.EventDefinitions.DTOs;
 /// <param name="FoulImpact">The disciplinary impact of the event on the player.</param>
 /// <param name="PenaltyDurationSeconds">The temporary team shorthanded penalty duration in clean match seconds, or null when no timed team penalty applies (or when combined with <see cref="FoulImpact.DisqualificationNoSub"/>, indicating the team remains shorthanded until match end).</param>
 /// <param name="IsTeamEvent">Indicates whether the event is a team-level event (e.g., a timeout) that is excluded from individual player statistics.</param>
+/// <param name="PossessionChange">How the ball possession changes after the event, from the view of the team of the event.</param>
+/// <param name="IsOwnGoal">Indicates whether the event is a standalone own goal, whose score counts for the opponent.</param>
 /// <param name="IsCustom">Indicates whether this definition is custom user-owned.</param>
 /// <param name="IsEnabled">Indicates whether this definition is enabled in the user preset layout.</param>
 /// <param name="SortOrder">The display layout sort order index.</param>
@@ -30,6 +32,8 @@ public record EventDefinitionResponse(
     FoulImpact FoulImpact,
     int? PenaltyDurationSeconds,
     bool IsTeamEvent,
+    PossessionChange PossessionChange,
+    bool IsOwnGoal,
     bool IsCustom,
     bool IsEnabled,
     int SortOrder);
@@ -57,6 +61,8 @@ public static class EventDefinitionResponseExtensions
             FoulImpact: projection.FoulImpact,
             PenaltyDurationSeconds: projection.PenaltyDurationSeconds,
             IsTeamEvent: projection.IsTeamEvent,
+            PossessionChange: projection.PossessionChange,
+            IsOwnGoal: projection.IsOwnGoal,
             IsCustom: projection.IsCustom,
             IsEnabled: projection.IsEnabled,
             SortOrder: projection.SortOrder);

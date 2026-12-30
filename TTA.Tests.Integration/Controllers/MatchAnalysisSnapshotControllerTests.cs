@@ -48,9 +48,10 @@ public class MatchAnalysisSnapshotControllerTests(DatabaseFixture fixture, ITest
         result.Lineup.Should().HaveCount(2);
         result.Lineup.Select(l => l.PositionShortName).Should().Equal("CF", "D");
         result.EventDefinitions.Select(e => e.Id).Should().BeEquivalentTo(seeded.SystemEventDefinitionIds);
+        result.EventDefinitionPairs.Should().BeEquivalentTo(seeded.EventDefinitionPairs, options => options.WithStrictOrdering());
 
         var raw = await response.Content.ReadAsStringAsync();
-        raw.Should().NotContainAny("promptCode", "capColorHint", "isGoalkeeper");
+        raw.Should().NotContainAny("promptCode", "capColorHint");
     }
 
     /// <summary>

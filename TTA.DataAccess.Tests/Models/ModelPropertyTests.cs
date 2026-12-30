@@ -180,6 +180,20 @@ public class EventDefinitionTests
     }
 
     [Fact]
+    public void EventDefinition_IsOwnGoal_DefaultsToFalse()
+    {
+        var def = new EventDefinition();
+        Assert.False(def.IsOwnGoal);
+    }
+
+    [Fact]
+    public void EventDefinition_IsOwnGoal_CanBeSetToTrue()
+    {
+        var def = new EventDefinition { IsOwnGoal = true };
+        Assert.True(def.IsOwnGoal);
+    }
+
+    [Fact]
     public void EventDefinition_Score_DefaultsToZero()
     {
         var def = new EventDefinition();
@@ -614,6 +628,20 @@ public class PlayerPositionDefinitionTests
     {
         var def = new PlayerPositionDefinition { ShortName = "GK" };
         Assert.Equal("GK", def.ShortName);
+    }
+
+    [Fact]
+    public void PlayerPositionDefinition_IsGoalkeeper_DefaultsToFalse()
+    {
+        var def = new PlayerPositionDefinition();
+        Assert.False(def.IsGoalkeeper);
+    }
+
+    [Fact]
+    public void PlayerPositionDefinition_IsGoalkeeper_CanBeSetToTrue()
+    {
+        var def = new PlayerPositionDefinition { IsGoalkeeper = true };
+        Assert.True(def.IsGoalkeeper);
     }
 }
 

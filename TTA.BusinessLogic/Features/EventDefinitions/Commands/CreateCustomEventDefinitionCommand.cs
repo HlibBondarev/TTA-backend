@@ -18,6 +18,8 @@ namespace TTA.BusinessLogic.Features.EventDefinitions.Commands;
 /// <param name="FoulImpact">The disciplinary impact of the custom event on the player.</param>
 /// <param name="PenaltyDurationSeconds">The optional team penalty duration in seconds.</param>
 /// <param name="IsTeamEvent">Indicates whether the custom event is a team-level event (e.g., a timeout) that is excluded from individual player statistics; defaults to false.</param>
+/// <param name="PossessionChange">How the ball possession changes after the custom event, from the view of the team of the event; defaults to none.</param>
+/// <param name="IsOwnGoal">Indicates whether the custom event is a standalone own goal, whose score counts for the opponent; requires a negative event with a score greater than zero and defaults to false.</param>
 public record CreateCustomEventDefinitionCommand(
     Guid Id,
     Guid SportId,
@@ -29,7 +31,9 @@ public record CreateCustomEventDefinitionCommand(
     int Score = 0,
     FoulImpact FoulImpact = FoulImpact.None,
     int? PenaltyDurationSeconds = null,
-    bool IsTeamEvent = false) : IRequest<EventDefinitionResponse>;
+    bool IsTeamEvent = false,
+    PossessionChange PossessionChange = PossessionChange.None,
+    bool IsOwnGoal = false) : IRequest<EventDefinitionResponse>;
 
 /// <summary>
 /// Extension methods for mapping CreateCustomEventDefinitionRequest DTO to CreateCustomEventDefinitionCommand.
@@ -59,6 +63,8 @@ public static class CreateCustomEventDefinitionCommandExtensions
             Score: request.Score,
             FoulImpact: request.FoulImpact,
             PenaltyDurationSeconds: request.PenaltyDurationSeconds,
-            IsTeamEvent: request.IsTeamEvent);
+            IsTeamEvent: request.IsTeamEvent,
+            PossessionChange: request.PossessionChange,
+            IsOwnGoal: request.IsOwnGoal);
     }
 }

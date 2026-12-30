@@ -1907,9 +1907,11 @@ END;$$ LANGUAGE plpgsql;
 
 /**********************************************************************************
  * Match analysis snapshot (2/3): tracked team lineup.
- * Returns the match lineup of a single team including position id, name and short name.
+ * Returns the match lineup of a single team including position id, name, short name and
+ * whether the position is the goalkeeper position of the sport.
  * Returns zero rows (not an error) when the team has no lineup entries.
  **********************************************************************************/
+DROP FUNCTION IF EXISTS public.get_match_analysis_lineup(UUID, UUID);
 CREATE OR REPLACE FUNCTION public.get_match_analysis_lineup(
     p_match_id UUID,
     p_team_id UUID
@@ -1922,13 +1924,14 @@ RETURNS TABLE (
     number INT,
     positionid UUID,
     positionname VARCHAR,
-    positionshortname VARCHAR
+    positionshortname VARCHAR,
+    isgoalkeeper BOOLEAN
 ) AS $$
 BEGIN
     RETURN QUERY
     SELECT
         ml.id, ml.playerrosterid, p.firstname, p.lastname, ml.number,
-        ml.positionid, ppd.name, ppd.shortname
+        ml.positionid, ppd.name, ppd.shortname, ppd.isgoalkeeper
     FROM public.matchlineups ml
     INNER JOIN public.playerrosters pr ON ml.playerrosterid = pr.id
     INNER JOIN public.players p ON pr.playerid = p.id
@@ -1955,13 +1958,16 @@ RETURNS TABLE (
     score INT,
     foulimpact INT,
     penaltydurationseconds INT,
-    isteamevent BOOLEAN
+    isteamevent BOOLEAN,
+    possessionchange INT,
+    isowngoal BOOLEAN
 ) AS $$
 BEGIN
     RETURN QUERY
     SELECT
         ed.id, ed.name, ed.shortname, ed.ispositive, ed.isshot,
-        ed.score, ed.foulimpact, ed.penaltydurationseconds, ed.isteamevent
+        ed.score, ed.foulimpact, ed.penaltydurationseconds, ed.isteamevent,
+        ed.possessionchange, ed.isowngoal
     FROM public.eventdefinitions ed
     WHERE ed.sportid = p_sport_id
       AND ed.ownerid IS NULL
@@ -1970,11 +1976,45 @@ BEGIN
 END;$$ LANGUAGE plpgsql;
 
 /**********************************************************************************
+ * Match analysis and Match Studio snapshots: event definition pairs.
+ * Returns the allowed pairs of active system-level event definitions of the given sport
+ * together with their coordinate sharing rules. A pair is left out as soon as one of its
+ * definitions is user-owned or soft-deleted, so every returned identifier is also returned
+ * by public.get_system_event_definitions_by_sport.
+ **********************************************************************************/
+CREATE OR REPLACE FUNCTION public.get_event_definition_pairs_by_sport(
+    p_sport_id UUID
+)
+RETURNS TABLE (
+    firsteventdefinitionid UUID,
+    secondeventdefinitionid UUID,
+    syncfieldmirrored BOOLEAN,
+    syncshotlocation BOOLEAN,
+    inferbyproximity BOOLEAN
+) AS $$
+BEGIN
+    RETURN QUERY
+    SELECT
+        edp.firsteventdefinitionid, edp.secondeventdefinitionid,
+        edp.syncfieldmirrored, edp.syncshotlocation, edp.inferbyproximity
+    FROM public.eventdefinitionpairs edp
+    INNER JOIN public.eventdefinitions first_ed ON edp.firsteventdefinitionid = first_ed.id
+    INNER JOIN public.eventdefinitions second_ed ON edp.secondeventdefinitionid = second_ed.id
+    WHERE edp.sportid = p_sport_id
+      AND first_ed.ownerid IS NULL
+      AND first_ed.issoftdeleted = FALSE
+      AND second_ed.ownerid IS NULL
+      AND second_ed.issoftdeleted = FALSE
+    ORDER BY edp.firsteventdefinitionid, edp.secondeventdefinitionid;
+END;$$ LANGUAGE plpgsql;
+
+/**********************************************************************************
  * Match Studio snapshot: match context.
  * Returns the same columns as public.get_match_analysis_context, but without a tracked team:
- * the match is resolved by its identifier only. The lineups of both teams and the event
- * definitions are read by public.get_match_analysis_lineup and
- * public.get_system_event_definitions_by_sport.
+ * the match is resolved by its identifier only. The lineups of both teams, the event
+ * definitions and their pairs are read by public.get_match_analysis_lineup,
+ * public.get_system_event_definitions_by_sport and
+ * public.get_event_definition_pairs_by_sport.
  * Returns zero rows when the match does not exist.
  **********************************************************************************/
 CREATE OR REPLACE FUNCTION public.get_match_studio_context(
@@ -2195,11 +2235,16 @@ END;$$ LANGUAGE plpgsql;
  *     shorthanded duration without player replacement.
  * Includes optional p_is_team_event: TRUE marks a team-level event (e.g., a timeout) that
  * stays on the match timeline but is excluded from individual player reports.
+ * Includes optional p_possession_change (0..2): which team has the ball after the event,
+ * from the view of the team of the event (0 = None, 1 = Gained, 2 = Lost).
+ * Includes optional p_is_own_goal: TRUE credits the score to the opponent, so it requires
+ * a negative event with a score greater than zero.
  * Validates ownership and prohibits modifying system default definitions.
  **********************************************************************************/
 DROP FUNCTION IF EXISTS public.upsert_custom_event_definition(UUID, UUID, VARCHAR, VARCHAR, VARCHAR, BOOLEAN, BOOLEAN);
 DROP FUNCTION IF EXISTS public.upsert_custom_event_definition(UUID, UUID, VARCHAR, VARCHAR, VARCHAR, BOOLEAN, BOOLEAN, INT);
 DROP FUNCTION IF EXISTS public.upsert_custom_event_definition(UUID, UUID, VARCHAR, VARCHAR, VARCHAR, BOOLEAN, BOOLEAN, INT, INT, INT);
+DROP FUNCTION IF EXISTS public.upsert_custom_event_definition(UUID, UUID, VARCHAR, VARCHAR, VARCHAR, BOOLEAN, BOOLEAN, INT, INT, INT, BOOLEAN);
 CREATE OR REPLACE FUNCTION public.upsert_custom_event_definition(
     p_id UUID,
     p_sport_id UUID,
@@ -2211,7 +2256,9 @@ CREATE OR REPLACE FUNCTION public.upsert_custom_event_definition(
     p_score INT DEFAULT 0,
     p_foulimpact INT DEFAULT 0,
     p_penaltydurationseconds INT DEFAULT NULL,
-    p_is_team_event BOOLEAN DEFAULT FALSE
+    p_is_team_event BOOLEAN DEFAULT FALSE,
+    p_possession_change INT DEFAULT 0,
+    p_is_own_goal BOOLEAN DEFAULT FALSE
 )
 RETURNS SETOF public.eventdefinitions AS $$
 DECLARE
@@ -2245,6 +2292,18 @@ BEGIN
             USING ERRCODE = 'P0001';
     END IF;
 
+    -- Validation: Possession change must be a defined PossessionChange value (0..2)
+    IF COALESCE(p_possession_change, 0) NOT BETWEEN 0 AND 2 THEN
+        RAISE EXCEPTION 'Possession change must be between 0 and 2.'
+            USING ERRCODE = 'P0001';
+    END IF;
+
+    -- Validation: An own goal credits its score to the opponent, so it must be negative and scored
+    IF COALESCE(p_is_own_goal, FALSE) AND (p_is_positive OR COALESCE(p_score, 0) = 0) THEN
+        RAISE EXCEPTION 'An own goal must be a negative event with a score greater than zero.'
+            USING ERRCODE = 'P0001';
+    END IF;
+
     -- Acquire transaction-scoped advisory lock for target definition ID
     PERFORM pg_advisory_xact_lock(hashtext(p_id::text));
     PERFORM pg_advisory_xact_lock(hashtext(p_owner_id), hashtext(p_sport_id::text));
@@ -2267,11 +2326,11 @@ BEGIN
             USING ERRCODE = 'P0001';
     END IF;
 
-    -- Validation: Existing definition cannot change immutable semantic attributes (including isshot, score, and isteamevent)
+    -- Validation: Existing definition cannot change immutable semantic attributes (including isshot, score, isteamevent, possessionchange, and isowngoal)
     IF EXISTS (
         SELECT 1 FROM public.eventdefinitions
         WHERE id = p_id
-          AND (sportid <> p_sport_id OR name <> p_name OR shortname <> p_short_name OR ispositive <> p_is_positive OR isshot <> COALESCE(p_is_shot, FALSE) OR score <> COALESCE(p_score, 0) OR foulimpact <> COALESCE(p_foulimpact, 0) OR penaltydurationseconds IS DISTINCT FROM p_penaltydurationseconds OR isteamevent <> COALESCE(p_is_team_event, FALSE))
+          AND (sportid <> p_sport_id OR name <> p_name OR shortname <> p_short_name OR ispositive <> p_is_positive OR isshot <> COALESCE(p_is_shot, FALSE) OR score <> COALESCE(p_score, 0) OR foulimpact <> COALESCE(p_foulimpact, 0) OR penaltydurationseconds IS DISTINCT FROM p_penaltydurationseconds OR isteamevent <> COALESCE(p_is_team_event, FALSE) OR possessionchange <> COALESCE(p_possession_change, 0) OR isowngoal <> COALESCE(p_is_own_goal, FALSE))
     ) THEN
         RAISE EXCEPTION 'Modifying existing custom event definition attributes is prohibited. Create a new event definition instead.'
             USING ERRCODE = 'P0001';
@@ -2291,12 +2350,12 @@ BEGIN
             USING ERRCODE = 'P0001';
     END IF;
 
-    -- Upsert operation with isshot, score, and isteamevent persistence
+    -- Upsert operation with isshot, score, isteamevent, possessionchange, and isowngoal persistence
     INSERT INTO public.eventdefinitions (
-        id, sportid, ownerid, name, shortname, ispositive, isshot, score, foulimpact, penaltydurationseconds, isteamevent, issoftdeleted, createdat
+        id, sportid, ownerid, name, shortname, ispositive, isshot, score, foulimpact, penaltydurationseconds, isteamevent, possessionchange, isowngoal, issoftdeleted, createdat
     )
     VALUES (
-        p_id, p_sport_id, p_owner_id, p_name, p_short_name, p_is_positive, COALESCE(p_is_shot, FALSE), COALESCE(p_score, 0), COALESCE(p_foulimpact, 0), p_penaltydurationseconds, COALESCE(p_is_team_event, FALSE), FALSE, v_now
+        p_id, p_sport_id, p_owner_id, p_name, p_short_name, p_is_positive, COALESCE(p_is_shot, FALSE), COALESCE(p_score, 0), COALESCE(p_foulimpact, 0), p_penaltydurationseconds, COALESCE(p_is_team_event, FALSE), COALESCE(p_possession_change, 0), COALESCE(p_is_own_goal, FALSE), FALSE, v_now
     )
     ON CONFLICT (id) DO UPDATE SET
         name = EXCLUDED.name,
@@ -2306,7 +2365,9 @@ BEGIN
         score = EXCLUDED.score,
         foulimpact = EXCLUDED.foulimpact,
         penaltydurationseconds = EXCLUDED.penaltydurationseconds,
-        isteamevent = EXCLUDED.isteamevent
+        isteamevent = EXCLUDED.isteamevent,
+        possessionchange = EXCLUDED.possessionchange,
+        isowngoal = EXCLUDED.isowngoal
     WHERE eventdefinitions.issoftdeleted = FALSE AND eventdefinitions.ownerid = p_owner_id;
 
     GET DIAGNOSTICS v_rows = ROW_COUNT;
@@ -2434,7 +2495,7 @@ $$ LANGUAGE plpgsql;
 
 /**********************************************************************************
  * Retrieves all available event definitions for a user and sport context.
- * Includes isshot, score, and isteamevent columns in projection output.
+ * Includes isshot, score, isteamevent, possessionchange, and isowngoal columns in projection output.
  **********************************************************************************/
 DROP FUNCTION IF EXISTS public.get_user_available_event_definitions(VARCHAR, UUID);
 CREATE OR REPLACE FUNCTION public.get_user_available_event_definitions(
@@ -2452,6 +2513,8 @@ RETURNS TABLE (
     foulimpact INT,
     penaltydurationseconds INT,
     isteamevent BOOLEAN,
+    possessionchange INT,
+    isowngoal BOOLEAN,
     iscustom BOOLEAN,
     isenabled BOOLEAN,
     sortorder INT
@@ -2469,6 +2532,8 @@ BEGIN
         ed.foulimpact,
         ed.penaltydurationseconds,
         ed.isteamevent,
+        ed.possessionchange,
+        ed.isowngoal,
         (ed.ownerid IS NOT NULL) AS iscustom,
         (uep.eventdefinitionid IS NOT NULL) AS isenabled,
         COALESCE(uep.sortorder, ed.defaultposition, 0) AS sortorder
@@ -2489,7 +2554,7 @@ $$ LANGUAGE plpgsql;
 
 /**********************************************************************************
  * Retrieves active event definitions required for match hydration.
- * Includes isshot, score, and isteamevent columns in output projection.
+ * Includes isshot, score, isteamevent, possessionchange, and isowngoal columns in output projection.
  **********************************************************************************/
 DROP FUNCTION IF EXISTS public.get_match_event_definitions(UUID, VARCHAR);
 CREATE OR REPLACE FUNCTION public.get_match_event_definitions(
@@ -2507,6 +2572,8 @@ RETURNS TABLE (
     foulimpact INT,
     penaltydurationseconds INT,
     isteamevent BOOLEAN,
+    possessionchange INT,
+    isowngoal BOOLEAN,
     iscustom BOOLEAN,
     isenabled BOOLEAN,
     sortorder INT
@@ -2549,6 +2616,8 @@ BEGIN
             ed.foulimpact,
             ed.penaltydurationseconds,
             ed.isteamevent,
+            ed.possessionchange,
+            ed.isowngoal,
             (ed.ownerid IS NOT NULL) AS iscustom,
             TRUE AS isenabled,
             uep.sortorder
@@ -2572,6 +2641,8 @@ BEGIN
             ed.foulimpact,
             ed.penaltydurationseconds,
             ed.isteamevent,
+            ed.possessionchange,
+            ed.isowngoal,
             FALSE AS iscustom,
             TRUE AS isenabled,
             COALESCE(ed.defaultposition, 0) AS sortorder

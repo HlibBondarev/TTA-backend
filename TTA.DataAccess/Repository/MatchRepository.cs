@@ -83,8 +83,9 @@ public class MatchRepository(IDbConnectionFactory connectionFactory)
 
         var lineup = await QueryLineupAsync(connection, matchId, teamId, cancellationToken);
         var eventDefinitions = await QuerySystemEventDefinitionsAsync(connection, context.SportId, cancellationToken);
+        var eventDefinitionPairs = await QueryEventDefinitionPairsAsync(connection, context.SportId, cancellationToken);
 
-        return new MatchAnalysisSnapshotProjection(context, lineup, eventDefinitions);
+        return new MatchAnalysisSnapshotProjection(context, lineup, eventDefinitions, eventDefinitionPairs);
     }
 
     /// <inheritdoc />
@@ -110,8 +111,9 @@ public class MatchRepository(IDbConnectionFactory connectionFactory)
         var homeLineup = await QueryLineupAsync(connection, matchId, context.HomeTeamId, cancellationToken);
         var guestLineup = await QueryLineupAsync(connection, matchId, context.GuestTeamId, cancellationToken);
         var eventDefinitions = await QuerySystemEventDefinitionsAsync(connection, context.SportId, cancellationToken);
+        var eventDefinitionPairs = await QueryEventDefinitionPairsAsync(connection, context.SportId, cancellationToken);
 
-        return new MatchStudioSnapshotProjection(context, homeLineup, guestLineup, eventDefinitions);
+        return new MatchStudioSnapshotProjection(context, homeLineup, guestLineup, eventDefinitions, eventDefinitionPairs);
     }
 
     /// <inheritdoc />
@@ -322,6 +324,25 @@ public class MatchRepository(IDbConnectionFactory connectionFactory)
             cancellationToken: cancellationToken));
 
         return eventDefinitions.AsList();
+    }
+
+    /// <summary>
+    /// Reads the allowed pairs of active system-level event definitions of a sport on an open connection.
+    /// </summary>
+    private static async Task<IReadOnlyList<MatchAnalysisEventDefinitionPairProjection>> QueryEventDefinitionPairsAsync(
+        IDbConnection connection,
+        Guid sportId,
+        CancellationToken cancellationToken)
+    {
+        var parameters = new DynamicParameters();
+        parameters.Add(SqlParameters.SportId, sportId);
+
+        var pairs = await connection.QueryAsync<MatchAnalysisEventDefinitionPairProjection>(new CommandDefinition(
+            SqlStatements.ForMatches.GetEventDefinitionPairsBySport,
+            parameters,
+            cancellationToken: cancellationToken));
+
+        return pairs.AsList();
     }
 
     /// <summary>

@@ -98,6 +98,7 @@ def studio_payload(**overrides: Any) -> dict[str, Any]:
         "homeLineup": _lineup(1, _SURNAMES),
         "guestLineup": _lineup(2, _GUEST_SURNAMES),
         "eventDefinitions": raw["eventDefinitions"],
+        "eventDefinitionPairs": raw["eventDefinitionPairs"],
     }
     return payload | overrides
 

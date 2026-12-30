@@ -18,6 +18,7 @@ from video_analyzer.pass2.cap_resolver import CapResolutionResult
 from video_analyzer.pass2.event_attribution import AttributionInputs, resolve_attribution
 from video_analyzer.pass2.failure_reasons import (
     REVIEW_ASSIST_SAME_AS_SCORER,
+    REVIEW_GOALKEEPER_RECENTLY_EXCLUDED,
     REVIEW_SHOT_DIRECTION_INCONSISTENT,
 )
 from video_analyzer.pass2.goalkeeper_attribution import (
@@ -27,6 +28,7 @@ from video_analyzer.pass2.goalkeeper_attribution import (
     event_review_reasons,
     exclusion_actor_id,
     goalkeeper_entries,
+    ranked_goalkeeper_candidates,
 )
 from video_analyzer.pass2.lineup_matcher import (
     ActorEvidence,
@@ -36,11 +38,10 @@ from video_analyzer.pass2.lineup_matcher import (
 )
 from video_analyzer.pass2.roster_filter import role_allowed_caps
 from video_analyzer.pass2.team_classifier import TeamClass
-from video_analyzer.schemas.draft import CandidateLineup, FoulImpact
+from video_analyzer.schemas.draft import CandidateLineup, FoulImpact, PossessionChange
 from video_analyzer.schemas.request import AnalysisOptions, LineupEntry
-from video_analyzer.sport import water_polo_ids as wp
 from video_analyzer.sport.context import AnalysisContext
-from video_analyzer.sport.ids import EventDefinitionId
+from video_analyzer.sport.events import EventDefinition
 from video_analyzer.sport.profile import resolve_exclusion_duration_sec
 from video_analyzer.studio.active_roster import ActiveRoster, MatchMoment, PlayerStatus
 from video_analyzer.studio.cap_readings import read_caps
@@ -71,12 +72,6 @@ _CERTAIN_SCORE = 1.0
 _UNLIKELY_SCORE = 0.3
 _HINT_BOOST = 0.3
 _HINT_SCORE = 0.5
-
-# The other team has the ball after these. A save, a block and a miss are left out on purpose: the
-# attackers often keep the ball with a corner throw or a rebound (#282).
-_POSSESSION_LOSS_IDS: frozenset[EventDefinitionId] = frozenset(
-    {wp.TURNOVER, wp.OFFENSIVE_FOUL, wp.BAD_PASS, wp.BALL_UNDER}
-)
 
 _SUBSTITUTION_REASONS: Mapping[PlayerStatus, OffCameraSubstitutionReason] = {
     PlayerStatus.ON_BENCH: OffCameraSubstitutionReason.ON_BENCH,
@@ -341,7 +336,8 @@ class StudioAttributor:
     def _lineup_goalkeeper(self, entry: DraftEntry, moment: MatchMoment) -> _Decision:
         """Attribute the event like the single-team analysis, among the goalkeepers who may play.
 
-        That analysis also decides what a recent exclusion of a goalkeeper means.
+        That analysis also decides what a recent exclusion of a goalkeeper means. It looks back over
+        the usual duration only, so a goalkeeper who is out for longer is never confirmed here.
         """
         side = entry.event.team_side
         keepers = goalkeeper_entries(self._roster.eligible(side, moment), self._profile)
@@ -360,8 +356,18 @@ class StudioAttributor:
                 exclusion_lookback_sec=self._exclusion_sec,
             ),
         )
+        keeper = self._players.get(result.match_lineup_id)
+        if (
+            keeper is not None
+            and self._roster.status(side, keeper.id, moment) == PlayerStatus.EXCLUDED
+        ):
+            reasons = [*result.review_reasons, REVIEW_GOALKEEPER_RECENTLY_EXCLUDED]
+            return _Decision(
+                candidates=ranked_goalkeeper_candidates([keeper], None),
+                reasons=list(dict.fromkeys(reasons)),
+            )
         return _Decision(
-            player=self._players.get(result.match_lineup_id),
+            player=keeper,
             candidates=result.candidate_lineup_ids,
             reasons=result.review_reasons,
         )
@@ -441,21 +447,32 @@ class StudioAttributor:
         """Tell the roster what the event means for the players in the water."""
         event = entry.event
         moment = MatchMoment.of(event)
-        definition_id = event.event_definition_id
-        opponent = GUEST if event.team_side == HOME else HOME
-        if definition_id == wp.GOAL:
-            self._roster.add_goal(event.team_side, moment)
-        elif definition_id in (wp.GOAL_CONCEDED, wp.OWN_GOAL):
-            self._roster.add_goal(opponent, moment)
-        elif definition_id == wp.STEAL:
-            self._roster.add_possession_change(event.team_side, moment)
-        elif definition_id in _POSSESSION_LOSS_IDS:
-            self._roster.add_possession_change(opponent, moment)
-        elif definition_id in self._profile.goalkeeper_exclusion_event_ids:
+        definition = self._catalog[event.event_definition_id]
+        self._release(definition, event.team_side, moment)
+        if (
+            event.event_definition_id in self._profile.goalkeeper_exclusion_event_ids
+            or _is_timed_exclusion(definition)
+        ):
             self._suspect_exclusion(entry, decision)
         if decision.player is not None and not event.is_team_event:
             self._players_of_events[event.id] = decision.player
             self._punish(decision.player.id, entry, moment)
+
+    def _release(self, definition: EventDefinition, side: TeamSide, moment: MatchMoment) -> None:
+        """Record what may end an exclusion: a goal or the ball for one of the teams.
+
+        A negative event with a score, such as an own goal or a conceded goal, is a goal of the
+        opponent. The database tells which events decide who has the ball. In water polo a save, a
+        block and a miss do not: the attackers often keep the ball with a corner throw or a
+        rebound (#282).
+        """
+        opponent = GUEST if side == HOME else HOME
+        if definition.score > 0:
+            self._roster.add_goal(side if definition.is_positive else opponent, moment)
+        if definition.possession_change == PossessionChange.GAINED:
+            self._roster.add_possession_change(side, moment)
+        elif definition.possession_change == PossessionChange.LOST:
+            self._roster.add_possession_change(opponent, moment)
 
     def _suspect_exclusion(self, entry: DraftEntry, decision: _Decision) -> None:
         event = entry.event
@@ -468,12 +485,20 @@ class StudioAttributor:
     def _punish(self, lineup_id: UUID, entry: DraftEntry, moment: MatchMoment) -> None:
         definition_id = entry.event.event_definition_id
         definition = self._catalog[definition_id]
-        if definition_id == wp.EXCLUSION:
+        if _is_timed_exclusion(definition):
             self._roster.exclude(lineup_id, moment, definition.penalty_duration_seconds)
         if definition_id in self._profile.disqualifying_event_ids or definition.is_disqualifying:
             self._roster.disqualify(lineup_id, moment)
         elif definition.foul_impact == FoulImpact.PERSONAL_FOUL:
             self._roster.add_personal_foul(lineup_id, moment)
+
+
+def _is_timed_exclusion(definition: EventDefinition) -> bool:
+    """Tell whether the event removes its player for a while.
+
+    The time of a disqualifying foul tells how long the team is a player short.
+    """
+    return definition.penalty_duration_seconds is not None and not definition.is_disqualifying
 
 
 def _apply(entry: DraftEntry, decision: _Decision) -> None:

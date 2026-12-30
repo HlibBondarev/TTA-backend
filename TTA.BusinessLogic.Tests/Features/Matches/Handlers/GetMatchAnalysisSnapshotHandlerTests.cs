@@ -4,6 +4,7 @@ using Moq;
 using TTA.BusinessLogic.Features.Matches.Handlers;
 using TTA.BusinessLogic.Features.Matches.Queries;
 using TTA.Common.Exceptions;
+using TTA.DataAccess.Enums;
 using TTA.DataAccess.Repository.Api;
 using TTA.DataAccess.Repository.Projections;
 
@@ -70,11 +71,19 @@ public class GetMatchAnalysisSnapshotHandlerTests
         result.Lineup.Should().HaveCount(2);
         result.Lineup[0].PositionShortName.Should().Be("CF");
         result.Lineup[0].PositionName.Should().Be("Center Forward");
+        result.Lineup.Select(p => p.IsGoalkeeper).Should().Equal(false, true);
         result.EventDefinitions.Should().HaveCount(3);
         result.EventDefinitions[0].ShortName.Should().Be("EV0");
         result.EventDefinitions[0].FoulImpact.Should().Be(1);
         result.EventDefinitions[0].PenaltyDurationSeconds.Should().Be(18);
         result.EventDefinitions.Select(d => d.IsTeamEvent).Should().Equal(false, true, false);
+        result.EventDefinitions.Select(d => d.PossessionChange)
+            .Should().Equal(PossessionChange.None, PossessionChange.Gained, PossessionChange.Lost);
+        result.EventDefinitions.Select(d => d.IsOwnGoal).Should().Equal(false, false, true);
+
+        var pair = projection.EventDefinitionPairs.Should().ContainSingle().Subject;
+        result.EventDefinitionPairs.Should().Equal(new TTA.BusinessLogic.Features.Matches.DTOs.MatchAnalysisEventDefinitionPairResponse(
+            pair.FirstEventDefinitionId, pair.SecondEventDefinitionId, SyncFieldMirrored: true, SyncShotLocation: false, InferByProximity: true));
     }
 
     /// <summary>
@@ -184,15 +193,19 @@ public class GetMatchAnalysisSnapshotHandlerTests
 
         var lineup = Enumerable.Range(0, lineupCount)
             .Select(i => new MatchAnalysisLineupProjection(
-                Guid.NewGuid(), Guid.NewGuid(), $"First{i}", $"Last{i}", i + 1, Guid.NewGuid(), "Center Forward", "CF"))
+                Guid.NewGuid(), Guid.NewGuid(), $"First{i}", $"Last{i}", i + 1, Guid.NewGuid(), "Center Forward", "CF", IsGoalkeeper: i == 1))
             .ToList();
 
         var definitions = Enumerable.Range(0, eventDefinitionCount)
             .Select(i => new MatchAnalysisEventDefinitionProjection(
-                Guid.NewGuid(), $"Event {i}", $"EV{i}", i % 2 == 0, true, 1, 1, 18, IsTeamEvent: i == 1))
+                Guid.NewGuid(), $"Event {i}", $"EV{i}", i % 2 == 0, true, 1, 1, 18, IsTeamEvent: i == 1,
+                (PossessionChange)(i % 3), IsOwnGoal: i == 2))
             .ToList();
 
-        return new MatchAnalysisSnapshotProjection(context, lineup, definitions);
+        var pair = new MatchAnalysisEventDefinitionPairProjection(
+            Guid.NewGuid(), Guid.NewGuid(), SyncFieldMirrored: true, SyncShotLocation: false, InferByProximity: true);
+
+        return new MatchAnalysisSnapshotProjection(context, lineup, definitions, [pair]);
     }
 
     /// <summary>

@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
 from pydantic import Field, field_validator, model_validator
 
-from video_analyzer.schemas.draft import CamelCaseModel, FoulImpact
+from video_analyzer.schemas.draft import CamelCaseModel, FoulImpact, PossessionChange
 from video_analyzer.sport.ids import EventDefinitionId, PositionId, SportId
 
 
@@ -108,6 +108,9 @@ class LineupEntry(CamelCaseModel):
     position_id: PositionId
     position_name: str
     position_short_name: str
+    # Whether the database marks the position as the goalkeeper of the sport. Older snapshots
+    # omit the field; then the sport profile decides (``SportProfile.is_goalkeeper_entry``).
+    is_goalkeeper: bool | None = None
 
 
 _FOUL_IMPACT_BY_NUMBER: dict[int, FoulImpact] = {
@@ -116,6 +119,18 @@ _FOUL_IMPACT_BY_NUMBER: dict[int, FoulImpact] = {
     2: FoulImpact.DISQUALIFICATION_WITH_SUB,
     3: FoulImpact.DISQUALIFICATION_NO_SUB,
 }
+_POSSESSION_CHANGE_BY_NUMBER: dict[int, PossessionChange] = {
+    0: PossessionChange.NONE,
+    1: PossessionChange.GAINED,
+    2: PossessionChange.LOST,
+}
+
+
+def _enum_member(value: object, members: Mapping[int, object]) -> object:
+    """Turn the numeric value of a .NET enum into its member; anything else stays as it is."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return members.get(value, value)
+    return value
 
 
 class EventDefinitionSnapshot(CamelCaseModel):
@@ -135,14 +150,38 @@ class EventDefinitionSnapshot(CamelCaseModel):
     penalty_duration_seconds: int | None = Field(default=None, ge=1)
     # Team-level event (e.g. a timeout); older snapshots omit the field.
     is_team_event: bool = False
+    # Which team has the ball afterwards, and whether the event is an own goal that counts for
+    # the opponent; older snapshots omit both fields.
+    possession_change: PossessionChange = PossessionChange.NONE
+    is_own_goal: bool = False
 
     @field_validator("foul_impact", mode="before")
     @classmethod
     def _coerce_numeric_foul_impact(cls, value: object) -> object:
         """Accept the numeric ``FoulImpact`` enum value (0..3) emitted by .NET."""
-        if isinstance(value, int) and not isinstance(value, bool):
-            return _FOUL_IMPACT_BY_NUMBER.get(value, value)
-        return value
+        return _enum_member(value, _FOUL_IMPACT_BY_NUMBER)
+
+    @field_validator("possession_change", mode="before")
+    @classmethod
+    def _coerce_numeric_possession_change(cls, value: object) -> object:
+        """Accept the numeric ``PossessionChange`` enum value (0..2) of the database."""
+        return _enum_member(value, _POSSESSION_CHANGE_BY_NUMBER)
+
+
+class EventDefinitionPairSnapshot(CamelCaseModel):
+    """Two event definitions that describe one action from the view of both teams.
+
+    The pair is unordered: which definition is the first one does not tell which team acted.
+    """
+
+    first_event_definition_id: EventDefinitionId
+    second_event_definition_id: EventDefinitionId
+    # Both events share one place on the field, mirrored for the other team.
+    sync_field_mirrored: bool = False
+    # Both events share one place on the shot map, copied unchanged.
+    sync_shot_location: bool = False
+    # Events without a link belong together when they are close in time.
+    infer_by_proximity: bool = False
 
 
 def _require_unique_event_definitions(definitions: Sequence[EventDefinitionSnapshot]) -> None:
@@ -165,6 +204,7 @@ class MatchSnapshot(CamelCaseModel):
     sport_configuration: SportConfigurationSnapshot
     lineup: list[LineupEntry] = Field(default_factory=list)
     event_definitions: list[EventDefinitionSnapshot] = Field(min_length=1)
+    event_definition_pairs: list[EventDefinitionPairSnapshot] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _validate_unique_event_definitions(self) -> MatchSnapshot:
@@ -186,6 +226,7 @@ class MatchStudioSnapshot(CamelCaseModel):
     home_lineup: list[LineupEntry] = Field(default_factory=list)
     guest_lineup: list[LineupEntry] = Field(default_factory=list)
     event_definitions: list[EventDefinitionSnapshot] = Field(min_length=1)
+    event_definition_pairs: list[EventDefinitionPairSnapshot] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _validate_unique_event_definitions(self) -> MatchStudioSnapshot:

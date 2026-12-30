@@ -353,4 +353,80 @@ public class CreateCustomEventDefinitionRequestValidatorTests
         request.FoulImpact.Should().Be(FoulImpact.None);
         request.PenaltyDurationSeconds.Should().BeNull();
     }
+
+    /// <summary>
+    /// Verifies that every defined <see cref="PossessionChange"/> value passes validation.
+    /// </summary>
+    /// <param name="possessionChange">The possession change of the request.</param>
+    [Theory]
+    [InlineData(PossessionChange.None)]
+    [InlineData(PossessionChange.Gained)]
+    [InlineData(PossessionChange.Lost)]
+    public void Should_Not_Have_Error_When_PossessionChange_Is_Defined(PossessionChange possessionChange)
+    {
+        // Arrange
+        var request = new CreateCustomEventDefinitionRequest(
+            Id: Guid.NewGuid(), Name: "Custom Action", ShortName: "CA", IsPositive: true, PossessionChange: possessionChange);
+
+        // Act
+        var result = _validator.TestValidate(request);
+
+        // Assert
+        result.ShouldNotHaveValidationErrorFor(x => x.PossessionChange);
+    }
+
+    /// <summary>
+    /// Verifies that an undefined <see cref="PossessionChange"/> value is rejected by the <c>IsInEnum</c> rule.
+    /// </summary>
+    /// <param name="rawValue">The undefined enum value.</param>
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(3)]
+    [InlineData(99)]
+    public void Should_Have_Error_When_PossessionChange_Is_Not_Defined(int rawValue)
+    {
+        // Arrange
+        var request = new CreateCustomEventDefinitionRequest(
+            Id: Guid.NewGuid(), Name: "Custom Action", ShortName: "CA", IsPositive: true,
+            PossessionChange: (PossessionChange)rawValue);
+
+        // Act
+        var result = _validator.TestValidate(request);
+
+        // Assert
+        result.ShouldHaveValidationErrorFor(x => x.PossessionChange)
+            .WithErrorMessage("Possession change must be a valid value.");
+    }
+
+    /// <summary>
+    /// Verifies that an own goal is accepted only on a negative event with a score, and that the rule ignores other events.
+    /// </summary>
+    /// <param name="isOwnGoal">Whether the event is an own goal.</param>
+    /// <param name="isPositive">Whether the event is positive.</param>
+    /// <param name="score">The score of the event.</param>
+    /// <param name="isValid">Whether the combination is allowed.</param>
+    [Theory]
+    [InlineData(true, false, 1, true)]
+    [InlineData(true, false, 3, true)]
+    [InlineData(true, false, 0, false)]
+    [InlineData(true, true, 1, false)]
+    [InlineData(true, true, 0, false)]
+    [InlineData(false, true, 1, true)]
+    [InlineData(false, true, 0, true)]
+    [InlineData(false, false, 1, true)]
+    [InlineData(false, false, 0, true)]
+    public void Should_Allow_OwnGoal_Only_On_Negative_Scored_Event(bool isOwnGoal, bool isPositive, int score, bool isValid)
+    {
+        // Arrange
+        var request = new CreateCustomEventDefinitionRequest(
+            Id: Guid.NewGuid(), Name: "Custom Own Goal", ShortName: "COG", IsPositive: isPositive, Score: score, IsOwnGoal: isOwnGoal);
+
+        // Act
+        var result = _validator.TestValidate(request);
+
+        // Assert
+        result.IsValid.Should().Be(isValid);
+        result.Errors.Select(e => e.PropertyName).Distinct()
+            .Should().Equal(isValid ? [] : [nameof(CreateCustomEventDefinitionRequest.IsOwnGoal)]);
+    }
 }

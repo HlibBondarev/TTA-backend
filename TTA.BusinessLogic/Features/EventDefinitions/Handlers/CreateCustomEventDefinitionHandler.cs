@@ -48,6 +48,8 @@ public class CreateCustomEventDefinitionHandler(
             FoulImpact = request.FoulImpact,
             PenaltyDurationSeconds = request.PenaltyDurationSeconds,
             IsTeamEvent = request.IsTeamEvent,
+            PossessionChange = request.PossessionChange,
+            IsOwnGoal = request.IsOwnGoal,
             IsSoftDeleted = false,
             CreatedAt = DateTime.UtcNow
         };
@@ -75,6 +77,8 @@ public class CreateCustomEventDefinitionHandler(
                 FoulImpact: created.FoulImpact,
                 PenaltyDurationSeconds: created.PenaltyDurationSeconds,
                 IsTeamEvent: created.IsTeamEvent,
+                PossessionChange: created.PossessionChange,
+                IsOwnGoal: created.IsOwnGoal,
                 IsCustom: true,
                 IsEnabled: false,
                 SortOrder: 0

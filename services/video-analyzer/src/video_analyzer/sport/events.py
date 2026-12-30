@@ -6,7 +6,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from video_analyzer.schemas.draft import FoulImpact
+from video_analyzer.schemas.draft import FoulImpact, PossessionChange
 from video_analyzer.schemas.request import EventDefinitionSnapshot
 from video_analyzer.sport.ids import EventDefinitionId
 
@@ -21,7 +21,9 @@ class EventDefinition:
     ``event_definition_id`` is the canonical identity (the .NET ``eventDefinitions[].id``);
     ``prompt_code`` is an internal identifier shown to the VLM and never part of the .NET
     contract. ``is_team_event`` marks a team-level event (e.g. a timeout) that .NET keeps on the
-    timeline but excludes from individual player statistics.
+    timeline but excludes from individual player statistics. ``possession_change`` tells which
+    team has the ball afterwards, and ``is_own_goal`` that the score counts for the opponent, who
+    records no goal of its own.
     """
 
     prompt_code: str
@@ -34,6 +36,8 @@ class EventDefinition:
     foul_impact: FoulImpact
     penalty_duration_seconds: int | None
     is_team_event: bool = False
+    possession_change: PossessionChange = PossessionChange.NONE
+    is_own_goal: bool = False
 
     @property
     def is_disqualifying(self) -> bool:
@@ -86,6 +90,8 @@ def build_event_catalog(
             foul_impact=item.foul_impact,
             penalty_duration_seconds=item.penalty_duration_seconds,
             is_team_event=item.is_team_event,
+            possession_change=item.possession_change,
+            is_own_goal=item.is_own_goal,
         )
         for item in definitions
     ]
