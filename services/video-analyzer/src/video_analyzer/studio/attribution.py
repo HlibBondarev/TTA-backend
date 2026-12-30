@@ -18,6 +18,7 @@ from video_analyzer.pass2.cap_resolver import CapResolutionResult
 from video_analyzer.pass2.event_attribution import AttributionInputs, resolve_attribution
 from video_analyzer.pass2.failure_reasons import (
     REVIEW_ASSIST_SAME_AS_SCORER,
+    REVIEW_GOALKEEPER_RECENTLY_EXCLUDED,
     REVIEW_SHOT_DIRECTION_INCONSISTENT,
 )
 from video_analyzer.pass2.goalkeeper_attribution import (
@@ -27,6 +28,7 @@ from video_analyzer.pass2.goalkeeper_attribution import (
     event_review_reasons,
     exclusion_actor_id,
     goalkeeper_entries,
+    ranked_goalkeeper_candidates,
 )
 from video_analyzer.pass2.lineup_matcher import (
     ActorEvidence,
@@ -334,7 +336,8 @@ class StudioAttributor:
     def _lineup_goalkeeper(self, entry: DraftEntry, moment: MatchMoment) -> _Decision:
         """Attribute the event like the single-team analysis, among the goalkeepers who may play.
 
-        That analysis also decides what a recent exclusion of a goalkeeper means.
+        That analysis also decides what a recent exclusion of a goalkeeper means. It looks back over
+        the usual duration only, so a goalkeeper who is out for longer is never confirmed here.
         """
         side = entry.event.team_side
         keepers = goalkeeper_entries(self._roster.eligible(side, moment), self._profile)
@@ -353,8 +356,18 @@ class StudioAttributor:
                 exclusion_lookback_sec=self._exclusion_sec,
             ),
         )
+        keeper = self._players.get(result.match_lineup_id)
+        if (
+            keeper is not None
+            and self._roster.status(side, keeper.id, moment) == PlayerStatus.EXCLUDED
+        ):
+            reasons = [*result.review_reasons, REVIEW_GOALKEEPER_RECENTLY_EXCLUDED]
+            return _Decision(
+                candidates=ranked_goalkeeper_candidates([keeper], None),
+                reasons=list(dict.fromkeys(reasons)),
+            )
         return _Decision(
-            player=self._players.get(result.match_lineup_id),
+            player=keeper,
             candidates=result.candidate_lineup_ids,
             reasons=result.review_reasons,
         )
@@ -434,8 +447,12 @@ class StudioAttributor:
         """Tell the roster what the event means for the players in the water."""
         event = entry.event
         moment = MatchMoment.of(event)
-        self._release(self._catalog[event.event_definition_id], event.team_side, moment)
-        if event.event_definition_id in self._profile.goalkeeper_exclusion_event_ids:
+        definition = self._catalog[event.event_definition_id]
+        self._release(definition, event.team_side, moment)
+        if (
+            event.event_definition_id in self._profile.goalkeeper_exclusion_event_ids
+            or _is_timed_exclusion(definition)
+        ):
             self._suspect_exclusion(entry, decision)
         if decision.player is not None and not event.is_team_event:
             self._players_of_events[event.id] = decision.player
@@ -468,13 +485,20 @@ class StudioAttributor:
     def _punish(self, lineup_id: UUID, entry: DraftEntry, moment: MatchMoment) -> None:
         definition_id = entry.event.event_definition_id
         definition = self._catalog[definition_id]
-        # The time of a disqualifying foul tells how long the team is a player short.
-        if definition.penalty_duration_seconds is not None and not definition.is_disqualifying:
+        if _is_timed_exclusion(definition):
             self._roster.exclude(lineup_id, moment, definition.penalty_duration_seconds)
         if definition_id in self._profile.disqualifying_event_ids or definition.is_disqualifying:
             self._roster.disqualify(lineup_id, moment)
         elif definition.foul_impact == FoulImpact.PERSONAL_FOUL:
             self._roster.add_personal_foul(lineup_id, moment)
+
+
+def _is_timed_exclusion(definition: EventDefinition) -> bool:
+    """Tell whether the event removes its player for a while.
+
+    The time of a disqualifying foul tells how long the team is a player short.
+    """
+    return definition.penalty_duration_seconds is not None and not definition.is_disqualifying
 
 
 def _apply(entry: DraftEntry, decision: _Decision) -> None:

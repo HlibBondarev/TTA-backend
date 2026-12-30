@@ -13,6 +13,8 @@ from tests.cap_ocr_support import gemini_reply
 from tests.protocol_support import lineup_id, studio_payload, studio_snapshot
 from tests.studio_analysis_support import ACTOR_BOX, presence, studio_context, studio_project
 from tests.support import with_penalty_duration
+from video_analyzer.pass2.goalkeeper_attribution import GOALKEEPER_CANDIDATE_SCORE
+from video_analyzer.sport import WaterPoloProfile
 from video_analyzer.sport import water_polo_ids as wp
 from video_analyzer.sport.events import EventDefinition
 from video_analyzer.sport.ids import EventDefinitionId
@@ -755,6 +757,58 @@ def test_the_snapshot_tells_how_long_a_doubtful_exclusion_of_the_goalkeeper_coun
     assert exclusion.event.match_lineup_id is None
     assert save.event.match_lineup_id == keeper
     assert save.event.review_reasons == reasons
+
+
+def suspend_the_goalkeeper(*later: DraftEntry) -> None:
+    """Attribute events after a foul at 100 s that costs the only goalkeeper 30 s of play.
+
+    The profile does not list the foul as an exclusion; only the snapshot gives it a duration.
+    """
+    assert wp.PENALTY_COMMITTED not in WaterPoloProfile().goalkeeper_exclusion_event_ids
+    attribute(
+        [entry(wp.PENALTY_COMMITTED, 100.0, player=home(1)), *later],
+        presences=in_water(*STARTING_SEVEN),
+        studio_snapshot=with_penalty_duration(studio_snapshot(), 30, wp.PENALTY_COMMITTED),
+    )
+
+
+@pytest.mark.parametrize("after_sec", [5.0, 25.0], ids=["within look-back", "past look-back"])
+@pytest.mark.parametrize("definition_id", [wp.SAVE, wp.GOAL_CONCEDED])
+def test_a_goalkeeper_out_by_any_timed_foul_is_not_confirmed(
+    definition_id: UUID, after_sec: float
+) -> None:
+    event = entry(definition_id, 100.0 + after_sec)
+
+    suspend_the_goalkeeper(event)
+
+    assert event.event.match_lineup_id is None
+    assert event.event.needs_review
+    assert event.event.review_reasons == ["GOALKEEPER_RECENTLY_EXCLUDED"]
+    assert candidate_ids(event) == [home(1)]
+    assert event.event.candidate_lineup_ids[0].score == pytest.approx(GOALKEEPER_CANDIDATE_SCORE)
+
+
+def test_a_goalkeeper_is_confirmed_again_after_the_time_of_the_foul() -> None:
+    save = entry(wp.SAVE, 135.0)
+
+    suspend_the_goalkeeper(save)
+
+    assert save.event.match_lineup_id == home(1)
+    assert not save.event.needs_review
+    assert save.event.review_reasons == []
+
+
+@pytest.mark.parametrize(("after_sec", "is_confirmed"), [(5.0, False), (25.0, True)])
+def test_a_goalkeeper_who_may_return_early_from_a_timed_foul_is_only_doubted_for_the_look_back(
+    after_sec: float, is_confirmed: bool
+) -> None:
+    save = entry(wp.SAVE, 100.0 + after_sec)
+
+    # The steal ends the exclusion, but nobody saw who stands in the goal right after it.
+    suspend_the_goalkeeper(entry(wp.STEAL, 102.0, cap=5), save)
+
+    assert save.event.match_lineup_id == (home(1) if is_confirmed else None)
+    assert save.event.review_reasons == ([] if is_confirmed else ["GOALKEEPER_RECENTLY_EXCLUDED"])
 
 
 def test_a_disqualified_goalkeeper_leaves_the_goal_to_the_other_one() -> None:
