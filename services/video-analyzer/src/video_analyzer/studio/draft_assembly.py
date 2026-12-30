@@ -116,12 +116,23 @@ class DraftAssembler:
         for event in match.events:
             entries += self._from_video(event, match.warnings)
         entries.sort(key=lambda entry: entry.event.event_timestamp)
+        # What the other team did may tell the place even if only one team is analysed.
+        share_turnover_places([entry.event for entry in entries])
+        entries = self._of_analysed_teams(entries)
         for side in self._sides:
             own = [entry for entry in entries if entry.event.team_side == side]
             self._link_goals(own, match.anchors)
             _mark_conflicts(own)
-        share_turnover_places([entry.event for entry in entries])
         return entries
+
+    def _of_analysed_teams(self, entries: Sequence[DraftEntry]) -> list[DraftEntry]:
+        """Leave out the events of a team that is not analysed, and all references to them."""
+        own = [entry for entry in entries if entry.event.team_side in self._sides]
+        ids = {entry.event.id for entry in own}
+        for entry in own:
+            if entry.event.mirrored_event_id not in ids:
+                entry.event.mirrored_event_id = None
+        return own
 
     # ------------------------------------------------------------- protocol
 
@@ -164,7 +175,7 @@ class DraftAssembler:
             event = placed.event
             seen = PhysicalEvent(event.action, color, event.candidate, event.secondary_bbox)
             entries += self._mirrored(seen, moment, reasons, deed)
-        return _linked([e for e in entries if e.event.team_side in self._sides])
+        return _linked(entries)
 
     def _row_evidence(self, placed: PlacedRow, reasons: list[str]) -> dict[str, Any]:
         row, event = placed.row, placed.event
@@ -253,7 +264,7 @@ class DraftAssembler:
                     source=SOURCE_VISUAL,
                     event_confidence=candidate.confidence,
                 )
-                for view in project_action(event, self._colors, self._catalog, self._sides)
+                for view in project_action(event, self._colors, self._catalog)
             ]
         )
 

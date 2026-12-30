@@ -44,8 +44,12 @@ def visual_substitution_hint(
     reading = read_caps(entry.evidence, allowed)
     if reading is None or not _is_clear(reading, event, profile):
         return None
-    player = next((item for item in team if item.number == reading.resolved_cap_number), None)
-    if player is None or roster.status(event.team_side, player.id, moment) != PlayerStatus.ON_BENCH:
+    wearers = [item for item in team if item.number == reading.resolved_cap_number]
+    if len(wearers) != 1:
+        # The lineup may have a cap number twice; then the cap does not tell who was seen.
+        return None
+    (player,) = wearers
+    if roster.status(event.team_side, player.id, moment) != PlayerStatus.ON_BENCH:
         return None
     return VisualSubstitutionHint(
         event_id=event.id,

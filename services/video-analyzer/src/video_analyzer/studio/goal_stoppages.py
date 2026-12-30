@@ -11,6 +11,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 
+from video_analyzer.pass1.dead_time_filter import DEFAULT_STOPPAGE_GRACE_SEC
 from video_analyzer.pass1.models import Pass1AnchorCandidate
 from video_analyzer.schemas.draft import TimeAnchorType
 from video_analyzer.sport.profile import GoalStoppageRules, SportProfile, StoppageReason
@@ -37,7 +38,7 @@ class SeenPlay:
 
     Attributes:
         goals_sec: Times of the reported goals.
-        live_sec: Times of all actions that only happen while play goes on.
+        live_sec: Times of all other actions that only happen while play goes on.
         end_sec: End of the period.
     """
 
@@ -101,14 +102,17 @@ class GoalStoppageRecovery:
         play: SeenPlay,
     ) -> float | None:
         """Return when play probably went on; ``None`` if there is no room for a stoppage."""
-        # Until then a report may be about the same goal or the same whistle.
-        earliest_sec = start_sec + self._window.min_goal_stoppage_sec
-        reports = [*play.live_sec, *(anchor.video_time_sec for anchor in waiting)]
+        # Until then another goal or whistle may be a late report of the same one.
+        next_goal_sec = start_sec + self._window.min_goal_stoppage_sec
+        goals = [*play.goals_sec, *(anchor.video_time_sec for anchor in waiting)]
+        # Any other action proves that play goes on, or it would be lost as dead time.
+        next_play_sec = start_sec + DEFAULT_STOPPAGE_GRACE_SEC
         goes_on_sec = min(
             [
                 play.end_sec,
                 *(a.video_time_sec for a in stoppages if a.video_time_sec > start_sec),
-                *(report_sec for report_sec in reports if report_sec > earliest_sec),
+                *(goal_sec for goal_sec in goals if goal_sec > next_goal_sec),
+                *(live_sec for live_sec in play.live_sec if live_sec >= next_play_sec),
             ]
         )
         latest_sec = goes_on_sec - _GAP_SEC

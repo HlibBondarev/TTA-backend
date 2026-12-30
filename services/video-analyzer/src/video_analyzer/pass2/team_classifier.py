@@ -288,6 +288,8 @@ class _VoteTally:
     goalkeeper_hsv_flags: int = 0
     observations: int = 0
     hsv_observations: int = 0
+    usable_hsv_samples: int = 0
+    """Observations whose cap zone had pixels to judge, whatever their color (#285)."""
     masked_samples: int = 0
     specular_share_sum: float = 0.0
     water_share_sum: float = 0.0
@@ -344,15 +346,15 @@ class _VoteTally:
         * the opponent wears the color that the detector also gives to other caps, and several
           sampled observations show no such cap.
 
-        Without frames nothing was sampled, and the labels alone decide.
+        Without frames, or if all caps are too small to sample, the labels alone decide.
         """
-        if self.hsv_observations == 0 or self.hsv_votes[TeamClass.OPPONENT] > 0:
+        if self.usable_hsv_samples == 0 or self.hsv_votes[TeamClass.OPPONENT] > 0:
             return False
         if self.hsv_votes[TeamClass.TRACKED] > 0:
             return True
         return (
             canonical_color(opponent_color) == UNRELIABLE_LABEL_COLOR
-            and self.hsv_observations >= MIN_HSV_OBSERVATIONS_TO_DOUBT_LABEL
+            and self.usable_hsv_samples >= MIN_HSV_OBSERVATIONS_TO_DOUBT_LABEL
         )
 
     def class_weight(self, team_class: TeamClass) -> float:
@@ -391,6 +393,8 @@ class _HsvVote:
     goalkeeper_flag: bool = False
     sample: ZoneColorSample | None = None
     """Masked color sample (#208); ``None`` for the plain vote or an unsamplable zone."""
+    is_usable: bool = False
+    """Whether the zone had pixels to judge, even if they show no cap color (#285)."""
 
 
 def _zone_sample(
@@ -516,6 +520,7 @@ class TeamClassifier:
             hsv = self._hsv_vote(native, obs, palette, panel_color, spec)
             if hsv.team_class is not None:
                 tally.hsv_votes[hsv.team_class] += 1
+            tally.usable_hsv_samples += int(hsv.is_usable)
             tally.goalkeeper_hsv_flags += int(hsv.goalkeeper_flag)
             if hsv.sample is not None:
                 tally.add_masked_shares(hsv.sample)
@@ -558,7 +563,8 @@ class TeamClassifier:
         )
         if team_class is None and panel_flag:
             team_class = TeamClass.GOALKEEPER
-        return _HsvVote(team_class, panel_flag or team_class is TeamClass.GOALKEEPER, masked)
+        has_goalkeeper_color = panel_flag or team_class is TeamClass.GOALKEEPER
+        return _HsvVote(team_class, has_goalkeeper_color, masked, is_usable=True)
 
     def _resolve(self, tally: _VoteTally, spec: TeamClassificationSpec) -> TeamEvidence:
         vote = spec.vote

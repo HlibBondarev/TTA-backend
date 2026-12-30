@@ -23,7 +23,7 @@ from video_analyzer.pass1.bbox import normalize_bbox
 from video_analyzer.pipeline.parallel import ordered_parallel_map
 from video_analyzer.schemas.draft import GeminiTokenUsage
 from video_analyzer.studio.aligned_match import PlacedRow, Placement
-from video_analyzer.studio.match_clock import MatchPeriods
+from video_analyzer.studio.match_clock import MatchPeriods, PeriodSpan
 from video_analyzer.studio.protocol_models import DISQUALIFICATION_CODES, ProtocolActionCode
 from video_analyzer.studio.row_locator import BaseRowLocator, GeminiRowLocator, RowSighting
 
@@ -175,7 +175,8 @@ class ProtocolRefiner:
             self._options.max_concurrency,
             before_task=search.check_cancelled,
         )
-        self._accept(rows, [answer for answer in answers if answer is not None], report)
+        found = [answer for answer in answers if answer is not None]
+        self._accept(rows, found, job.periods, report)
         report.timings_sec[TIMING_KEY] = round(time.monotonic() - started, _TIME_DECIMALS)
         return report
 
@@ -183,6 +184,7 @@ class ProtocolRefiner:
         self,
         rows: list[PlacedRow],
         answers: Iterable[tuple[ClipWindow, RowSighting]],
+        periods: MatchPeriods,
         report: RefinementReport,
     ) -> None:
         """Take the times that are certain enough, the most certain one first."""
@@ -191,20 +193,22 @@ class ProtocolRefiner:
             for window, sighting in answers
             if (time_sec := self._time_of(window, sighting)) is not None
         ]
+        spans = {span.period_number: span for span in periods.spans}
+        changed: set[int] = set()
         for window, time_sec, sighting in sorted(times, key=lambda item: -item[2].confidence):
-            earliest_sec, latest_sec = order_bounds(rows, window.position)
-            if not earliest_sec <= time_sec <= latest_sec:
-                row = rows[window.position].row
+            row = rows[window.position].row
+            if not _has_room(rows, window.position, time_sec, spans[row.period_number]):
                 report.warnings.append(
-                    f"Ignored {time_sec}s for protocol row {row.row_index + 1}: another row of "
-                    "the protocol happened there."
+                    f"Ignored {time_sec}s for protocol row {row.row_index + 1}: it leaves no room "
+                    "for the other rows of the protocol."
                 )
                 continue
             box = normalize_bbox(sighting.actor_bbox_normalized)
             rows[window.position] = rows[window.position].retimed(time_sec, Placement.MATCHED, box)
+            changed.add(row.period_number)
             report.refined_count += 1
-        if report.refined_count:
-            _settle_estimates(rows)
+        for period_number in changed:
+            _settle_estimates(rows, spans[period_number])
 
     def _time_of(self, window: ClipWindow, sighting: RowSighting) -> float | None:
         """Return the time in the video, or ``None`` for an answer that is not good enough."""
@@ -360,15 +364,88 @@ def _shortest_gap(first: PlacedRow, second: PlacedRow) -> float:
     return 0.0 if is_same_moment else _SHORTEST_GAP_SEC
 
 
-def _settle_estimates(rows: list[PlacedRow]) -> None:
-    """Move the estimates that are left behind to the right side of the rows just found."""
-    for position, placed in enumerate(rows):
-        if placed.video_time_sec is None or not _may_move(placed):
-            continue
-        earliest_sec, latest_sec = order_bounds(rows, position)
-        time_sec = min(max(placed.video_time_sec, earliest_sec), latest_sec)
-        if earliest_sec <= latest_sec and time_sec != placed.video_time_sec:
-            rows[position] = placed.retimed(round(time_sec, _TIME_DECIMALS), placed.placement)
+@dataclass(frozen=True, slots=True)
+class _Moment:
+    """A row of a period, and the first or the last moment at which it can have happened."""
+
+    placed: PlacedRow
+    time_sec: float
+
+    def next_for(self, later: PlacedRow) -> float:
+        """Return the first moment for a later row."""
+        return round(self.time_sec + _shortest_gap(self.placed, later), _TIME_DECIMALS)
+
+    def last_for(self, earlier: PlacedRow) -> float:
+        """Return the last moment for an earlier row."""
+        return round(self.time_sec - _shortest_gap(self.placed, earlier), _TIME_DECIMALS)
+
+
+def feasible_bounds(rows: Sequence[PlacedRow], span: PeriodSpan) -> dict[int, tuple[float, float]]:
+    """Return when the rows of a period can have happened whose time is only estimated.
+
+    Each one stays inside the recording of the period and between its known neighbors, and leaves
+    room for the other estimates between them.
+
+    Args:
+        rows: Rows of the protocol in match order.
+        span: Where the video shows the period.
+
+    Returns:
+        The first and the last moment of every estimate by its position. The first one is later
+        than the last one if there is no room for the row.
+    """
+    shown = [
+        position
+        for position, placed in enumerate(rows)
+        if placed.row.period_number == span.period_number and placed.video_time_sec is not None
+    ]
+    first: dict[int, _Moment] = {}
+    for position in shown:
+        placed = rows[position]
+        limits = [max(0.0, span.start_sec), *(item.next_for(placed) for item in first.values())]
+        first[position] = _Moment(placed, _time_or(placed, max(limits)))
+    last: dict[int, _Moment] = {}
+    for position in reversed(shown):
+        placed = rows[position]
+        limits = [span.end_sec, *(item.last_for(placed) for item in last.values())]
+        last[position] = _Moment(placed, _time_or(placed, min(limits)))
+    return {
+        position: (first[position].time_sec, last[position].time_sec)
+        for position in shown
+        if _may_move(rows[position])
+    }
+
+
+def _time_or(placed: PlacedRow, limit_sec: float) -> float:
+    """Return the known time of a row, or the limit for one whose time is only estimated."""
+    if placed.video_time_sec is None or _may_move(placed):
+        return limit_sec
+    return placed.video_time_sec
+
+
+def _has_room(rows: Sequence[PlacedRow], position: int, time_sec: float, span: PeriodSpan) -> bool:
+    """Tell whether every estimate of a period still has a place if a row happened at a time."""
+    bounds = feasible_bounds(rows, span)
+    earliest_sec, latest_sec = bounds[position]
+    # A row that stays within its own bounds never takes the room of another one.
+    return earliest_sec <= time_sec <= latest_sec and all(
+        first_sec <= last_sec for first_sec, last_sec in bounds.values()
+    )
+
+
+def _settle_estimates(rows: list[PlacedRow], span: PeriodSpan) -> None:
+    """Move the estimates of a period to the right side of the rows just found.
+
+    They are placed one after another, so that they also stay in order among themselves.
+    """
+    settled: list[_Moment] = []
+    for position, (first_sec, last_sec) in feasible_bounds(rows, span).items():
+        placed = rows[position]
+        earliest_sec = max([first_sec, *(item.next_for(placed) for item in settled)])
+        time_sec = min(max(placed.video_time_sec or 0.0, earliest_sec), last_sec)
+        if time_sec != placed.video_time_sec:
+            rows[position] = placed.retimed(time_sec, placed.placement)
+        settled.append(_Moment(placed, time_sec))
 
 
 # --------------------------------------------------------------------- what to ask

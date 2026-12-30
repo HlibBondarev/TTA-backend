@@ -271,6 +271,54 @@ def test_a_long_delay_that_nobody_announced_does_not_drop_a_goal(delay_sec: floa
     assert (match.dropped_false_goals, match.pruned_goal_stoppages) == (0, 0)
 
 
+def _align_with_one_stoppage(
+    rows: Sequence[Any], events: Sequence[PhysicalEvent], start_sec: float, end_sec: float
+) -> AlignedMatch:
+    """Align a period of 700 s in which play stopped once for a goal."""
+    anchors = [
+        anchor(0.0, PERIOD_START),
+        anchor(start_sec, STOPPAGE_START, 1, StoppageReason.GOAL),
+        anchor(end_sec, STOPPAGE_END),
+        anchor(700.0, PERIOD_END),
+    ]
+    timeline = PhysicalTimeline(events=list(events), anchors=anchors)
+    return _align(protocol_of(rows), timeline, match_periods((1, 700.0)))
+
+
+def test_the_clock_is_improved_until_the_matched_rows_fit_it() -> None:
+    # The first two readings of this period contradict their own clocks.
+    rows = ((1, "6:00", "white", 2, "В"), (1, "5:40", "blue", 9, "Г"), (1, "3:40", "white", 5, "В"))
+    fouls = [physical(Action.EXCLUSION, "white", time_sec) for time_sec in (190.0, 480.0)]
+
+    match = _align_with_one_stoppage(rows, fouls, 350.5, 440.0)
+
+    assert _kinds(match) == ["interpolated", "interpolated", "matched"]
+    assert match.rows[2].event is fouls[1]
+    assert match.pruned_goal_stoppages == 1
+    times = [time_sec or 0.0 for time_sec in _times(match)]
+    assert times == sorted(times)
+
+
+def test_rows_are_only_estimated_when_no_reading_fits_its_clock() -> None:
+    # With the goal the stoppage is real, without it is not, and neither explains the period.
+    rows = ((1, "2:50", "blue", 2, "Г"), (1, "2:00", "white", 9, "В"), (1, "1:30", "blue", 5, "Г"))
+    events = [
+        physical(Action.EXCLUSION, "white", 70.0),
+        *(physical(Action.EXCLUSION, "blue", time_sec) for time_sec in (460.0, 520.0)),
+        physical(Action.GOAL, "blue", 580.0),
+    ]
+
+    match = _align_with_one_stoppage(rows, events, 490.5, 580.5)
+
+    assert _kinds(match) == ["interpolated"] * 3
+    assert [row.event for row in match.rows] == [None] * 3
+    assert match.pruned_goal_stoppages == 0
+    assert [item.video_time_sec for item in match.anchors] == [0.0, 490.5, 580.5, 700.0]
+    times = [time_sec or 0.0 for time_sec in _times(match)]
+    assert times == sorted(times)
+    assert 0.0 < times[0] < times[-1] < 700.0
+
+
 def test_goals_that_are_too_close_for_the_clean_time_never_match_together() -> None:
     rows = ((1, "6:00", "white", 2, "Г"), (1, "4:00", "white", 5, "Г"))
     (period,) = film(rows)

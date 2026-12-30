@@ -54,8 +54,8 @@ def _coordinates(entry: DraftEntry) -> tuple[float | None, ...]:
     return event.location_x, event.location_y, event.shot_location_x, event.shot_location_y
 
 
-def _seen(*events: PhysicalEvent) -> list[DraftEntry]:
-    return assemble(seen_only(*events), PERIODS)
+def _seen(*events: PhysicalEvent, **project: Any) -> list[DraftEntry]:
+    return assemble(seen_only(*events), PERIODS, studio_project(**project))
 
 
 def _with_field_length(length_m: float) -> Any:
@@ -273,6 +273,31 @@ def test_a_steal_and_its_turnover_share_their_place(knows_steal: bool) -> None:
     known, other = (wp.STEAL, wp.TURNOVER) if knows_steal else (wp.TURNOVER, wp.STEAL)
     assert _coordinates(only(entries, known)) == (40.0, 20.0, None, None)
     assert _coordinates(only(entries, other)) == (60.0, 80.0, None, None)
+
+
+@pytest.mark.parametrize(
+    ("project", "sides"),
+    [
+        pytest.param({"mode": "dual_team"}, {"home", "guest"}, id="both teams"),
+        pytest.param({"mode": "single_team", "single_team_side": "home"}, {"home"}, id="home only"),
+    ],
+)
+def test_a_steal_gets_the_place_of_a_turnover_even_if_only_one_team_is_analysed(
+    project: dict[str, Any], sides: set[str]
+) -> None:
+    steal = physical(Action.STEAL, "white", 100.0)
+    turnover = _at(physical(Action.TURNOVER, "blue", 99.0), EventPlace((40.0, 20.0)))
+    # The save of the home team is the other side of a shot of the guest team.
+    shot = physical(Action.SHOT_SAVED, "blue", 200.0)
+
+    entries = _seen(turnover, steal, shot, **project)
+
+    assert _coordinates(only(entries, wp.STEAL)) == (60.0, 80.0, None, None)
+    ids = {entry.event.id for entry in entries}
+    assert {entry.event.mirrored_event_id for entry in entries} <= {None, *ids}
+    assert {entry.event.team_side for entry in entries} == sides
+    has_other_side = only(entries, wp.SAVE).event.mirrored_event_id is not None
+    assert has_other_side == ("guest" in sides)
 
 
 @pytest.mark.parametrize(("color", "time_sec"), [("white", 100.5), ("blue", 103.0)])

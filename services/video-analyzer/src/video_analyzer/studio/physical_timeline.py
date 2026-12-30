@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from video_analyzer.media.ffmpeg_client import VideoChunk
 from video_analyzer.pass1.anchor_reconciler import AnchorReconciler
 from video_analyzer.pass1.bbox import normalize_bbox
-from video_analyzer.pass1.chunk_time import normalize_chunk_result, restore_minute_offsets
+from video_analyzer.pass1.chunk_time import ChunkResult, resolve_chunk_offsets
 from video_analyzer.pass1.deduplicator import (
     DeduplicationResult,
     EventDeduplicator,
@@ -45,6 +45,7 @@ from video_analyzer.studio.match_clock import MatchPeriods, PeriodSpan
 from video_analyzer.studio.physical_actions import (
     DEAD_TIME_ACTIONS,
     GOAL_ACTIONS,
+    GOAL_REPORT_ACTIONS,
     ONE_TEAM_ACTIONS,
     PhysicalAction,
     PhysicalEvent,
@@ -54,7 +55,6 @@ from video_analyzer.studio.spatial_coords import EventPlace, first_known, seen_p
 from video_analyzer.verifier.duplicate_suppression import EventPairCheck, suppress_duplicates
 
 ChunkAnswer = tuple[VideoChunk, PhysicalChunkResult]
-ChunkResult = tuple[VideoChunk, Pass1ChunkResult]
 
 _PLACEHOLDER_PERIOD = 1
 _INFERRED_CONFIDENCE = 0.5
@@ -95,8 +95,10 @@ def merge_answers(
         min_confidence: Less certain actions are ignored.
         profile: Supplies the stoppage clock rule.
     """
-    warnings: list[str] = []
-    results = [(chunk, _to_pass1(chunk, answer, periods, warnings)) for chunk, answer in answers]
+    results, warnings = resolve_chunk_offsets(
+        [(chunk, _to_pass1(chunk, answer, periods)) for chunk, answer in answers]
+    )
+    _tell_periods(results, periods)
     duration_sec = periods.spans[-1].end_sec
     merged = EventDeduplicator().process_detailed(results, actions, duration_sec, min_confidence)
     warnings.extend(merged.warnings)
@@ -119,14 +121,14 @@ def merge_answers(
 
 
 def _to_pass1(
-    chunk: VideoChunk, answer: PhysicalChunkResult, periods: MatchPeriods, warnings: list[str]
+    chunk: VideoChunk, answer: PhysicalChunkResult, periods: MatchPeriods
 ) -> Pass1ChunkResult:
     """Express an answer in the models of the single-team Pass 1; "tracked" means white here."""
     direction = answer.white_attack_direction
     if periods.at(chunk.start_sec) != periods.at(math.nextafter(chunk.end_sec, 0.0)):
         # The teams may have changed ends inside the clip.
         direction = ATTACK_DIRECTION_UNKNOWN
-    result = Pass1ChunkResult(
+    return Pass1ChunkResult(
         tracked_attack_direction=direction,
         period_events=[_to_raw_event(item) for item in answer.physical_events],
         time_anchors=[
@@ -134,12 +136,13 @@ def _to_pass1(
             for item in answer.time_anchors
         ],
     )
-    for repair in (restore_minute_offsets, normalize_chunk_result):
-        result, notes = repair(chunk, result)
-        warnings.extend(notes)
-    for item in (*result.period_events, *result.time_anchors):
-        item.period_number = periods.at(chunk.start_sec + item.time_sec).period_number
-    return result
+
+
+def _tell_periods(results: Iterable[ChunkResult], periods: MatchPeriods) -> None:
+    """Give everything that the chunks report the period that the video shows at that time."""
+    for chunk, result in results:
+        for item in (*result.period_events, *result.time_anchors):
+            item.period_number = periods.at(chunk.start_sec + item.time_sec).period_number
 
 
 def _to_raw_event(item: PhysicalObservation) -> Pass1RawEvent:
@@ -232,7 +235,7 @@ class _AnchorMerger:
 
         return SeenPlay(
             goals_sec=times_of(GOAL_ACTIONS),
-            live_sec=times_of(set(PhysicalAction) - DEAD_TIME_ACTIONS),
+            live_sec=times_of(set(PhysicalAction) - DEAD_TIME_ACTIONS - GOAL_REPORT_ACTIONS),
             end_sec=end_sec,
         )
 

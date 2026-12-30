@@ -176,6 +176,9 @@ ACTION_RULES: Mapping[PhysicalAction, ActionRule] = MappingProxyType(
 
 GOAL_ACTIONS: frozenset[PhysicalAction] = frozenset({PhysicalAction.GOAL, PhysicalAction.OWN_GOAL})
 
+GOAL_REPORT_ACTIONS: frozenset[PhysicalAction] = GOAL_ACTIONS | {PhysicalAction.ASSIST}
+"""Right after a goal these are probably late reports about the same goal, not live play."""
+
 DEAD_TIME_ACTIONS: frozenset[PhysicalAction] = frozenset(
     {
         PhysicalAction.PENALTY_SAVED,

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import cv2
 import numpy as np
 import pytest
@@ -716,6 +718,25 @@ def test_labels_alone_still_exclude_a_white_opponent_without_frames(opponent) ->
     evidence = TeamClassifier().classify(_tracklet(["White team"] * 4), None, spec)
 
     assert evidence.team_class is TeamClass.OPPONENT
+
+
+@pytest.mark.parametrize("vote", [None, WaterPoloProfile().cap_color_vote_spec])
+@pytest.mark.parametrize(
+    ("side_px", "expected"),
+    [
+        pytest.param(2.0, TeamClass.OPPONENT, id="too small to sample"),
+        pytest.param(40.0, TeamClass.UNKNOWN, id="sampled without a cap color"),
+    ],
+)
+def test_only_sampled_caps_make_a_label_doubtful(side_px, expected, vote) -> None:
+    cap_box = (80.0, 50.0, 80.0 + side_px, 50.0 + side_px)
+    observations = [replace(_observation(i, "White team"), cap_bbox_xyxy=cap_box) for i in range(2)]
+    frames = {i: _frame(i, None) for i in range(2)}
+
+    evidence = TeamClassifier().classify(Tracklet(1, observations), frames, _guest_spec(vote=vote))
+
+    assert evidence.team_class is expected
+    assert (evidence.label_votes, evidence.hsv_votes) == ({"opponent": 2}, {})
 
 
 def test_frames_that_were_not_extracted_do_not_make_a_label_doubtful() -> None:

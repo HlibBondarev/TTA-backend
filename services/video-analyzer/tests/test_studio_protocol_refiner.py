@@ -133,6 +133,11 @@ def _found(time_sec: float, confidence: float = 0.9, **values: Any) -> Answer:
     )
 
 
+def _nothing(*_: Any) -> RowSighting:
+    """Answer that the clip does not show the incident."""
+    return RowSighting(found=False)
+
+
 def _by_cap(**answers: Answer) -> Answer:
     """Return the answer for the cap number that the prompt asks for, as in ``cap_5=...``."""
 
@@ -349,14 +354,85 @@ def test_the_more_certain_of_two_contradicting_answers_wins(tmp_path: Path) -> N
 
 
 def test_an_estimate_makes_way_for_a_row_that_was_found(tmp_path: Path) -> None:
-    nothing: Answer = lambda *_: RowSighting(found=False)  # noqa: E731
     rows = _rows(_exclusion("5:00", 300.0), _exclusion("4:50", 312.0, cap=6))
-    look = Look(tmp_path, _by_cap(cap_5=nothing, cap_6=_found(295.0)))
+    look = Look(tmp_path, _by_cap(cap_5=_nothing, cap_6=_found(295.0)))
 
     look.at(rows)
 
     assert [row.video_time_sec for row in rows] == [294.0, 295.0]
     assert [row.placement for row in rows] == [ESTIMATED, MATCHED]
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "cap", "found_sec"),
+    [
+        pytest.param(("7:58", 2.0), ("7:55", 5.0), "cap_3", 0.5, id="start of the video"),
+        pytest.param(("0:05", 595.0), ("0:02", 598.0), "cap_2", 599.5, id="end of the period"),
+    ],
+)
+def test_a_row_is_not_moved_where_others_would_leave_the_period(
+    tmp_path: Path, first: tuple[str, float], second: tuple[str, float], cap: str, found_sec: float
+) -> None:
+    rows = _rows(_exclusion(*first, cap=2), _exclusion(*second, cap=3))
+    before = list(rows)
+    answers = {"cap_2": _nothing, "cap_3": _nothing} | {cap: _found(found_sec)}
+
+    report = Look(tmp_path, _by_cap(**answers)).at(rows)
+
+    assert rows == before
+    assert report.refined_count == 0
+    (warning,) = report.warnings
+    assert f"Ignored {found_sec}s for protocol row" in warning
+
+
+def test_a_row_is_not_moved_before_the_start_of_a_later_period(tmp_path: Path) -> None:
+    rows = _rows(
+        ((2, "7:58", "white", 2, "В"), ESTIMATED, 602.0),
+        ((2, "7:55", "white", 3, "В"), ESTIMATED, 605.0),
+    )
+
+    report = Look(tmp_path, _by_cap(cap_2=_nothing, cap_3=_found(600.5))).at(rows)
+
+    assert [row.video_time_sec for row in rows] == [602.0, 605.0]
+    assert report.refined_count == 0
+
+
+@pytest.mark.parametrize(
+    ("time_sec", "expected"),
+    [
+        pytest.param(101.0, [100.0, 103.0, 106.0, 110.0], id="no room for the other row"),
+        pytest.param(103.0, [100.0, 102.0, 103.0, 110.0], id="room for the other row"),
+    ],
+)
+def test_a_found_row_leaves_room_for_an_estimate_before_it(
+    tmp_path: Path, time_sec: float, expected: list[float]
+) -> None:
+    rows = _rows(
+        ((1, "6:40", "blue", 9, "Г"), MATCHED, 100.0),
+        _exclusion("6:35", 103.0, cap=2),
+        _exclusion("6:32", 106.0, cap=3),
+        ((1, "6:28", "blue", 9, "Г"), MATCHED, 110.0),
+    )
+
+    report = Look(tmp_path, _by_cap(cap_2=_nothing, cap_3=_found(time_sec))).at(rows)
+
+    assert [row.video_time_sec for row in rows] == expected
+    assert report.refined_count == int(time_sec == 103.0)
+    assert len(report.warnings) == 1 - report.refined_count
+
+
+def test_estimates_that_make_way_do_not_push_each_other_aside(tmp_path: Path) -> None:
+    rows = _rows(
+        ((1, "6:40", "blue", 9, "Г"), MATCHED, 100.0),
+        _exclusion("6:36", 104.0, cap=2),
+        _exclusion("6:34", 105.0, cap=3),
+        _exclusion("6:32", 106.0, cap=4),
+    )
+    look = Look(tmp_path, _by_cap(cap_2=_nothing, cap_3=_nothing, cap_4=_found(103.2)))
+
+    look.at(rows)
+
+    assert [row.video_time_sec for row in rows] == [100.0, 101.2, 102.2, 103.2]
 
 
 def test_chronology_is_never_inverted(tmp_path: Path) -> None:

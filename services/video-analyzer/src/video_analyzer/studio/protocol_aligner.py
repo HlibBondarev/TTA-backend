@@ -255,6 +255,19 @@ class _Reading:
     pace: PeriodPace
     value: float
 
+    @property
+    def is_possible(self) -> bool:
+        """Whether the matched sightings can all be right by the clock that follows from them."""
+        return self.value > -math.inf
+
+    @property
+    def state(self) -> tuple[frozenset[tuple[int, frozenset[int]]], frozenset[int]]:
+        """What the clock follows from; the same state leads to the same next reading."""
+        return (
+            frozenset((sighting.position, sighting.claims) for sighting in self.chain),
+            frozenset(id(ghost) for ghost in self.ghosts),
+        )
+
 
 class _PeriodAligner:
     """Aligns the rows of one recorded period."""
@@ -315,15 +328,25 @@ class _PeriodAligner:
 
         A false goal stoppage hides play time, so the clock gets better without it. But a real one
         may seem to be false at first, so every reading is judged by its own clock, and a removal
-        that explains the period worse is taken back.
+        that explains the period worse is taken back. A reading that contradicts its own clock is
+        never the result, but its clock may still lead to a better one.
         """
-        best = self._read(sightings, self._pace(self._anchors, []))
+        current = self._read(sightings, self._pace(self._anchors, []))
+        best = current if current.is_possible else self._without_matches()
+        known = {current.state}
         for _ in range(_MAX_REFINEMENTS):
-            refined = self._read(sightings, best.pace)
-            if refined.value <= best.value:
+            current = self._read(sightings, current.pace)
+            if current.state in known or (current.is_possible and current.value <= best.value):
                 break
-            best = refined
+            known.add(current.state)
+            if current.is_possible:
+                best = current
         return best
+
+    def _without_matches(self) -> _Reading:
+        """Return the reading that trusts nothing but the anchors; all rows are estimated."""
+        pace = self._pace(self._anchors, [])
+        return _Reading([], [], self._anchors, [], pace, -math.inf)
 
     def _read(self, sightings: Sequence[Sighting], pace: PeriodPace) -> _Reading:
         chain = match_in_order(sightings, PeriodFit(pace, self._stoppages))

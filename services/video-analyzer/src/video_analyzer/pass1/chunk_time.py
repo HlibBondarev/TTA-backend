@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Sequence
 
 from video_analyzer.media.ffmpeg_client import VideoChunk
 from video_analyzer.pass1.models import Pass1ChunkResult
+
+ChunkResult = tuple[VideoChunk, Pass1ChunkResult]
 
 _EPSILON_SEC: float = 1e-6
 _TIME_DECIMALS: int = 3
 _SEC_PER_MINUTE: float = 60.0
 # "1:14" without its colon reads as 114.
 _MINUTE_DIGITS: float = 100.0
+# Overlapping chunks report one moment at most this far apart.
+_CORROBORATION_SEC: float = 3.0
 
 
 def _returned_offsets(result: Pass1ChunkResult) -> list[float]:
@@ -78,13 +82,14 @@ def restore_minute_offsets(
 
     Such an answer puts everything after the first minute 40 seconds too late, and loses what
     then seems to lie behind the end of the clip. A real match lost the end of a goal stoppage
-    that way. An answer that could also be right is never changed.
+    that way. An answer that could also be right, or that fits the global timeline as well, is
+    never changed; :func:`resolve_chunk_offsets` decides about the latter.
 
     Returns:
         The (possibly repaired) result and a warning if it was repaired.
     """
     offsets = _returned_offsets(result)
-    if not _looks_like_minute_digits(chunk, offsets):
+    if _looks_global(chunk, offsets) or not _looks_like_minute_digits(chunk, offsets):
         return result, []
     late = sum(value >= _MINUTE_DIGITS for value in offsets)
     warning = (
@@ -116,3 +121,77 @@ def normalize_chunk_result(
         f"timeline to chunk-relative time (subtracted {chunk.start_sec:.3f}s)."
     )
     return shifted, [warning]
+
+
+def resolve_chunk_offsets(
+    results: Sequence[ChunkResult],
+) -> tuple[list[ChunkResult], list[str]]:
+    """Make the offsets of all chunks count in seconds from the start of their clip (#285).
+
+    ``110`` may be a second of the global timeline, or one minute and ten seconds of the clip.
+    When all offsets of a chunk fit both readings, the chunks that overlap with it decide: they saw
+    some of the same moments. Without such a hint the global timeline is the more likely mistake.
+
+    Args:
+        results: Every chunk with its answer.
+
+    Returns:
+        The chunks with their repaired answers in the same order, and a warning per repair.
+    """
+    resolved: dict[int, ChunkResult] = {}
+    warnings: list[str] = []
+    ambiguous: list[int] = []
+    for position, (chunk, result) in enumerate(results):
+        if _is_ambiguous(chunk, result):
+            ambiguous.append(position)
+            continue
+        for repair in (restore_minute_offsets, normalize_chunk_result):
+            result, notes = repair(chunk, result)
+            warnings.extend(notes)
+        resolved[position] = (chunk, result)
+    for position in ambiguous:
+        chunk, result = results[position]
+        read, warning = _read_ambiguous(chunk, result, _moments(resolved.values()))
+        warnings.append(warning)
+        resolved[position] = (chunk, read)
+    return [resolved[position] for position in range(len(results))], warnings
+
+
+def _is_ambiguous(chunk: VideoChunk, result: Pass1ChunkResult) -> bool:
+    offsets = _returned_offsets(result)
+    return _looks_global(chunk, offsets) and _looks_like_minute_digits(chunk, offsets)
+
+
+def _read_ambiguous(
+    chunk: VideoChunk, result: Pass1ChunkResult, known_sec: Sequence[float]
+) -> tuple[Pass1ChunkResult, str]:
+    """Return the reading that more moments of the other chunks confirm, and a warning."""
+    as_global = _with_offsets(result, lambda value: _shift(value, chunk.start_sec))
+    as_minutes = _with_offsets(result, _from_minute_digits)
+    for_global, for_minutes = (
+        _count_confirmed(_moments([(chunk, reading)]), known_sec)
+        for reading in (as_global, as_minutes)
+    )
+    is_minutes = for_minutes > for_global
+    warning = (
+        f"Chunk {chunk.index}: {len(_returned_offsets(result))} ambiguous Pass 1 offset(s) fit "
+        "both the global timeline and minutes and seconds; read as "
+        f"{'minutes and seconds' if is_minutes else 'global timeline'} (other chunks confirm "
+        f"{for_minutes} as minutes and seconds, {for_global} as global timeline)."
+    )
+    return as_minutes if is_minutes else as_global, warning
+
+
+def _moments(results: Iterable[ChunkResult]) -> list[float]:
+    """Return when the video shows what the chunks report, except what lies outside their clips."""
+    return [
+        chunk.start_sec + offset
+        for chunk, result in results
+        for offset in _returned_offsets(result)
+        if 0.0 <= offset <= chunk.end_sec - chunk.start_sec
+    ]
+
+
+def _count_confirmed(moments_sec: Iterable[float], known_sec: Sequence[float]) -> int:
+    limit_sec = _CORROBORATION_SEC + _EPSILON_SEC
+    return sum(any(abs(t - known) <= limit_sec for known in known_sec) for t in moments_sec)

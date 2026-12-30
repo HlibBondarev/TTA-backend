@@ -9,7 +9,7 @@ from uuid import UUID
 import pytest
 
 from tests.cap_ocr_support import gemini_reply
-from tests.protocol_support import lineup_id
+from tests.protocol_support import lineup_id, studio_payload
 from tests.studio_analysis_support import presence
 from tests.studio_workspace import FakeStudio
 from tests.test_studio_attribution import (
@@ -103,6 +103,23 @@ def test_a_cap_without_a_reported_color_counts() -> None:
 )
 def test_nothing_else_is_a_hint(item: Any) -> None:
     assert _hints(item()) == []
+
+
+def test_a_cap_that_two_players_wear_is_no_hint() -> None:
+    lineup = studio_payload()["homeLineup"]
+    for player in lineup:
+        # Player 7 is in the water, and player 9 is on the bench.
+        player["number"] = 9 if player["number"] == 7 else player["number"]
+
+    hints = [
+        _hints(
+            entry(wp.TURNOVER, 100.0, cap=9),
+            studio_snapshot=studio_payload(homeLineup=players),
+        )
+        for players in (lineup, lineup[::-1])
+    ]
+
+    assert hints == [[], []]
 
 
 def test_without_presences_nobody_is_on_the_bench() -> None:
