@@ -230,6 +230,10 @@ Each crop decodes the source clip, which takes 1-2 seconds for 4K60 HDR on the s
 |---|---|---|
 | `STUDIO_PROJECTS_DIR` | `WORK_DIR/studio_projects`, or `./studio_projects` without `WORK_DIR` | One folder per project with `studio_project.json` and `match_review_1080p.mp4`, and after an analysis `studio_draft.json` and `analysis_crops`. |
 | `STUDIO_REVIEW_MAX_BITRATE_MBPS` | `8` | Bitrate ceiling of the review video, 2-25 Mbit/s. It applies to the next stitch and does not change what the models see at 720p. |
+| `STUDIO_PROTOCOL_REFINEMENT_ENABLED` | `true` | Look again for protocol rows whose time in the video is only estimated. |
+| `STUDIO_PROTOCOL_REFINEMENT_HALF_WINDOW_SEC` | `25` | How far before and after the estimate the clip reaches, 2-60 seconds. |
+| `STUDIO_PROTOCOL_REFINEMENT_MAX_ROWS` | `30` | Most rows to look for in one match, 0-200. Each one is a paid request. |
+| `STUDIO_PROTOCOL_REFINEMENT_MIN_CONFIDENCE` | `0.65` | Less certain answers are ignored. |
 | `STUDIO_ALLOWED_ORIGINS` | empty, CORS is off | Browser origins that may call the service, e.g. `http://localhost:5173,https://tta-frontend.vercel.app`. `*` is rejected, and international host names must be in punycode (`https://xn--...`). |
 | `STUDIO_MEDIA_TOKEN_TTL_SEC` | `14400` | Lifetime of media tokens, 60-86400 seconds. |
 
@@ -274,24 +278,32 @@ The body of `/analyze` is optional, and so are its fields:
 
 1. Gemini watches the review video once, in 720p chunks at 4 fps, and reports physical actions by cap color (`white` or `blue`), with no team in mind.
 2. The cap colors turn every action into events of the two teams. Five pairs count for both: `Goal` and `Goal Conceded`, `Shot on Goal` and `Save` (only when the goalkeeper stopped the ball, not the post), `Shot Blocked` and `Field Block`, `Sprint Won` and `Sprint Lost`, `Penalty Committed` and `Penalty Earned`. The two events refer to each other with `mirroredEventId`. A `single_team` project only gets the events of `singleTeamSide`.
-3. The rows of the protocol are placed on the video, see below.
-4. The detector tracks the player of every open-play event in the review video. The cap crops are cut from the original 4K or 6.2K clip, or from the review video if the clip is not on disk.
+3. The rows of the protocol are placed on the video, see below. A fast model looks again for the exclusions, penalties and timeouts whose time is only estimated.
+4. The detector tracks the player of every open-play event in the review video. The cap crops are cut from the original 4K or 6.2K clip, all crops of one player with a single FFmpeg call, or from the review video if the clip is not on disk.
 5. The cap readings are matched with the players who were in the water.
 
 An action at a goal that does not fit its cap color gets the review reason `ACTING_TEAM_UNCERTAIN`. If the cap color was not recognized, the goal tells the team (`ACTING_TEAM_DERIVED_FROM_GOAL_SIDE`).
 
-There is no verification pass with extra clips as in the single-team analysis: with a protocol the disputed goals are already decided. The settings of the detector, the cap resolver and the Gemini budget are the same as for the single-team analysis.
+There is no verification pass as in the single-team analysis: with a protocol the disputed goals are already decided. The settings of the detector, the cap resolver and the Gemini budget are the same as for the single-team analysis.
 
 **Events of the protocol**
 
 - Every confirmed row becomes an event with its exact clean time (`normalizedMatchTimeSec`, `isNormalizedTimeLocked = true`) and its player. Neither is ever changed by a re-attribution. A row with an unreadable clock has no clean time; it lies between its neighbors and gets `PROTOCOL_CLOCK_UNREADABLE`.
 - The rows are matched with the video in their order, by what was seen, by the whistles, and by how fast the clean time runs between them. A row that was not clearly recognized gets an estimated time and the review reason `PROTOCOL_TIME_INTERPOLATED`.
+- For estimated exclusions, penalty fouls, missed penalties, red cards and timeouts, `GEMINI_VERIFIER_FAST_MODEL` (or `GEMINI_PASS2_MODEL`) then watches a short clip with sound around the estimate. The clip never reaches a neighboring row whose time is known, so the order of the protocol stays. A confident answer gives the row its exact time and removes `PROTOCOL_TIME_INTERPOLATED`; otherwise, and after any error, the estimate stays. `diagnostics.protocolRefinedCount` counts the found rows, and `diagnostics.geminiUsage.verifier` has the cost.
+- A goal stoppage that Pass 1 reported without its end is kept: it ends at the first play after it, and the end needs a review.
 - A row that the recording does not show gets `videoTimeSec = null` and `OUTSIDE_VIDEO_COVERAGE`. Its `eventTimestamp` still keeps the order of the match.
 - A goal that only the video shows is dropped, together with its stoppage (`protocolDroppedFalseGoals`, `prunedGoalStoppages`). The same applies to exclusions, penalties, red cards and timeouts (`protocolDroppedVisualEvents`), except when a mark on the roster may explain them: such a foul stays with `MATCHES_UNPLACED_ROSTER_HINT`, and the player with the mark comes first among its candidates.
 - The goals of the protocol also show which team defends which goal. If they clearly contradict `period1HomeDefendedSide` or the line-ups, they win, and `diagnostics.warnings` reports `ORIENTATION_CORRECTED`.
 - `unplacedRosterHints` of the protocol are repeated in the draft. They never create an event.
 
 Without a protocol the draft only has the events that were seen, and doubtful goals are marked for review.
+
+**Places on the field and in the goal**
+
+- `locationX` / `locationY` and `shotLocationX` / `shotLocationY` follow the [coordinate contract](../../README.md#81-canonical-field--shot-map-coordinate-contract) of TTA. They are rough proposals of Pass 1 for the reviewer, or `null` if the model could not tell. Only events with `isShot` have a place on the shot map.
+- Some places follow from the rules and replace what was seen: a penalty throw is taken 5 m from the goal (`80`, `50` on a field of 25 m, and `20`, `50` for the other team), and a swim-off ends in the middle (`50`, `50`).
+- The other team sees the same place as `(100 - x, 100 - y)`: `Goal` and `Goal Conceded`, `Shot on Goal` and `Save`, `Penalty Missed` and `Save`, `Penalty Committed` and `Penalty Earned`, `Exclusion` and `Exclusion Earned`, `Turnover` and `Steal`. `Field Block` has no place, because the blocking player may be far from the shooter. The place on the shot map is the same for both teams.
 
 **Players in the water**
 
@@ -303,6 +315,7 @@ Without a protocol the draft only has the events that were seen, and doubtful go
 - `Goal Conceded` and `Save` go to the goalkeeper of the period (`goalkeepersByPeriod`). If that player was excluded or disqualified, the event gets `GOALKEEPER_EXCLUDED_OR_DQ` and the other goalkeeper in the water, if there is one. Without an entry for the period the lineup decides, as in [Goalkeeper attribution](#goalkeeper-attribution).
 - A timeout has no player in the protocol, but TTA needs a `matchLineupId`: it is the goalkeeper in the water, else the captain, else the field player with the lowest cap number.
 - `offCameraSubstitutionWarnings` lists protocol events of players who were on the bench (`ON_BENCH`), excluded or disqualified at that moment. Usually the camera missed a substitution.
+- `visualSubstitutionHints` lists events in which the video clearly shows a cap of the team that was on the bench by the entered presences (`VISUAL_CAP_ON_BENCH`, confidence of at least 0.85). It is only a hint: the event stays open until somebody corrects the presences. Every re-attribution brings the list up to date.
 
 **Re-attribution**
 
@@ -328,6 +341,7 @@ With `rescanUnresolvedCrops` the cap resolver also reads the saved crops again (
 - One analysis runs at a time, other projects wait in the queue. Presences, goalkeepers and captains can be entered meanwhile and are used at the end.
 - A running Gemini request cannot be interrupted. Cancelling may therefore answer `409` first; the state becomes `cancelled` when the answer has arrived.
 - An analysis interrupted by a restart is reported as `failed` and has to be started again. The previous draft stays.
+- The answers of Pass 1 are kept in `_pass1_cache` until the draft is saved. After a failure, a cancellation or a restart the next analysis only pays for the missing ones (`diagnostics.pass1CachedChunks`). They count as long as the review video, the model, its thinking level, the chunks and the prompts are the same. A new review video deletes them.
 - A new draft or revision replaces the old one only when everything that belongs to it is saved. If the drive is full, for example, the old one stays in use.
 - API keys never appear in the error messages or the logs.
 
