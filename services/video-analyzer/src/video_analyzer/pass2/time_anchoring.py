@@ -51,7 +51,7 @@ def event_hint(
         event_time_sec=candidate.video_time_sec,
         pass1_confidence=candidate.confidence,
         target_bbox_normalized=_normalized_box(candidate.actor_bbox_normalized),
-        is_shot=candidate.definition.is_shot or profile.is_shot_action_event(definition_id),
+        is_shot=profile.follows_ball_release(candidate.definition),
         is_ball_action=profile.is_ball_action_event(definition_id),
         is_goalkeeper_event=profile.is_goalkeeper_event(definition_id),
         window=window,

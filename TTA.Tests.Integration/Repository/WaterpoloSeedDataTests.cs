@@ -1,6 +1,7 @@
 using Dapper;
 using FluentAssertions;
 using TTA.DataAccess.Enums;
+using TTA.DataAccess.Models;
 using TTA.DataAccess.Repository;
 using TTA.Tests.Integration.Infrastructure;
 
@@ -15,6 +16,7 @@ namespace TTA.Tests.Integration.Repository;
 public class WaterpoloSeedDataTests(DatabaseFixture fixture) : BaseIntegrationTest(fixture)
 {
     private static readonly Guid WaterpoloSportId = Guid.Parse("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f5f");
+    private static readonly Guid SaveId = Guid.Parse("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f55");
     private static readonly Guid RedCardId = Guid.Parse("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f80");
     private static readonly Guid OwnGoalId = Guid.Parse("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f82");
     private static readonly Guid LegacyRedCard18SecondsId = Guid.Parse("6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f83");
@@ -246,6 +248,67 @@ public class WaterpoloSeedDataTests(DatabaseFixture fixture) : BaseIntegrationTe
         historicalEvent.EventName.Should().Be("Red Card (18s)");
     }
 
+    /// <summary>
+    /// Verifies that re-running the seed turns the legacy <c>Save</c> (<c>ASV</c>, <c>isshot = false</c>) into a shot
+    /// definition in place. The seed is applied twice to prove that the upgrade is idempotent.
+    /// </summary>
+    [Fact]
+    public async Task Seed_ShouldFlagSaveAsShot_WhenDatabaseHoldsLegacyDefinition()
+    {
+        // Arrange
+        await ReapplySeedAsync();
+        await RestoreLegacySaveAsync();
+
+        // Act
+        await ApplySeedAsync();
+        await ApplySeedAsync();
+
+        // Assert
+        var definitions = await GetWaterpoloDefinitionsAsync();
+        definitions.Should().HaveCount(26);
+        definitions.Should().ContainSingle(d => d.ShortName == "ASV").Which.Should().Be(ExpectedSave);
+    }
+
+    /// <summary>
+    /// Verifies that <c>public.sync_match_batch</c> keeps the shot map coordinates of a <c>Save</c> recorded with the
+    /// seeded system definition.
+    /// </summary>
+    [Fact]
+    public async Task SyncMatchBatch_ShouldRetainShotCoordinates_ForSeededSaveEvents()
+    {
+        // Arrange
+        await ReapplySeedAsync();
+        var (matchId, lineupId) = await SeedMatchWithLineupAsync();
+        var save = new GameEvent
+        {
+            Id = Guid.NewGuid(),
+            MatchLineupId = lineupId,
+            EventDefinitionId = SaveId,
+            PeriodNumber = 1,
+            EventTimestamp = DateTime.UtcNow,
+            LocationX = 4.00m,
+            LocationY = 50.00m,
+            ShotLocationX = 62.20m,
+            ShotLocationY = 18.18m,
+            CreatedAt = DateTime.UtcNow
+        };
+
+        // Act
+        await new MatchRepository(Fixture.ConnectionFactory)
+            .SyncMatchBatchAsync(matchId, [save], [], [], CancellationToken.None);
+
+        // Assert
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        var stored = await conn.QuerySingleAsync<(decimal? ShotLocationX, decimal? ShotLocationY)>(
+            "SELECT shotlocationx, shotlocationy FROM public.gameevents WHERE id = @id", new { id = save.Id });
+        stored.ShotLocationX.Should().Be(62.20m);
+        stored.ShotLocationY.Should().Be(18.18m);
+    }
+
+    private static SeededDefinition ExpectedSave => new(
+        SaveId, "Save", "ASV", IsPositive: true, IsShot: true, Score: 0, (int)FoulImpact.None,
+        PenaltyDurationSeconds: null, DefaultPosition: 7, IsTeamEvent: false, IsSoftDeleted: false);
+
     private static SeededDefinition ExpectedRedCard => new(
         RedCardId, "Red Card", "RC", IsPositive: false, IsShot: false, Score: 0, (int)FoulImpact.DisqualificationWithSub,
         PenaltyDurationSeconds: null, DefaultPosition: 13, IsTeamEvent: false, IsSoftDeleted: false);
@@ -280,37 +343,60 @@ public class WaterpoloSeedDataTests(DatabaseFixture fixture) : BaseIntegrationTe
     }
 
     /// <summary>
+    /// Rewrites the seeded <c>Save</c> to its legacy state, in which it was not a shot.
+    /// </summary>
+    private async Task RestoreLegacySaveAsync()
+    {
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        await conn.ExecuteAsync(
+            "UPDATE public.eventdefinitions SET isshot = false WHERE id = @SaveId", new { SaveId });
+    }
+
+    /// <summary>
     /// Records a game event of the given definition in a new match of the seeded Quick Match sandbox.
     /// </summary>
     /// <param name="eventDefinitionId">The event definition referenced by the game event.</param>
     /// <returns>The identifiers of the created match and game event.</returns>
     private async Task<(Guid MatchId, Guid EventId)> SeedHistoricalEventAsync(Guid eventDefinitionId)
     {
+        var (matchId, lineupId) = await SeedMatchWithLineupAsync();
+        var eventId = Guid.NewGuid();
+
+        using var conn = Fixture.ConnectionFactory.CreateConnection();
+        await conn.ExecuteAsync(@"
+            INSERT INTO public.gameevents (id, matchlineupid, eventdefinitionid, periodnumber, eventtimestamp, createdat)
+            VALUES (@eventId, @lineupId, @eventDefinitionId, 1, NOW(), NOW());",
+            new { eventId, lineupId, eventDefinitionId });
+
+        return (matchId, eventId);
+    }
+
+    /// <summary>
+    /// Creates a match of the seeded Quick Match sandbox with one player of the home team in its lineup.
+    /// </summary>
+    /// <returns>The identifiers of the created match and lineup entry.</returns>
+    private async Task<(Guid MatchId, Guid LineupId)> SeedMatchWithLineupAsync()
+    {
         var matchId = Guid.NewGuid();
         var lineupId = Guid.NewGuid();
-        var eventId = Guid.NewGuid();
 
         using var conn = Fixture.ConnectionFactory.CreateConnection();
         await conn.ExecuteAsync(@"
             INSERT INTO public.matches (id, tournamentid, hometeamid, guestteamid, scheduledat, createdat)
             VALUES (@matchId, @tournamentId, @homeTeamId, @guestTeamId, NOW(), NOW());
             INSERT INTO public.matchlineups (id, matchid, playerrosterid, number, positionid)
-            SELECT @lineupId, @matchId, id, number, positionid FROM public.playerrosters WHERE id = @rosterId;
-            INSERT INTO public.gameevents (id, matchlineupid, eventdefinitionid, periodnumber, eventtimestamp, createdat)
-            VALUES (@eventId, @lineupId, @eventDefinitionId, 1, NOW(), NOW());",
+            SELECT @lineupId, @matchId, id, number, positionid FROM public.playerrosters WHERE id = @rosterId;",
             new
             {
                 matchId,
                 lineupId,
-                eventId,
-                eventDefinitionId,
                 tournamentId = Guid.Parse("33333333-3333-3333-3333-000000000070"),
                 homeTeamId = Guid.Parse("22222222-2222-2222-1111-000000000001"),
                 guestTeamId = Guid.Parse("22222222-2222-2222-2222-000000000001"),
                 rosterId = Guid.Parse("55555555-5555-5555-7011-000000000002")
             });
 
-        return (matchId, eventId);
+        return (matchId, lineupId);
     }
 
     private async Task<List<SeededDefinition>> GetWaterpoloDefinitionsAsync(bool includeSoftDeleted = false)

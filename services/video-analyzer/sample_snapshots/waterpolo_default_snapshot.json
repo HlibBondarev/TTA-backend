@@ -272,7 +272,7 @@
       "name": "Save",
       "shortName": "ASV",
       "isPositive": true,
-      "isShot": false,
+      "isShot": true,
       "score": 0,
       "foulImpact": 0,
       "penaltyDurationSeconds": null,

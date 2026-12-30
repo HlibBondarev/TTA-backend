@@ -254,6 +254,14 @@ def test_candidate_check_skips_events_that_are_not_shots() -> None:
     )
 
 
+def test_candidate_check_never_judges_a_save_although_it_is_a_shot() -> None:
+    save = replace(make_candidate(make_context(), "Save"), orientation_defended_side="left")
+    away = _path(8.5, 200.0, [-FAST_STEP_PX, -FAST_STEP_PX, -FAST_STEP_PX])
+
+    assert save.definition.is_shot is True
+    assert candidate_shot_direction(save, PROFILE, away, _anchor(), (FRAME_W, FRAME_H)) is None
+
+
 def test_candidate_check_flags_a_shot_flying_away_from_the_attacked_goal() -> None:
     candidate = make_candidate(make_context(), "Shot on Goal", time_sec=PASS1_TIME)
     candidate.orientation_defended_side = SIDE_LEFT

@@ -136,6 +136,28 @@ def test_pass2_window_round_trips_through_its_dict() -> None:
     assert Pass2Window.symmetric(2.5).center_offset_sec == 0.0
 
 
+def test_a_save_is_never_timed_at_a_ball_release_although_it_is_a_shot() -> None:
+    context, save = _shot_candidate(name="Save")
+    window = context.profile.pass2_window(wp.SAVE, Pass2Window.symmetric(DEFAULT_HALF_SEC))
+
+    hint = event_hint(save, context.profile, window)
+    refinement = anchor_event_time(hint, _shot_ball(), FRAME_W, FRAME_H)
+
+    assert save.definition.is_shot is True
+    assert hint.is_shot is False
+    assert hint.refines_time is False
+    assert window == Pass2Window.symmetric(DEFAULT_HALF_SEC)
+    assert refinement == TimeRefinement.at_pass1(hint)
+
+
+@pytest.mark.parametrize(
+    ("name", "is_positive"),
+    [("Shot on Goal", True), ("Shot Blocked", False), ("Goal", False), ("Penalty Missed", False)],
+)
+def test_the_other_shots_still_follow_the_ball_release(name: str, is_positive: bool) -> None:
+    assert _shot_hint(name=name, is_positive=is_positive).is_shot is True
+
+
 # ------------------------------------------------------------------------ time anchoring
 
 

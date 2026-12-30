@@ -913,6 +913,15 @@ class SportProfile(ABC):
         return frozenset()
 
     @property
+    def shot_stop_event_ids(self) -> frozenset[EventDefinitionId]:
+        """Ids of the ``isShot`` events whose player stops the ball instead of shooting it (#285).
+
+        The seed flags them ``isShot`` so that TTA keeps their place on the shot map. Their player
+        never releases the ball, so nothing that Pass 2 does for a shooter applies to them.
+        """
+        return frozenset()
+
+    @property
     def pass2_guardrails(self) -> Pass2GuardrailSpec:
         """Thresholds of the Pass 2 domain guardrails (#207)."""
         return DEFAULT_PASS2_GUARDRAIL_SPEC
@@ -1211,6 +1220,16 @@ class SportProfile(ABC):
         """Return True for a shot that the seed does not flag ``isShot`` (#265)."""
         return event_definition_id in self.shot_action_event_ids
 
+    def is_shot_stop_event(self, event_definition_id: EventDefinitionId) -> bool:
+        """Return True for an ``isShot`` event whose player stops the shot (#285)."""
+        return event_definition_id in self.shot_stop_event_ids
+
+    def follows_ball_release(self, definition: EventDefinition) -> bool:
+        """Return True when the event is timed and weighted by the ball release of a shooter."""
+        event_id = definition.event_definition_id
+        is_shot = definition.is_shot or self.is_shot_action_event(event_id)
+        return is_shot and not self.is_shot_stop_event(event_id)
+
     def is_field_only_event(self, event_definition_id: EventDefinitionId) -> bool:
         """Return True when the event can never be performed by a goalkeeper."""
         return event_definition_id in self.field_only_event_ids
@@ -1353,12 +1372,15 @@ class WaterPoloProfile(SportProfile):
         {
             wp.GOAL,
             wp.SHOT_ON_GOAL,
+            wp.SAVE,
             wp.MISSED_SHOT,
             wp.GOAL_CONCEDED,
             wp.OWN_GOAL,
             wp.PENALTY_MISSED,
         }
     )
+    # A save is on the shot map, but its goalkeeper never releases the ball (#285).
+    _SHOT_STOP_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.SAVE})
     # The shooter of a blocked shot held and released the ball, so Pass 2 handles it as a shot.
     _SHOT_ACTION_EVENT_IDS: frozenset[EventDefinitionId] = frozenset({wp.SHOT_BLOCKED})
     # Goalkeepers never contest the period-start swim-off.
@@ -1849,6 +1871,10 @@ class WaterPoloProfile(SportProfile):
     @property
     def shot_action_event_ids(self) -> frozenset[EventDefinitionId]:
         return self._SHOT_ACTION_EVENT_IDS
+
+    @property
+    def shot_stop_event_ids(self) -> frozenset[EventDefinitionId]:
+        return self._SHOT_STOP_EVENT_IDS
 
     @property
     def goalkeeper_exclusion_lookback_sec(self) -> float:

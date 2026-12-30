@@ -27,6 +27,7 @@ PROFILE = WaterPoloProfile()
 COMMAND = "replay-guardrails"
 ID_PREFIX = "6f2e8f1a-7b3c-4d5e-8f9a-0b1c2d3e4f"
 ASSIST_ID, GOAL_ID, SHOT_ID, MISSED_ID = (ID_PREFIX + s for s in ("58", "57", "54", "70"))
+SAVE_ID = ID_PREFIX + "55"
 FRAME_W, FRAME_H = 1920, 1080
 STEP_SEC = 0.25
 WINDOW = Pass2Window(4.0, 1.5)
@@ -159,6 +160,23 @@ def test_replay_flags_a_shot_flying_away_from_the_attacked_goal() -> None:
     assert [row.event_index for row in replay.shot_rows] == [2, 3, 4]
     assert [row.event_index for row in replay.flagged_shots] == [3]
     assert [row.event_index for row in replay.flagged_real_shots] == [3]
+
+
+def test_replay_neither_judges_a_save_nor_takes_its_label_for_a_real_shot() -> None:
+    draft = _draft()
+    draft["events"].append(_event(SAVE_ID, "Save", SHOT_TIME) | {"isShot": True})
+
+    replay = replay_guardrails(
+        draft,
+        _records(),
+        PROFILE,
+        orientation=hinted_orientation(PROFILE, "left"),
+        truth=_truth(SAVE_ID),
+    )
+
+    assert [row.event_index for row in replay.shot_rows] == [2, 3, 4]
+    assert [row.event_index for row in replay.flagged_shots] == [3]
+    assert replay.flagged_real_shots == []
 
 
 def test_replay_reports_a_shot_without_a_record_as_not_evaluated() -> None:
