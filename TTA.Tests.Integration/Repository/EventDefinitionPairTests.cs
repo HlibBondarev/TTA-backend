@@ -144,7 +144,7 @@ public class EventDefinitionPairTests(DatabaseFixture fixture) : BaseIntegration
         (await conn.ExecuteScalarAsync<int>(PairCountSql, new { sportId })).Should().Be(0);
     }
 
-    private static Task InsertPairAsync(System.Data.IDbConnection conn, Guid sportId, Guid firstId, Guid secondId) =>
+    private static Task<int> InsertPairAsync(System.Data.IDbConnection conn, Guid sportId, Guid firstId, Guid secondId) =>
         conn.ExecuteAsync(@"
             INSERT INTO public.eventdefinitionpairs (sportid, firsteventdefinitionid, secondeventdefinitionid)
             VALUES (@sportId, @firstId, @secondId)",
