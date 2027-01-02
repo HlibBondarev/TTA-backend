@@ -280,6 +280,8 @@ class StudioAnalysisDraft(CamelCaseModel):
     home_team_id: UUID
     guest_team_id: UUID
     cap_colors: StudioCapColors
+    # Review video that was analysed; unknown for older drafts and videos.
+    stitch_id: UUID | None = None
     video_metadata: VideoMetadata
     model_metadata: ModelMetadata
     # Chronological events of both teams, or of ``single_team_side`` only.

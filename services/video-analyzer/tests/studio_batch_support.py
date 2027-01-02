@@ -76,6 +76,7 @@ class FakeGemini:
         self.cancelled: list[str] = []
         self.create_errors: list[Exception] = []
         self.poll_errors: list[Exception] = []
+        self.cancel_errors: list[Exception] = []
         self.polled = threading.Event()
         self._lock = threading.Lock()
         self.files = SimpleNamespace(
@@ -153,6 +154,8 @@ class FakeGemini:
         return types.InlinedResponse(metadata=request.metadata, response=response_of(reply))
 
     def _cancel(self, *, name: str) -> None:
+        if self.cancel_errors:
+            raise self.cancel_errors.pop(0)
         self.cancelled.append(name)
 
     @staticmethod

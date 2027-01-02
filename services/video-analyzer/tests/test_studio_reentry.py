@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import threading
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime, timedelta
 from functools import cache, lru_cache
 from pathlib import Path
 from typing import Any
@@ -18,15 +19,19 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from tests.protocol_support import FakeProtocolParser
-from tests.studio_analysis_support import app_settings, period_map
+from tests.studio_analysis_support import app_settings, period_map, protocol_of
 from tests.studio_workspace import FakeStudio
 from tests.test_orchestrator_and_api import _build_mock_orchestrator
 from video_analyzer.api.app import create_app
 from video_analyzer.config import INTERNAL_API_KEY_HEADER
 from video_analyzer.media.ffmpeg_client import FFmpegCancelledError, FFmpegClient
 from video_analyzer.studio.errors import StudioProjectBusyError, StudioScanBusyError
-from video_analyzer.studio.project_models import StudioProject, StudioProjectPatchRequest
-from video_analyzer.studio.reentry_detector import StudioReentryDetector
+from video_analyzer.studio.project_models import (
+    StudioProject,
+    StudioProjectPatchRequest,
+    StudioSegmentMap,
+)
+from video_analyzer.studio.reentry_detector import StudioReentryDetector, _Scan
 from video_analyzer.studio.reentry_models import (
     DetectReentryRequest,
     ReentryActivityHint,
@@ -366,6 +371,82 @@ def test_a_draft_of_another_video_tells_no_stoppages(studio: FakeStudio, project
     assert not any(hint.during_stoppage for hint in response.reentry_activity_hints)
 
 
+def _stitch_again(studio: FakeStudio, project_id: UUID, segment_map: StudioSegmentMap) -> None:
+    """Replace the review video of a project like a new stitch."""
+    video = studio.store.project_dir(project_id) / "_new.mp4"
+    video.write_bytes(b"another review")
+    changes = {"status": "completed", "completed_at": datetime.now(UTC), "segment_map": segment_map}
+    studio.store.publish_review(project_id, video, lambda project: project.with_stitch(**changes))
+
+
+def _is_during_stoppage(studio: FakeStudio, project_id: UUID) -> bool:
+    """Scan a video in which somebody enters at 210 s; by the draft, play stands still then."""
+    studio.ffmpeg.sampled_frames = film_of((IN_HOME_ZONE, 210, 220))
+    (hint,) = _detector(studio).detect(project_id, _request()).reentry_activity_hints
+    return hint.during_stoppage
+
+
+def _two_clips(*, is_reversed: bool = False) -> StudioSegmentMap:
+    """Return a video of 600 s made of two clips of the same length."""
+    segment_map = period_map((1, 300.0), (1, 300.0), folder="X:/missing")
+    first, second = segment_map.segments
+    if not is_reversed:
+        return segment_map
+    swapped = [
+        first.model_copy(update={"clip_id": second.clip_id, "source_path": second.source_path}),
+        second.model_copy(update={"clip_id": first.clip_id, "source_path": first.source_path}),
+    ]
+    return segment_map.model_copy(update={"segments": swapped})
+
+
+def test_a_draft_only_tells_the_stoppages_of_its_own_review_video(
+    studio: FakeStudio, project_id: UUID
+) -> None:
+    _stitch_again(studio, project_id, _two_clips())
+    studio.analyze(project_id)
+    assert _is_during_stoppage(studio, project_id)
+
+    # Another protocol makes the draft stale, but the video is still the same.
+    protocol = protocol_of([(1, "7:00", "white", 2, "\u0413")])
+    patched = studio.store.patch(project_id, StudioProjectPatchRequest(protocol=protocol))
+    assert patched.analysis_state.is_stale
+    assert _is_during_stoppage(studio, project_id)
+
+    _stitch_again(studio, project_id, _two_clips(is_reversed=True))
+
+    assert studio.analyses.draft(project_id).time_anchors, "the old draft is still there"
+    assert not _is_during_stoppage(studio, project_id)
+
+
+def test_every_review_video_has_an_id_that_its_draft_keeps(
+    studio: FakeStudio, project_id: UUID
+) -> None:
+    assert studio.analyses.draft(project_id).stitch_id is None, "the video is older than the ids"
+    found = []
+    for _ in range(2):
+        _stitch_again(studio, project_id, _two_clips())
+        draft = studio.analyze(project_id)
+        assert draft.stitch_id == studio.store.get(project_id).stitch_state.stitch_id
+        found.append(draft.stitch_id)
+
+    assert None not in found
+    assert found[0] != found[1]
+    legacy = {"schemaVersion": "1.0"} | draft.model_dump(mode="json", by_alias=True)
+    del legacy["stitchId"]
+    assert type(draft).model_validate(legacy).stitch_id is None
+
+
+@pytest.mark.parametrize(("stitched_after_sec", "expected"), [(-60, True), (60, False)])
+def test_an_old_review_video_must_not_be_newer_than_the_draft(
+    studio: FakeStudio, project_id: UUID, stitched_after_sec: int, expected: bool
+) -> None:
+    created_at = studio.analyses.draft(project_id).created_at
+    completed_at = created_at + timedelta(seconds=stitched_after_sec)
+    studio.store.update(project_id, lambda project: project.with_stitch(completed_at=completed_at))
+
+    assert _is_during_stoppage(studio, project_id) is expected
+
+
 def test_zones_can_be_entered_without_a_scan(studio: FakeStudio, project_id: UUID) -> None:
     patch = StudioProjectPatchRequest.model_validate({"reentryZones": [HOME_ZONE]})
 
@@ -408,6 +489,34 @@ def test_a_video_replaced_during_the_scan_gets_no_hints(
         detector.detect(project_id, request)
 
     assert studio.store.get(project_id).reentry_activity_hints == []
+
+
+def test_an_equal_video_stitched_during_the_scan_gets_no_hints(
+    studio: FakeStudio, project_id: UUID
+) -> None:
+    segment_map = studio.store.get(project_id).stitch_state.segment_map
+    assert segment_map is not None
+
+    def frames() -> Iterator[np.ndarray]:
+        _stitch_again(studio, project_id, segment_map)
+        yield from film_of((IN_HOME_ZONE, 100, 118))
+
+    studio.ffmpeg.sampled_frames = frames()
+    detector, request = _detector(studio), _request()
+
+    with pytest.raises(StudioProjectBusyError, match="replaced during the scan"):
+        detector.detect(project_id, request)
+
+    project = studio.store.get(project_id)
+    assert project.stitch_state.segment_map == segment_map
+    assert (project.reentry_activity_hints, project.reentry_zones) == ([], [])
+
+
+def test_a_scan_without_zones_finds_nothing() -> None:
+    scan = _Scan(_two_clips(), _request(HOME_ZONE | {"periodNumbers": [5]}))
+    scan.add(pool(0.0))
+
+    assert (scan.used_zone_count, scan.hints({})) == (0, [])
 
 
 def test_a_stopping_service_ends_the_scan(studio: FakeStudio, project_id: UUID) -> None:
@@ -468,6 +577,28 @@ def test_the_endpoint_returns_the_hints(
     project = client.get(f"/v1/studio/projects/{project_id}").json()
     assert project["reentryActivityHints"] == body["reentryActivityHints"]
     assert project["reentryZones"][0] == HOME_ZONE | {"periodNumbers": None}
+
+
+def test_zones_of_other_periods_need_no_scan(
+    client: TestClient, studio: FakeStudio, project_id: UUID
+) -> None:
+    studio.ffmpeg.sampled_frames = film_of((IN_HOME_ZONE, 100, 118))
+    assert client.post(_url(project_id), json={"zones": [HOME_ZONE]}).json()["reentryActivityHints"]
+    studio.ffmpeg.samplings.clear()
+    studio.ffmpeg.sampled_frames = film_of(duration_sec=10)
+    later = HOME_ZONE | {"periodNumbers": [5]}
+
+    trial = client.post(_url(project_id), json={"zones": [later], "saveToProject": False})
+    assert trial.status_code == 200
+    assert studio.store.get(project_id).reentry_activity_hints, "a trial changes nothing"
+    response = client.post(_url(project_id), json={"zones": [later]})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["zonesScanned"], body["reentryActivityHints"]) == (0, [])
+    assert studio.ffmpeg.samplings == [], "the video was not decoded"
+    project = client.get(f"/v1/studio/projects/{project_id}").json()
+    assert (project["reentryZones"], project["reentryActivityHints"]) == ([later], [])
 
 
 def test_the_endpoint_tells_what_is_missing(

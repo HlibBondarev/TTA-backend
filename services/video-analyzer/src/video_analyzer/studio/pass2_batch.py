@@ -46,7 +46,11 @@ class BatchCapReader:
         """
         self._resolver = resolver
         self._batches = batches
-        self._identity = {"thinkingLevel": resolver.thinking_level, "detector": dict(detector_info)}
+        self._identity = {
+            "thinkingLevel": resolver.thinking_level,
+            "prompt": resolver.prompt_identity,
+            "detector": dict(detector_info),
+        }
         self.warnings: list[str] = []
 
     def __call__(self, sheets: Sequence[CapSheet], is_retry: bool) -> list[CapReading]:
@@ -56,7 +60,8 @@ class BatchCapReader:
             GeminiBatchCancelledError: The analysis was cancelled.
             StudioProjectStorageError: The state of the jobs cannot be saved.
         """
-        by_key = dict(zip(unique_keys([_key_of(sheet) for sheet in sheets]), sheets, strict=True))
+        keys = unique_keys([self._key_of(sheet) for sheet in sheets])
+        by_key = dict(zip(keys, sheets, strict=True))
 
         def build(key: str) -> BatchRequest:
             sheet = by_key[key]
@@ -85,6 +90,17 @@ class BatchCapReader:
             self._warn(f"{len(failed)} cap sheets were not read: {failed[0].detail}")
         return [answers[key] for key in by_key]
 
+    def _key_of(self, sheet: CapSheet) -> str:
+        """Identify a sheet by its event, because the image may differ slightly after a restart."""
+        candidate = sheet.candidate
+        return item_key(
+            f"sheet-{candidate.video_time_sec:08.1f}",
+            candidate.definition.event_definition_id,
+            candidate.video_time_sec,
+            sheet.question,
+            self._resolver.prompt_for(sheet.question),
+        )
+
     def _warn(self, text: str) -> None:
         logger.warning("%s", text)
         self.warnings.append(text)
@@ -98,14 +114,3 @@ def _reading_of(answer: StageAnswer[CapResolutionResult]) -> CapReading:
     if answer.is_job_failure:
         return GeminiCallBlockedError(_SLOT, BreakerReason.API_ERROR, message)
     return CapResolutionError(message, token_usage=answer.usage)
-
-
-def _key_of(sheet: CapSheet) -> str:
-    """Identify a sheet by its event, because the image may differ slightly after a restart."""
-    candidate = sheet.candidate
-    return item_key(
-        f"sheet-{candidate.video_time_sec:08.1f}",
-        candidate.definition.event_definition_id,
-        candidate.video_time_sec,
-        sheet.question,
-    )

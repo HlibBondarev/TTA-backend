@@ -176,7 +176,8 @@ class StudioProjectStore:
 
         The new video first gets a unique name. The project file names the video in use, so saving
         it switches the video and its segment map in one step. Whatever fails before that step
-        leaves the old pair in use.
+        leaves the old pair in use. Every video gets an id of its own, because another video may
+        have an equal segment map.
 
         Args:
             project_id: Project that was stitched.
@@ -198,7 +199,7 @@ class StudioProjectStore:
                     # The moments of the hints belong to the old video.
                     lambda current: (
                         change(current)
-                        .with_stitch(review_video_filename=name)
+                        .with_stitch(review_video_filename=name, stitch_id=uuid4())
                         .model_copy(update={"reentry_activity_hints": []})
                     ),
                 )
@@ -243,18 +244,23 @@ class StudioProjectStore:
             ``None`` if there are none, or if the file is damaged.
 
         Raises:
-            StudioProjectStorageError: The file is a link.
+            StudioProjectStorageError: The file is a link or cannot be read right now. There may
+                be jobs that are still running, so nobody may submit the same requests again.
         """
         try:
             data = self.own_path(project_id, BATCH_STATE_FILENAME).read_bytes()
             return StudioBatchState.model_validate_json(data)
         except FileNotFoundError:
             return None
-        except (OSError, ValidationError) as exc:
+        except OSError as exc:
+            raise StudioProjectStorageError(
+                f"'{BATCH_STATE_FILENAME}' of project '{project_id}' cannot be read: "
+                f"{exc.strerror}. Its Gemini batch jobs may still be running."
+            ) from exc
+        except ValidationError:
             logger.warning(
-                "The batch jobs of Studio project %s are not known any more (%s).",
+                "The batch jobs of Studio project %s are not known any more: the file is damaged.",
                 project_id,
-                type(exc).__name__,
             )
             return None
 
@@ -284,6 +290,9 @@ class StudioProjectStore:
     def is_waiting_for_batch(self, project_id: UUID) -> bool:
         """Whether the active analysis of a project can go on with its Gemini batch jobs.
 
+        If the jobs cannot be read right now, there may be some. Then it takes the attempt to go
+        on, which fails with the reason, to tell.
+
         Raises:
             StudioProjectNotFoundError: The project does not exist.
             StudioProjectStorageError: The project cannot be read.
@@ -291,8 +300,12 @@ class StudioProjectStore:
         with self._lock:
             if not self._load(project_id).analysis_state.is_active_batch:
                 return False
-            state = self.batch_state(project_id)
-            return state is not None and bool(state.jobs)
+            try:
+                state = self.batch_state(project_id)
+            except StudioProjectStorageError as exc:
+                logger.warning("Studio project %s may wait for batch jobs: %s", project_id, exc)
+                return True
+            return state is not None and state.is_resumable
 
     def waiting_for_batch(self) -> list[UUID]:
         """Return the projects whose analysis can go on, see :meth:`is_waiting_for_batch`."""

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import threading
@@ -149,6 +150,17 @@ class CapQuestion(TypedDict):
     goalkeeper_cap_color: str | None
 
 
+# A goalkeeper, because every rule of a prompt applies to one.
+_SAMPLE_QUESTION = CapQuestion(
+    allowed_cap_numbers=[1],
+    cap_color_hint="red",
+    crop_subject=None,
+    occlusion_hint=None,
+    opponent_cap_color="blue",
+    goalkeeper_cap_color="red",
+)
+
+
 class BaseCapResolver(ABC):
     """Interface for resolving a player's cap number from selected native-4K crops."""
 
@@ -227,7 +239,7 @@ class GeminiCropGridCapResolver(BaseCapResolver):
         from google.genai import types
 
         client = self._get_client()
-        prompt = self._prompt_for(
+        prompt = self.prompt_for(
             CapQuestion(
                 allowed_cap_numbers=allowed_cap_numbers,
                 cap_color_hint=cap_color_hint,
@@ -269,6 +281,11 @@ class GeminiCropGridCapResolver(BaseCapResolver):
         return self._thinking_level
 
     @property
+    def prompt_identity(self) -> str:
+        """Digest that changes with the prompt mode and with the wording of the prompt."""
+        return hashlib.sha256(self.prompt_for(_SAMPLE_QUESTION).encode("utf-8")).hexdigest()
+
+    @property
     def resilience(self) -> GeminiResilience:
         """Counts the calls against the budget of the job."""
         return self._resilience
@@ -287,7 +304,7 @@ class GeminiCropGridCapResolver(BaseCapResolver):
 
         return BatchRequest(
             key=key,
-            prompt=self._prompt_for(question),
+            prompt=self.prompt_for(question),
             config=self._content_config(types),
             image_jpeg=contact_sheet_jpeg,
         )
@@ -304,7 +321,8 @@ class GeminiCropGridCapResolver(BaseCapResolver):
         parsed = self._parse_cap_grid_response(response)
         return self._to_result(parsed, set(allowed_cap_numbers))
 
-    def _prompt_for(self, question: CapQuestion) -> str:
+    def prompt_for(self, question: CapQuestion) -> str:
+        """Return the text that the model gets together with the crops."""
         return self._prompt_builder(
             allowed_cap_numbers=question["allowed_cap_numbers"],
             expected_cap_color=question["cap_color_hint"],

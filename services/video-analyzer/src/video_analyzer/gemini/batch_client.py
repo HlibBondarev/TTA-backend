@@ -379,16 +379,36 @@ class GeminiBatchClient:
 
     # ------------------------------------------------------------- clean up
 
-    def cancel(self, name: str) -> None:
-        """Try to cancel a job. Google only charges for what it has answered until then."""
+    def cancel(self, name: str) -> bool:
+        """Try to cancel a job. Google only charges for what it has answered until then.
+
+        Returns:
+            Whether the job certainly does not go on: it is cancelled now, it had ended before, or
+            Gemini does not know it. After any other error it may still be running.
+        """
         try:
             self._genai().batches.cancel(name=name)
         except Exception as exc:
-            logger.warning(
-                "Gemini batch job %s could not be cancelled: %s", name, self._describe(exc)
-            )
+            failure, text = classify_gemini_error(exc), self._describe(exc)
         else:
             logger.info("Gemini batch job %s is cancelled.", name)
+            return True
+        is_over = failure.status_code == _HTTP_NOT_FOUND or (
+            failure.kind is GeminiErrorKind.PERMANENT and self._has_ended(name)
+        )
+        if is_over:
+            logger.info("Gemini batch job %s was over before it was cancelled: %s", name, text)
+        else:
+            logger.warning("Gemini batch job %s could not be cancelled: %s", name, text)
+        return is_over
+
+    def _has_ended(self, name: str) -> bool:
+        """Look once whether a job has ended; if that does not work, nobody knows."""
+        try:
+            job = self._genai().batches.get(name=name)
+        except Exception as exc:
+            return classify_gemini_error(exc).status_code == _HTTP_NOT_FOUND
+        return _name_of(getattr(job, "state", None)) in ENDED_STATES
 
     def delete_files(self, names: Iterable[str]) -> None:
         """Try to delete uploaded videos; Google deletes them after two days anyway."""

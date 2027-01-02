@@ -251,11 +251,11 @@ Each crop decodes the source clip, which takes 1-2 seconds for 4K60 HDR on the s
 | `sensitivity` | `1` reports the faintest activity, `0` only the clearest, default `0.5`. |
 | `saveToProject` | `true` (default) saves `reentryZones` and `reentryActivityHints` in the project. |
 
-The answer has `reentryActivityHints` with `teamSide`, `periodNumber`, `videoTimeSec`, `startSec`, `endSec`, a `score` of 0-1, and `duringStoppage` if play stood still by the `timeAnchors` of the draft. A hint never creates an event or a presence. `reentryZones` can also be saved with `PATCH`; neither field makes the review video or the draft stale, and a new review video deletes the hints.
+The answer has `reentryActivityHints` with `teamSide`, `periodNumber`, `videoTimeSec`, `startSec`, `endSec`, a `score` of 0-1, and `duringStoppage` if play stood still by the `timeAnchors` of the draft of this review video. A hint never creates an event or a presence. `reentryZones` can also be saved with `PATCH`; neither field makes the review video or the draft stale, and a new review video deletes the hints.
 
 - **The camera has to stand still.** Movement in a zone counts only as far as it exceeds the movement of the whole picture. While the camera pans or is held in the hand, nothing is reported, so footage from a moving camera gives few hints or none.
 - The 1.5 seconds before and after every cut between two clips are ignored.
-- The scan decodes the video once for all zones. It shares the decoders with the Loupe and the analysis. On a laptop with 12 threads, a 50-minute review video takes about one to two minutes at 1 fps and half a minute at `sampleFps` `0.5`, for which the keyframes are enough.
+- The scan decodes the video once for all zones. It shares the decoders with the Loupe. On a laptop with 12 threads, a 50-minute review video takes about one to two minutes at 1 fps and half a minute at `sampleFps` `0.5`, for which the keyframes are enough.
 
 **Settings**
 
@@ -382,9 +382,9 @@ With `"executionMode": "batch"` all Gemini requests of the analysis go through t
 
 `analysisState` tells what the analysis waits for: `executionMode`, `batchStage` (`pass1`, `protocol_refiner`, `pass2` or `pass2_retry`), `batchJobName`, `batchJobState` (the state at Google, e.g. `JOB_STATE_RUNNING`), `batchSubmittedAt` and `batchLastPolledAt`.
 
-- **Restarts:** the jobs are remembered in `batch_state.json` of the project. After a restart of the service the analysis goes on with the same jobs, and nothing is paid for twice. The same happens if an analysis has failed and is started again in batch mode, as long as the review video, the models and the prompts are the same.
+- **Restarts:** the jobs are remembered in `batch_state.json` of the project. After a restart of the service the analysis goes on with the same jobs, and nothing is paid for twice. The same happens if an analysis has failed and is started again in batch mode, as long as the review video, the models and the prompts are the same. There is one exception: if the creation of a job fails without a clear answer, such as a timeout of `batches.create`, Google may have accepted the job although its name never arrived here. The service does not repeat such a request by itself. Before you start the analysis again, look for that job at Google (`client.batches.list()` of the Gemini API) and cancel it, or the same work may be charged twice.
 - **Failures:** nothing is ever asked again at the full price. If some chunks have no usable answer, the analysis fails, and the next one only asks for these. Crops without an answer are read by the local OCR if it is installed as the fallback; otherwise their events stay in review.
-- **Cancelling** also cancels the job at Google and deletes the uploaded videos. What Google had answered by then is charged. An analysis in `interactive` mode gives up the batch jobs of an earlier one as well.
+- **Cancelling** also cancels the job at Google and deletes the uploaded videos. What Google had answered by then is charged. If Google does not confirm the cancellation, the job stays in `batch_state.json`, and the next cancellation or batch analysis tries again. An analysis in `interactive` mode gives up the batch jobs of an earlier one as well.
 - The worker waits for the jobs, so the analyses of other projects stay in the queue until then.
 - The budget `GEMINI_MAX_CALLS_PER_JOB` is checked before a job is submitted. The costs are only known when it has ended.
 

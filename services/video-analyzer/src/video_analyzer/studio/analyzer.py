@@ -351,6 +351,7 @@ class StudioAnalyzer:
             home_team_id=teams.home.id,
             guest_team_id=teams.guest.id,
             cap_colors=findings.colors,
+            stitch_id=project.stitch_state.stitch_id,
             video_metadata=findings.video,
             model_metadata=build_model_metadata(
                 self._settings, findings.detector_info, skip_pass2=job.request.skip_pass2

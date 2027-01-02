@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
@@ -87,7 +88,10 @@ class StageAnswer[T]:
 
 
 class StudioBatches:
-    """Starts batch sessions, and throws away what the last one of a project has left behind."""
+    """Starts batch sessions, and throws away what the last one of a project has left behind.
+
+    The jobs of a project belong to its open session, if there is one. Nothing else cancels them.
+    """
 
     def __init__(self, client: GeminiBatchClient, store: StudioProjectStore) -> None:
         """Create the service.
@@ -98,12 +102,17 @@ class StudioBatches:
         """
         self._client = client
         self._store = store
+        self._lock = threading.Lock()
+        # One per project. Always taken before the lock of the store, never the other way round.
+        self._project_locks: dict[UUID, threading.Lock] = {}
+        self._projects_in_session: set[UUID] = set()
 
     @property
     def unavailable_reason(self) -> str | None:
         """Why no batch job can be created; ``None`` if it can."""
         return self._client.unavailable_reason
 
+    @contextmanager
     def session(
         self,
         project_id: UUID,
@@ -111,8 +120,11 @@ class StudioBatches:
         video: str,
         cancel_event: threading.Event,
         on_change: StateChange,
-    ) -> StudioBatchSession:
+    ) -> Iterator[StudioBatchSession]:
         """Go on with the jobs that a project still has, or with none.
+
+        The session waits until a running :meth:`discard` is done, and no other one touches its
+        jobs until it is closed.
 
         Args:
             project_id: Analysed project.
@@ -120,26 +132,77 @@ class StudioBatches:
             video: Identity of its review video.
             cancel_event: Ends every waiting.
             on_change: Receives changes of the batch fields of the analysis state.
+
+        Raises:
+            StudioProjectStorageError: The state of the jobs cannot be read or written.
         """
-        stored = self._store.batch_state(project_id)
-        jobs = stored.jobs if stored is not None else []
-        state = StudioBatchState(request=request, jobs=jobs)
-        return StudioBatchSession(
-            self._client, self._store, project_id, state, video, cancel_event, on_change
-        )
+        with self._reserved(project_id):
+            state = self._take_over(project_id, request)
+            self._projects_in_session.add(project_id)
+        try:
+            yield StudioBatchSession(
+                self._client, self._store, project_id, state, video, cancel_event, on_change
+            )
+        finally:
+            with self._reserved(project_id):
+                self._projects_in_session.discard(project_id)
 
     def discard(self, project_id: UUID) -> None:
         """Cancel the unfinished jobs of a project, delete their videos and forget them.
 
-        This is only housekeeping for an analysis that has ended, so problems are logged.
+        This is only housekeeping for an analysis that has ended, so problems are logged. A job
+        whose cancellation Gemini has not confirmed is remembered, and the next call or the next
+        analysis tries again. If a new analysis has taken over the jobs already, nothing happens.
         """
         try:
-            state = self._store.batch_state(project_id)
-            if state is not None:
-                _clean_up(self._client, state.jobs)
-            self._store.drop_batch_state(project_id)
+            with self._reserved(project_id):
+                if project_id in self._projects_in_session:
+                    logger.info("A new analysis of Studio project %s keeps its jobs.", project_id)
+                    return
+                state = self._store.batch_state(project_id)
+                jobs = state.jobs if state is not None else []
+                self._forget(project_id, jobs, _clean_up(self._client, jobs))
         except StudioError as exc:
             logger.warning("Batch jobs of Studio project %s are left: %s", project_id, exc)
+
+    @contextmanager
+    def _reserved(self, project_id: UUID) -> Iterator[None]:
+        """Keep the jobs of a project from being taken over and cancelled at the same time."""
+        with self._lock:
+            lock = self._project_locks.setdefault(project_id, threading.Lock())
+        with lock:
+            yield
+
+    def _take_over(self, project_id: UUID, request: StudioAnalyzeRequest) -> StudioBatchState:
+        """Return the jobs of a project for an analysis with other options, maybe.
+
+        The new options are saved at once. If all answers come from known jobs, nothing else would
+        save them, and the analysis would go on with the old options after a restart.
+        """
+        stored = self._store.batch_state(project_id)
+        state = StudioBatchState(request=request, jobs=stored.jobs if stored is not None else [])
+        if stored is not None and stored.jobs and stored.request != request:
+            self._store.save_batch_state(project_id, state)
+        return state
+
+    def _forget(
+        self, project_id: UUID, tried: Sequence[StudioBatchJob], left: Sequence[StudioBatchJob]
+    ) -> None:
+        """Remove the jobs that are over, but none that somebody has added in the meantime."""
+        if left:
+            logger.warning(
+                "%d batch job(s) of Studio project %s may still be running; the next cancellation "
+                "or analysis tries again.",
+                len(left),
+                project_id,
+            )
+        with self._store.locked():
+            current = self._store.batch_state(project_id)
+            remaining = current.after_clean_up(tried, left) if current is not None else None
+            if remaining is not None and remaining.jobs:
+                self._store.save_batch_state(project_id, remaining)
+            else:
+                self._store.drop_batch_state(project_id)
 
 
 class StudioBatchSession:
@@ -206,16 +269,17 @@ class StudioBatchSession:
     # ------------------------------------------------------------- jobs of the past
 
     def _adopt(self, stage: BatchStage, fingerprint: str, wanted: set[str]) -> list[StudioBatchJob]:
-        """Return the known jobs that answer some of the wanted keys, and drop the others."""
+        """Return the known jobs that answer some of the wanted keys, and give up the others."""
         adopted: list[StudioBatchJob] = []
         useless: list[StudioBatchJob] = []
         for job in self._state.jobs:
             if job.stage == stage.name:
-                is_useful = job.fingerprint == fingerprint and not wanted.isdisjoint(job.item_keys)
+                is_same_work = job.fingerprint == fingerprint and not job.is_given_up
+                is_useful = is_same_work and not wanted.isdisjoint(job.item_keys)
                 (adopted if is_useful else useless).append(job)
-        _clean_up(self._client, useless)
-        for job in useless:
-            self._save(self._state.without_job(job.batch_job_name))
+        if useless:
+            left = _clean_up(self._client, useless)
+            self._save(self._state.after_clean_up(useless, left))
         for job in adopted:
             logger.info("The %s stage goes on with %s.", stage.name, job.batch_job_name)
         return adopted
@@ -260,7 +324,13 @@ class StudioBatchSession:
         try:
             self._save(self._state.with_job(job))
         except StudioError:  # Nobody could find the job again, but it would have to be paid.
-            _clean_up(self._client, [job])
+            if _clean_up(self._client, [job]):
+                logger.exception(
+                    "Gemini batch job %s of Studio project %s is still running remotely, but it "
+                    "could neither be remembered nor cancelled. Cancel it at Google.",
+                    job.batch_job_name,
+                    self._project_id,
+                )
             raise
         self._note_state(job, _FIRST_STATE)
         return job
@@ -336,9 +406,18 @@ class StudioBatchSession:
         )
 
 
-def _clean_up(client: GeminiBatchClient, jobs: Sequence[StudioBatchJob]) -> None:
-    """Cancel jobs that nobody waits for any more, and delete their videos."""
+def _clean_up(client: GeminiBatchClient, jobs: Sequence[StudioBatchJob]) -> list[StudioBatchJob]:
+    """Cancel jobs that nobody waits for any more, and delete the videos of those that are over.
+
+    Returns:
+        The jobs that may still be running, marked as given up. They still need their videos.
+    """
+    over: list[StudioBatchJob] = []
+    left: list[StudioBatchJob] = []
     for job in jobs:
-        if not job.has_ended:
-            client.cancel(job.batch_job_name)
-    client.delete_files([name for job in jobs for name in job.uploaded_file_names])
+        if job.has_ended or client.cancel(job.batch_job_name):
+            over.append(job)
+        else:
+            left.append(job.model_copy(update={"is_given_up": True}))
+    client.delete_files([name for job in over for name in job.uploaded_file_names])
+    return left

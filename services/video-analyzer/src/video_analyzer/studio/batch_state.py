@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -38,6 +38,8 @@ class StudioBatchJob(CamelCaseModel):
     uploaded_file_names: list[str] = Field(default_factory=list)
     submitted_at: datetime
     has_ended: bool = False
+    # Nobody wants its answers any more, but Gemini has not confirmed the cancellation yet.
+    is_given_up: bool = False
 
 
 class StudioBatchState(CamelCaseModel):
@@ -48,6 +50,11 @@ class StudioBatchState(CamelCaseModel):
     request: StudioAnalyzeRequest
     jobs: list[StudioBatchJob] = Field(default_factory=list)
 
+    @property
+    def is_resumable(self) -> bool:
+        """Whether an analysis can go on with one of the jobs."""
+        return any(not job.is_given_up for job in self.jobs)
+
     def with_job(self, job: StudioBatchJob) -> StudioBatchState:
         """Return a copy with a new job, or with the new state of a known one."""
         others = [item for item in self.jobs if item.batch_job_name != job.batch_job_name]
@@ -56,6 +63,24 @@ class StudioBatchState(CamelCaseModel):
     def without_job(self, batch_job_name: str) -> StudioBatchState:
         """Return a copy without a job."""
         jobs = [item for item in self.jobs if item.batch_job_name != batch_job_name]
+        return self.model_copy(update={"jobs": jobs})
+
+    def after_clean_up(
+        self, tried: Iterable[StudioBatchJob], left: Iterable[StudioBatchJob]
+    ) -> StudioBatchState:
+        """Return a copy without the jobs that are over; every other job stays.
+
+        Args:
+            tried: Jobs that were to be cancelled.
+            left: Those of them that may still be running, with their new state.
+        """
+        new_states = {job.batch_job_name: job for job in left}
+        over = {job.batch_job_name for job in tried} - new_states.keys()
+        jobs = [
+            new_states.get(job.batch_job_name, job)
+            for job in self.jobs
+            if job.batch_job_name not in over
+        ]
         return self.model_copy(update={"jobs": jobs})
 
 

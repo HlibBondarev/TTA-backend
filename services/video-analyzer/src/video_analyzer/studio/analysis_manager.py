@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -118,7 +118,8 @@ class StudioAnalysisManager(StudioJobManager):
         """Go on with the analyses that waited for Gemini batch jobs when the service stopped.
 
         An analysis that cannot go on fails with the reason. Its jobs are kept, so a new analysis
-        with the same options still finds them.
+        with the same options still finds them. If not even the reason can be saved, the next start
+        of the service tries again. No project keeps the others from going on.
 
         Returns:
             The projects whose analysis goes on.
@@ -130,8 +131,20 @@ class StudioAnalysisManager(StudioJobManager):
                 resumed.append(project_id)
             except StudioError as exc:
                 logger.warning("The analysis of Studio project %s ends: %s", project_id, exc)
-                self._store.end_analysis(project_id, partial(self._mark_failed, message=str(exc)))
+                self._give_up(project_id, str(exc))
         return resumed
+
+    def _give_up(self, project_id: UUID, reason: str) -> None:
+        """Save why an analysis could not go on, if the project can be written at all."""
+        try:
+            self._store.end_analysis(project_id, partial(self._mark_failed, message=reason))
+        except StudioError as exc:
+            logger.warning(
+                "The end of the analysis of Studio project %s was not saved; the next start of the "
+                "service tries to go on with it: %s",
+                project_id,
+                exc,
+            )
 
     def cancel(self, project_id: UUID) -> None:
         """Cancel the analysis of a project together with its Gemini batch jobs.
@@ -145,7 +158,7 @@ class StudioAnalysisManager(StudioJobManager):
         # The worker has done this already, unless the analysis was still queued or had failed.
         self._batches.discard(project_id)
         if self._store.get(project_id).analysis_state.batch_job_name is not None:
-            self._store.update(project_id, lambda project: project.with_analysis(**_NO_BATCH_JOB))
+            self._store.update(project_id, _without_batch_job)
 
     def reattribute(
         self, project_id: UUID, request: StudioReattributeRequest
@@ -223,7 +236,10 @@ class StudioAnalysisManager(StudioJobManager):
         review_video = self._store.review_video(project)
         if review_video is None:
             raise StudioReviewNotReadyError(_NO_REVIEW_VIDEO)
-        with self._analyses.work_dir(project_id) as work_dir:
+        with (
+            self._batch_session(request, project, review_video, cancel_event) as batches,
+            self._analyses.work_dir(project_id) as work_dir,
+        ):
             job = StudioAnalysisJob(
                 project=project,
                 request=request,
@@ -232,7 +248,7 @@ class StudioAnalysisManager(StudioJobManager):
                 cancel_event=cancel_event,
                 on_progress=partial(self._save_progress, project_id),
                 pass1_cache=self._analyses.pass1_cache(project_id),
-                batches=self._batch_session(request, project, review_video, cancel_event),
+                batches=batches,
             )
             findings = self._analyzer.analyze(job)
             # A change of the players has to wait until the draft that needs them is saved.
@@ -252,10 +268,10 @@ class StudioAnalysisManager(StudioJobManager):
         project: StudioProject,
         review_video: Path,
         cancel_event: threading.Event,
-    ) -> StudioBatchSession | None:
+    ) -> AbstractContextManager[StudioBatchSession | None]:
         segment_map = project.stitch_state.segment_map
         if request.execution_mode != BATCH_MODE or segment_map is None:
-            return None
+            return nullcontext()
         return self._batches.session(
             project.project_id,
             request,
@@ -301,6 +317,13 @@ def _mark_completed(project: StudioProject, analysed: StudioProject) -> StudioPr
         is_stale=analysis_inputs(project) != analysis_inputs(analysed),
         **_NO_BATCH_JOB,
     )
+
+
+def _without_batch_job(project: StudioProject) -> StudioProject:
+    """Forget the batch job of an analysis that has ended, but not the one of a newer analysis."""
+    if project.analysis_state.is_active:
+        return project
+    return project.with_analysis(**_NO_BATCH_JOB)
 
 
 def _unchanged(project: StudioProject) -> StudioProject:

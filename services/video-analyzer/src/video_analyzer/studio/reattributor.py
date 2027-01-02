@@ -91,9 +91,19 @@ class StudioReattributor:
             rescan = self._rescan.run(project, entries, report.possible_actors, contexts)
         if rescan.read_count:
             report = attributor.attribute(entries)
-        return self._analyses.save_revision(
-            self._updated(project, draft, report, rescan), evidence, attributed=project
-        )
+        with self._projects.locked():
+            # A hint that was dismissed during the rescan does not change who was in the water. So
+            # the new readings are kept, and only what follows from them is found out again.
+            latest = self._projects.get(project_id)
+            if latest.dismissed_roster_hints == project.dismissed_roster_hints:
+                latest = project
+            else:
+                contexts = contexts_of_draft(latest, draft)
+                attributor = StudioAttributor(latest, contexts, clocks_of_draft(draft.time_anchors))
+                report = attributor.attribute(entries)
+            return self._analyses.save_revision(
+                self._updated(latest, draft, report, rescan), evidence, attributed=project
+            )
 
     def _updated(
         self,

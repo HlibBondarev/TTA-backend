@@ -68,6 +68,7 @@ _PROTOCOL_PLAYER = "Named by the protocol"
 _GOALKEEPER_IN_WATER = "Goalkeeper in the water"
 _PERIOD_GOALKEEPER = "Goalkeeper of the period"
 _ROSTER_FOUL = "Roster foul without a protocol row"
+_ROSTER_HINT_REASON = StudioReviewReason.MATCHES_UNPLACED_ROSTER_HINT.value
 _CERTAIN_SCORE = 1.0
 _UNLIKELY_SCORE = 0.3
 _HINT_BOOST = 0.3
@@ -147,6 +148,7 @@ class StudioAttributor:
         self._roster = self._new_roster()
         self._suspected: dict[TeamSide, list[AttributedExclusion]] = {HOME: [], GUEST: []}
         self._players_of_events: dict[UUID, LineupEntry] = {}
+        self._hinted_players: dict[UUID, list[UUID]] = {}
 
     def _new_roster(self) -> ActiveRoster:
         snapshot = self._project.studio_snapshot
@@ -167,6 +169,9 @@ class StudioAttributor:
         self._roster = self._new_roster()
         self._suspected = {HOME: [], GUEST: []}
         self._players_of_events = {}
+        self._hinted_players = {
+            entry.event.id: entry.evidence.hinted_lineup_ids for entry in entries
+        }
         report = AttributionReport()
         if self._roster.unknown_presences:
             report.warnings.append(
@@ -215,7 +220,32 @@ class StudioAttributor:
         return self._field_player(entry, moment, report)
 
     def _doubts(self, entry: DraftEntry) -> list[str]:
-        return event_review_reasons(candidate_of(entry, self._catalog))
+        return event_review_reasons(self._candidate_of(entry))
+
+    def _candidate_of(self, entry: DraftEntry) -> Pass1EventCandidate:
+        """Return an event for the single-team pipeline, without the reason of a dismissed hint.
+
+        The stored evidence keeps that reason, so it comes back when the dismissal is undone.
+        """
+        candidate = candidate_of(entry, self._catalog)
+        if _ROSTER_HINT_REASON in candidate.review_reasons and not self._has_open_hint(entry):
+            others = [item for item in candidate.review_reasons if item != _ROSTER_HINT_REASON]
+            candidate.review_reasons, candidate.needs_review = others, bool(others)
+        return candidate
+
+    def _has_open_hint(self, entry: DraftEntry) -> bool:
+        """Whether a roster foul that is not dismissed may still explain a foul of the video.
+
+        Only the event of the team that committed the foul knows the players. Without any, the
+        roster foul belongs to a cap that is in neither lineup.
+        """
+        event = entry.event
+        hinted: Sequence[UUID | None] = (
+            self._hinted_players.get(event.id)
+            or self._hinted_players.get(event.mirrored_event_id)
+            or [None]
+        )
+        return any(lineup_id not in self._dismissed_ids for lineup_id in hinted)
 
     def _check_presence(
         self,
@@ -348,7 +378,7 @@ class StudioAttributor:
             if self._roster.status(side, keeper.id, moment) != PlayerStatus.ON_BENCH
         ]
         result = attribute_goalkeeper(
-            candidate_of(entry, self._catalog),
+            self._candidate_of(entry),
             GoalkeeperContext(
                 lineup=on_duty or keepers,
                 profile=self._profile,
@@ -390,7 +420,7 @@ class StudioAttributor:
             )
         allowed = role_allowed_caps(players, event.event_definition_id, self._profile)
         outcome = resolve_attribution(
-            _inputs_of(evidence, candidate_of(entry, self._catalog), read_caps(evidence, allowed)),
+            _inputs_of(evidence, self._candidate_of(entry), read_caps(evidence, allowed)),
             self._matcher,
             _narrowed(self._contexts[event.team_side], players),
             MIN_CAP_CONFIDENCE,

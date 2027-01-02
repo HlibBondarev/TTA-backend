@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
+import threading
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -49,7 +52,7 @@ from video_analyzer.detectors.base import CanonicalRole, Detection
 from video_analyzer.gemini.batch_client import GeminiBatchClient, partition_requests
 from video_analyzer.gemini.resilience import GeminiResilience
 from video_analyzer.media.ffmpeg_client import FFmpegClient
-from video_analyzer.pass2.cap_resolver import GeminiCropGridCapResolver
+from video_analyzer.pass2.cap_resolver import CapResolverFactory, GeminiCropGridCapResolver
 from video_analyzer.schemas.request import AnalysisOptions
 from video_analyzer.studio import batch_session, services
 from video_analyzer.studio.batch_state import StudioBatchState, unique_keys
@@ -60,6 +63,7 @@ from video_analyzer.studio.errors import (
     StudioProjectBusyError,
     StudioProjectStorageError,
 )
+from video_analyzer.studio.job_manager import StudioJobManager
 from video_analyzer.studio.project_files import (
     BATCH_STATE_FILENAME,
     PASS1_CACHE_DIRNAME,
@@ -74,6 +78,7 @@ from video_analyzer.studio.protocol_refiner import ProtocolRefiner, RefinementOp
 from video_analyzer.studio.row_locator import GeminiRowLocator
 
 BATCH = StudioAnalyzeRequest(execution_mode="batch")
+WITHOUT_PASS2 = StudioAnalyzeRequest(execution_mode="batch", skip_pass2=True)
 WAIT_SEC = 20.0
 POLL_SEC = 0.002
 REFUSED = types.JobError(code=3, message="The video cannot be read")
@@ -85,6 +90,8 @@ class BatchStudio(FakeStudio):
 
     def __init__(self, root: Path, gemini: MatchGemini, **options: Any) -> None:
         names = app_settings()
+        prompt_mode = options.get("pass2_cap_ocr_prompt_mode", names.pass2_cap_ocr_prompt_mode)
+        prompt_settings = app_settings(pass2_cap_ocr_prompt_mode=prompt_mode)
         self.gemini = gemini
         self.root = root
         self.options = options
@@ -96,7 +103,12 @@ class BatchStudio(FakeStudio):
                 client=gemini,
                 resilience=GeminiResilience("pass1", names.gemini_pass1_model),
             ),
-            GeminiCropGridCapResolver(GEMINI_KEY, names.gemini_pass2_model, client=gemini),
+            GeminiCropGridCapResolver(
+                GEMINI_KEY,
+                names.gemini_pass2_model,
+                client=gemini,
+                prompt_builder=CapResolverFactory.prompt_builder_for(prompt_settings),
+            ),
             gemini.ffmpeg,
             GeminiBatchClient(
                 GEMINI_KEY, client=gemini, poll_interval_sec=POLL_SEC, retry_base_sec=POLL_SEC
@@ -108,8 +120,13 @@ class BatchStudio(FakeStudio):
         """Return the same workspace in the next process, with its analyses not resumed yet."""
         return BatchStudio(self.root, self.gemini, **(self.options | options))
 
-    def start(self, project_id: UUID) -> None:
-        self.manager.start(project_id, BATCH)
+    def start(self, project_id: UUID, request: StudioAnalyzeRequest = BATCH) -> None:
+        self.manager.start(project_id, request)
+
+    def known_jobs(self, project_id: UUID) -> list[str]:
+        """Return the names of the jobs that the project remembers."""
+        state = self.store.batch_state(project_id)
+        return [job.batch_job_name for job in state.jobs] if state is not None else []
 
     def wait_until_held(self, stage: str, count: int = 1) -> None:
         """Wait until the analysis waits for the last of ``count`` jobs of a held stage."""
@@ -186,6 +203,21 @@ Restart = Callable[..., BatchStudio]
 
 def _caps(draft: StudioAnalysisDraft) -> list[tuple[str, int | None]]:
     return [(str(event.team_side), event.resolved_cap_number) for event in draft.events]
+
+
+@contextmanager
+def _locked_batch_state() -> Iterator[None]:
+    """Let nobody read a batch state, like a virus scanner that has the file open."""
+    read_bytes = Path.read_bytes
+
+    def fail(path: Path) -> bytes:
+        if path.name == BATCH_STATE_FILENAME:
+            raise PermissionError(13, "Permission denied")
+        return read_bytes(path)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Path, "read_bytes", fail)
+        yield
 
 
 def _answered(gemini: MatchGemini) -> int:
@@ -419,6 +451,84 @@ def test_a_missing_review_video_ends_a_resumed_analysis(
     assert restarted.analysis_state(project_id).status == "failed"
 
 
+def _two_waiting(studio: BatchStudio, restart: Restart) -> tuple[BatchStudio, list[UUID]]:
+    """Return the next process of a studio in which two analyses wait for a job of their own."""
+    studio.gemini.held = {"chunk"}
+    for count in (1, 2):
+        studio.start(studio.add_project())
+        studio.wait_until_held("chunk", count)
+        studio = restart(studio)
+    return studio, studio.store.waiting_for_batch()
+
+
+def test_a_project_that_cannot_be_written_does_not_stop_the_others(
+    studio: BatchStudio, restart: Restart, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    studio, (locked, other) = _two_waiting(studio, restart)
+    gemini, update = studio.gemini, studio.store.update
+    gemini.held = set()
+    jobs = studio.state_file(locked).read_bytes()
+
+    def fail_for_locked(project_id: UUID, change: Any) -> Any:
+        if project_id == locked:
+            raise StudioProjectStorageError("the drive is read-only")
+        return update(project_id, change)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(studio.store, "update", fail_for_locked)
+        assert studio.manager.resume_pending_batches() == [other]
+        assert studio.wait(other).analysis_state.status == "completed"
+
+    assert studio.state_file(locked).read_bytes() == jobs
+    assert gemini.cancelled == []
+    studio = restart(studio)
+    assert studio.manager.resume_pending_batches() == [locked]
+    assert studio.wait(locked).analysis_state.status == "completed"
+    assert gemini.stages.count("chunk") == 2, "no job was paid for twice"
+
+
+def test_an_analysis_goes_on_only_if_its_jobs_can_be_read(
+    studio: BatchStudio, restart: Restart
+) -> None:
+    project_id = studio.add_project()
+    gemini = studio.gemini
+    gemini.held = {"chunk"}
+    studio.start(project_id)
+    studio.wait_until_held("chunk")
+
+    with _locked_batch_state():
+        restarted = restart(studio)
+        assert restarted.analysis_state(project_id).is_active, "there may be jobs to wait for"
+        assert restarted.manager.resume_pending_batches() == []
+
+    state = restarted.analysis_state(project_id)
+    assert state.status == "failed"
+    assert "cannot be read: Permission denied" in str(state.error_message)
+    assert gemini.cancelled == []
+    gemini.held = set()
+    restarted.analyze(project_id, execution_mode="batch")
+    assert gemini.stages == ["chunk", "sheet"], "the old job was still known"
+
+
+def test_changed_options_survive_a_restart_without_a_new_job(
+    studio: BatchStudio, restart: Restart
+) -> None:
+    project_id = studio.add_project()
+    gemini = studio.gemini
+    _fail_to_watch(studio, project_id)
+    _watch_again(studio, project_id, WITHOUT_PASS2)
+
+    state = studio.store.batch_state(project_id)
+    assert state is not None
+    assert (state.request.skip_pass2, studio.known_jobs(project_id)) == (True, ["batches/0"])
+    restarted = restart(studio)
+    gemini.held = set()
+    assert restarted.manager.resume_pending_batches() == [project_id]
+
+    assert restarted.wait(project_id).analysis_state.status == "completed"
+    assert gemini.stages == ["chunk"], "nobody wants the caps any more"
+
+
 # --------------------------------------------------------------------- a new analysis
 
 
@@ -431,6 +541,35 @@ def _fail_to_watch(studio: BatchStudio, project_id: UUID) -> None:
     assert state.status == "failed"
     assert state.batch_job_name == "batches/0"
     studio.gemini.held = set()
+
+
+def _watch_again(
+    studio: BatchStudio, project_id: UUID, request: StudioAnalyzeRequest = BATCH
+) -> None:
+    """Start an analysis that waits for the job that :func:`_fail_to_watch` has left."""
+    studio.gemini.held = {"chunk"}
+    studio.gemini.jobs["batches/0"].polls = 0
+    studio.start(project_id, request)
+    studio.wait_until_held("chunk")
+
+
+def test_unknown_jobs_are_not_paid_for_again(studio: BatchStudio) -> None:
+    project_id = studio.add_project()
+    _fail_to_watch(studio, project_id)
+    jobs = studio.state_file(project_id).read_bytes()
+
+    with _locked_batch_state():
+        with pytest.raises(StudioProjectStorageError, match="may still be running"):
+            studio.store.batch_state(project_id)
+        studio.start(project_id)
+        state = studio.wait(project_id).analysis_state
+
+    assert state.status == "failed"
+    assert "cannot be read: Permission denied" in str(state.error_message)
+    assert studio.gemini.stages == ["chunk"], "nothing was submitted again"
+    assert studio.state_file(project_id).read_bytes() == jobs
+    studio.analyze(project_id, execution_mode="batch")
+    assert studio.gemini.stages == ["chunk", "sheet"]
 
 
 def test_a_new_analysis_takes_over_the_job_of_a_failed_one(studio: BatchStudio) -> None:
@@ -455,6 +594,26 @@ def test_jobs_about_another_video_are_cancelled(studio: BatchStudio) -> None:
     assert studio.gemini.cancelled == ["batches/0"]
     assert studio.gemini.stages == ["chunk", "chunk", "sheet"]
     assert old_uploads <= set(studio.gemini.deleted)
+
+
+def test_a_useless_job_that_is_not_cancelled_stays_known(studio: BatchStudio) -> None:
+    project_id = studio.add_project()
+    _fail_to_watch(studio, project_id)
+    old_uploads = set(studio.gemini.uploads)
+    video = studio.store.project_dir(project_id) / REVIEW_VIDEO_FILENAME
+    video.write_bytes(b"another review video")
+    # Once when the new analysis starts, and once more when it has ended.
+    studio.gemini.cancel_errors = [TimeoutError("timed out"), TimeoutError("timed out")]
+
+    draft = studio.analyze(project_id, execution_mode="batch")
+
+    assert _caps(draft) == [("home", 7), ("guest", 5)]
+    assert studio.known_jobs(project_id) == ["batches/0"]
+    assert studio.gemini.open_uploads == old_uploads, "the job may still need its videos"
+    studio.manager.cancel(project_id)
+    assert studio.gemini.cancelled == ["batches/0"]
+    assert studio.gemini.open_uploads == set()
+    assert not studio.state_file(project_id).exists()
 
 
 def test_an_interactive_analysis_gives_up_the_old_jobs(studio: BatchStudio, tmp_path: Path) -> None:
@@ -537,6 +696,123 @@ def test_the_job_of_a_failed_analysis_can_be_cancelled(studio: BatchStudio) -> N
     assert not studio.state_file(project_id).exists()
     state = studio.analysis_state(project_id)
     assert (state.status, state.batch_job_name) == ("failed", None)
+
+
+def test_a_job_is_known_until_its_cancellation_is_confirmed(studio: BatchStudio) -> None:
+    project_id = studio.add_project()
+    gemini = studio.gemini
+    _fail_to_watch(studio, project_id)
+    uploads = set(gemini.uploads)
+    gemini.cancel_errors = [TimeoutError("timed out")]
+
+    studio.manager.cancel(project_id)
+
+    assert gemini.cancelled == []
+    assert studio.known_jobs(project_id) == ["batches/0"]
+    assert gemini.open_uploads == uploads, "the job may still need its videos"
+
+    studio.manager.cancel(project_id)
+
+    assert gemini.cancelled == ["batches/0"]
+    assert gemini.open_uploads == set()
+    assert not studio.state_file(project_id).exists()
+
+
+def test_a_new_analysis_does_not_wait_for_a_job_that_was_given_up(studio: BatchStudio) -> None:
+    project_id = studio.add_project()
+    _fail_to_watch(studio, project_id)
+    studio.gemini.cancel_errors = [TimeoutError("Google may have cancelled it all the same")]
+    studio.manager.cancel(project_id)
+
+    draft = studio.analyze(project_id, execution_mode="batch")
+
+    assert _caps(draft) == [("home", 7), ("guest", 5)]
+    assert studio.gemini.cancelled == ["batches/0"]
+    assert studio.gemini.stages == ["chunk", "chunk", "sheet"]
+
+
+def test_a_cancellation_keeps_a_job_that_was_added_meanwhile(studio: BatchStudio) -> None:
+    project_id = studio.add_project()
+    gemini = studio.gemini
+    _fail_to_watch(studio, project_id)
+
+    def cancel_slowly(*, name: str) -> None:
+        state = studio.store.batch_state(project_id)
+        assert state is not None
+        newer = state.jobs[0].model_copy(update={"batch_job_name": "batches/newer"})
+        studio.store.save_batch_state(project_id, state.with_job(newer))
+        gemini.cancelled.append(name)
+
+    gemini.batches.cancel = cancel_slowly
+
+    studio.manager.cancel(project_id)
+
+    assert gemini.cancelled == ["batches/0"]
+    assert studio.known_jobs(project_id) == ["batches/newer"]
+
+
+def test_a_cancellation_spares_the_job_that_a_newer_analysis_waits_for(
+    studio: BatchStudio, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_id = studio.add_project()
+    _fail_to_watch(studio, project_id)
+    cancel = StudioJobManager.cancel
+
+    def start_meanwhile(manager: StudioJobManager, cancelled_id: UUID) -> None:
+        cancel(manager, cancelled_id)
+        _watch_again(studio, project_id)
+
+    monkeypatch.setattr(StudioJobManager, "cancel", start_meanwhile)
+
+    studio.manager.cancel(project_id)
+
+    assert studio.gemini.cancelled == []
+    assert studio.known_jobs(project_id) == ["batches/0"]
+    assert studio.analysis_state(project_id).batch_job_name == "batches/0"
+    studio.gemini.held = set()
+    assert studio.wait(project_id).analysis_state.status == "completed"
+    assert studio.gemini.stages == ["chunk", "sheet"]
+
+
+def test_a_new_analysis_waits_until_the_old_jobs_are_cancelled(studio: BatchStudio) -> None:
+    project_id = studio.add_project()
+    gemini = studio.gemini
+    _fail_to_watch(studio, project_id)
+    is_cancelling, may_go_on = threading.Event(), threading.Event()
+
+    def cancel_slowly(*, name: str) -> None:
+        is_cancelling.set()
+        assert may_go_on.wait(WAIT_SEC)
+        gemini.cancelled.append(name)
+
+    gemini.batches.cancel = cancel_slowly
+    cancellation = threading.Thread(target=studio.manager.cancel, args=(project_id,))
+    cancellation.start()
+    assert is_cancelling.wait(WAIT_SEC)
+    gemini.polled.clear()
+
+    studio.start(project_id)
+    has_taken_over = gemini.polled.wait(0.5)
+    may_go_on.set()
+    cancellation.join(WAIT_SEC)
+
+    assert not has_taken_over, "nobody waits for a job that is being cancelled"
+    assert studio.wait(project_id).analysis_state.status == "completed"
+    assert gemini.stages == ["chunk", "chunk", "sheet"]
+    assert gemini.cancelled == ["batches/0"]
+
+
+def test_jobs_that_cannot_be_read_are_not_forgotten(
+    studio: BatchStudio, caplog: pytest.LogCaptureFixture
+) -> None:
+    project_id = studio.add_project()
+    _fail_to_watch(studio, project_id)
+
+    with _locked_batch_state():
+        studio.manager.cancel(project_id)
+
+    assert "Batch jobs of Studio project" in caplog.text
+    assert studio.known_jobs(project_id) == ["batches/0"]
 
 
 def test_another_process_keeps_its_batch(studio: BatchStudio, restart: Restart) -> None:
@@ -645,15 +921,36 @@ def test_a_refused_batch_ends_the_analysis(studio: BatchStudio) -> None:
     assert studio.gemini.open_uploads == set()
 
 
+def _fail_to_save(*_: Any) -> None:
+    raise StudioProjectStorageError("disk full")
+
+
+def test_a_job_that_can_neither_be_remembered_nor_cancelled_is_named(
+    studio: BatchStudio, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    project_id = studio.add_project()
+    monkeypatch.setattr(studio.store, "save_batch_state", _fail_to_save)
+    studio.gemini.cancel_errors = [TimeoutError("timed out")]
+
+    studio.start(project_id)
+    state = studio.wait(project_id).analysis_state
+
+    assert (state.status, state.error_message) == ("failed", "disk full")
+    found = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.ERROR and "still running remotely" in record.getMessage()
+    ]
+    assert len(found) == 1
+    assert "batches/0" in found[0]
+    assert studio.gemini.open_uploads == set(studio.gemini.uploads)
+
+
 def test_a_job_that_cannot_be_remembered_is_given_up(
     studio: BatchStudio, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project_id = studio.add_project()
-
-    def fail(*_: Any) -> None:
-        raise StudioProjectStorageError("disk full")
-
-    monkeypatch.setattr(studio.store, "save_batch_state", fail)
+    monkeypatch.setattr(studio.store, "save_batch_state", _fail_to_save)
 
     studio.start(project_id)
     state = studio.wait(project_id).analysis_state
@@ -807,6 +1104,27 @@ def test_players_of_a_wrong_color_are_replaced_in_a_second_batch(build: Build) -
     assert len(set(sheets)) == 3, "the second batch shows another player"
 
 
+def test_answers_to_another_prompt_are_not_used(build: Build, restart: Restart) -> None:
+    studio = build(pass2_cap_ocr_prompt_mode="default")
+    project_id = studio.add_project()
+    gemini = studio.gemini
+    gemini.held = {"sheet"}
+    studio.start(project_id)
+    studio.wait_until_held("sheet")
+
+    restarted = restart(studio, pass2_cap_ocr_prompt_mode="strict")
+    gemini.held = set()
+    restarted.manager.resume_pending_batches()
+
+    assert restarted.wait(project_id).analysis_state.status == "completed"
+    assert gemini.stages == ["chunk", "sheet", "sheet"]
+    old, new = [job for job in gemini.jobs.values() if job.stage == "sheet"]
+    assert gemini.cancelled == [old.name]
+    assert {key_of(item) for item in old.requests}.isdisjoint(key_of(i) for i in new.requests)
+    prompts: list[Any] = [job.requests[0].contents for job in (old, new)]
+    assert ["STRICT" in contents[1] for contents in prompts] == [False, True]
+
+
 def test_an_interactive_analysis_finds_the_same_players(build: Build, tmp_path: Path) -> None:
     studio = build()
     batch = studio.analyze(studio.add_project(), execution_mode="batch")
@@ -930,6 +1248,20 @@ def test_the_state_file_belongs_to_the_service(studio: BatchStudio) -> None:
     studio.store.drop_batch_state(project_id)
 
     assert studio.store.batch_state(project_id) is None
+
+
+def test_an_analysis_cannot_go_on_with_jobs_that_were_given_up(studio: BatchStudio) -> None:
+    project_id = studio.add_project()
+    _fail_to_watch(studio, project_id)
+    studio.store.update(project_id, lambda project: project.with_analysis(status="processing"))
+    assert studio.store.is_waiting_for_batch(project_id)
+    state = studio.store.batch_state(project_id)
+    assert state is not None
+
+    given_up = [job.model_copy(update={"is_given_up": True}) for job in state.jobs]
+    studio.store.save_batch_state(project_id, state.model_copy(update={"jobs": given_up}))
+
+    assert not studio.store.is_waiting_for_batch(project_id)
 
 
 def test_the_batch_state_is_only_informative(

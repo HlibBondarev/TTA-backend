@@ -20,6 +20,7 @@ import numpy as np
 
 from video_analyzer.media.ffmpeg_client import FFmpegCancelledError, FFmpegClient
 from video_analyzer.studio.analysis_store import StudioAnalysisStore
+from video_analyzer.studio.draft_models import StudioAnalysisDraft
 from video_analyzer.studio.errors import (
     StudioDraftNotFoundError,
     StudioProjectBusyError,
@@ -29,7 +30,11 @@ from video_analyzer.studio.errors import (
     StudioScanBusyError,
 )
 from video_analyzer.studio.match_clock import MatchPeriods, PeriodClock, clocks_of_draft
-from video_analyzer.studio.project_models import StudioProject, StudioSegmentMap
+from video_analyzer.studio.project_models import (
+    StudioProject,
+    StudioSegmentMap,
+    StudioStitchState,
+)
 from video_analyzer.studio.protocol_models import GUEST, HOME
 from video_analyzer.studio.reentry_models import (
     DetectReentryRequest,
@@ -107,18 +112,21 @@ class StudioReentryDetector:
         """
         started = time.monotonic()
         project = self._projects.get(project_id)
-        if project.stitch_state.is_active:
+        stitch = project.stitch_state
+        if stitch.is_active:
             raise StudioProjectBusyError("The project is being stitched; wait or cancel that.")
-        segment_map = project.stitch_state.segment_map
+        segment_map = stitch.segment_map
         video = self._projects.review_video(project)
         if segment_map is None or video is None:
             raise StudioReviewNotReadyError("The project has no review video yet; stitch it first.")
         scan = _Scan(segment_map, request)
-        with self._slots():
-            self._read(video, scan)
-        hints = scan.hints(self._stoppages(project_id, segment_map))
+        hints: list[ReentryActivityHint] = []
+        if scan.used_zone_count:  # Otherwise the video has nothing to show.
+            with self._slots():
+                self._read(video, scan)
+            hints = scan.hints(self._stoppages(project_id, stitch))
         if request.save_to_project:
-            self._save(project_id, segment_map, request.zones, hints)
+            self._save(project_id, stitch, request.zones, hints)
         return DetectReentryResponse(
             project_id=project_id,
             sample_fps=request.sample_fps,
@@ -164,25 +172,23 @@ class StudioReentryDetector:
         except (RuntimeError, TimeoutError) as exc:
             raise StudioReentryScanError(f"The review video could not be decoded: {exc}") from exc
 
-    def _stoppages(self, project_id: UUID, segment_map: StudioSegmentMap) -> dict[int, PeriodClock]:
+    def _stoppages(self, project_id: UUID, stitch: StudioStitchState) -> dict[int, PeriodClock]:
         """Return when play stood still, if there is a draft of the same video."""
         try:
             draft = self._analyses.draft(project_id)
         except (StudioDraftNotFoundError, StudioProjectStorageError):
             return {}
-        difference = draft.video_metadata.duration_sec - segment_map.total_duration_sec
-        is_same_video = abs(difference) <= _SAME_VIDEO_TOLERANCE_SEC
-        return clocks_of_draft(draft.time_anchors) if is_same_video else {}
+        return clocks_of_draft(draft.time_anchors) if _is_made_from(draft, stitch) else {}
 
     def _save(
         self,
         project_id: UUID,
-        scanned: StudioSegmentMap,
+        scanned: StudioStitchState,
         zones: Sequence[StudioReentryZone],
         hints: Sequence[ReentryActivityHint],
     ) -> None:
         def change(project: StudioProject) -> StudioProject:
-            if project.stitch_state.segment_map != scanned:
+            if _video_of(project.stitch_state) != _video_of(scanned):
                 raise StudioProjectBusyError(
                     "The review video was replaced during the scan; scan the new one."
                 )
@@ -191,6 +197,25 @@ class StudioReentryDetector:
             )
 
         self._projects.update(project_id, change)
+
+
+def _video_of(stitch: StudioStitchState) -> tuple[object, ...]:
+    """Return what tells a review video from another one, which may have an equal segment map."""
+    return stitch.stitch_id, stitch.completed_at, stitch.segment_map
+
+
+def _is_made_from(draft: StudioAnalysisDraft, stitch: StudioStitchState) -> bool:
+    """Whether a draft describes the current review video.
+
+    A video without an id is older than these ids. Then its length and its age have to do.
+    """
+    if stitch.stitch_id is not None:
+        return draft.stitch_id == stitch.stitch_id
+    if stitch.segment_map is None:
+        return False
+    difference = draft.video_metadata.duration_sec - stitch.segment_map.total_duration_sec
+    is_newer = stitch.completed_at is None or draft.created_at >= stitch.completed_at
+    return is_newer and abs(difference) <= _SAME_VIDEO_TOLERANCE_SEC
 
 
 class _Scan:
@@ -250,6 +275,8 @@ class _Scan:
         return sorted(found, key=lambda hint: (hint.video_time_sec, hint.team_side))
 
     def _sightings(self) -> Iterator[_Sighting]:
+        if not self._zones:
+            return
         samples = np.asarray(self._samples, dtype=float).reshape(-1, len(self._zones))
         width = round(_SMOOTHING_SEC * self.sample_fps)
         for zone, values in zip(self._zones, samples.T, strict=True):

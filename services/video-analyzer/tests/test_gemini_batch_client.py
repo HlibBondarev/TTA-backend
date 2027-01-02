@@ -348,6 +348,51 @@ def test_a_cancelled_submission_leaves_nothing_behind() -> None:
     assert gemini.open_uploads == set()
 
 
+PRECONDITION_FAILED = _status(400, "FAILED_PRECONDITION: the job is not running")
+
+
+@pytest.mark.parametrize(
+    ("error", "state", "is_over"),
+    [
+        (None, "JOB_STATE_RUNNING", True),
+        (_status(404, "not found"), "JOB_STATE_RUNNING", True),
+        (PRECONDITION_FAILED, "JOB_STATE_SUCCEEDED", True),
+        (PRECONDITION_FAILED, "JOB_STATE_CANCELLED", True),
+        (PRECONDITION_FAILED, "JOB_STATE_RUNNING", False),
+        (_status(403, "no access"), "JOB_STATE_RUNNING", False),
+        (TimeoutError("timed out"), "JOB_STATE_SUCCEEDED", False),
+        (_status(429, "slow down"), "JOB_STATE_RUNNING", False),
+        (_status(503, "overloaded"), "JOB_STATE_RUNNING", False),
+        (ValueError("a surprise"), "JOB_STATE_RUNNING", False),
+    ],
+)
+def test_a_job_counts_as_cancelled_only_if_it_certainly_does_not_go_on(
+    error: Exception | None, state: str, is_over: bool
+) -> None:
+    gemini = FakeGemini(_echo)
+    gemini.cancel_errors = [error] if error is not None else []
+    gemini.batches.get = lambda *, name: types.BatchJob(name=name, state=types.JobState(state))
+
+    assert _client(gemini).cancel("batches/0") is is_over
+
+
+@pytest.mark.parametrize(
+    ("error", "is_over"), [(_status(404, "not found"), True), (TimeoutError("timed out"), False)]
+)
+def test_a_job_that_cannot_be_looked_at_may_still_be_running(
+    error: Exception, is_over: bool
+) -> None:
+    gemini = FakeGemini(_echo)
+    gemini.cancel_errors = [PRECONDITION_FAILED]
+
+    def fail(*, name: str) -> types.BatchJob:
+        raise error
+
+    gemini.batches.get = fail
+
+    assert _client(gemini).cancel("batches/0") is is_over
+
+
 def test_cleaning_up_never_fails(caplog: pytest.LogCaptureFixture) -> None:
     gemini = FakeGemini(_echo)
 

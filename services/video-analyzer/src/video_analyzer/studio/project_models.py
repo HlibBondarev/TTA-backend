@@ -197,6 +197,8 @@ class StudioStitchState(StudioJobState):
     its segment map still describe the last successful stitch, which stays playable.
     """
 
+    # Tells this review video from every other one of the project; unknown for older videos.
+    stitch_id: UUID | None = None
     # ``match_review_1080p.mp4``, or a unique name while a player keeps the previous video open.
     review_video_filename: str | None = None
     review_video_probe: StudioClipProbe | None = None
