@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
@@ -217,6 +218,7 @@ class FakeAnalysisFFmpeg(FakeFFmpeg):
     def __init__(self) -> None:
         super().__init__()
         self.windows: list[float] = []
+        self.chunks: list[VideoChunk] = []
         # Tells the latest analysis to stop.
         self.cancel_event = threading.Event()
 
@@ -235,12 +237,13 @@ class FakeAnalysisFFmpeg(FakeFFmpeg):
         windows = FFmpegClient.compute_chunk_windows(
             probe.duration_sec, chunk_duration_sec, overlap_sec
         )
-        return [
+        self.chunks = [
             VideoChunk(
                 index, start, end, output_dir / f"chunk{index}.mp4", options["mezzanine_fps"]
             )
             for index, (start, end) in enumerate(windows)
         ]
+        return self.chunks
 
     def extract_window_frames(
         self, video_path: Path, center_sec: float, **options: Any
@@ -252,6 +255,31 @@ class FakeAnalysisFFmpeg(FakeFFmpeg):
             ExtractedFrame(index, round(center_sec + 0.25 * (index - 2), 3), noise)
             for index in range(5)
         ]
+
+
+class MezzanineFFmpeg(FakeAnalysisFFmpeg):
+    """Leaves the small copy of the video behind, like the real client, and cuts clips from it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.clips: list[tuple[float, float]] = []
+
+    def create_pass1_chunks(self, *args: Any, **options: Any) -> list[VideoChunk]:
+        mezzanine = FFmpegClient.mezzanine_path(options["output_dir"])
+        mezzanine.parent.mkdir(parents=True, exist_ok=True)
+        mezzanine.write_bytes(b"mezzanine")
+        return super().create_pass1_chunks(*args, **options)
+
+    def extract_frame_at(self, *_: Any, **__: Any) -> None:
+        """Show nothing to the detector of the line-up at a swim-off."""
+
+    def cut_verification_clip(self, **options: Any) -> Path:
+        path: Path = options["out_path"]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        borders = (options["center_sec"], options["center_sec"] + options["post_sec"])
+        self.clips.append(borders)
+        path.write_text(json.dumps(borders))
+        return path
 
 
 @lru_cache

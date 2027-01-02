@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from functools import partial
 from uuid import UUID
 
+from video_analyzer.gemini.batch_client import GeminiBatchCancelledError
 from video_analyzer.media.ffmpeg_client import FFmpegCancelledError
 from video_analyzer.pipeline.orchestrator import JobCancelledError
 from video_analyzer.studio.errors import (
@@ -29,7 +30,7 @@ logger = logging.getLogger(__name__)
 COMPLETE_PERCENT = 100
 # Cancelled work stops within a moment; the bound only covers a hanging drive or service.
 _CANCEL_WAIT_SEC = 10.0
-_CANCELLED_ERRORS = (FFmpegCancelledError, JobCancelledError)
+_CANCELLED_ERRORS = (FFmpegCancelledError, JobCancelledError, GeminiBatchCancelledError)
 # Their messages are written for the user; other errors also need the name of their class.
 _EXPLAINED_ERRORS = (RuntimeError, OSError, ValueError)
 
@@ -148,17 +149,20 @@ class StudioJobManager:
             job.cancel_event.set()
         for project_id, job in jobs.items():
             if job.future.cancel():
-                self._end(project_id, job, self._kind.mark_interrupted)
+                self._end(project_id, job, self._interrupted(project_id))
         self._executor.shutdown(wait=True)
 
-    def _enqueue(self, project_id: UUID, check: ProjectCheck, work: JobWork) -> StudioProject:
-        """Queue a job.
+    def _enqueue(
+        self, project_id: UUID, check: ProjectCheck, work: JobWork, **fields: object
+    ) -> StudioProject:
+        """Queue a new job.
 
         Args:
             project_id: Project to work on.
             check: Runs in the same store update that queues the job, so nothing can change
                 between the two.
             work: Runs on the worker thread.
+            fields: Further fields of the job state to set.
 
         Returns:
             The project with its job state set to ``queued``.
@@ -168,11 +172,15 @@ class StudioJobManager:
             StudioProjectNotFoundError: The project does not exist.
             StudioProjectStorageError: The project cannot be read or written.
         """
+        return self._submit(project_id, partial(self._mark_queued, check=check, **fields), work)
+
+    def _submit(self, project_id: UUID, queue: ProjectChange, work: JobWork) -> StudioProject:
+        """Give a job to the worker thread after ``queue`` has changed its project."""
         with self._lock:
             if self._closed:
                 raise StudioProjectBusyError("The service is shutting down.")
             self._save_outcome(project_id)
-            project = self._store.update(project_id, partial(self._mark_queued, check=check))
+            project = self._store.update(project_id, queue)
             job = _Job(started_at=self._kind.state_of(project).started_at)
             self._jobs[project_id] = job
             job.future = self._executor.submit(self._run, project_id, job, work)
@@ -220,17 +228,22 @@ class StudioJobManager:
             work(project_id, job.cancel_event)
             outcome = None  # Saved together with the result.
         except _CANCELLED_ERRORS:
-            outcome = self._stopped()
+            outcome = self._stopped(project_id)
         except Exception as exc:  # The SDKs of the providers have their own error classes.
             outcome = self._failed(project_id, exc)
             if job.cancel_event.is_set():  # What was still running then has failed too late.
-                outcome = self._stopped()
+                outcome = self._stopped(project_id)
         finally:
             self._end(project_id, job, outcome)
 
-    def _stopped(self) -> ProjectChange:
+    def _stopped(self, project_id: UUID) -> ProjectChange:
         """Return what it means for a project that its job was told to stop."""
-        return self._kind.mark_interrupted if self._closed else self._mark_cancelled
+        return self._interrupted(project_id) if self._closed else self._mark_cancelled
+
+    def _interrupted(self, project_id: UUID) -> ProjectChange:
+        """Return what it means for a project that the service stops during its job."""
+        logger.info("The %s of Studio project %s was interrupted.", self._kind.name, project_id)
+        return self._kind.mark_interrupted
 
     def _failed(self, project_id: UUID, error: Exception) -> ProjectChange:
         """Log why a job failed, and return what that means for its project.
@@ -291,7 +304,9 @@ class StudioJobManager:
 
     # ------------------------------------------------------------- states
 
-    def _mark_queued(self, project: StudioProject, check: ProjectCheck) -> StudioProject:
+    def _mark_queued(
+        self, project: StudioProject, check: ProjectCheck, **fields: object
+    ) -> StudioProject:
         if self._kind.state_of(project).is_active:
             raise StudioProjectBusyError(f"The project is already being {self._kind.done}.")
         check(project)
@@ -304,6 +319,7 @@ class StudioJobManager:
             error_message=None,
             started_at=datetime.now(UTC),
             completed_at=None,
+            **fields,
         )
 
     def _mark_processing(self, project: StudioProject) -> StudioProject:

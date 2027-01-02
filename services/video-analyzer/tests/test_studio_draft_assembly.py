@@ -11,7 +11,7 @@ from uuid import UUID
 
 import pytest
 
-from tests.protocol_support import CLEAN_ROWS, lineup_id, studio_payload
+from tests.protocol_support import CLEAN_ROWS, Row, lineup_id, studio_payload
 from tests.studio_analysis_support import (
     ACTOR_BOX,
     NOMINAL_SEC,
@@ -49,6 +49,7 @@ from video_analyzer.studio.pass1_dual import PhysicalTimeline
 from video_analyzer.studio.physical_actions import PhysicalAction, PhysicalEvent
 from video_analyzer.studio.project_models import StudioProject
 from video_analyzer.studio.protocol_aligner import align_protocol
+from video_analyzer.studio.spatial_coords import EventPlace
 
 VIDEO_START = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
 HOME_WHITE = StudioCapColors(home_cap_color="white", guest_cap_color="blue", source="protocol")
@@ -258,6 +259,149 @@ def test_the_video_adds_who_earned_a_penalty_and_who_saved_it() -> None:
         assert entry.event.is_normalized_time_locked
         assert entry.event.protocol_row_index is None
     assert earned.event.normalized_match_time_sec == 100
+
+
+def _seen_row(row: Row, event: PhysicalEvent | None, time_sec: float | None = 60.0) -> AlignedMatch:
+    """Return a match whose only row has this event in the video."""
+    (placed,) = _placed([row], [time_sec])
+    return AlignedMatch(rows=[replace(placed, event=event)], events=[], anchors=[])
+
+
+@pytest.mark.parametrize(
+    ("code", "foul_id", "earned_id"),
+    [
+        ("В", wp.EXCLUSION, wp.EXCLUSION_EARNED),
+        ("П", wp.PENALTY_COMMITTED, wp.PENALTY_EARNED),
+    ],
+)
+def test_every_foul_of_the_protocol_is_earned_by_the_other_team(
+    code: str, foul_id: UUID, earned_id: UUID
+) -> None:
+    entries = assemble(_seen_row((1, "7:10", "white", 6, code), None), match_periods((1, 600.0)))
+
+    assert len(entries) == 2
+    foul, earned = only(entries, foul_id, "home"), only(entries, earned_id, "guest")
+    assert (foul.event.source, earned.event.source) == ("protocol", "visual")
+    assert foul.event.mirrored_event_id == earned.event.id
+    assert earned.event.mirrored_event_id == foul.event.id
+    # It does not belong to the row, so it can be deleted without the foul.
+    assert (earned.event.protocol_row_index, earned.event.action_code) == (None, None)
+    assert earned.evidence.protocol_lineup_id is None
+    for name in (
+        "period_number",
+        "video_time_sec",
+        "event_timestamp",
+        "normalized_match_time_sec",
+        "is_normalized_time_locked",
+    ):
+        assert getattr(earned.event, name) == getattr(foul.event, name)
+    assert earned.event.is_normalized_time_locked
+    assert earned.evidence.event_needs_review
+    assert "PROTOCOL_EARNED_FOUL_DEFAULT" in earned.evidence.event_review_reasons
+    assert "PROTOCOL_EARNED_FOUL_DEFAULT" not in foul.evidence.event_review_reasons
+
+
+def test_an_earned_foul_keeps_the_player_whom_the_video_shows() -> None:
+    event = physical(
+        PhysicalAction.EXCLUSION,
+        "white",
+        58.0,
+        second=OTHER_BOX,
+        confidence=0.7,
+        goal_side="left",
+        tracked_attack_direction="right",
+        orientation_defended_side="left",
+        orientation_period_number=1,
+    )
+    event = replace(event, place=EventPlace(location=(20.0, 30.0)))
+
+    entries = assemble(_seen_row((1, "7:10", "white", 6, "В"), event), match_periods((1, 600.0)))
+
+    foul, earned = only(entries, wp.EXCLUSION), only(entries, wp.EXCLUSION_EARNED)
+    assert earned.event.actor_bbox_normalized == OTHER_BOX
+    assert earned.event.event_confidence == 0.7
+    assert earned.evidence.has_spatial_hint
+    assert earned.evidence.actor_time_sec == 58.0
+    assert (earned.evidence.goal_side, earned.evidence.attack_direction) == ("left", "left")
+    assert earned.evidence.defended_side == "right"
+    # Somebody was fouled, but the protocol does not confirm who.
+    assert earned.evidence.event_needs_review
+    assert "PROTOCOL_EARNED_FOUL_DEFAULT" not in earned.evidence.event_review_reasons
+    assert (foul.event.location_x, foul.event.location_y) == (20.0, 30.0)
+    assert (earned.event.location_x, earned.event.location_y) == (80.0, 70.0)
+
+
+def test_an_exclusion_seen_without_a_fouled_player_is_earned_by_default() -> None:
+    event = physical(PhysicalAction.EXCLUSION, "white", 60.0)
+
+    entries = assemble(_seen_row((1, "7:10", "white", 6, "В"), event), match_periods((1, 600.0)))
+
+    earned = only(entries, wp.EXCLUSION_EARNED, "guest")
+    assert earned.event.actor_bbox_normalized is None
+    assert not earned.evidence.has_spatial_hint
+    assert earned.evidence.event_review_reasons[-1] == "PROTOCOL_EARNED_FOUL_DEFAULT"
+
+
+@pytest.mark.parametrize("code", ["В", "П"])
+def test_nobody_earns_a_foul_that_the_video_does_not_show(code: str) -> None:
+    rows = [(1, "7:10", "white", 2, code), (2, "8:00", "blue", 3, "ТА")]
+    match = AlignedMatch(rows=_placed(rows, [None, 0.0]), events=[], anchors=[])
+
+    entries = assemble(match, match_periods((2, 600.0)))
+
+    assert [entry.event.source for entry in entries] == ["protocol", "protocol"]
+    assert entries[0].event.mirrored_event_id is None
+
+
+@pytest.mark.parametrize("code", ["ВЗ", "БЗ", "ЧК", "ТА"])
+def test_other_rows_earn_the_other_team_nothing(code: str) -> None:
+    entries = assemble(_seen_row((1, "7:10", "white", 6, code), None), match_periods((1, 600.0)))
+
+    assert [entry.event.source for entry in entries] == ["protocol"]
+
+
+def test_a_match_that_does_not_track_earned_fouls_has_none() -> None:
+    kept = [d for d in CONTEXT.event_catalog if d.event_definition_id != wp.EXCLUSION_EARNED]
+    context = replace(CONTEXT, event_catalog=kept)
+
+    entries = assemble(
+        _seen_row((1, "7:10", "white", 6, "В"), None), match_periods((1, 600.0)), context=context
+    )
+
+    assert [entry.event.event_definition_id for entry in entries] == [wp.EXCLUSION]
+    assert entries[0].event.mirrored_event_id is None
+
+
+@pytest.mark.parametrize(
+    ("side", "expected"), [("home", "Exclusion"), ("guest", "Exclusion Earned")]
+)
+def test_a_single_team_gets_its_side_of_a_protocol_foul(side: str, expected: str) -> None:
+    project = studio_project(mode="single_team", single_team_side=side)
+
+    entries = assemble(
+        _seen_row((1, "7:10", "white", 6, "В"), None), match_periods((1, 600.0)), project
+    )
+
+    (entry,) = entries
+    assert entry.event.event_name == expected
+    assert entry.event.mirrored_event_id is None
+
+
+def test_an_assumed_foul_does_not_cast_doubt_on_other_players() -> None:
+    row = (1, "7:10", "white", 6, "В")
+    steal = physical(PhysicalAction.STEAL, "blue", 60.4)
+    assumed, shown = (
+        _seen_row(row, None),
+        _seen_row(row, physical(PhysicalAction.EXCLUSION, "white", 60.0, second=OTHER_BOX)),
+    )
+
+    def is_doubtful(match: AlignedMatch) -> bool:
+        match.events.append(steal)
+        entries = assemble(match, match_periods((1, 600.0)))
+        return only(entries, wp.STEAL).evidence.conflicting_event_nearby
+
+    assert not is_doubtful(assumed)
+    assert is_doubtful(shown)
 
 
 def test_boxes_from_before_the_whistle_keep_their_own_time() -> None:
@@ -618,8 +762,9 @@ def test_a_period_that_nobody_recorded_comes_before_the_first_event_of_the_video
     rows = [(1, "7:10", "white", 2, "В"), (2, "8:00", "blue", 3, "В")]
     match = AlignedMatch(rows=_placed(rows, [None, 0.0]), events=[], anchors=[])
 
-    missing, first = assemble(match, match_periods((2, 600.0)))
+    entries = assemble(match, match_periods((2, 600.0)))
 
+    missing, first = named(entries, wp.EXCLUSION)
     assert (missing.event.protocol_row_index, first.event.protocol_row_index) == (0, 1)
     assert (missing.event.video_time_sec, first.event.video_time_sec) == (None, 0.0)
     assert first.event.event_timestamp == VIDEO_START

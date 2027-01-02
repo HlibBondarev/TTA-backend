@@ -21,6 +21,7 @@ from video_analyzer.studio.draft_models import (
 )
 from video_analyzer.studio.errors import StudioProjectBusyError
 from video_analyzer.studio.match_clock import clocks_of_draft
+from video_analyzer.studio.project_models import StudioProject
 from video_analyzer.studio.team_context import contexts_of_draft
 from video_analyzer.usage import usage_by_model, with_pass2_runs
 
@@ -90,19 +91,34 @@ class StudioReattributor:
             rescan = self._rescan.run(project, entries, report.possible_actors, contexts)
         if rescan.read_count:
             report = attributor.attribute(entries)
-        return self._analyses.save_revision(
-            self._updated(draft, report, rescan), evidence, attributed=project
-        )
+        with self._projects.locked():
+            # A hint that was dismissed during the rescan does not change who was in the water. So
+            # the new readings are kept, and only what follows from them is found out again.
+            latest = self._projects.get(project_id)
+            if latest.dismissed_roster_hints == project.dismissed_roster_hints:
+                latest = project
+            else:
+                contexts = contexts_of_draft(latest, draft)
+                attributor = StudioAttributor(latest, contexts, clocks_of_draft(draft.time_anchors))
+                report = attributor.attribute(entries)
+            return self._analyses.save_revision(
+                self._updated(latest, draft, report, rescan), evidence, attributed=project
+            )
 
     def _updated(
-        self, draft: StudioAnalysisDraft, report: AttributionReport, rescan: RescanReport
+        self,
+        project: StudioProject,
+        draft: StudioAnalysisDraft,
+        report: AttributionReport,
+        rescan: RescanReport,
     ) -> StudioAnalysisDraft:
         diagnostics = draft.diagnostics.with_attribution(
             draft.events, [*report.warnings, *rescan.warnings]
-        )
+        ).model_copy(update={"rescanned_crop_count": rescan.read_count})
         return draft.model_copy(
             update={
                 "updated_at": datetime.now(UTC),
+                "unplaced_roster_hints": project.open_roster_hints,
                 "off_camera_substitution_warnings": report.substitution_warnings,
                 "visual_substitution_hints": report.substitution_hints,
                 "diagnostics": self._with_usage(diagnostics, rescan),

@@ -13,6 +13,7 @@ from typing import Any, ClassVar, get_args
 from pydantic import BaseModel, ValidationError
 
 from video_analyzer.config import DEFAULT_GEMINI_MODEL
+from video_analyzer.gemini.batch_client import BatchRequest
 from video_analyzer.gemini.request_config import build_generate_content_config
 from video_analyzer.gemini.resilience import (
     FILES_UPLOAD_LABEL,
@@ -236,6 +237,54 @@ class GeminiChunkAnalyzer[ResultT: BaseModel](ABC):
     def _build_response_schema(self, types_module: Any) -> Any:
         """Build the Gemini response schema of the answer."""
 
+    @property
+    def model_name(self) -> str:
+        """Model that watches the chunks."""
+        return self._model_name
+
+    @property
+    def resilience(self) -> GeminiResilience:
+        """Counts the calls against the budget of the job."""
+        return self._resilience
+
+    def batch_request(self, key: str, chunk: VideoChunk, prompt: str) -> BatchRequest:
+        """Return the same request as :meth:`_request_chunk_analysis` sends, for a batch job.
+
+        Args:
+            key: Key of the answer.
+            chunk: Chunk to watch.
+            prompt: Question about it.
+        """
+        from google.genai import types
+
+        return BatchRequest(
+            key=key,
+            prompt=prompt,
+            config=self._content_config(types),
+            video=chunk.path,
+            fps=self._fps_of(chunk),
+        )
+
+    def read_batch_answer(self, response: Any, chunk: VideoChunk) -> ResultT:
+        """Parse the response to :meth:`batch_request`.
+
+        Raises:
+            RuntimeError: The response is not usable.
+        """
+        return self._parse_response(response, chunk.index)
+
+    def _fps_of(self, chunk: VideoChunk) -> float | None:
+        return chunk.fps if chunk.fps is not None else self._sample_fps
+
+    def _content_config(self, types_module: Any) -> Any:
+        return build_generate_content_config(
+            types_module,
+            thinking_level=self._thinking_level,
+            response_mime_type="application/json",
+            response_schema=self._build_response_schema(types_module),
+            temperature=0.1,
+        )
+
     def _request_chunk_analysis(self, chunk: VideoChunk, prompt: str) -> ResultT:
         """Upload the chunk, ask about it and delete the upload again.
 
@@ -249,7 +298,6 @@ class GeminiChunkAnalyzer[ResultT: BaseModel](ABC):
         from google.genai import types
 
         client = self._get_client()
-        fps = chunk.fps if chunk.fps is not None else self._sample_fps
 
         uploaded_file = self._resilience.call(
             lambda: client.files.upload(file=str(chunk.path)),
@@ -262,15 +310,9 @@ class GeminiChunkAnalyzer[ResultT: BaseModel](ABC):
             active_file = self._wait_until_active(client, uploaded_file)
             return self._generate_with_retry(
                 client=client,
-                video_content=_build_video_content(types, active_file, fps),
+                video_content=_build_video_content(types, active_file, self._fps_of(chunk)),
                 prompt=prompt,
-                config=build_generate_content_config(
-                    types,
-                    thinking_level=self._thinking_level,
-                    response_mime_type="application/json",
-                    response_schema=self._build_response_schema(types),
-                    temperature=0.1,
-                ),
+                config=self._content_config(types),
                 chunk_index=chunk.index,
             )
         finally:

@@ -28,6 +28,7 @@ from video_analyzer.schemas.draft import (
 )
 from video_analyzer.sport.profile import StoppageReason
 from video_analyzer.studio.project_models import (
+    StudioExecutionMode,
     StudioPeriodGoalkeepers,
     StudioProjectMode,
     StudioProjectPatchRequest,
@@ -62,6 +63,8 @@ class StudioReviewReason(StrEnum):
     PROTOCOL_ROW_NEEDS_REVIEW = "PROTOCOL_ROW_NEEDS_REVIEW"
     PROTOCOL_PLAYER_UNRESOLVED = "PROTOCOL_PLAYER_UNRESOLVED"
     MATCHES_UNPLACED_ROSTER_HINT = "MATCHES_UNPLACED_ROSTER_HINT"
+    # The protocol tells who fouled. That somebody earned the foul is only assumed.
+    PROTOCOL_EARNED_FOUL_DEFAULT = "PROTOCOL_EARNED_FOUL_DEFAULT"
     # Goalkeeper of the period
     GOALKEEPER_EXCLUDED_OR_DQ = "GOALKEEPER_EXCLUDED_OR_DQ"
     GOALKEEPER_NOT_IN_WATER = "GOALKEEPER_NOT_IN_WATER"
@@ -86,6 +89,8 @@ class StudioAnalyzeRequest(CamelCaseModel):
     home_cap_color_hint: CapColor | None = None
     # Lets the analysis find goal events at the wrong end of the pool.
     period1_home_defended_side: GoalSide | None = None
+    # "batch" halves the price of all Gemini requests, but their answers may take hours.
+    execution_mode: StudioExecutionMode = "interactive"
 
 
 class StudioReattributeRequest(CamelCaseModel):
@@ -235,6 +240,8 @@ class StudioDraftDiagnostics(CamelCaseModel):
     # Exclusions, penalties, red cards and timeouts that the protocol does not know.
     protocol_dropped_visual_events: int = 0
     pruned_goal_stoppages: int = 0
+    # Crop sheets that the last re-attribution read again.
+    rescanned_crop_count: int = 0
     warnings: list[str] = Field(default_factory=list)
     # Warnings of the last attribution; every re-attribution replaces them.
     attribution_warnings: list[str] = Field(default_factory=list)
@@ -273,6 +280,8 @@ class StudioAnalysisDraft(CamelCaseModel):
     home_team_id: UUID
     guest_team_id: UUID
     cap_colors: StudioCapColors
+    # Review video that was analysed; unknown for older drafts and videos.
+    stitch_id: UUID | None = None
     video_metadata: VideoMetadata
     model_metadata: ModelMetadata
     # Chronological events of both teams, or of ``single_team_side`` only.
@@ -314,6 +323,8 @@ class StudioCapReading(CamelCaseModel):
     allowed_caps: list[int]
     observed_cap_color: str | None = None
     raw_response: dict[str, Any]
+    # Model that gave the answer; older readings do not tell it.
+    model_name: str | None = None
 
 
 class StudioEventEvidence(CamelCaseModel):

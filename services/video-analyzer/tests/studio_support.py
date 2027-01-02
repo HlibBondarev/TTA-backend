@@ -6,7 +6,7 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -163,12 +163,28 @@ class FakeFFmpeg:
         self.crops: list[dict[str, Any]] = []
         self.batches: list[dict[str, Any]] = []
         self.batch_result: list[np.ndarray] | Exception | None = None
+        # Frames of the whole video at the requested rate; an error is raised in its place.
+        self.sampled_frames: Iterable[np.ndarray | Exception] = ()
+        self.samplings: list[dict[str, Any]] = []
 
     def probe(self, path: Path, cancel_event: threading.Event | None = None) -> VideoProbeResult:
         result = self.probes.get(path.name, video_probe())
         if isinstance(result, Exception):
             raise result
         return result
+
+    def iter_sampled_frames(
+        self,
+        video_path: Path,
+        sample_fps: float,
+        frame_size: tuple[int, int],
+        **options: Any,
+    ) -> Iterator[np.ndarray]:
+        self.samplings.append({"path": video_path, "fps": sample_fps, "size": frame_size} | options)
+        for frame in self.sampled_frames:
+            if isinstance(frame, Exception):
+                raise frame
+            yield frame
 
     def transcode_review_segment(
         self,

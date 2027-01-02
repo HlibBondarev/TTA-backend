@@ -21,11 +21,12 @@ DEFAULT_GEMINI_MODEL: str = "gemini-4-hydrogen"
 # Pass 2 cap-OCR default from the #209 offline benchmark (52 labelled v4 sheets): with the strict
 # prompt and LOW thinking, gemini-3.8-flash cut confident-wrong readings from 20 to 0 and read the
 # cap color on 46/46 sheets, at $0.114 per full match (gemini-4-hydrogen: $0.399, fewer reads).
+# These are costs at the 2026 rates; the 2027 rate of gemini-3.8-flash is 2.5 to 3 times as high.
 DEFAULT_GEMINI_PASS2_MODEL: str = "gemini-3.8-flash"
 # gemini-3.8-flash rejects "MINIMAL" with HTTP 400, so "LOW" is its lowest valid thinking level.
 DEFAULT_GEMINI_PASS2_THINKING_LEVEL: str = "LOW"
-# Fast verifier tier: routine anchors and non-goal, non-conflicting events, at a third of the
-# gemini-4-hydrogen input price and a much higher rate limit.
+# Fast verifier tier: routine anchors and non-goal, non-conflicting events. Since 2027 it costs the
+# same per token as gemini-4-hydrogen, but it has a much higher rate limit.
 DEFAULT_GEMINI_VERIFIER_FAST_MODEL: str = DEFAULT_GEMINI_PASS2_MODEL
 _FLASH_LITE_MODEL: str = "gemini-3.5-flash-lite"
 
@@ -37,17 +38,18 @@ _STUDIO_PROJECTS_DIR_NAME = "studio_projects"
 
 # Default estimated USD pricing per 1,000,000 tokens (thinking tokens billed at output rate).
 # Override or extend via GEMINI_MODEL_PRICING_USD_PER_1M.
-# Rates are the standard paid-tier prices from secondary reports of the public price list
-# (gemini-4-hydrogen also has an introductory $0.75/$3.75 rate through 2026-12-31; the higher
-# standard rate is used so budget checks stay conservative). Verify them against the official
-# pricing page and override via the env var if they differ.
+# These are the 2027 rates of the standard paid tier, which every interactive request costs; the
+# introductory rate of gemini-4-hydrogen ended on 2026-12-31. Verify them against the official
+# pricing page and override them via the env var if they differ.
 DEFAULT_GEMINI_MODEL_PRICING_USD_PER_1M: dict[str, dict[str, float]] = {
     "gemini-4-hydrogen": {"input": 1.50, "output": 7.50},
     "gemini-4-neon": {"input": 3.00, "output": 15.00},
-    DEFAULT_GEMINI_PASS2_MODEL: {"input": 0.50, "output": 3.00},
+    DEFAULT_GEMINI_PASS2_MODEL: {"input": 1.50, "output": 7.50},
     "gemini-3.6-flash": {"input": 0.30, "output": 2.50},
     "gemini-3.5-flash-lite": {"input": 0.30, "output": 2.50},
 }
+# The Batch API charges half of the standard rate of every model, for input and for output tokens.
+GEMINI_BATCH_PRICE_MULTIPLIER: float = 0.5
 
 DEFAULT_CLASS_MAP: dict[str, str] = {
     "White team": "player",
@@ -237,6 +239,8 @@ class Settings(BaseSettings):
     studio_protocol_refinement_half_window_sec: float = Field(default=25.0, ge=2.0, le=60.0)
     studio_protocol_refinement_max_rows: int = Field(default=30, ge=0, le=200)
     studio_protocol_refinement_min_confidence: float = Field(default=0.65, ge=0.0, le=1.0)
+    # How often an analysis with executionMode "batch" asks Gemini whether its batch job has ended.
+    studio_batch_poll_interval_sec: float = Field(default=30.0, ge=1.0, le=300.0)
 
     @field_validator(
         "gemini_pass1_thinking_level",

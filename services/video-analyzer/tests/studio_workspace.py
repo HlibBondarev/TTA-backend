@@ -22,20 +22,26 @@ from tests.studio_analysis_support import (
 )
 from tests.studio_support import create_request, video_probe
 from video_analyzer.config import Settings
+from video_analyzer.detectors.base import BaseObjectDetector
+from video_analyzer.gemini.batch_client import GeminiBatchClient
 from video_analyzer.media.ffmpeg_client import VideoChunk
+from video_analyzer.pass2.cap_resolver import BaseCapResolver
 from video_analyzer.studio.analysis_manager import StudioAnalysisManager
 from video_analyzer.studio.analysis_store import StudioAnalysisStore
 from video_analyzer.studio.analyzer import StudioAnalyzer
+from video_analyzer.studio.batch_session import StudioBatches
 from video_analyzer.studio.crop_rescan import CropSheetRescan
 from video_analyzer.studio.draft_models import StudioAnalysisDraft, StudioAnalyzeRequest
-from video_analyzer.studio.dual_vision import PhysicalChunkResult
+from video_analyzer.studio.dual_vision import BaseDualPass1Analyzer, PhysicalChunkResult
 from video_analyzer.studio.job_manager import StudioJobManager
 from video_analyzer.studio.pass1_dual import DualPass1
 from video_analyzer.studio.pass2_dual import DualPass2
 from video_analyzer.studio.project_files import REVIEW_VIDEO_FILENAME
 from video_analyzer.studio.project_models import StudioProject, StudioSegmentMap
 from video_analyzer.studio.project_store import StudioProjectStore
+from video_analyzer.studio.protocol_refiner import ProtocolRefiner
 from video_analyzer.studio.reattributor import StudioReattributor
+from video_analyzer.studio.reentry_detector import StudioReentryDetector
 from video_analyzer.studio.services import StudioServices, build_studio_services
 from video_analyzer.studio.stitch_manager import StudioStitchManager
 from video_analyzer.studio.stitcher import StudioStitcher
@@ -43,6 +49,13 @@ from video_analyzer.studio.stitcher import StudioStitcher
 # Only an analysis that hangs takes this long; a real one can need over 20 s on a busy laptop.
 _WAIT_TIMEOUT_SEC = 60.0
 _WAIT_POLL_SEC = 0.005
+
+
+def two_steals() -> FakeVision:
+    """Return a vision model that sees a steal of each team in one period of 600 s."""
+    return open_play_vision(
+        seen(100.0, "STEAL"), seen(130.0, "STEAL", "blue", actor_bbox_normalized=OTHER_BOX)
+    )
 
 
 class FakeStudio:
@@ -55,17 +68,24 @@ class FakeStudio:
     def __init__(
         self,
         root: Path,
-        vision: FakeVision | None = None,
-        resolver: FakeCapResolver | None = None,
+        vision: BaseDualPass1Analyzer | None = None,
+        resolver: BaseCapResolver | None = None,
         ffmpeg: Any = None,
+        batch_client: GeminiBatchClient | None = None,
+        refiner: ProtocolRefiner | None = None,
+        detector: BaseObjectDetector | None = None,
+        fallback: BaseCapResolver | None = None,
         **settings: Any,
     ) -> None:
         self.settings: Settings = app_settings(studio_projects_dir=str(root), **settings)
-        self.vision = vision or open_play_vision(
-            seen(100.0, "STEAL"), seen(130.0, "STEAL", "blue", actor_bbox_normalized=OTHER_BOX)
-        )
-        self.resolver = resolver or FakeCapResolver(white=7, blue=5)
+        self.vision: Any = vision or two_steals()
+        self.resolver: Any = resolver or FakeCapResolver(white=7, blue=5)
+        self.fallback = fallback
+        self.detector = detector or FakeDetector()
         self.ffmpeg = ffmpeg or FakeAnalysisFFmpeg()
+        # Without a key it cannot reach Gemini.
+        self.batch_client = batch_client or GeminiBatchClient("")
+        self.refiner = refiner
         self.store = StudioProjectStore(root)
         self.analyses = StudioAnalysisStore(self.store)
         self.manager = self.build_manager(self.analyses)
@@ -78,12 +98,18 @@ class FakeStudio:
             ffmpeg,
             DualPass1(ffmpeg, self.vision),
             DualPass2(
-                self.settings, ffmpeg, lambda _: FakeDetector(), lambda _: (self.resolver, None)
+                self.settings,
+                ffmpeg,
+                lambda _: self.detector,
+                lambda _: (self.resolver, self.fallback),
             ),
+            self.refiner,
         )
         rescan = CropSheetRescan(self.settings, analyses, lambda _: self.resolver)
         reattributor = StudioReattributor(self.settings, analyses, rescan)
-        return StudioAnalysisManager(analyses, analyzer, reattributor)
+        return StudioAnalysisManager(
+            analyses, analyzer, reattributor, StudioBatches(self.batch_client, analyses.projects)
+        )
 
     def services(self) -> StudioServices:
         """Return the workspace for an application that uses this studio."""
@@ -94,6 +120,7 @@ class FakeStudio:
             stitch_manager=StudioStitchManager(self.store, StudioStitcher(ffmpeg)),
             analyses=self.analyses,
             analysis_manager=self.manager,
+            reentry_detector=StudioReentryDetector(self.analyses, ffmpeg),
         )
 
     def add_project(self, segment_map: StudioSegmentMap | None = None, **values: Any) -> UUID:
@@ -140,7 +167,7 @@ class VisionGate:
         self.opened = threading.Event()
         self._ffmpeg = studio.ffmpeg
         self._answer = studio.vision.analyze
-        studio.vision.analyze = self._analyze  # type: ignore[method-assign]
+        studio.vision.analyze = self._analyze
 
     def open_when_cancelled(self) -> None:
         """Open the gate as soon as the held analysis is told to stop, and never earlier."""

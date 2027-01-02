@@ -307,6 +307,81 @@ def test_a_rescan_only_reads_the_open_events(open_play: Analysed) -> None:
     assert usage.total.call_count == open_play.draft.diagnostics.gemini_usage.total.call_count + 1
 
 
+def _rescan_steal(open_play: Analysed, *numbers: int) -> StudioAnalysisDraft:
+    return open_play.reattribute(presences=water(*numbers), rescan_unresolved_crops=True)
+
+
+def test_a_sheet_is_not_read_twice_by_the_same_model(open_play: Analysed) -> None:
+    open_play.studio.resolver.caps["white"] = None  # The event stays open.
+
+    first = _rescan_steal(open_play, *SIX_WITHOUT_SEVEN)
+    again = _rescan_steal(open_play, *SIX_WITHOUT_SEVEN)
+    fewer = _rescan_steal(open_play, 2, 3, 4)
+
+    assert len(open_play.new_calls) == 1
+    counts = [draft.diagnostics.rescanned_crop_count for draft in (first, again, fewer)]
+    assert counts == [1, 0, 0]
+    assert again.diagnostics.pass2_runs == first.diagnostics.pass2_runs
+    steal = only(first, wp.STEAL)
+    evidence = evidence_of(open_play.studio, open_play.project_id, steal.id)
+    assert evidence.rescan is not None
+    assert evidence.rescan.model_name == "gemini-3.8-flash"
+
+
+def test_a_new_player_in_the_water_is_worth_another_look(open_play: Analysed) -> None:
+    open_play.studio.resolver.caps["white"] = None
+    _rescan_steal(open_play, 2, 3, 4)
+
+    draft = _rescan_steal(open_play, 2, 3, 4, 5)
+
+    assert [call["allowed"] for call in open_play.new_calls] == [[2, 3, 4], [2, 3, 4, 5]]
+    assert draft.diagnostics.rescanned_crop_count == 1
+
+
+@pytest.mark.parametrize(
+    ("stored_model", "is_read_again"),
+    [(None, True), ("another-model", True), ("models/Gemini-3.8-Flash", False)],
+)
+def test_only_an_answer_of_the_configured_model_counts(
+    open_play: Analysed, stored_model: str | None, is_read_again: bool
+) -> None:
+    open_play.studio.resolver.caps["white"] = None
+    draft = _rescan_steal(open_play, *SIX_WITHOUT_SEVEN)
+    _, evidence = open_play.studio.analyses.draft_with_evidence(open_play.project_id)
+    for item in evidence.events:
+        if item.rescan is not None:
+            item.rescan.model_name = stored_model
+    project = open_play.studio.store.get(open_play.project_id)
+    open_play.studio.analyses.save_revision(draft, evidence, attributed=project)
+
+    _rescan_steal(open_play, *SIX_WITHOUT_SEVEN)
+
+    assert len(open_play.new_calls) == (2 if is_read_again else 1)
+
+
+def test_a_local_ocr_is_named_by_its_provider(open_play: Analysed) -> None:
+    studio = open_play.studio
+    studio.settings = app_settings(cap_resolver_provider="local_ocr")
+    studio.manager.shutdown()
+    studio.manager = studio.build_manager(studio.analyses)
+
+    draft = _rescan_steal(open_play, *SIX_WITHOUT_SEVEN)
+
+    evidence = evidence_of(studio, open_play.project_id, only(draft, wp.STEAL).id)
+    assert evidence.rescan is not None
+    assert evidence.rescan.model_name == "local_ocr"
+
+
+def test_the_rescan_counter_only_tells_about_the_last_reattribution(open_play: Analysed) -> None:
+    assert open_play.draft.diagnostics.rescanned_crop_count == 0
+    assert _rescan_steal(open_play, *SIX_WITHOUT_SEVEN).diagnostics.rescanned_crop_count == 1
+
+    plain = open_play.reattribute()
+
+    assert plain.diagnostics.rescanned_crop_count == 0
+    assert plain.model_dump(by_alias=True)["diagnostics"]["rescannedCropCount"] == 0
+
+
 def test_every_rescan_keeps_the_price_of_its_own_model(open_play: Analysed) -> None:
     studio = open_play.studio
     analysis = open_play.draft.diagnostics

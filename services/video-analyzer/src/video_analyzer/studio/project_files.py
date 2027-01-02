@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 
 PROJECT_FILENAME = "studio_project.json"
 DRAFT_FILENAME = "studio_draft.json"
+BATCH_STATE_FILENAME = "batch_state.json"
 _REVIEW_VIDEO_STEM = "match_review_1080p"
 REVIEW_VIDEO_FILENAME = f"{_REVIEW_VIDEO_STEM}.mp4"
 STITCH_TMP_DIRNAME = "_stitch_tmp"
@@ -20,6 +21,7 @@ _OWN_NAMES = frozenset(
     {
         PROJECT_FILENAME,
         DRAFT_FILENAME,
+        BATCH_STATE_FILENAME,
         REVIEW_VIDEO_FILENAME,
         STITCH_TMP_DIRNAME,
         ANALYSIS_TMP_DIRNAME,
@@ -30,7 +32,8 @@ _OWN_NAMES = frozenset(
 _UNIQUE_PART = "[0-9a-f]{32}"
 _UUID_PART = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 _TEMP_PROJECT_FILE_PATTERN = re.compile(
-    rf"\.(?:{re.escape(PROJECT_FILENAME)}|{re.escape(DRAFT_FILENAME)})\.{_UNIQUE_PART}\.tmp"
+    rf"\.(?:{'|'.join(map(re.escape, (PROJECT_FILENAME, DRAFT_FILENAME, BATCH_STATE_FILENAME)))})"
+    rf"\.{_UNIQUE_PART}\.tmp"
 )
 _EVIDENCE_PATTERN = re.compile(rf"{_EVIDENCE_STEM}\.{_UUID_PART}\.r[1-9][0-9]*\.json")
 _TEMP_EVIDENCE_PATTERN = re.compile(rf"\.{_EVIDENCE_STEM}\.json\.{_UNIQUE_PART}\.tmp")

@@ -368,6 +368,34 @@ def _raw_frames(count: int, width: int, height: int) -> bytes:
     return b"".join(frame.tobytes() for frame in frames)
 
 
+@pytest.mark.parametrize(("sample_fps", "skipped"), [(0.5, "nokey"), (1.0, "noref")])
+def test_sampled_frames_come_from_a_single_decode(
+    monkeypatch: pytest.MonkeyPatch, sample_fps: float, skipped: str
+) -> None:
+    commands: list[list[str]] = []
+
+    def fake_popen(cmd, **_):
+        commands.append(cmd)
+        return _FakeStreamProcess(_raw_frames(3, 64, 36))
+
+    monkeypatch.setattr("video_analyzer.media.ffmpeg_client.subprocess.Popen", fake_popen)
+
+    frames = [
+        int(frame[0, 0, 0])
+        for frame in FFmpegClient().iter_sampled_frames(
+            Path("review.mp4"), sample_fps, (1920, 1080), output_width=64, duration_sec=3.0
+        )
+    ]
+
+    (cmd,) = commands
+    assert frames == [10, 20, 30]
+    # The review video has a keyframe every two seconds.
+    assert cmd[cmd.index("-skip_frame") + 1] == skipped
+    assert cmd.index("-skip_frame") < cmd.index("-i")
+    assert cmd[cmd.index("-vf") + 1] == f"fps={sample_fps:g},scale=64:36"
+    assert cmd[-1] == "pipe:1"
+
+
 def test_extract_window_frames_streams_rawvideo_without_temp_files(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

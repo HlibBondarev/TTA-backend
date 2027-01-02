@@ -185,10 +185,19 @@ class GeminiTokenUsage(CamelCaseModel):
     # Model that served the call(s), for per-model pricing of a stage that uses several models;
     # ``None``: the stage's model. Internal: never serialized.
     model_name: str | None = Field(default=None, exclude=True)
+    # Whether the Batch API served the call(s), at its reduced rate. Internal: never serialized.
+    is_batch: bool = Field(default=False, exclude=True)
+
+
+GeminiPricingTier = Literal["standard", "batch", "mixed"]
+"""Rates behind a cost: those of interactive requests, those of the Batch API, or both."""
 
 
 class GeminiCostEstimate(CamelCaseModel):
-    """Estimated USD cost breakdown derived from Gemini token counters and configured pricing."""
+    """Estimated USD cost breakdown derived from Gemini token counters and configured pricing.
+
+    ``pricing_tier`` is ``None`` in drafts that were saved before the Batch API was supported.
+    """
 
     currency: Literal["USD"] = "USD"
     is_estimate: bool = True
@@ -196,6 +205,7 @@ class GeminiCostEstimate(CamelCaseModel):
     input_cost_usd: float | None = Field(default=None, ge=0.0)
     output_cost_usd: float | None = Field(default=None, ge=0.0)
     total_cost_usd: float | None = Field(default=None, ge=0.0)
+    pricing_tier: GeminiPricingTier | None = None
     note: str | None = None
 
 

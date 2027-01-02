@@ -11,6 +11,18 @@ _GEMINI_CAP_RESOLVER_PROVIDER = "gemini_crop_grid"
 _SKIPPED = "skipped"
 
 
+def uses_gemini_cap_ocr(settings: Settings) -> bool:
+    """Tell whether Gemini reads the caps, not a local OCR model."""
+    return settings.cap_resolver_provider == _GEMINI_CAP_RESOLVER_PROVIDER
+
+
+def cap_ocr_model_name(settings: Settings) -> str:
+    """Return what identifies the model that reads the caps: its name, or its provider."""
+    if uses_gemini_cap_ocr(settings):
+        return settings.gemini_pass2_model
+    return settings.cap_resolver_provider
+
+
 def build_model_metadata(
     settings: Settings, detector_info: Mapping[str, str], *, skip_pass2: bool
 ) -> ModelMetadata:
@@ -21,9 +33,7 @@ def build_model_metadata(
         detector_info: Provider and model as the object detector reports them, if it was loaded.
         skip_pass2: Whether the players were not tracked and no caps were read.
     """
-    reads_caps_with_gemini = (
-        settings.cap_resolver_provider == _GEMINI_CAP_RESOLVER_PROVIDER and not skip_pass2
-    )
+    reads_caps_with_gemini = uses_gemini_cap_ocr(settings) and not skip_pass2
     return ModelMetadata(
         pass1_vlm_model=settings.gemini_pass1_model,
         detector_provider=detector_info.get("provider", settings.detector_provider),

@@ -17,6 +17,7 @@ from tests.protocol_support import CLEAN_ROWS, Row
 from tests.studio_analysis_support import (
     GEMINI_KEY,
     FakeAnalysisFFmpeg,
+    MezzanineFFmpeg,
     app_settings,
     film,
     match_periods,
@@ -33,7 +34,7 @@ from video_analyzer.gemini.resilience import (
     GeminiJobScope,
     job_scope,
 )
-from video_analyzer.media.ffmpeg_client import FFmpegCancelledError, FFmpegClient, VideoChunk
+from video_analyzer.media.ffmpeg_client import FFmpegCancelledError
 from video_analyzer.schemas.draft import GeminiTokenUsage
 from video_analyzer.studio.aligned_match import PlacedRow, Placement
 from video_analyzer.studio.draft_models import StudioReviewReason
@@ -656,31 +657,6 @@ def test_the_closer_look_can_be_switched_off(settings: dict[str, Any]) -> None:
 
 
 # --------------------------------------------------------------------- in an analysis
-
-
-class MezzanineFFmpeg(FakeAnalysisFFmpeg):
-    """Leaves the small copy of the video behind, like the real client, and cuts clips from it."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.clips: list[tuple[float, float]] = []
-
-    def create_pass1_chunks(self, *args: Any, **options: Any) -> list[VideoChunk]:
-        mezzanine = FFmpegClient.mezzanine_path(options["output_dir"])
-        mezzanine.parent.mkdir(parents=True, exist_ok=True)
-        mezzanine.write_bytes(b"mezzanine")
-        return super().create_pass1_chunks(*args, **options)
-
-    def extract_frame_at(self, *_: Any, **__: Any) -> None:
-        """Show nothing to the detector of the line-up at a swim-off."""
-
-    def cut_verification_clip(self, **options: Any) -> Path:
-        path: Path = options["out_path"]
-        path.parent.mkdir(parents=True, exist_ok=True)
-        borders = (options["center_sec"], options["center_sec"] + options["post_sec"])
-        self.clips.append(borders)
-        path.write_text(json.dumps(borders))
-        return path
 
 
 def _overlooked_exclusion(tmp_path: Path, ffmpeg: FakeAnalysisFFmpeg) -> tuple[Stage, float]:

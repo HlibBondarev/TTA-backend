@@ -13,6 +13,7 @@ from uuid import uuid4
 import pytest
 
 from video_analyzer.cli import main as cli_main
+from video_analyzer.config import Settings
 from video_analyzer.debug.models import (
     StagesArtifact,
     VerdictArtifactRecord,
@@ -279,10 +280,17 @@ def test_clip_budget_counts_dropped_candidates_and_deducts_pass1_spend() -> None
 def test_clip_budget_prices_a_tiered_draft_per_tier() -> None:
     legacy = _draft()
     tiered = copy.deepcopy(legacy)
-    tiered["modelMetadata"]["verifierFastModel"] = "gemini-3.8-flash"
+    tiered["modelMetadata"]["verifierFastModel"] = "fast-model"
+    # The default prices of both tiers are the same since 2027, so the fast one gets its own.
+    settings = Settings.model_construct(
+        gemini_model_pricing_usd_per_1m={
+            "gemini-4-hydrogen": {"input": 1.5, "output": 7.5},
+            "fast-model": {"input": 0.5, "output": 3.0},
+        }
+    )
 
-    single, _ = replay_clip_budget(legacy, PROFILE)
-    split, _ = replay_clip_budget(tiered, PROFILE)
+    single, _ = replay_clip_budget(legacy, PROFILE, settings)
+    split, _ = replay_clip_budget(tiered, PROFILE, settings)
 
     # Single: 5 events -> 2 calls, 6 anchors -> 2 calls. Tiered: the 3 goals and the dropped event
     # (longest window: a goal) -> 1 strong call; the steal -> 1 and the anchors -> 2 fast calls.

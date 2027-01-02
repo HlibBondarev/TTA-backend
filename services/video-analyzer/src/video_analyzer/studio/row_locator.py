@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field
 
 from video_analyzer.config import Settings, normalize_gemini_model_name
+from video_analyzer.gemini.batch_client import BatchRequest
 from video_analyzer.gemini.request_config import build_generate_content_config
 from video_analyzer.gemini.resilience import GENERATE_CONTENT_LABEL, GeminiResilience
 from video_analyzer.logging_utils import redact_secrets
@@ -119,6 +121,47 @@ class GeminiRowLocator(BaseRowLocator):
         """See :meth:`BaseRowLocator.redact`."""
         return redact_secrets(text, self._secrets)
 
+    @property
+    def resilience(self) -> GeminiResilience:
+        """Counts the calls against the budget of the job."""
+        return self._resilience
+
+    @property
+    def thinking_level(self) -> str | None:
+        """Thinking level of every request."""
+        return self._thinking_level
+
+    def batch_request(self, key: str, clip: Path, fps: float, prompt: str) -> BatchRequest:
+        """Return the same request as :meth:`locate` sends, for a batch job.
+
+        Args:
+            key: Key of the answer.
+            clip: MP4 file with sound.
+            fps: Frame rate of the clip, at which the model should watch it.
+            prompt: Tells what to look for.
+        """
+        from google.genai import types
+
+        return BatchRequest(key, prompt, self._content_config(types), video=clip, fps=fps)
+
+    def read_batch_answer(self, response: Any) -> RowSighting:
+        """Parse the response to :meth:`batch_request`.
+
+        Raises:
+            RuntimeError: The response is empty.
+            ValueError: The response is not an answer.
+        """
+        return _parse(response)
+
+    def _content_config(self, types_module: Any) -> Any:
+        return build_generate_content_config(
+            types_module,
+            thinking_level=self._thinking_level,
+            response_mime_type="application/json",
+            response_schema=build_sighting_schema(types_module),
+            temperature=0.0,
+        )
+
     def locate(
         self, clip: bytes, fps: float, prompt: str, usages: list[GeminiTokenUsage]
     ) -> RowSighting:
@@ -128,13 +171,7 @@ class GeminiRowLocator(BaseRowLocator):
         client = self._get_client(types)
         part = types.Part.from_bytes(data=clip, mime_type=_MIME_TYPE)
         part.video_metadata = types.VideoMetadata(fps=fps)
-        config = build_generate_content_config(
-            types,
-            thinking_level=self._thinking_level,
-            response_mime_type="application/json",
-            response_schema=build_sighting_schema(types),
-            temperature=0.0,
-        )
+        config = self._content_config(types)
         response = self._resilience.call(
             lambda: client.models.generate_content(
                 model=self.model_name, contents=[part, prompt], config=config

@@ -86,6 +86,7 @@ from video_analyzer.pass2.debug_artifacts import (
 from video_analyzer.pass2.event_attribution import (
     AttributionInputs,
     Pass2EventRecord,
+    cap_question,
     expected_cap_color,
     read_cap,
     reading_rejected,
@@ -106,6 +107,13 @@ from video_analyzer.pass2.goalkeeper_attribution import (
     collect_attributed_exclusions,
     event_review_reasons,
     exclusion_actor_id,
+)
+from video_analyzer.pass2.known_readings import (
+    CapSheet,
+    CapSheetReader,
+    KnownReadings,
+    with_pictures,
+    without_pictures,
 )
 from video_analyzer.pass2.lineup_matcher import (
     ActorEvidence,
@@ -266,6 +274,8 @@ class _Pass2Context:
     skip_ocr: bool = False
     # Receives the crops and the evidence of every event as soon as its cap was read.
     on_event: Pass2EventSink | None = None
+    # Replaces the cap resolver when all caps were read in advance (#291).
+    known_readings: KnownReadings | None = None
 
     def needs_scorer_evidence(self, event_index: int) -> bool:
         """The event is a goal linked to an assist: keep its per-frame evidence (#207)."""
@@ -341,6 +351,15 @@ class Pass2ReplayJob:
     progress_callback: Callable[[str, int], None] | None = None
     cancel_event: threading.Event | None = None
     on_event: Pass2EventSink | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _TrackedReplay:
+    """A replay whose players were tracked, but whose caps were not read yet."""
+
+    replay: Pass2ReplayJob
+    ctx: _Pass2Context
+    prepared: list[_PreparedEvent]
 
 
 @dataclass(slots=True)
@@ -697,10 +716,7 @@ class VideoAnalysisOrchestrator:
             FFmpegCancelledError: When ffmpeg is cancelled.
             JobCancelledError: When ``replay.cancel_event`` is set between two events.
         """
-        scope = current_job_scope() or GeminiJobScope(
-            max_calls=self._settings.gemini_max_calls_per_job,
-            max_cost_usd=self._settings.gemini_max_estimated_cost_usd,
-        )
+        scope = self._replay_scope()
         warnings: list[str] = []
         with job_scope(scope):
             probe = self._ffmpeg.probe(replay.video_path, replay.cancel_event)
@@ -723,6 +739,123 @@ class VideoAnalysisOrchestrator:
                 replay=replay,
             )
             warnings.extend(self._breaker_warnings(scope))
+        return self._replay_outcome(result, warnings)
+
+    def replay_pass2_together(
+        self,
+        replays: Sequence[Pass2ReplayJob],
+        read_sheets: CapSheetReader,
+        progress_callback: Callable[[str, int], None] | None = None,
+    ) -> list[Pass2ReplayOutcome]:
+        """Like :meth:`replay_pass2` for several teams, but all their caps are read at once.
+
+        The players of all teams are tracked first. Then ``read_sheets`` gets the crops of all
+        events, and after that the crops of all runners-up that the cap colors of the first
+        readings ask for. No other request is made.
+
+        Args:
+            replays: One replay per team; their progress callbacks are ignored.
+            read_sheets: Reads all crops of a round.
+            progress_callback: Receives the progress of all replays.
+
+        Raises:
+            FFmpegCancelledError: When ffmpeg is cancelled.
+            JobCancelledError: When the cancel event of a replay is set between two events.
+        """
+        units = _PHASE_A_PROGRESS_UNITS + _PHASE_B_PROGRESS_UNITS
+        progress = ProgressTracker(
+            progress_callback,
+            "pass2_tracking",
+            sum(len(replay.candidates) for replay in replays) * units,
+            PASS2_PROGRESS_BASE,
+            PASS2_PROGRESS_SPAN,
+        )
+        scope, readings = self._replay_scope(), KnownReadings()
+        with job_scope(scope):
+            tracked = [self._track_replay(replay, scope, readings, progress) for replay in replays]
+            for is_retry in (False, True):
+                sheets = [
+                    sheet
+                    for item in tracked
+                    for sheet in self._unread_sheets(item, readings, is_retry=is_retry)
+                ]
+                if sheets:
+                    readings.learn(sheets, read_sheets(sheets, is_retry))
+            return [self._finish_replay(item, scope, progress) for item in tracked]
+
+    def _track_replay(
+        self,
+        replay: Pass2ReplayJob,
+        scope: GeminiJobScope,
+        readings: KnownReadings,
+        progress: ProgressTracker,
+    ) -> _TrackedReplay:
+        """Run Phase A for all events, keeping only the contact sheets of their crops."""
+        probe = self._ffmpeg.probe(replay.video_path, replay.cancel_event)
+        self._apply_duration_scaled_limits(scope, probe)
+        candidates, batch_size = list(replay.candidates), self._settings.pass2_batch_size
+        ctx = self._pass2_context(
+            video_path=replay.video_path,
+            probe=probe,
+            request=replay.request,
+            analysis=build_analysis_context(
+                replay.request.match_snapshot, replay.request.runtime_hints
+            ),
+            candidates=candidates,
+            cancel_event=replay.cancel_event,
+            debug_dir=replay.debug_dir,
+            lead_to_goal_causes=replay.lead_to_goal_causes,
+            stoppage_intervals=replay.stoppage_intervals,
+            replay=replay,
+            known_readings=readings,
+        )
+        prepared: list[_PreparedEvent] = []
+        for offset in range(0, len(candidates), batch_size):
+            batch = self._run_phase_a(
+                candidates[offset : offset + batch_size], ctx, progress, first_index=offset + 1
+            )
+            for item in batch:
+                item.selected_crops = without_pictures(item.selected_crops)
+                item.retry_crops = without_pictures(item.retry_crops)
+            prepared.extend(batch)
+        return _TrackedReplay(replay, ctx, prepared)
+
+    def _unread_sheets(
+        self, tracked: _TrackedReplay, readings: KnownReadings, *, is_retry: bool
+    ) -> Iterator[CapSheet]:
+        """Yield the sheets of one round, see :meth:`replay_pass2_together`."""
+        ctx = tracked.ctx
+        for item in tracked.prepared:
+            crops = item.selected_crops
+            if is_retry:
+                first = readings.result_of(crops)
+                crops = item.retry_crops if self._wants_color_retry(item, first, ctx) else None
+            if crops is None or ctx.skip_ocr:
+                continue
+            allowed_caps = ctx.allowed_caps_for(item.candidate)
+            question = cap_question(item.candidate, ctx.analysis, allowed_caps)
+            yield CapSheet(crops, question, item.candidate)
+
+    def _finish_replay(
+        self, tracked: _TrackedReplay, scope: GeminiJobScope, progress: ProgressTracker
+    ) -> Pass2ReplayOutcome:
+        """Run Phase B with the known readings and build the events."""
+        ctx, warnings = tracked.ctx, list[str]()
+        outcomes = self._run_phase_b(tracked.prepared, ctx, _CapBreakerState(), progress)
+        result = self._pass2_result(
+            tracked.prepared, outcomes, ctx, tracked.replay.video_start_utc, warnings
+        )
+        warnings.extend(self._breaker_warnings(scope))
+        return self._replay_outcome(result, warnings)
+
+    def _replay_scope(self) -> GeminiJobScope:
+        """Return the Gemini budget of the caller, or a new one."""
+        return current_job_scope() or GeminiJobScope(
+            max_calls=self._settings.gemini_max_calls_per_job,
+            max_cost_usd=self._settings.gemini_max_estimated_cost_usd,
+        )
+
+    def _replay_outcome(self, result: _Pass2Result, warnings: list[str]) -> Pass2ReplayOutcome:
         usage = build_gemini_usage_diagnostics(
             pass1_model=self._settings.gemini_pass1_model,
             pass1_usages=[],
@@ -949,7 +1082,41 @@ class VideoAnalysisOrchestrator:
         ``stoppage_intervals`` are the verified stoppages per period, as the goal linker uses
         them; the goalkeeper attribution measures exclusions in active play time with them.
         """
-        ctx = _Pass2Context(
+        ctx = self._pass2_context(
+            video_path=video_path,
+            probe=probe,
+            request=request,
+            analysis=analysis,
+            candidates=candidates,
+            cancel_event=cancel_event,
+            debug_dir=debug_dir,
+            lead_to_goal_causes=lead_to_goal_causes,
+            stoppage_intervals=stoppage_intervals,
+            replay=replay,
+        )
+        if request.analysis_options.skip_pass2:
+            prepared = [self._skipped_event(i, cand) for i, cand in enumerate(candidates, 1)]
+            outcomes = [_CapOutcome() for _ in prepared]
+        else:
+            prepared, outcomes = self._run_pass2_batches(candidates, ctx, progress_callback)
+        return self._pass2_result(prepared, outcomes, ctx, video_start_utc, warnings)
+
+    @staticmethod
+    def _pass2_context(
+        video_path: Path,
+        probe: VideoProbeResult,
+        request: AnalyzeJobRequest,
+        analysis: AnalysisContext,
+        candidates: list[Pass1EventCandidate],
+        cancel_event: threading.Event | None,
+        debug_dir: Path | None,
+        lead_to_goal_causes: frozenset[int],
+        stoppage_intervals: Mapping[int, Sequence[Interval]] | None,
+        replay: Pass2ReplayJob | None,
+        known_readings: KnownReadings | None = None,
+    ) -> _Pass2Context:
+        """Collect what all Pass 2 tasks of one team need; see :meth:`_run_pass2`."""
+        return _Pass2Context(
             video_path=video_path,
             probe=probe,
             request=request,
@@ -966,17 +1133,23 @@ class VideoAnalysisOrchestrator:
             scorer_pairs=tuple(
                 scorer_distinct_pairs(candidates, lead_to_goal_causes, analysis.profile)
             ),
+            known_readings=known_readings,
         )
+
+    def _pass2_result(
+        self,
+        prepared: list[_PreparedEvent],
+        outcomes: list[_CapOutcome],
+        ctx: _Pass2Context,
+        video_start_utc: datetime,
+        warnings: list[str],
+    ) -> _Pass2Result:
+        """Build the draft events of one team and add up what they have cost."""
         result = _Pass2Result()
-        if request.analysis_options.skip_pass2:
-            prepared = [self._skipped_event(i, cand) for i, cand in enumerate(candidates, 1)]
-            outcomes = [_CapOutcome() for _ in prepared]
-        else:
-            prepared, outcomes = self._run_pass2_batches(candidates, ctx, progress_callback)
+        if not ctx.request.analysis_options.skip_pass2:
             result.windows_processed = sum(
                 1 for item in prepared if not ctx.is_goalkeeper_role(item.candidate)
             )
-
         counters = Pass2Counters()
         for item, outcome in zip(prepared, outcomes, strict=True):
             warnings.extend(item.warnings)
@@ -986,7 +1159,7 @@ class VideoAnalysisOrchestrator:
             if outcome.retry is not None and outcome.retry.token_usage is not None:
                 result.usages.append(outcome.retry.token_usage)
         result.events = self._finish_events(prepared, outcomes, ctx, video_start_utc, counters)
-        warnings.extend(self._attribution_summary(counters, debug_dir))
+        warnings.extend(self._attribution_summary(counters, ctx.debug_dir))
         warnings.extend(self._fallback_summary(outcomes, result.events))
         result.timings = self._pass2_timings(prepared, outcomes)
         return result
@@ -1561,11 +1734,9 @@ class VideoAnalysisOrchestrator:
         after. ``--skip-ocr`` never reaches a resolver.
         """
         crops, actor = item.retry_crops, item.retry_actor
-        if ctx.skip_ocr or crops is None or actor is None:
+        if crops is None or actor is None:
             return outcome
-        if outcome.cap_result is None or not reading_rejected(
-            item.candidate, outcome.cap_result, ctx.analysis
-        ):
+        if not self._wants_color_retry(item, outcome.cap_result, ctx):
             return outcome
         started = time.monotonic()
         outcome.retry = self._run_cap_color_retry(item, crops, actor, ctx, state)
@@ -1577,6 +1748,15 @@ class VideoAnalysisOrchestrator:
             outcome.retry.status,
         )
         return outcome
+
+    @staticmethod
+    def _wants_color_retry(
+        item: _PreparedEvent, first: CapResolutionResult | None, ctx: _Pass2Context
+    ) -> bool:
+        """Whether the colors of the first reading ask for the crops of the runner-up."""
+        if ctx.skip_ocr or item.retry_crops is None or item.retry_actor is None:
+            return False
+        return first is not None and reading_rejected(item.candidate, first, ctx.analysis)
 
     def _run_cap_color_retry(
         self,
@@ -1622,9 +1802,11 @@ class VideoAnalysisOrchestrator:
         falling back, so the call makes at most one resolver call (the #208 retry bound).
         """
         assert crops is not None
-        if state.reason is None:
+        # What was read in advance is paid for, also if another batch job has failed.
+        if state.reason is None or ctx.known_readings is not None:
+            primary = ctx.known_readings or self._cap_resolver
             try:
-                return self._call_resolver(self._cap_resolver, item, crops, ctx), False
+                return self._call_resolver(primary, item, crops, ctx), False
             except GeminiCallBlockedError as exc:
                 state.block(exc.reason, exc.detail)
                 if self._fallback_cap_resolver is None or not fallback_after_attempt:
@@ -1632,8 +1814,9 @@ class VideoAnalysisOrchestrator:
         if self._fallback_cap_resolver is None:
             assert state.reason is not None
             raise GeminiCallBlockedError("pass2", state.reason, state.detail)
+        fallback, pictures = self._fallback_cap_resolver, with_pictures(crops)
         with state.fallback_lock:
-            return self._call_resolver(self._fallback_cap_resolver, item, crops, ctx), True
+            return self._call_resolver(fallback, item, pictures, ctx), True
 
     @staticmethod
     def _call_resolver(

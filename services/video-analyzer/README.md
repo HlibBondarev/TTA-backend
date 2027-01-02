@@ -15,7 +15,7 @@ Isolated Python microservice (`FastAPI` + `FFmpeg` + pluggable object detector +
    - **Phase A** (`PASS2_PHASE_A_MAX_CONCURRENCY`): for every Pass 1 event, streams a narrow window (`±2.5 s` at `4 fps`, about 20 frames) through an ffmpeg `rawvideo` pipe (no temp JPEGs), runs a pluggable object detector (`roboflow`, `local_yolo`, or `onnx`) on frames downscaled to `DETECTOR_INPUT_WIDTH` (boxes are rescaled to native pixels), tracks players with `BoT-SORT` + sparse optical-flow camera motion compensation, and selects the top-K sharpest **native-resolution** cap crops. Native frames are kept only as compact in-memory JPEG copies and decoded on demand for cap crops. Per-frame `BALL` and `GOAL` detections are preserved in the tracker output. Remote detector calls share one global `DETECTOR_MAX_CONCURRENCY` semaphore across all Phase A tasks; local providers run serially.
    - **Phase B** (`PASS2_PHASE_B_MAX_CONCURRENCY`): resolves the cap number from the prepared items via Gemini Vision (`gemini_crop_grid`) or optional local OCR (`local_ocr`), constrained by `matchSnapshot.lineup`. If the Gemini circuit breaker opens, Phase A results are kept: remaining events use the local OCR fallback when `easyocr` is installed, otherwise they are marked with an explicit review reason.
    - Leaves `matchLineupId = null` with ranked `candidateLineupIds` whenever confidence is below threshold (`minCapConfidence`) or duplicate jersey numbers exist.
-   - **Cap OCR defaults (#210, from the #209 benchmark).** Pass 2 reads caps with `gemini-3.8-flash`, `GEMINI_PASS2_THINKING_LEVEL=LOW` and the strict null-abstention prompt (`PASS2_CAP_OCR_PROMPT_MODE=strict`; `default` keeps the earlier prompt). On 52 labelled v4 sheets this cut confident-wrong readings (>= 0.80) from 20 to 0, read the cap color on 46/46 sheets and cost about $0.114 per full match. `minCapConfidence = 0.80` stays: after calibration the readings at `>= 0.80` were 6/6 correct, those at `>= 0.70` 9/9, and the only two wrong readings of the match sat at 0.52. The crop-quality filter is **not** enabled (it dropped 43 of 52 sheets on 1080p footage: median cap crop 58 px).
+   - **Cap OCR defaults (#210, from the #209 benchmark).** Pass 2 reads caps with `gemini-3.8-flash`, `GEMINI_PASS2_THINKING_LEVEL=LOW` and the strict null-abstention prompt (`PASS2_CAP_OCR_PROMPT_MODE=strict`; `default` keeps the earlier prompt). On 52 labelled v4 sheets this cut confident-wrong readings (>= 0.80) from 20 to 0, read the cap color on 46/46 sheets and cost about $0.114 per full match at the rates of 2026 (the 2027 rate of the model is three times as high for input and 2.5 times for output tokens). `minCapConfidence = 0.80` stays: after calibration the readings at `>= 0.80` were 6/6 correct, those at `>= 0.70` 9/9, and the only two wrong readings of the match sat at 0.52. The crop-quality filter is **not** enabled (it dropped 43 of 52 sheets on 1080p footage: median cap crop 58 px).
    - **Event-role cap roster (#210).** The roster a cap reading may resolve to depends on the event (`pass2/roster_filter.py`). Goalkeeper events that run OCR (`Goalkeeper Error`) are offered the goalkeeper caps only; every other event is offered the field players only, so a goalkeeper cap such as `#13` can no longer become the actor of a `Sprint Won`. The same roster feeds the OCR prompt, the Gemini and local OCR resolvers (primary, fallback and the #208 retry) and the lineup matcher (resolution and candidate lists). An out-of-role cap never resolves a lineup entry. The Gemini and local OCR resolvers drop out-of-roster caps before consensus, so such an event goes to review with `LOW_CAP_CONFIDENCE` and role-valid candidates. If a resolver still returns an out-of-role cap to the lineup matcher, its defense-in-depth guard refuses to resolve it and emits `CAP_OUTSIDE_EVENT_ROLE` (or the specific `GOALKEEPER_ACTOR_ON_FIELD_ONLY_EVENT` / `GOALKEEPER_EVENT_NON_GOALKEEPER_ACTOR`). If the filter would leave no one (a lineup without goalkeepers, or only goalkeepers) the full lineup is used. Exclusion-class events (`Exclusion`, Red Cards) keep the full lineup, because a goalkeeper can be excluded and the goalkeeper attribution depends on resolving that exclusion. `Save` and `Goal Conceded` skip OCR (goalkeeper attribution).
 
 ---
@@ -54,7 +54,7 @@ Copy-Item .env.example .env
 # GEMINI_API_KEY, and ROBOFLOW_API_KEY
 ```
 
-Five Gemini model slots are configured independently: `GEMINI_PASS1_MODEL` (default `gemini-4-hydrogen`), `GEMINI_VERIFIER_MODEL` (default `gemini-4-hydrogen`, used by the clip verifier and sharing the Pass 1 model's rate limit pacer), `GEMINI_VERIFIER_FAST_MODEL` (default `gemini-3.8-flash`, the fast verifier tier on its own pacer; empty, `none` or the verifier model disables it), `GEMINI_PASS2_MODEL` (default `gemini-3.8-flash`) and `GEMINI_PROTOCOL_MODEL` (default `gemini-4-hydrogen`, the [paper protocol scanner](#paper-protocol-scanner-273)). Each completed draft includes aggregated Gemini token counters (`promptTokens`, `candidatesTokens`, `thoughtsTokens`, `cachedContentTokens`, `totalTokens`) and an estimated USD cost breakdown (`diagnostics.geminiUsage`); the verifier cost is the sum of both tiers, each at its own model's rates. `modelMetadata.verifierFastModel` names the fast model, or is `null` when the verifier uses one model or is off. You can override or extend per-1M-token USD pricing estimates via `GEMINI_MODEL_PRICING_USD_PER_1M` (JSON object or path to a JSON file).
+Five Gemini model slots are configured independently: `GEMINI_PASS1_MODEL` (default `gemini-4-hydrogen`), `GEMINI_VERIFIER_MODEL` (default `gemini-4-hydrogen`, used by the clip verifier and sharing the Pass 1 model's rate limit pacer), `GEMINI_VERIFIER_FAST_MODEL` (default `gemini-3.8-flash`, the fast verifier tier on its own pacer; empty, `none` or the verifier model disables it), `GEMINI_PASS2_MODEL` (default `gemini-3.8-flash`) and `GEMINI_PROTOCOL_MODEL` (default `gemini-4-hydrogen`, the [paper protocol scanner](#paper-protocol-scanner-273)). Each completed draft includes aggregated Gemini token counters (`promptTokens`, `candidatesTokens`, `thoughtsTokens`, `cachedContentTokens`, `totalTokens`) and an estimated USD cost breakdown (`diagnostics.geminiUsage`); the verifier cost is the sum of both tiers, each at its own model's rates. `modelMetadata.verifierFastModel` names the fast model, or is `null` when the verifier uses one model or is off. The default rates are those of the standard paid tier in 2027: $1.50 per 1M input and $7.50 per 1M output tokens for both `gemini-4-hydrogen` and `gemini-3.8-flash`. Requests of the [Batch API](#batch-mode-291) cost half of that. `pricingTier` of an estimate tells which rate it has: `standard`, `batch`, or `mixed` for a sum of both; it is `null` in drafts of older versions. You can override or extend per-1M-token USD pricing estimates via `GEMINI_MODEL_PRICING_USD_PER_1M` (JSON object or path to a JSON file); enter the standard rates, the batch discount is applied to them.
 
 ### Match Snapshot Contract
 
@@ -174,7 +174,7 @@ A Match Studio project lives on the local disk of the service: the match snapsho
 
 | Endpoint | Result |
 |---|---|
-| `POST /v1/studio/projects` | `201`. Needs `studioSnapshot`; optional `periodClips`, `mode`, `singleTeamSide`, `protocol`, `goalkeepersByPeriod`, `homeCaptainLineupId`, `guestCaptainLineupId`, `presences`, `notes`. An omitted `mode` is derived from the lineups. |
+| `POST /v1/studio/projects` | `201`. Needs `studioSnapshot`; optional `periodClips`, `mode`, `singleTeamSide`, `protocol`, `goalkeepersByPeriod`, `homeCaptainLineupId`, `guestCaptainLineupId`, `presences`, `notes`, `dismissedRosterHints`, `reentryZones`. An omitted `mode` is derived from the lineups. |
 | `GET /v1/studio/projects` | Short summaries, the latest change first. |
 | `GET /v1/studio/projects/{projectId}` | The whole project, including `stitchState` with the progress and the `segmentMap`, and `analysisState`. |
 | `PATCH /v1/studio/projects/{projectId}` | Changes only the fields in the body; `null` clears `protocol`, `notes`, `singleTeamSide` and the captains. `409` for `periodClips` during a stitch. |
@@ -184,6 +184,7 @@ A Match Studio project lives on the local disk of the service: the match snapsho
 | `POST /v1/studio/projects/{projectId}/media-token` | `token` and `expiresAt` for the media endpoints: the two below and the crop sheets of the [analysis](#dual-team-analysis-279). |
 | `GET /v1/studio/projects/{projectId}/review-video` | The MP4 file, with `Range` support (`206`, `416`). `404` before the first stitch. |
 | `GET /v1/studio/projects/{projectId}/native-crop` | A JPEG or PNG crop of the original frame. |
+| `POST /v1/studio/projects/{projectId}/detect-reentry` | `200` with the moments at which somebody moves in a [re-entry zone](#re-entry-activity-291). `404` for an unknown project, `409` without a review video or during a stitch, `422` for an impossible zone, `503` if too many scans or crops run at once. |
 
 Every endpoint needs the `X-Internal-Api-Key` header. `<video>` and `<img>` cannot send it, so the media endpoints also accept `?token=...`. A token is signed with the API key but does not contain it, opens the media of one project only, expires, and is masked in the logs of the service.
 
@@ -225,16 +226,48 @@ The headers `X-Studio-Source-Offset-Sec`, `X-Studio-Period-Number` and `X-Studio
 
 Each crop decodes the source clip, which takes 1-2 seconds for 4K60 HDR on the same laptop. Request it when the video is paused, not during playback.
 
+#### Re-entry activity (#291)
+
+`POST /v1/studio/projects/{projectId}/detect-reentry` looks for movement in the corners of the pool where substitutes enter the water, so a reviewer does not have to search the whole video for substitutions. It runs on the machine of the service with FFmpeg and OpenCV, without any model, and costs nothing.
+
+```json
+{
+  "zones": [
+    { "teamSide": "home", "x": 0.02, "y": 0.55, "w": 0.12, "h": 0.25, "periodNumbers": [1, 2] },
+    { "teamSide": "home", "x": 0.86, "y": 0.55, "w": 0.12, "h": 0.25, "periodNumbers": [3, 4] }
+  ],
+  "sampleFps": 1.0,
+  "minGapSec": 10.0,
+  "sensitivity": 0.5,
+  "saveToProject": true
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `zones` | At least one box in fractions of the review frame, with its team. `periodNumbers` limits it to some periods, because the teams change ends; without it the zone counts in all of them. |
+| `sampleFps` | Frames to look at per second, 0.5-4, default `1`. |
+| `minGapSec` | Shortest time between two hints of one team, 2-120, default `10`. |
+| `sensitivity` | `1` reports the faintest activity, `0` only the clearest, default `0.5`. |
+| `saveToProject` | `true` (default) saves `reentryZones` and `reentryActivityHints` in the project. |
+
+The answer has `reentryActivityHints` with `teamSide`, `periodNumber`, `videoTimeSec`, `startSec`, `endSec`, a `score` of 0-1, and `duringStoppage` if play stood still by the `timeAnchors` of the draft of this review video. A hint never creates an event or a presence. `reentryZones` can also be saved with `PATCH`; neither field makes the review video or the draft stale, and a new review video deletes the hints.
+
+- **The camera has to stand still.** Movement in a zone counts only as far as it exceeds the movement of the whole picture. While the camera pans or is held in the hand, nothing is reported, so footage from a moving camera gives few hints or none.
+- The 1.5 seconds before and after every cut between two clips are ignored.
+- The scan decodes the video once for all zones. It shares the decoders with the Loupe. On a laptop with 12 threads, a 50-minute review video takes about one to two minutes at 1 fps and half a minute at `sampleFps` `0.5`, for which the keyframes are enough.
+
 **Settings**
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `STUDIO_PROJECTS_DIR` | `WORK_DIR/studio_projects`, or `./studio_projects` without `WORK_DIR` | One folder per project with `studio_project.json` and `match_review_1080p.mp4`, and after an analysis `studio_draft.json` and `analysis_crops`. |
+| `STUDIO_PROJECTS_DIR` | `WORK_DIR/studio_projects`, or `./studio_projects` without `WORK_DIR` | One folder per project with `studio_project.json` and `match_review_1080p.mp4`, and after an analysis `studio_draft.json` and `analysis_crops`. `batch_state.json` exists while an analysis waits for Gemini batch jobs. |
 | `STUDIO_REVIEW_MAX_BITRATE_MBPS` | `8` | Bitrate ceiling of the review video, 2-25 Mbit/s. It applies to the next stitch and does not change what the models see at 720p. |
 | `STUDIO_PROTOCOL_REFINEMENT_ENABLED` | `true` | Look again for protocol rows whose time in the video is only estimated. |
 | `STUDIO_PROTOCOL_REFINEMENT_HALF_WINDOW_SEC` | `25` | How far before and after the estimate the clip reaches, 2-60 seconds. |
 | `STUDIO_PROTOCOL_REFINEMENT_MAX_ROWS` | `30` | Most rows to look for in one match, 0-200. Each one is a paid request. |
 | `STUDIO_PROTOCOL_REFINEMENT_MIN_CONFIDENCE` | `0.65` | Less certain answers are ignored. |
+| `STUDIO_BATCH_POLL_INTERVAL_SEC` | `30` | How often an analysis with `executionMode` `batch` asks whether its batch job has ended, 1-300 seconds. |
 | `STUDIO_ALLOWED_ORIGINS` | empty, CORS is off | Browser origins that may call the service, e.g. `http://localhost:5173,https://tta-frontend.vercel.app`. `*` is rejected, and international host names must be in punycode (`https://xn--...`). |
 | `STUDIO_MEDIA_TOKEN_TTL_SEC` | `14400` | Lifetime of media tokens, 60-86400 seconds. |
 
@@ -274,6 +307,7 @@ The body of `/analyze` is optional, and so are its fields:
 | `skipPass2` | `true` finds the events but not the players of the open play. |
 | `homeCapColorHint` | `white` (default) or `blue`. Only used without a protocol, which knows the cap colors itself. |
 | `period1HomeDefendedSide` | `left` or `right`: the goal that the home team defends in period 1. It reveals mistaken teams, because the model recognizes the goal of a shot better than the cap color. Without the field the line-ups at the swim-offs tell the side. |
+| `executionMode` | `interactive` (default) or `batch`: half the price, but the answers may take hours, see [Batch mode](#batch-mode-291). |
 
 **How the analysis works**
 
@@ -292,11 +326,12 @@ There is no verification pass as in the single-team analysis: with a protocol th
 - Every confirmed row becomes an event with its exact clean time (`normalizedMatchTimeSec`, `isNormalizedTimeLocked = true`) and its player. Neither is ever changed by a re-attribution. A row with an unreadable clock has no clean time; it lies between its neighbors and gets `PROTOCOL_CLOCK_UNREADABLE`.
 - The rows are matched with the video in their order, by what was seen, by the whistles, and by how fast the clean time runs between them. A row that was not clearly recognized gets an estimated time and the review reason `PROTOCOL_TIME_INTERPOLATED`.
 - For estimated exclusions, penalty fouls, missed penalties, red cards and timeouts, `GEMINI_VERIFIER_FAST_MODEL` (or `GEMINI_PASS2_MODEL`) then watches a short clip with sound around the estimate. The clip never reaches a neighboring row whose time is known, so the order of the protocol stays. A confident answer gives the row its exact time and removes `PROTOCOL_TIME_INTERPOLATED`; otherwise, and after any error, the estimate stays. `diagnostics.protocolRefinedCount` counts the found rows, and `diagnostics.geminiUsage.verifier` has the cost.
+- A protocol names the player who fouled, never the one who earned the foul. Every exclusion and penalty foul of a dual-team project therefore also gets its `Exclusion Earned` or `Penalty Earned` for the other team, at the same moment and the mirrored place. The two events refer to each other with `mirroredEventId`. The second one needs a review. It is not an event of the protocol (`source` is `visual`, without `protocolRowIndex`), so it can be deleted on its own. If the video did not show who was fouled, it has the review reason `PROTOCOL_EARNED_FOUL_DEFAULT`. Rows outside the video get no second event.
 - A goal stoppage that Pass 1 reported without its end is kept: it ends at the first play after it, and the end needs a review. It stays dropped when play goes on too soon for a stoppage.
 - A row that the recording does not show gets `videoTimeSec = null` and `OUTSIDE_VIDEO_COVERAGE`. Its `eventTimestamp` still keeps the order of the match.
 - A goal that only the video shows is dropped, together with its stoppage (`protocolDroppedFalseGoals`, `prunedGoalStoppages`). The same applies to exclusions, penalties, red cards and timeouts (`protocolDroppedVisualEvents`), except when a mark on the roster may explain them: such a foul stays with `MATCHES_UNPLACED_ROSTER_HINT`, and the player with the mark comes first among its candidates.
 - The goals of the protocol also show which team defends which goal. If they clearly contradict `period1HomeDefendedSide` or the line-ups, they win, and `diagnostics.warnings` reports `ORIENTATION_CORRECTED`.
-- `unplacedRosterHints` of the protocol are repeated in the draft. They never create an event.
+- `unplacedRosterHints` of the protocol are repeated in the draft. They never create an event. If such a mark is an error of the secretary, save its player in the project: `"dismissedRosterHints": [{ "capColor": "blue", "capNumber": 7, "reason": "..." }]`. The hint is then ignored by the next analysis and leaves the draft with the next re-attribution. A dismissal does not make the draft stale.
 
 Without a protocol the draft only has the events that were seen, and doubtful goals are marked for review.
 
@@ -333,16 +368,32 @@ Without a protocol the draft only has the events that were seen, and doubtful go
 
 The fields in the body are saved in the project first, as with `PATCH`; the whole body is optional. Then all events are attributed again from the stored cap readings. This takes a fraction of a second, costs nothing and never opens a video. Every call increments the `revision` of the draft.
 
-With `rescanUnresolvedCrops` the cap resolver also reads the saved crops again (paid Gemini requests), with only the players in mind who were in the water. It skips events of the protocol and events whose stored reading already names one of these players with confidence. Both readings are kept, so the first one counts again if a presence is corrected later. Crops that cannot be read are listed in `diagnostics.attributionWarnings`. If somebody changes the presences, the goalkeepers or the captains while the crops are read, the draft stays as it is and the answer is `409`: send the request again.
+With `rescanUnresolvedCrops` the cap resolver also reads the saved crops again (paid Gemini requests), with only the players in mind who were in the water. It skips events of the protocol and events whose stored reading already names one of these players with confidence. A crop is not read twice: if the same model has read it before with at least the same players in mind, that reading stays (`modelName` of the reading). Another model, a player who was not considered then, or a reading of an older version leads to a new request. `diagnostics.rescannedCropCount` is the number of crops read by the last call. Both readings are kept, so the first one counts again if a presence is corrected later. Crops that cannot be read are listed in `diagnostics.attributionWarnings`. If somebody changes the presences, the goalkeepers or the captains while the crops are read, the draft stays as it is and the answer is `409`: send the request again.
 
 `diagnostics.geminiUsage` adds the requests of every rescan to those of the analysis. `diagnostics.pass2Runs` lists them one by one, each with its own model and the price at that time.
+
+#### Batch mode (#291)
+
+With `"executionMode": "batch"` all Gemini requests of the analysis go through the Batch API, which costs half as much. Google answers within 24 hours, often much sooner. The results are made in the same way as in an interactive analysis.
+
+1. **Pass 1:** the chunks without a stored answer are uploaded and become one batch job. Every good answer is stored at once in `_pass1_cache`.
+2. **Protocol rows with an estimated time:** the clips of all rows become one job. If it fails, the estimates stay.
+3. **Cap numbers** (only with `CAP_RESOLVER_PROVIDER=gemini_crop_grid`): first the players of both teams are tracked, then all their crops are read together, in jobs of at most 10 MB. Players whose cap has the wrong color are replaced, and the crops of the replacements become one more job.
+
+`analysisState` tells what the analysis waits for: `executionMode`, `batchStage` (`pass1`, `protocol_refiner`, `pass2` or `pass2_retry`), `batchJobName`, `batchJobState` (the state at Google, e.g. `JOB_STATE_RUNNING`), `batchSubmittedAt` and `batchLastPolledAt`.
+
+- **Restarts:** the jobs are remembered in `batch_state.json` of the project. After a restart of the service the analysis goes on with the same jobs, and nothing is paid for twice. The same happens if an analysis has failed and is started again in batch mode, as long as the review video, the models and the prompts are the same. There is one exception: if the creation of a job fails without a clear answer, such as a timeout of `batches.create`, Google may have accepted the job although its name never arrived here. The service does not repeat such a request by itself. Before you start the analysis again, look for that job at Google (`client.batches.list()` of the Gemini API) and cancel it, or the same work may be charged twice.
+- **Failures:** nothing is ever asked again at the full price. If some chunks have no usable answer, the analysis fails, and the next one only asks for these. Crops without an answer are read by the local OCR if it is installed as the fallback; otherwise their events stay in review.
+- **Cancelling** also cancels the job at Google and deletes the uploaded videos. What Google had answered by then is charged. If Google does not confirm the cancellation, the job stays in `batch_state.json`, and the next cancellation or batch analysis tries again. An analysis in `interactive` mode gives up the batch jobs of an earlier one as well.
+- The worker waits for the jobs, so the analyses of other projects stay in the queue until then.
+- The budget `GEMINI_MAX_CALLS_PER_JOB` is checked before a job is submitted. The costs are only known when it has ended.
 
 **Good to know**
 
 - `analysisState.isStale` tells that the protocol, the match data, the team mode or the review video have changed since the analysis. The draft can still be read and re-attributed; only another team mode, other teams or missing event definitions need a new analysis (`409`).
 - One analysis runs at a time, other projects wait in the queue. Presences, goalkeepers and captains can be entered meanwhile and are used at the end.
 - A running Gemini request cannot be interrupted. Cancelling may therefore answer `409` first; the state becomes `cancelled` when the answer has arrived.
-- An analysis interrupted by a restart is reported as `failed` and has to be started again. The previous draft stays.
+- An analysis interrupted by a restart is reported as `failed` and has to be started again, unless it waits for [batch jobs](#batch-mode-291). The previous draft stays.
 - The answers of Pass 1 are kept in `_pass1_cache` until the draft is saved. After a failure, a cancellation or a restart the next analysis only pays for the missing ones (`diagnostics.pass1CachedChunks`). They count as long as the review video, the model, its thinking level, the chunks and the prompts are the same. A new review video deletes them.
 - A new draft or revision replaces the old one only when everything that belongs to it is saved. If the drive is full, for example, the old one stays in use.
 - API keys never appear in the error messages or the logs.
@@ -357,7 +408,7 @@ tta-video-analyzer studio-analyze --project-id "<projectId>" --period1-home-defe
 tta-video-analyzer studio-reattribute --project-id "<projectId>" --presences-json .\presences.json --rescan-unresolved-crops
 ```
 
-`studio-analyze` also takes `--skip-pass2` and `--home-cap-color`; Ctrl+C cancels it. Both commands accept `--projects-dir` and `--env-file`, print a summary, and refuse a `--json-out` inside the project folder, over a source clip, or over a clip that the current review video was made of. Exit codes: `0` success, `1` the analysis failed or was cancelled, `2` unusable input or a missing API key.
+`studio-analyze` also takes `--skip-pass2`, `--home-cap-color` and `--execution-mode batch`; Ctrl+C cancels it, together with its batch jobs. A command that was killed goes on with its batch jobs when it is started again in batch mode. Both commands accept `--projects-dir` and `--env-file`, print a summary, and refuse a `--json-out` inside the project folder, over a source clip, or over a clip that the current review video was made of. Exit codes: `0` success, `1` the analysis failed or was cancelled, `2` unusable input or a missing API key.
 
 ---
 

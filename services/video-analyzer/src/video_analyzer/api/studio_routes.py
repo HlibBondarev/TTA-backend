@@ -32,6 +32,7 @@ from video_analyzer.studio.errors import (
     StudioProjectBusyError,
     StudioProjectNotFoundError,
     StudioReviewNotReadyError,
+    StudioScanBusyError,
     StudioSourceMissingError,
     StudioTimeRangeError,
 )
@@ -52,6 +53,7 @@ from video_analyzer.studio.protocol_parser import (
     ProtocolExtractionError,
     ProtocolParserUnavailableError,
 )
+from video_analyzer.studio.reentry_models import DetectReentryRequest, DetectReentryResponse
 from video_analyzer.studio.services import StudioServices
 
 STUDIO_PREFIX = "/v1/studio"
@@ -65,6 +67,7 @@ NATIVE_CROP_PATH = f"{PROJECT_PATH}/native-crop"
 ANALYZE_PATH = f"{PROJECT_PATH}/analyze"
 DRAFT_PATH = f"{PROJECT_PATH}/draft"
 REATTRIBUTE_PATH = f"{PROJECT_PATH}/reattribute"
+DETECT_REENTRY_PATH = f"{PROJECT_PATH}/detect-reentry"
 CROP_SHEET_PATH = f"{PROJECT_PATH}/events/{{event_id}}/crop-sheet"
 
 SOURCE_OFFSET_HEADER = "X-Studio-Source-Offset-Sec"
@@ -97,6 +100,7 @@ _STATUS_BY_ERROR: dict[type[StudioError], int] = {
     StudioProjectBusyError: status.HTTP_409_CONFLICT,
     StudioDraftOutdatedError: status.HTTP_409_CONFLICT,
     StudioLoupeBusyError: status.HTTP_503_SERVICE_UNAVAILABLE,
+    StudioScanBusyError: status.HTTP_503_SERVICE_UNAVAILABLE,
     StudioAnalysisUnavailableError: status.HTTP_503_SERVICE_UNAVAILABLE,
 }
 
@@ -272,7 +276,7 @@ def build_studio_project_router(services: StudioServices) -> APIRouter:
 
 
 def build_studio_analysis_router(services: StudioServices) -> APIRouter:
-    """Build the analysis, draft and re-attribution endpoints; they need the API key dependency.
+    """Build the analysis, draft, re-attribution and scan endpoints; they need the API key.
 
     Args:
         services: The Match Studio workspace.
@@ -349,6 +353,27 @@ def build_studio_analysis_router(services: StudioServices) -> APIRouter:
         """
         with _studio_errors():
             return manager.reattribute(project_id, request or StudioReattributeRequest())
+
+    @router.post(
+        DETECT_REENTRY_PATH,
+        responses={
+            **_NOT_FOUND,
+            status.HTTP_409_CONFLICT: {
+                "description": "No review video yet, or the project is being stitched."
+            },
+            status.HTTP_500_INTERNAL_SERVER_ERROR: {
+                "description": "The project file or the review video is not usable."
+            },
+            status.HTTP_503_SERVICE_UNAVAILABLE: {"description": "Another scan is running."},
+        },
+    )
+    def detect_reentry(project_id: UUID, request: DetectReentryRequest) -> DetectReentryResponse:
+        """List the moments at which a re-entry zone gets busy; this calls no paid model.
+
+        The answer comes when the whole review video has been scanned.
+        """
+        with _studio_errors({StudioReviewNotReadyError: status.HTTP_409_CONFLICT}):
+            return services.reentry_detector.detect(project_id, request)
 
     return router
 

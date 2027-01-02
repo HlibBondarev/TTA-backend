@@ -33,6 +33,7 @@ def _no_studio_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         "STUDIO_PROTOCOL_REFINEMENT_HALF_WINDOW_SEC",
         "STUDIO_PROTOCOL_REFINEMENT_MAX_ROWS",
         "STUDIO_PROTOCOL_REFINEMENT_MIN_CONFIDENCE",
+        "STUDIO_BATCH_POLL_INTERVAL_SEC",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -215,3 +216,14 @@ def test_access_log_hides_media_tokens_and_keeps_its_format(
     )
     assert logger.level == logging.INFO
     assert sum(isinstance(item, SensitiveQueryParamFilter) for item in logger.filters) == 1
+
+
+def test_the_poll_interval_of_batch_jobs_has_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _settings().studio_batch_poll_interval_sec == 30.0
+
+    monkeypatch.setenv("STUDIO_BATCH_POLL_INTERVAL_SEC", "5")
+    assert _settings().studio_batch_poll_interval_sec == 5.0
+
+    for refused in (0.5, 301.0):
+        with pytest.raises(ValidationError):
+            _settings(studio_batch_poll_interval_sec=refused)

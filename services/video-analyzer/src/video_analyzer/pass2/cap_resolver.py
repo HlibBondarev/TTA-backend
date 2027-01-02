@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import threading
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping
-from typing import Any
+from typing import Any, TypedDict
 
 from pydantic import BaseModel, Field
 
 from video_analyzer.config import DEFAULT_GEMINI_PASS2_MODEL, Settings
+from video_analyzer.gemini.batch_client import BatchRequest
 from video_analyzer.gemini.request_config import build_generate_content_config
 from video_analyzer.gemini.resilience import GENERATE_CONTENT_LABEL, GeminiResilience
 from video_analyzer.pass2.color_constants import colors_match
@@ -137,6 +139,28 @@ CapPromptBuilder = Callable[..., str]
 """Builds the contact-sheet prompt; accepts the keyword arguments of ``build_cap_grid_prompt``."""
 
 
+class CapQuestion(TypedDict):
+    """Arguments of :meth:`BaseCapResolver.resolve` besides the crops."""
+
+    allowed_cap_numbers: list[int]
+    cap_color_hint: str | None
+    crop_subject: str | None
+    occlusion_hint: str | None
+    opponent_cap_color: str | None
+    goalkeeper_cap_color: str | None
+
+
+# A goalkeeper, because every rule of a prompt applies to one.
+_SAMPLE_QUESTION = CapQuestion(
+    allowed_cap_numbers=[1],
+    cap_color_hint="red",
+    crop_subject=None,
+    occlusion_hint=None,
+    opponent_cap_color="blue",
+    goalkeeper_cap_color="red",
+)
+
+
 class BaseCapResolver(ABC):
     """Interface for resolving a player's cap number from selected native-4K crops."""
 
@@ -215,26 +239,21 @@ class GeminiCropGridCapResolver(BaseCapResolver):
         from google.genai import types
 
         client = self._get_client()
-        prompt = self._prompt_builder(
-            allowed_cap_numbers=allowed_cap_numbers,
-            expected_cap_color=cap_color_hint,
-            opponent_cap_color=opponent_cap_color,
-            goalkeeper_cap_color=goalkeeper_cap_color,
-            crop_subject=crop_subject,
-            occlusion_hint=occlusion_hint,
+        prompt = self.prompt_for(
+            CapQuestion(
+                allowed_cap_numbers=allowed_cap_numbers,
+                cap_color_hint=cap_color_hint,
+                crop_subject=crop_subject,
+                occlusion_hint=occlusion_hint,
+                opponent_cap_color=opponent_cap_color,
+                goalkeeper_cap_color=goalkeeper_cap_color,
+            )
         )
-
         image_part = types.Part.from_bytes(
             data=selected_crops.contact_sheet_jpeg,
             mime_type="image/jpeg",
         )
-        config = build_generate_content_config(
-            types,
-            thinking_level=self._thinking_level,
-            response_mime_type="application/json",
-            response_schema=_build_cap_grid_response_schema(types),
-            temperature=0.0,
-        )
+        config = self._content_config(types)
         response = self._resilience.call(
             lambda: client.models.generate_content(
                 model=self._model_name,
@@ -246,11 +265,81 @@ class GeminiCropGridCapResolver(BaseCapResolver):
         )
         usage = extract_usage_metadata(response)
         try:
-            parsed = self._parse_cap_grid_response(response)
-            result = self._to_result(parsed, set(allowed_cap_numbers))
+            result = self.read_batch_answer(response, allowed_cap_numbers)
         except Exception as exc:
             raise CapResolutionError(str(exc), token_usage=usage) from exc
         return result.model_copy(update={"token_usage": usage})
+
+    @property
+    def model_name(self) -> str:
+        """Model that reads the caps."""
+        return self._model_name
+
+    @property
+    def thinking_level(self) -> str | None:
+        """Thinking level of every request."""
+        return self._thinking_level
+
+    @property
+    def prompt_identity(self) -> str:
+        """Digest that changes with the prompt mode and with the wording of the prompt."""
+        return hashlib.sha256(self.prompt_for(_SAMPLE_QUESTION).encode("utf-8")).hexdigest()
+
+    @property
+    def resilience(self) -> GeminiResilience:
+        """Counts the calls against the budget of the job."""
+        return self._resilience
+
+    def batch_request(
+        self, key: str, contact_sheet_jpeg: bytes, question: CapQuestion
+    ) -> BatchRequest:
+        """Return the same request as :meth:`resolve` sends, for a batch job.
+
+        Args:
+            key: Key of the answer.
+            contact_sheet_jpeg: Crops of one player.
+            question: What to read from them.
+        """
+        from google.genai import types
+
+        return BatchRequest(
+            key=key,
+            prompt=self.prompt_for(question),
+            config=self._content_config(types),
+            image_jpeg=contact_sheet_jpeg,
+        )
+
+    def read_batch_answer(
+        self, response: Any, allowed_cap_numbers: Collection[int]
+    ) -> CapResolutionResult:
+        """Parse the response to a request.
+
+        Raises:
+            RuntimeError: The response is empty.
+            ValueError: The response is not an answer.
+        """
+        parsed = self._parse_cap_grid_response(response)
+        return self._to_result(parsed, set(allowed_cap_numbers))
+
+    def prompt_for(self, question: CapQuestion) -> str:
+        """Return the text that the model gets together with the crops."""
+        return self._prompt_builder(
+            allowed_cap_numbers=question["allowed_cap_numbers"],
+            expected_cap_color=question["cap_color_hint"],
+            opponent_cap_color=question["opponent_cap_color"],
+            goalkeeper_cap_color=question["goalkeeper_cap_color"],
+            crop_subject=question["crop_subject"],
+            occlusion_hint=question["occlusion_hint"],
+        )
+
+    def _content_config(self, types_module: Any) -> Any:
+        return build_generate_content_config(
+            types_module,
+            thinking_level=self._thinking_level,
+            response_mime_type="application/json",
+            response_schema=_build_cap_grid_response_schema(types_module),
+            temperature=0.0,
+        )
 
     @staticmethod
     def _parse_cap_grid_response(response: Any) -> _GeminiCapGridResponse:

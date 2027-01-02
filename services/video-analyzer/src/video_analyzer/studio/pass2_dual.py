@@ -18,7 +18,11 @@ from video_analyzer.config import Settings
 from video_analyzer.detectors.base import BaseObjectDetector
 from video_analyzer.detectors.factory import DetectorFactory
 from video_analyzer.media.ffmpeg_client import FFmpegClient
-from video_analyzer.pass2.cap_resolver import BaseCapResolver, raw_response_of
+from video_analyzer.pass2.cap_resolver import (
+    BaseCapResolver,
+    GeminiCropGridCapResolver,
+    raw_response_of,
+)
 from video_analyzer.pass2.event_attribution import Pass2EventRecord
 from video_analyzer.pass2.failure_reasons import REVIEW_ASSIST_SAME_AS_SCORER
 from video_analyzer.pass2.lineup_matcher import ActorEvidence
@@ -35,6 +39,7 @@ from video_analyzer.schemas.draft import GeminiTokenUsage
 from video_analyzer.schemas.request import AnalyzeJobRequest, VideoSource
 from video_analyzer.sport.context import AnalysisContext
 from video_analyzer.sport.profile import SportProfile
+from video_analyzer.studio.batch_session import StudioBatchSession
 from video_analyzer.studio.draft_entry import DraftEntry, candidate_of, index_catalog
 from video_analyzer.studio.draft_models import (
     SOURCE_VISUAL,
@@ -43,6 +48,7 @@ from video_analyzer.studio.draft_models import (
 )
 from video_analyzer.studio.loupe import StudioLoupe
 from video_analyzer.studio.native_crops import NativeCropSelector
+from video_analyzer.studio.pass2_batch import BatchCapReader
 from video_analyzer.studio.project_files import crop_sheet_name
 from video_analyzer.studio.project_models import StudioSegmentMap
 from video_analyzer.studio.protocol_models import TeamSide
@@ -66,6 +72,7 @@ class DualPass2Job:
         crop_sheets: Empty folder for the crop sheets.
         cancel_event: Stops the work between two events.
         progress_callback: Receives the progress.
+        batches: Batch jobs to use instead of single requests, if the caps are read by Gemini.
     """
 
     video_path: Path
@@ -76,6 +83,7 @@ class DualPass2Job:
     crop_sheets: Path
     cancel_event: threading.Event
     progress_callback: ProgressCallback | None = None
+    batches: StudioBatchSession | None = None
 
 
 @dataclass(slots=True)
@@ -167,24 +175,44 @@ class DualPass2:
 
         Raises:
             FFmpegCancelledError: ``job.cancel_event`` was set.
+            GeminiBatchCancelledError: The same, noticed while waiting for a batch job.
             JobCancelledError: The same, noticed between two events.
         """
         report = DualPass2Report()
         wanted = {
-            side: [e for e in job.entries if e.event.team_side == side and _is_open(e, context)]
+            side: entries
             for side, context in job.contexts.items()
+            if (entries := [e for e in job.entries if _is_wanted(e, side, context)])
         }
-        total, done = sum(len(entries) for entries in wanted.values()), 0
-        orchestrator = self._orchestrator(job) if total else None
-        for side, entries in wanted.items():
-            if orchestrator is None or not entries:
-                continue
-            progress = _share_of(job.progress_callback, done / total, len(entries) / total)
-            outcome = orchestrator.replay_pass2(_replay_of(job, side, entries, progress))
+        if not wanted:
+            return report
+        resolver = self._resolvers[0]
+        if job.batches is not None and isinstance(resolver, GeminiCropGridCapResolver):
+            reader = BatchCapReader(resolver, job.batches, self.detector_info())
+            outcomes = self._orchestrator(job).replay_pass2_together(
+                [_replay_of(job, side, entries, None) for side, entries in wanted.items()],
+                reader,
+                job.progress_callback,
+            )
+            report.warnings += reader.warnings
+        else:
+            outcomes = self._run_team_by_team(job, wanted)
+        for (side, entries), outcome in zip(wanted.items(), outcomes, strict=True):
             _note_doubtful_assists(entries, outcome)
             report.add(side, outcome)
-            done += len(entries)
         return report
+
+    def _run_team_by_team(
+        self, job: DualPass2Job, wanted: Mapping[TeamSide, Sequence[DraftEntry]]
+    ) -> list[Pass2ReplayOutcome]:
+        orchestrator = self._orchestrator(job)
+        total, done = sum(len(entries) for entries in wanted.values()), 0
+        outcomes: list[Pass2ReplayOutcome] = []
+        for side, entries in wanted.items():
+            progress = _share_of(job.progress_callback, done / total, len(entries) / total)
+            outcomes.append(orchestrator.replay_pass2(_replay_of(job, side, entries, progress)))
+            done += len(entries)
+        return outcomes
 
     def _orchestrator(self, job: DualPass2Job) -> VideoAnalysisOrchestrator:
         crop_selector = NativeCropSelector(self._loupe, job.segment_map, job.cancel_event)
@@ -197,6 +225,10 @@ class DualPass2:
             self._decoder_slots,
         )
         return orchestrator
+
+
+def _is_wanted(entry: DraftEntry, side: TeamSide, context: AnalysisContext) -> bool:
+    return entry.event.team_side == side and _is_open(entry, context)
 
 
 def _is_open(entry: DraftEntry, context: AnalysisContext) -> bool:
