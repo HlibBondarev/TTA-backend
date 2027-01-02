@@ -297,7 +297,7 @@ class StudioProjectStore:
     def waiting_for_batch(self) -> list[UUID]:
         """Return the projects whose analysis can go on, see :meth:`is_waiting_for_batch`."""
         found: list[UUID] = []
-        for project_id in list(self._project_ids()):
+        for project_id in self._project_ids():
             with suppress(StudioError):  # An unreadable project was already logged at the start.
                 if self.is_waiting_for_batch(project_id):
                     found.append(project_id)

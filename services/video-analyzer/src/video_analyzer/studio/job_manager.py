@@ -242,6 +242,7 @@ class StudioJobManager:
 
     def _interrupted(self, project_id: UUID) -> ProjectChange:
         """Return what it means for a project that the service stops during its job."""
+        logger.info("The %s of Studio project %s was interrupted.", self._kind.name, project_id)
         return self._kind.mark_interrupted
 
     def _failed(self, project_id: UUID, error: Exception) -> ProjectChange:

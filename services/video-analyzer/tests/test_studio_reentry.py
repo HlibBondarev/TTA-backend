@@ -164,9 +164,8 @@ def test_only_the_zone_that_somebody_enters_gets_busy() -> None:
     activity = _activity(film_of((IN_HOME_ZONE, 30, 50), duration_sec=80))
 
     home, guest = activity[:, 0], activity[:, 1]
-    assert {30, 51} == set(np.argsort(-np.nan_to_num(home))[:2]), (
-        "somebody comes at 30 s and is gone at 51 s"
-    )
+    busiest = {int(second) for second in np.argsort(-np.nan_to_num(home))[:2]}
+    assert busiest == {30, 51}, "somebody comes at 30 s and is gone at 51 s"
     assert home[30] > 0.15
     assert max(home[1:30].max(), guest[1:].max()) < 0.08
 
