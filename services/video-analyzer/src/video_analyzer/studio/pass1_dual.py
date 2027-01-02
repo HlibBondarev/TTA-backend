@@ -32,10 +32,17 @@ from video_analyzer.sport.context import AnalysisContext
 from video_analyzer.sport.events import EventDefinition
 from video_analyzer.sport.ids import EventDefinitionId
 from video_analyzer.sport.profile import SportProfile
+from video_analyzer.studio.batch_session import StudioBatchSession
 from video_analyzer.studio.draft_models import StudioCapColors
 from video_analyzer.studio.dual_prompt import build_dual_prompt
-from video_analyzer.studio.dual_vision import BaseDualPass1Analyzer, PhysicalChunkResult
+from video_analyzer.studio.dual_vision import (
+    BaseDualPass1Analyzer,
+    GeminiDualPass1Analyzer,
+    PhysicalChunkResult,
+)
+from video_analyzer.studio.errors import StudioVisionModelError
 from video_analyzer.studio.match_clock import MatchPeriods
+from video_analyzer.studio.pass1_batch import ask_in_batch
 from video_analyzer.studio.pass1_cache import Pass1Cache, run_fingerprint
 from video_analyzer.studio.physical_actions import (
     ACTION_RULES,
@@ -91,6 +98,7 @@ class DualPass1Job:
         progress_callback: Receives the progress.
         segment_map: Clips that the video was made of; only the cache needs it.
         cache: Answers of an analysis that has not finished.
+        batches: Batch jobs to use instead of single requests.
     """
 
     video_path: Path
@@ -104,6 +112,7 @@ class DualPass1Job:
     progress_callback: ProgressCallback | None = None
     segment_map: StudioSegmentMap | None = None
     cache: Pass1Cache | None = None
+    batches: StudioBatchSession | None = None
 
 
 @dataclass(slots=True)
@@ -164,6 +173,7 @@ class DualPass1:
 
         Raises:
             FFmpegCancelledError: ``job.cancel_event`` was set.
+            GeminiBatchCancelledError: The same, noticed while waiting for a batch job.
             RuntimeError: FFmpeg failed.
             StudioVisionModelError: The vision model gave no usable answer for a chunk.
         """
@@ -219,21 +229,26 @@ class DualPass1:
         """Prepare the cache for exactly this video and these requests."""
         if job.cache is None or job.segment_map is None:
             return None
+        try:
+            fingerprint = run_fingerprint(
+                job.video_path, job.probe, job.segment_map, self._request_identity()
+            )
+        except OSError as exc:
+            logger.warning("Pass 1 works without its cache: %s", exc)
+            return None
+        job.cache.open(fingerprint, chunk_count)
+        return job.cache
+
+    def _request_identity(self) -> dict[str, str | int | float | None]:
+        """Return what all answers depend on besides the video and the prompts."""
         options = self._options
-        request = {
+        return {
             **self._analyzer.identity,
             "chunkDurationSec": options.pass1_chunk_duration_sec,
             "overlapSec": options.pass1_overlap_sec,
             "targetHeight": options.pass1_target_height,
             "mezzanineFps": options.mezzanine_fps,
         }
-        try:
-            fingerprint = run_fingerprint(job.video_path, job.probe, job.segment_map, request)
-        except OSError as exc:
-            logger.warning("Pass 1 works without its cache: %s", exc)
-            return None
-        job.cache.open(fingerprint, chunk_count)
-        return job.cache
 
     def _answer(
         self, chunk: VideoChunk, prompt: str, cache: Pass1Cache | None
@@ -262,14 +277,27 @@ class DualPass1:
             _PROGRESS_SPAN_PERCENT,
         )
 
+        def prompt_for(chunk: VideoChunk) -> str:
+            return build_dual_prompt(job.snapshot, job.context.profile, actions, job.periods, chunk)
+
         def ask(chunk: VideoChunk) -> ChunkAnswer:
-            prompt = build_dual_prompt(
-                job.snapshot, job.context.profile, actions, job.periods, chunk
-            )
-            answer = self._answer(chunk, prompt, cache)
+            answer = self._answer(chunk, prompt_for(chunk), cache)
             progress.advance()
             return chunk, answer
 
+        if job.batches is not None:
+            if not isinstance(self._analyzer, GeminiDualPass1Analyzer):
+                raise StudioVisionModelError("The vision model cannot answer batch jobs.")
+            if job.progress_callback is not None:  # The first answer may take hours.
+                job.progress_callback(_STAGE, _PROGRESS_FIRST_PERCENT)
+            return ask_in_batch(
+                self._analyzer,
+                job.batches,
+                [(chunk, prompt_for(chunk)) for chunk in chunks],
+                cache,
+                self._request_identity(),
+                progress.advance,
+            )
         return ordered_parallel_map(
             ask,
             chunks,

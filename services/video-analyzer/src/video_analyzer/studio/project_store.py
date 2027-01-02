@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 
 from pydantic import ValidationError
 
+from video_analyzer.studio.batch_state import StudioBatchState
 from video_analyzer.studio.draft_models import StudioDraftVersion
 from video_analyzer.studio.errors import (
     StudioError,
@@ -25,6 +26,7 @@ from video_analyzer.studio.errors import (
 from video_analyzer.studio.project_files import (
     ANALYSIS_CROPS_DIRNAME,
     ANALYSIS_TMP_DIRNAME,
+    BATCH_STATE_FILENAME,
     DRAFT_FILENAME,
     PASS1_CACHE_DIRNAME,
     PROJECT_FILENAME,
@@ -80,8 +82,8 @@ class StudioProjectStore:
         Args:
             root: Folder holding one sub-folder per project.
             recover_interrupted: Mark stitches and analyses left queued or processing by a
-                previous process as failed. Disable it next to a running service, whose jobs are
-                still alive.
+                previous process as failed, except for analyses that wait for Gemini batch jobs.
+                Disable it next to a running service, whose jobs are still alive.
         """
         self._root = root.resolve()
         self._lock = threading.RLock()
@@ -193,7 +195,12 @@ class StudioProjectStore:
             try:
                 project = self.update(
                     project_id,
-                    lambda current: change(current).with_stitch(review_video_filename=name),
+                    # The moments of the hints belong to the old video.
+                    lambda current: (
+                        change(current)
+                        .with_stitch(review_video_filename=name)
+                        .model_copy(update={"reentry_activity_hints": []})
+                    ),
                 )
             except StudioError:
                 with suppress(OSError):
@@ -228,6 +235,73 @@ class StudioProjectStore:
             logger.warning(
                 "Old Pass 1 answers of Studio project %s are still there: %s", project_id, exc
             )
+
+    def batch_state(self, project_id: UUID) -> StudioBatchState | None:
+        """Return the Gemini batch jobs of an unfinished analysis.
+
+        Returns:
+            ``None`` if there are none, or if the file is damaged.
+
+        Raises:
+            StudioProjectStorageError: The file is a link.
+        """
+        try:
+            data = self.own_path(project_id, BATCH_STATE_FILENAME).read_bytes()
+            return StudioBatchState.model_validate_json(data)
+        except FileNotFoundError:
+            return None
+        except (OSError, ValidationError) as exc:
+            logger.warning(
+                "The batch jobs of Studio project %s are not known any more (%s).",
+                project_id,
+                type(exc).__name__,
+            )
+            return None
+
+    def save_batch_state(self, project_id: UUID, state: StudioBatchState) -> None:
+        """Remember the Gemini batch jobs of an analysis until :meth:`drop_batch_state`.
+
+        Raises:
+            StudioProjectStorageError: The file is a link or cannot be written.
+        """
+        document = state.model_dump_json(by_alias=True, indent=2)
+        self.write_own_file(project_id, document.encode("utf-8"), BATCH_STATE_FILENAME)
+
+    def drop_batch_state(self, project_id: UUID) -> None:
+        """Forget the Gemini batch jobs of a project.
+
+        Raises:
+            StudioProjectStorageError: The file is a link or cannot be deleted.
+        """
+        path = self.own_path(project_id, BATCH_STATE_FILENAME)
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            raise StudioProjectStorageError(
+                f"'{path.name}' of project '{project_id}' cannot be deleted: {exc.strerror}."
+            ) from exc
+
+    def is_waiting_for_batch(self, project_id: UUID) -> bool:
+        """Whether the active analysis of a project can go on with its Gemini batch jobs.
+
+        Raises:
+            StudioProjectNotFoundError: The project does not exist.
+            StudioProjectStorageError: The project cannot be read.
+        """
+        with self._lock:
+            if not self._load(project_id).analysis_state.is_active_batch:
+                return False
+            state = self.batch_state(project_id)
+            return state is not None and bool(state.jobs)
+
+    def waiting_for_batch(self) -> list[UUID]:
+        """Return the projects whose analysis can go on, see :meth:`is_waiting_for_batch`."""
+        found: list[UUID] = []
+        for project_id in list(self._project_ids()):
+            with suppress(StudioError):  # An unreadable project was already logged at the start.
+                if self.is_waiting_for_batch(project_id):
+                    found.append(project_id)
+        return found
 
     def review_video(self, project: StudioProject) -> Path | None:
         """Return the file of the review video, or ``None`` when the project has none.
@@ -358,11 +432,18 @@ class StudioProjectStore:
             shutil.rmtree(self.project_dir(project_id) / STITCH_TMP_DIRNAME, ignore_errors=True)
             return self.update(project_id, mark_stitch_interrupted)
 
-    def recover_interrupted_analysis(self, project_id: UUID) -> StudioProject:
+    def recover_interrupted_analysis(
+        self, project_id: UUID, *, keep_batch: bool = True
+    ) -> StudioProject:
         """Mark an analysis that no process works on any more as failed and drop its temp files.
 
         ``has_draft`` is compared with the files in any case. The service may have stopped right
         after it had saved the draft, or the draft of a failed analysis could not be removed.
+
+        Args:
+            project_id: Project to recover.
+            keep_batch: Leave an analysis active that only waits for its Gemini batch jobs, so
+                that it can be resumed. Their state is kept in any case.
         """
         with self._lock:
             project = self._load(project_id)
@@ -370,7 +451,8 @@ class StudioProjectStore:
             if project.analysis_state.is_active:
                 temp_dir = self.project_dir(project_id) / ANALYSIS_TMP_DIRNAME
                 shutil.rmtree(temp_dir, ignore_errors=True)
-                recovered = mark_analysis_interrupted(recovered)
+                if not (keep_batch and self.is_waiting_for_batch(project_id)):
+                    recovered = mark_analysis_interrupted(recovered)
             return project if recovered == project else self.update(project_id, lambda _: recovered)
 
     def end_analysis(self, project_id: UUID, outcome: ProjectChange) -> None:

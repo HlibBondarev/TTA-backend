@@ -59,5 +59,13 @@ class StudioLoupeBusyError(StudioError):
     """Too many native crops are requested at once."""
 
 
+class StudioScanBusyError(StudioError):
+    """A review video is being scanned already, or no decoder is free."""
+
+
+class StudioReentryScanError(StudioError):
+    """The review video could not be scanned for activity in the re-entry zones."""
+
+
 class StudioCropError(StudioError):
     """A native crop could not be decoded or encoded."""

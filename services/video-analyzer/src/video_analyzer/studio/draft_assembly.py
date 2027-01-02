@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from types import MappingProxyType
 from typing import Any
 from uuid import uuid4
 
@@ -30,7 +31,11 @@ from video_analyzer.studio.draft_models import (
 from video_analyzer.studio.event_times import times_outside_video
 from video_analyzer.studio.match_clock import MatchPeriods
 from video_analyzer.studio.pass1_dual import TeamView, analysed_sides, project_action
-from video_analyzer.studio.physical_actions import ACTION_RULES, PhysicalEvent
+from video_analyzer.studio.physical_actions import (
+    ACTION_RULES,
+    PhysicalAction,
+    PhysicalEvent,
+)
 from video_analyzer.studio.project_models import StudioProject
 from video_analyzer.studio.protocol_models import (
     GUEST,
@@ -51,6 +56,13 @@ _PLACEMENT_REASONS = {
     Placement.INTERPOLATED: StudioReviewReason.PROTOCOL_TIME_INTERPOLATED,
     Placement.OUTSIDE: StudioReviewReason.OUTSIDE_VIDEO_COVERAGE,
 }
+# What the other team gets for a foul of the protocol, which only names the player who fouled.
+_EARNED_FOULS: Mapping[ProtocolActionCode, EventDefinitionId | None] = MappingProxyType(
+    {
+        ProtocolActionCode.EXCLUSION: ACTION_RULES[PhysicalAction.EXCLUSION].mirrored,
+        ProtocolActionCode.PENALTY: ACTION_RULES[PhysicalAction.PENALTY_FOUL].mirrored,
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +185,8 @@ class DraftAssembler:
         ]
         if row.action_code == ProtocolActionCode.GOAL:
             entries += self._conceded(row, side, moment, reasons, deed)
+        elif row.action_code in _EARNED_FOULS:
+            entries += self._earned(placed, side, moment, reasons, deed)
         elif placed.event is not None:
             event = placed.event
             seen = PhysicalEvent(event.action, color, event.candidate, event.secondary_bbox)
@@ -201,9 +215,7 @@ class DraftAssembler:
         definition = self._catalog.get(wp.GOAL_CONCEDED)
         if definition is None:
             return []
-        view = TeamView(
-            side=GUEST if scorer == HOME else HOME, definition=definition, is_acting=False
-        )
+        view = TeamView(side=_opponent_of(scorer), definition=definition, is_acting=False)
         return [
             self._entry(
                 view,
@@ -216,10 +228,42 @@ class DraftAssembler:
             )
         ]
 
+    def _earned(
+        self,
+        placed: PlacedRow,
+        offender: TeamSide,
+        moment: _Moment,
+        reasons: list[str],
+        foul: _Deed,
+    ) -> list[DraftEntry]:
+        """Return the foul as the other team sees it, always for the reviewer to confirm.
+
+        The protocol does not tell who was fouled, or whether anybody was: a technical foul has no
+        such player. So the event does not belong to the row, and deleting it leaves the row alone.
+        Without a video nobody could find the player, so there is no event either.
+        """
+        definition = self._catalog.get(_EARNED_FOULS[placed.row.action_code])
+        if definition is None or moment.video_time_sec is None:
+            return []
+        event = placed.event
+        bbox = None if event is None else event.secondary_bbox
+        view = TeamView(_opponent_of(offender), definition, is_acting=False, bbox=bbox)
+        assumed = [] if bbox is not None else [StudioReviewReason.PROTOCOL_EARNED_FOUL_DEFAULT]
+        evidence: dict[str, Any] = {
+            "event_needs_review": True,
+            "event_review_reasons": [*reasons, *(reason.value for reason in assumed)],
+            "actor_time_sec": _box_time(event, moment.video_time_sec),
+        }
+        confidence: dict[str, Any] = {}
+        if event is not None:
+            evidence |= self._sides_of(event, view)
+            confidence["event_confidence"] = event.candidate.confidence
+        return [self._entry(view, moment, evidence, foul, source=SOURCE_VISUAL, **confidence)]
+
     def _mirrored(
         self, event: PhysicalEvent, moment: _Moment, reasons: list[str], deed: _Deed
     ) -> list[DraftEntry]:
-        """Return what the video adds to a row: who earned the penalty, or who made the save.
+        """Return what the video adds to a row, such as who saved the penalty.
 
         It happened at the clean time of the row, so it shares its lock.
         """
@@ -386,6 +430,10 @@ class DraftAssembler:
             cause.leads_to_event_id = shown[link.goal_index].event.id
 
 
+def _opponent_of(side: TeamSide) -> TeamSide:
+    return GUEST if side == HOME else HOME
+
+
 def _box_time(event: PhysicalEvent | None, event_sec: float | None) -> float | None:
     """Return when the boxes of an action were seen, if its event has another time.
 
@@ -417,8 +465,17 @@ def _linked(entries: list[DraftEntry]) -> list[DraftEntry]:
 
 
 def _mark_conflicts(entries: Sequence[DraftEntry]) -> None:
-    """Note the events of one team that are too close to tell their players apart."""
-    shown = [entry for entry in entries if entry.event.video_time_sec is not None]
+    """Note the events of one team that are too close to tell their players apart.
+
+    A foul that is only assumed to be earned shows no player who could be mistaken for another.
+    """
+    shown = [
+        entry
+        for entry in entries
+        if entry.event.video_time_sec is not None
+        and StudioReviewReason.PROTOCOL_EARNED_FOUL_DEFAULT
+        not in entry.evidence.event_review_reasons
+    ]
     times = [entry.event.video_time_sec or 0.0 for entry in shown]
     for index in conflicting_event_indices(times):
         shown[index].evidence.conflicting_event_nearby = True

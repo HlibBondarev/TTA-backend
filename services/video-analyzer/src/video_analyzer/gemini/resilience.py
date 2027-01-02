@@ -34,6 +34,7 @@ import httpx
 
 from video_analyzer.config import Settings, parse_gemini_model_pricing
 from video_analyzer.logging_utils import redact_secrets
+from video_analyzer.schemas.draft import GeminiTokenUsage
 from video_analyzer.usage import estimate_call_cost_usd, extract_usage_metadata
 
 logger = logging.getLogger(__name__)
@@ -375,14 +376,34 @@ class JobBudget:
         """Reserve one call; return a description of the exceeded limit, or None when allowed."""
         with self._lock:
             if self.max_cost_usd is not None and self._cost_usd >= self.max_cost_usd:
-                return (
-                    f"estimated cost ${self._cost_usd:.4f} reached the "
-                    f"GEMINI_MAX_ESTIMATED_COST_USD limit of ${self.max_cost_usd:.2f}"
-                )
+                return self._cost_excess()
             if self.max_calls is not None and self._calls >= self.max_calls:
                 return f"{self._calls} calls reached the GEMINI_MAX_CALLS_PER_JOB limit"
             self._calls += 1
             return None
+
+    def excess_of(self, calls: int) -> str | None:
+        """Describe the limit that a number of further calls would break, or return ``None``."""
+        with self._lock:
+            if self.max_cost_usd is not None and self._cost_usd >= self.max_cost_usd:
+                return self._cost_excess()
+            if self.max_calls is not None and self._calls + calls > self.max_calls:
+                return (
+                    f"{calls} more calls after {self._calls} would exceed the "
+                    f"GEMINI_MAX_CALLS_PER_JOB limit of {self.max_calls}"
+                )
+            return None
+
+    def _cost_excess(self) -> str:
+        return (
+            f"estimated cost ${self._cost_usd:.4f} reached the "
+            f"GEMINI_MAX_ESTIMATED_COST_USD limit of ${self.max_cost_usd:.2f}"
+        )
+
+    def add_call(self) -> None:
+        """Count a call that was made without a reservation, such as a request of a batch job."""
+        with self._lock:
+            self._calls += 1
 
     def add_cost(self, cost_usd: float) -> None:
         with self._lock:
@@ -612,8 +633,38 @@ class GeminiResilience:
                 attempt += 1
                 continue
             if counted:
-                self._record_response_cost(scope, response)
+                self._record_usage(scope, extract_usage_metadata(response))
             return response
+
+    def require_budget(self, calls: int) -> None:
+        """Check before a batch job is created that the job budget covers its requests.
+
+        A batch job that is too large costs nothing, so a smaller one may still follow.
+
+        Args:
+            calls: Number of requests of the batch job.
+
+        Raises:
+            GeminiCallBlockedError: The budget is used up, or would be exceeded.
+        """
+        scope = current_job_scope() or self._fallback_scope
+        scope.budget_breaker.raise_if_open()
+        exceeded = scope.budget.excess_of(calls)
+        if exceeded is not None:
+            raise GeminiCallBlockedError(self.slot, BreakerReason.BUDGET_EXCEEDED, exceeded)
+
+    def record_batch_answer(self, usage: GeminiTokenUsage | None) -> None:
+        """Count one answer of a batch job against the job budget, at the price of its tier.
+
+        The answers are paid for when they arrive, so they are never refused here. What they cost
+        can only keep later calls of the job from being made.
+
+        Args:
+            usage: Usage of the answer, tagged as a batch; ``None`` if the answer has none.
+        """
+        scope = current_job_scope() or self._fallback_scope
+        scope.budget.add_call()
+        self._record_usage(scope, usage)
 
     @staticmethod
     def _raise_if_blocked(scope: GeminiJobScope, breaker: CircuitBreaker) -> None:
@@ -691,8 +742,7 @@ class GeminiResilience:
             self._max_retries,
         )
 
-    def _record_response_cost(self, scope: GeminiJobScope, response: Any) -> None:
-        usage = extract_usage_metadata(response)
+    def _record_usage(self, scope: GeminiJobScope, usage: GeminiTokenUsage | None) -> None:
         if usage is None:
             return
         scope.budget.add_cost(estimate_call_cost_usd(self.model, usage, self._pricing_table))

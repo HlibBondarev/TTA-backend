@@ -29,6 +29,7 @@ from video_analyzer.studio.aligned_match import (
     match_without_protocol,
 )
 from video_analyzer.studio.attribution import StudioAttributor
+from video_analyzer.studio.batch_session import StudioBatchSession
 from video_analyzer.studio.draft_assembly import DraftAssembler
 from video_analyzer.studio.draft_entry import DraftEntry
 from video_analyzer.studio.draft_models import (
@@ -93,6 +94,7 @@ class StudioAnalysisJob:
         cancel_event: Stops the analysis.
         on_progress: Receives the stage and the progress in percent.
         pass1_cache: Pass 1 answers of an analysis of the project that has not finished.
+        batches: Gemini batch jobs to use instead of single requests.
         started: When the analysis started, on the monotonic clock.
     """
 
@@ -103,6 +105,7 @@ class StudioAnalysisJob:
     cancel_event: threading.Event
     on_progress: ProgressCallback
     pass1_cache: Pass1Cache | None = None
+    batches: StudioBatchSession | None = None
     started: float = field(default_factory=time.monotonic)
 
     @property
@@ -190,6 +193,7 @@ class StudioAnalyzer:
 
         Raises:
             FFmpegCancelledError: ``job.cancel_event`` was set.
+            GeminiBatchCancelledError: The same, noticed while waiting for a batch job.
             JobCancelledError: The same, noticed during Pass 2.
             RuntimeError: A stage failed.
             StudioReviewNotReadyError: The project has no review video.
@@ -265,6 +269,7 @@ class StudioAnalyzer:
                 progress_callback=job.on_progress,
                 segment_map=segment_map,
                 cache=job.pass1_cache,
+                batches=job.batches,
             )
         )
         job.on_progress("aligning_protocol", 52)
@@ -301,6 +306,7 @@ class StudioAnalyzer:
                 periods=periods,
                 work_dir=job.work_dir,
                 cancel_event=job.cancel_event,
+                batches=job.batches,
             ),
         )
 
@@ -317,6 +323,7 @@ class StudioAnalyzer:
                 crop_sheets=job.crop_sheets,
                 cancel_event=job.cancel_event,
                 progress_callback=job.on_progress,
+                batches=job.batches,
             )
         )
         findings.detector_info = self._pass2.detector_info()
@@ -328,13 +335,11 @@ class StudioAnalyzer:
     ) -> StudioAnalysisDraft:
         project, teams = job.project, job.project.studio_snapshot.teams
         anchors = _draft_anchors(findings.match.anchors, findings.video.video_start_utc)
-        report = StudioAttributor(
-            _with_latest_players(project, latest),
-            findings.contexts,
-            clocks_of_draft(anchors),
-        ).attribute(findings.entries)
+        current = _with_latest_choices(project, latest)
+        report = StudioAttributor(current, findings.contexts, clocks_of_draft(anchors)).attribute(
+            findings.entries
+        )
         now = datetime.now(UTC)
-        protocol = project.protocol
         return StudioAnalysisDraft(
             draft_id=uuid4(),
             project_id=project.project_id,
@@ -354,7 +359,7 @@ class StudioAnalyzer:
             time_anchors=anchors,
             off_camera_substitution_warnings=report.substitution_warnings,
             visual_substitution_hints=report.substitution_hints,
-            unplaced_roster_hints=protocol.unplaced_roster_hints if protocol else [],
+            unplaced_roster_hints=current.open_roster_hints,
             diagnostics=self._diagnostics_of(findings).with_attribution(
                 [entry.event for entry in findings.entries], report.warnings
             ),
@@ -418,7 +423,11 @@ def _aligned(
     if project.protocol is None:
         return match_without_protocol(timeline, context.profile)
     nominal_sec = period_duration_seconds(project.studio_snapshot)
-    return align_protocol(project.protocol, timeline, periods, nominal_sec, context.profile)
+    # An error of the secretary must not keep a visual foul alive.
+    protocol = project.protocol.model_copy(
+        update={"unplaced_roster_hints": project.open_roster_hints}
+    )
+    return align_protocol(protocol, timeline, periods, nominal_sec, context.profile)
 
 
 def _video_metadata(
@@ -461,8 +470,11 @@ def _draft_anchors(
     ]
 
 
-def _with_latest_players(analysed: StudioProject, latest: StudioProject) -> StudioProject:
-    """Use the presences and goalkeepers entered since the start, if they fit the analysis."""
+def _with_latest_choices(analysed: StudioProject, latest: StudioProject) -> StudioProject:
+    """Use what the user has entered since the start, if it fits the analysis.
+
+    That is who was in the water or in goal, and which roster hints are errors.
+    """
     return latest if analysis_inputs(latest) == analysis_inputs(analysed) else analysed
 
 

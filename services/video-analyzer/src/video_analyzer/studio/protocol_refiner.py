@@ -10,19 +10,24 @@ from __future__ import annotations
 
 import logging
 import math
+import shutil
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from video_analyzer.config import Settings
+from video_analyzer.gemini.batch_client import BatchRequest, GeminiBatchCancelledError
 from video_analyzer.gemini.resilience import GeminiCallBlockedError
 from video_analyzer.media.ffmpeg_client import FFmpegCancelledError, FFmpegClient
 from video_analyzer.pass1.bbox import normalize_bbox
 from video_analyzer.pipeline.parallel import ordered_parallel_map
 from video_analyzer.schemas.draft import GeminiTokenUsage
 from video_analyzer.studio.aligned_match import PlacedRow, Placement
+from video_analyzer.studio.batch_session import REFINER_STAGE, BatchStage, StudioBatchSession
+from video_analyzer.studio.batch_state import item_key
 from video_analyzer.studio.match_clock import MatchPeriods, PeriodSpan
 from video_analyzer.studio.protocol_models import DISQUALIFICATION_CODES, ProtocolActionCode
 from video_analyzer.studio.row_locator import BaseRowLocator, GeminiRowLocator, RowSighting
@@ -74,6 +79,7 @@ class RefinementJob:
         periods: Periods that the video shows.
         work_dir: Folder for temporary files.
         cancel_event: Stops the work.
+        batches: Batch jobs to use instead of single requests.
     """
 
     mezzanine: Path
@@ -81,6 +87,20 @@ class RefinementJob:
     periods: MatchPeriods
     work_dir: Path
     cancel_event: threading.Event
+    batches: StudioBatchSession | None = None
+
+    def cut(self, ffmpeg: FFmpegClient, window: ClipWindow) -> Path:
+        """Cut the clip of a row; the caller deletes it."""
+        path = self.work_dir / _CLIPS_DIRNAME / f"row_{window.position:04d}.mp4"
+        ffmpeg.cut_verification_clip(
+            mezzanine_path=self.mezzanine,
+            center_sec=window.start_sec,
+            pre_sec=0.0,
+            post_sec=window.duration_sec,
+            out_path=path,
+            cancel_event=self.cancel_event,
+        )
+        return path
 
 
 @dataclass(slots=True)
@@ -112,6 +132,9 @@ class ClipWindow:
     def duration_sec(self) -> float:
         """Length of the clip."""
         return self.end_sec - self.start_sec
+
+
+_Found = tuple[ClipWindow, RowSighting]
 
 
 class ProtocolRefiner:
@@ -156,6 +179,7 @@ class ProtocolRefiner:
 
         Raises:
             FFmpegCancelledError: ``job.cancel_event`` was set.
+            GeminiBatchCancelledError: The same, noticed while waiting for a batch job.
         """
         started = time.monotonic()
         report = RefinementReport()
@@ -168,22 +192,36 @@ class ProtocolRefiner:
                 "estimated time; the others keep their estimate."
             )
         report.model_name = self._locator.model_name
-        search = _Search(self._ffmpeg, self._locator, job, report)
-        answers = ordered_parallel_map(
-            lambda window: search.look(window, rows[window.position]),
-            windows[: self._options.max_rows],
-            self._options.max_concurrency,
-            before_task=search.check_cancelled,
-        )
-        found = [answer for answer in answers if answer is not None]
+        wanted = windows[: self._options.max_rows]
+        if job.batches is not None and isinstance(self._locator, GeminiRowLocator):
+            batch = _BatchSearch(self._ffmpeg, self._locator, job, report)
+            found = batch.look(job.batches, rows, wanted, self._options.max_concurrency)
+        else:
+            found = self._look_one_by_one(rows, wanted, job, report)
         self._accept(rows, found, job.periods, report)
         report.timings_sec[TIMING_KEY] = round(time.monotonic() - started, _TIME_DECIMALS)
         return report
 
+    def _look_one_by_one(
+        self,
+        rows: Sequence[PlacedRow],
+        windows: Sequence[ClipWindow],
+        job: RefinementJob,
+        report: RefinementReport,
+    ) -> list[_Found]:
+        search = _Search(self._ffmpeg, self._locator, job, report)
+        answers = ordered_parallel_map(
+            lambda window: search.look(window, rows[window.position]),
+            windows,
+            self._options.max_concurrency,
+            before_task=search.check_cancelled,
+        )
+        return [answer for answer in answers if answer is not None]
+
     def _accept(
         self,
         rows: list[PlacedRow],
-        answers: Iterable[tuple[ClipWindow, RowSighting]],
+        answers: Iterable[_Found],
         periods: MatchPeriods,
         report: RefinementReport,
     ) -> None:
@@ -245,7 +283,7 @@ class _Search:
         if self._job.cancel_event.is_set():
             raise FFmpegCancelledError("The analysis was cancelled.")
 
-    def look(self, window: ClipWindow, placed: PlacedRow) -> tuple[ClipWindow, RowSighting] | None:
+    def look(self, window: ClipWindow, placed: PlacedRow) -> _Found | None:
         """Watch the clip of a row; ``None`` after an error or when the search is over."""
         if self._is_over.is_set():
             return None
@@ -267,16 +305,8 @@ class _Search:
         return window, sighting
 
     def _cut(self, window: ClipWindow) -> bytes:
-        path = self._job.work_dir / _CLIPS_DIRNAME / f"row_{window.position:04d}.mp4"
+        path = self._job.cut(self._ffmpeg, window)
         try:
-            self._ffmpeg.cut_verification_clip(
-                mezzanine_path=self._job.mezzanine,
-                center_sec=window.start_sec,
-                pre_sec=0.0,
-                post_sec=window.duration_sec,
-                out_path=path,
-                cancel_event=self._job.cancel_event,
-            )
             return path.read_bytes()
         finally:
             path.unlink(missing_ok=True)
@@ -298,6 +328,80 @@ class _Search:
             self._is_over.set()
             self._report.warnings.append(text)
         logger.warning("%s", text)
+
+
+class _BatchSearch:
+    """The closer look at one match with a single batch job. After any error the estimates stay."""
+
+    def __init__(
+        self,
+        ffmpeg: FFmpegClient,
+        locator: GeminiRowLocator,
+        job: RefinementJob,
+        report: RefinementReport,
+    ) -> None:
+        self._ffmpeg = ffmpeg
+        self._locator = locator
+        self._job = job
+        self._report = report
+        self._questions: dict[str, tuple[ClipWindow, str]] = {}
+        self._found: list[_Found] = []
+        self._errors: list[str] = []
+
+    def look(
+        self,
+        batches: StudioBatchSession,
+        rows: Sequence[PlacedRow],
+        windows: Sequence[ClipWindow],
+        max_concurrency: int,
+    ) -> list[_Found]:
+        """Return what the model found in the clips of all rows."""
+        for window in windows:
+            placed = rows[window.position]
+            prompt = build_row_prompt(placed, window)
+            label = f"row-{placed.row.row_index + 1:04d}"
+            key = item_key(label, window.start_sec, window.end_sec, prompt)
+            self._questions[key] = (window, prompt)
+        stage = BatchStage(
+            REFINER_STAGE,
+            self._locator.model_name,
+            self._locator.resilience,
+            {"thinkingLevel": self._locator.thinking_level, "fps": self._job.mezzanine_fps},
+            build_concurrency=max_concurrency,
+        )
+        try:
+            self._ask(batches, stage)
+        except (FFmpegCancelledError, GeminiBatchCancelledError):
+            raise
+        except Exception as exc:
+            self._errors.append(self._locator.redact(str(exc)))
+        finally:
+            shutil.rmtree(self._job.work_dir / _CLIPS_DIRNAME, ignore_errors=True)
+        if self._errors:
+            text = (
+                f"The Gemini batch answered for {len(self._found)} of {len(windows)} protocol "
+                f"rows: {self._errors[0]}"
+            )
+            logger.warning("%s", text)
+            self._report.warnings.append(text)
+        return self._found
+
+    def _ask(self, batches: StudioBatchSession, stage: BatchStage) -> None:
+        for answer in batches.run(stage, list(self._questions), self._build, self._parse):
+            if answer.usage is not None:
+                self._report.usages.append(answer.usage)
+            if answer.value is not None:
+                self._found.append((self._questions[answer.key][0], answer.value))
+            elif answer.error is not None:
+                self._errors.append(answer.error)
+
+    def _build(self, key: str) -> BatchRequest:
+        window, prompt = self._questions[key]
+        clip = self._job.cut(self._ffmpeg, window)
+        return self._locator.batch_request(key, clip, self._job.mezzanine_fps, prompt)
+
+    def _parse(self, _key: str, response: Any) -> RowSighting:
+        return self._locator.read_batch_answer(response)
 
 
 # --------------------------------------------------------------------- where to look

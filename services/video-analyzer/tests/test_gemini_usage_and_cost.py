@@ -11,13 +11,18 @@ import pytest
 from video_analyzer.config import (
     DEFAULT_GEMINI_MODEL,
     DEFAULT_GEMINI_MODEL_PRICING_USD_PER_1M,
+    GEMINI_BATCH_PRICE_MULTIPLIER,
     Settings,
     normalize_gemini_model_name,
 )
 from video_analyzer.pass1.gemini_client import GeminiPass1Analyzer
 from video_analyzer.pass1.models import Pass1ChunkResult
 from video_analyzer.pass2.cap_resolver import GeminiCropGridCapResolver
-from video_analyzer.schemas.draft import GeminiTokenUsage
+from video_analyzer.schemas.draft import (
+    GeminiCostEstimate,
+    GeminiStageUsageDiagnostics,
+    GeminiTokenUsage,
+)
 from video_analyzer.usage import (
     aggregate_token_usage,
     build_gemini_usage_diagnostics,
@@ -25,6 +30,8 @@ from video_analyzer.usage import (
     estimate_stage_cost,
     extract_usage_metadata,
     extract_usage_or_unknown,
+    usage_by_model,
+    with_pass2_runs,
 )
 
 # Fixed rates keep the arithmetic assertions independent of the shipped default price list.
@@ -118,6 +125,9 @@ def test_pricing_table_covers_all_three_default_model_slots() -> None:
         assert table[model]["output"] > 0
     assert table["gemini-3.5-flash-lite"] == {"input": 0.30, "output": 2.50}
     assert table["gemini-4-hydrogen"] == {"input": 1.50, "output": 7.50}
+    # Standard rate since 2027; the Batch API costs half of it.
+    assert table["gemini-3.8-flash"] == {"input": 1.50, "output": 7.50}
+    assert GEMINI_BATCH_PRICE_MULTIPLIER == 0.5
 
 
 def test_budget_settings_default_and_unlimited_values(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -746,3 +756,131 @@ def test_the_usage_model_name_stays_out_of_the_wire_format() -> None:
     assert "model_name" not in usage.model_dump()
     schema = GeminiTokenUsage.model_json_schema(mode="serialization", by_alias=True)
     assert "modelName" not in schema["properties"]
+
+
+# ------------------------------------------------------------------ Batch API prices (#291)
+
+
+def _batch(model_name: str | None = None, **counters: int) -> GeminiTokenUsage:
+    return _tagged(model_name, **counters).model_copy(update={"is_batch": True})
+
+
+def test_a_batch_call_costs_half_of_an_interactive_one() -> None:
+    interactive = estimate_stage_cost("gemini-4-hydrogen", _tagged(None), _TIER_PRICING)
+    batch = estimate_stage_cost("gemini-4-hydrogen", _batch(), _TIER_PRICING)
+
+    assert (interactive.pricing_tier, batch.pricing_tier) == ("standard", "batch")
+    assert (interactive.input_cost_usd, interactive.output_cost_usd) == (1.5, 0.75)
+    assert (batch.input_cost_usd, batch.output_cost_usd) == (0.75, 0.375)
+    assert batch.total_cost_usd == 1.125
+    assert estimate_call_cost_usd("gemini-4-hydrogen", _batch(), _TIER_PRICING) == 1.125
+
+
+def test_batch_and_interactive_calls_of_one_model_are_priced_apart() -> None:
+    usages = [_batch(), _tagged("models/Gemini-4-Hydrogen"), _batch("gemini-4-hydrogen"), None]
+
+    runs = usage_by_model("gemini-4-hydrogen", usages, _TIER_PRICING)
+
+    assert [(run.usage.call_count, run.usage.is_batch) for run in runs] == [(2, True), (1, False)]
+    costs = [run.estimated_cost for run in runs if run.estimated_cost is not None]
+    assert [(cost.pricing_tier, cost.total_cost_usd) for cost in costs] == [
+        ("batch", 2.25),
+        ("standard", 2.25),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("usages", "tier", "total"),
+    [
+        ([_batch(), _batch()], "batch", 2.25),
+        ([_tagged(None), _tagged(None)], "standard", 4.5),
+        ([_batch(), _tagged(None)], "mixed", 3.375),
+    ],
+)
+def test_a_stage_tells_which_tier_its_calls_had(
+    usages: list[GeminiTokenUsage], tier: str, total: float
+) -> None:
+    diagnostics = build_gemini_usage_diagnostics(
+        pass1_model="gemini-4-hydrogen",
+        pass1_usages=usages,
+        pass2_model="gemini-3.8-flash",
+        pass2_usages=[],
+        pricing_table=_TIER_PRICING,
+    )
+
+    for estimate in (diagnostics.pass1.estimated_cost, diagnostics.estimated_cost):
+        assert estimate is not None
+        assert (estimate.pricing_tier, estimate.total_cost_usd) == (tier, total)
+
+
+def test_an_interactive_rescan_after_a_batch_keeps_both_prices() -> None:
+    analysed = build_gemini_usage_diagnostics(
+        pass1_model="gemini-4-hydrogen",
+        pass1_usages=[_batch()],
+        pass2_model="gemini-3.8-flash",
+        pass2_usages=[_batch()],
+        pricing_table=_TIER_PRICING,
+    )
+    # A saved draft does not tell which calls were a batch, only what they cost.
+    stored = type(analysed).model_validate_json(analysed.model_dump_json(by_alias=True))
+    rescan = usage_by_model("gemini-3.8-flash", [_tagged(None)], _TIER_PRICING)
+
+    updated = with_pass2_runs(stored, "gemini-3.8-flash", [stored.pass2, *rescan])
+
+    assert updated.pass2.estimated_cost is not None
+    assert updated.pass2.estimated_cost.pricing_tier == "mixed"
+    # Batch: ($0.50 + $0.30) / 2; interactive: $0.50 + $0.30.
+    assert updated.pass2.estimated_cost.total_cost_usd == pytest.approx(0.4 + 0.8)
+    assert updated.estimated_cost is not None
+    assert updated.estimated_cost.total_cost_usd == pytest.approx(1.125 + 0.4 + 0.8)
+
+
+def test_costs_of_an_older_draft_have_no_tier() -> None:
+    legacy = GeminiCostEstimate.model_validate(
+        {"pricingConfigured": True, "inputCostUsd": 1.0, "outputCostUsd": 1.0, "totalCostUsd": 2.0}
+    )
+    assert legacy.pricing_tier is None
+    stage = GeminiStageUsageDiagnostics(
+        model="gemini-3.8-flash", usage=_tagged(None), estimated_cost=legacy
+    )
+    usage = build_gemini_usage_diagnostics(
+        pass1_model="gemini-4-hydrogen",
+        pass1_usages=[],
+        pass2_model="gemini-3.8-flash",
+        pass2_usages=[],
+        pricing_table=_TIER_PRICING,
+    )
+
+    def tier_with(*usages: GeminiTokenUsage) -> str | None:
+        runs = [stage, stage, *usage_by_model("gemini-3.8-flash", usages, _TIER_PRICING)]
+        cost = with_pass2_runs(usage, "gemini-3.8-flash", runs).pass2.estimated_cost
+        assert cost is not None
+        return cost.pricing_tier
+
+    assert tier_with() is None
+    # Everything was interactive before there was another way.
+    assert tier_with(_tagged(None)) == "standard"
+    assert tier_with(_batch()) == "mixed"
+
+
+def test_an_unknown_price_still_tells_the_tier() -> None:
+    unpriced = estimate_stage_cost("some-model", _batch(), _TIER_PRICING)
+    incomplete = estimate_stage_cost(
+        "gemini-3.8-flash", GeminiTokenUsage(call_count=1, is_batch=True), _TIER_PRICING
+    )
+
+    assert (unpriced.pricing_configured, unpriced.total_cost_usd) == (False, None)
+    assert (incomplete.pricing_configured, incomplete.total_cost_usd) == (True, None)
+    assert unpriced.pricing_tier == incomplete.pricing_tier == "batch"
+
+
+def test_only_a_sum_of_batch_calls_counts_as_a_batch() -> None:
+    assert aggregate_token_usage([_batch(), None, _batch()]).is_batch
+    assert not aggregate_token_usage([_batch(), _tagged(None)]).is_batch
+    assert not aggregate_token_usage([]).is_batch
+
+
+def test_the_batch_flag_stays_out_of_the_wire_format() -> None:
+    assert "isBatch" not in _batch().model_dump(by_alias=True)
+    schema = GeminiTokenUsage.model_json_schema(mode="serialization", by_alias=True)
+    assert "isBatch" not in schema["properties"]

@@ -40,6 +40,7 @@ from video_analyzer.studio.draft_models import (
     StudioReattributeRequest,
 )
 from video_analyzer.studio.errors import StudioError
+from video_analyzer.studio.project_models import StudioExecutionMode
 from video_analyzer.studio.project_store import StudioProjectStore
 from video_analyzer.studio.protocol_models import CAP_COLORS, GUEST, HOME
 from video_analyzer.studio.services import build_analysis_manager
@@ -47,6 +48,7 @@ from video_analyzer.studio.services import build_analysis_manager
 STUDIO_ANALYZE_COMMAND: str = "studio-analyze"
 STUDIO_REATTRIBUTE_COMMAND: str = "studio-reattribute"
 
+_INTERACTIVE: StudioExecutionMode = "interactive"
 _PRESENCES_KEY = "presences"
 _PRESENCES = TypeAdapter(list[DraftPlayerPresence])
 _DRAFT_LABEL = "draft"
@@ -83,6 +85,16 @@ def _add_analyze_parser(subparsers: argparse._SubParsersAction) -> None:
         choices=get_args(GoalSide),
         default=None,
         help="Goal that the home team defends in period 1, as seen in the video.",
+    )
+    cmd.add_argument(
+        "--execution-mode",
+        choices=get_args(StudioExecutionMode),
+        default=_INTERACTIVE,
+        help=(
+            "'batch' sends all Gemini requests as batch jobs for half the price, but waiting for "
+            "them can take hours. Started again, the command goes on with the same jobs; Ctrl+C "
+            "cancels them (default: interactive)."
+        ),
     )
     _add_output_arguments(cmd)
 
@@ -139,10 +151,12 @@ def run_studio_analyze(args: argparse.Namespace, settings: Settings) -> int:
         skip_pass2=args.skip_pass2,
         home_cap_color_hint=args.home_cap_color,
         period1_home_defended_side=args.period1_home_defended_side,
+        execution_mode=args.execution_mode,
     )
     try:
         json_out = _json_destination(args, store)
-        store.recover_interrupted_analysis(args.project_id)
+        # Batch jobs stay known, and the new analysis takes over those that fit it.
+        store.recover_interrupted_analysis(args.project_id, keep_batch=False)
         manager.start(args.project_id, request)
         project = follow_job(store, manager, args.project_id)
     except (StudioError, OSError) as exc:

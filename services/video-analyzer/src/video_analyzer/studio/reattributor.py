@@ -21,6 +21,7 @@ from video_analyzer.studio.draft_models import (
 )
 from video_analyzer.studio.errors import StudioProjectBusyError
 from video_analyzer.studio.match_clock import clocks_of_draft
+from video_analyzer.studio.project_models import StudioProject
 from video_analyzer.studio.team_context import contexts_of_draft
 from video_analyzer.usage import usage_by_model, with_pass2_runs
 
@@ -91,18 +92,23 @@ class StudioReattributor:
         if rescan.read_count:
             report = attributor.attribute(entries)
         return self._analyses.save_revision(
-            self._updated(draft, report, rescan), evidence, attributed=project
+            self._updated(project, draft, report, rescan), evidence, attributed=project
         )
 
     def _updated(
-        self, draft: StudioAnalysisDraft, report: AttributionReport, rescan: RescanReport
+        self,
+        project: StudioProject,
+        draft: StudioAnalysisDraft,
+        report: AttributionReport,
+        rescan: RescanReport,
     ) -> StudioAnalysisDraft:
         diagnostics = draft.diagnostics.with_attribution(
             draft.events, [*report.warnings, *rescan.warnings]
-        )
+        ).model_copy(update={"rescanned_crop_count": rescan.read_count})
         return draft.model_copy(
             update={
                 "updated_at": datetime.now(UTC),
+                "unplaced_roster_hints": project.open_roster_hints,
                 "off_camera_substitution_warnings": report.substitution_warnings,
                 "visual_substitution_hints": report.substitution_hints,
                 "diagnostics": self._with_usage(diagnostics, rescan),

@@ -143,6 +143,7 @@ class StudioAttributor:
         self._stoppages: dict[int, Sequence[Interval]] = {
             period: clock.stoppages for period, clock in clocks.items()
         }
+        self._dismissed_ids = _dismissed_players(project)
         self._roster = self._new_roster()
         self._suspected: dict[TeamSide, list[AttributedExclusion]] = {HOME: [], GUEST: []}
         self._players_of_events: dict[UUID, LineupEntry] = {}
@@ -399,7 +400,8 @@ class StudioAttributor:
             outcome = flag_for_review(outcome, REVIEW_SHOT_DIRECTION_INCONSISTENT)
         if evidence.assist_same_as_scorer or _shows(evidence, scorer, in_water):
             outcome = flag_for_review(outcome, REVIEW_ASSIST_SAME_AS_SCORER)
-        candidates = self._with_hints(outcome.candidate_lineup_ids, evidence.hinted_lineup_ids)
+        hinted = [i for i in evidence.hinted_lineup_ids if i not in self._dismissed_ids]
+        candidates = self._with_hints(outcome.candidate_lineup_ids, hinted)
         return _Decision(
             player=self._players.get(outcome.match_lineup_id),
             candidates=candidates,
@@ -499,6 +501,13 @@ def _is_timed_exclusion(definition: EventDefinition) -> bool:
     The time of a disqualifying foul tells how long the team is a player short.
     """
     return definition.penalty_duration_seconds is not None and not definition.is_disqualifying
+
+
+def _dismissed_players(project: StudioProject) -> set[UUID | None]:
+    """Return the players whose roster fouls without a row are only errors of the secretary."""
+    hints = project.protocol.unplaced_roster_hints if project.protocol is not None else []
+    open_ids = {hint.match_lineup_id for hint in project.open_roster_hints}
+    return {hint.match_lineup_id for hint in hints} - open_ids
 
 
 def _apply(entry: DraftEntry, decision: _Decision) -> None:

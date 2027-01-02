@@ -6,20 +6,30 @@ import re
 from bisect import bisect_right
 from collections.abc import Iterable, Iterator
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from pydantic import ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, ConfigDict, Field, field_validator, model_validator
 
 from video_analyzer.schemas.draft import CamelCaseModel, DraftPlayerPresence
 from video_analyzer.schemas.request import LineupEntry, MatchStudioSnapshot
 from video_analyzer.sport.context import ensure_system_snapshot
 from video_analyzer.studio.errors import StudioTimeRangeError
-from video_analyzer.studio.protocol_models import GUEST, HOME, ProtocolParseResponse, TeamSide
+from video_analyzer.studio.protocol_models import (
+    GUEST,
+    HOME,
+    CapColor,
+    ProtocolParseResponse,
+    ProtocolUnplacedRosterHint,
+    TeamSide,
+)
+from video_analyzer.studio.reentry_models import ReentryActivityHint, StudioReentryZone
 
 PROJECT_SCHEMA_VERSION: Literal["1.1"] = "1.1"
+BATCH_MODE: StudioExecutionMode = "batch"
 
 StudioProjectMode = Literal["dual_team", "single_team"]
+StudioExecutionMode = Literal["interactive", "batch"]
 DUAL_TEAM: StudioProjectMode = "dual_team"
 SINGLE_TEAM: StudioProjectMode = "single_team"
 
@@ -76,6 +86,28 @@ class StudioPeriodGoalkeepers(CamelCaseModel):
 
     home_goalkeeper_lineup_id: UUID | None = None
     guest_goalkeeper_lineup_id: UUID | None = None
+
+
+class DismissedRosterHint(CamelCaseModel):
+    """A roster foul without a protocol row that the user calls an error of the secretary."""
+
+    cap_color: CapColor
+    cap_number: int = Field(ge=1)
+    reason: str | None = None
+
+    @property
+    def player(self) -> tuple[CapColor, int]:
+        """The player whose roster fouls the hint is about."""
+        return self.cap_color, self.cap_number
+
+
+def _unique_dismissals(hints: list[DismissedRosterHint]) -> list[DismissedRosterHint]:
+    """Keep the last entry of every player, in the order of the caps."""
+    by_player = {hint.player: hint for hint in hints}
+    return [by_player[player] for player in sorted(by_player)]
+
+
+DismissedRosterHints = Annotated[list[DismissedRosterHint], AfterValidator(_unique_dismissals)]
 
 
 class StudioSegmentEntry(CamelCaseModel):
@@ -183,6 +215,19 @@ class StudioAnalysisState(StudioJobState):
     has_draft: bool = False
     # The review video, the protocol or the match data changed after the draft was made.
     is_stale: bool = False
+    # How the last analysis asks Gemini; unknown for projects of an older version.
+    execution_mode: StudioExecutionMode | None = None
+    # The Gemini batch job that the analysis waits for, or the last one of a failed analysis.
+    batch_job_name: str | None = None
+    batch_job_state: str | None = None
+    batch_stage: str | None = None
+    batch_submitted_at: datetime | None = None
+    batch_last_polled_at: datetime | None = None
+
+    @property
+    def is_active_batch(self) -> bool:
+        """Whether an analysis is active that asks Gemini through batch jobs."""
+        return self.is_active and self.execution_mode == BATCH_MODE
 
 
 class StudioProjectContent(CamelCaseModel):
@@ -201,6 +246,7 @@ class StudioProjectContent(CamelCaseModel):
     home_captain_lineup_id: UUID | None = None
     guest_captain_lineup_id: UUID | None = None
     presences: list[DraftPlayerPresence] = Field(default_factory=list)
+    dismissed_roster_hints: DismissedRosterHints = Field(default_factory=list)
     notes: str | None = None
 
     @field_validator("period_clips")
@@ -219,6 +265,18 @@ class StudioProjectContent(CamelCaseModel):
         if invalid:
             raise ValueError(f"goalkeepersByPeriod keys must be period numbers, got {invalid}.")
         return goalkeepers
+
+    @property
+    def open_roster_hints(self) -> list[ProtocolUnplacedRosterHint]:
+        """Roster fouls without a protocol row, apart from those that the user has dismissed."""
+        if self.protocol is None:
+            return []
+        dismissed = {hint.player for hint in self.dismissed_roster_hints}
+        return [
+            hint
+            for hint in self.protocol.unplaced_roster_hints
+            if (hint.cap_color, hint.cap_number) not in dismissed
+        ]
 
     @model_validator(mode="after")
     def _validate_against_snapshot(self) -> StudioProjectContent:
@@ -255,6 +313,8 @@ class StudioProjectPatchRequest(CamelCaseModel):
     home_captain_lineup_id: UUID | None = None
     guest_captain_lineup_id: UUID | None = None
     presences: list[DraftPlayerPresence] = Field(default_factory=list)
+    dismissed_roster_hints: DismissedRosterHints = Field(default_factory=list)
+    reentry_zones: list[StudioReentryZone] = Field(default_factory=list)
     notes: str | None = None
 
 
@@ -273,6 +333,9 @@ class StudioProject(StudioProjectContent):
     mode: StudioProjectMode
     stitch_state: StudioStitchState = Field(default_factory=StudioStitchState)
     analysis_state: StudioAnalysisState = Field(default_factory=StudioAnalysisState)
+    reentry_zones: list[StudioReentryZone] = Field(default_factory=list)
+    # What the last saved scan of the current review video has found in the zones.
+    reentry_activity_hints: list[ReentryActivityHint] = Field(default_factory=list)
 
     @field_validator("schema_version")
     @classmethod

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 from video_analyzer.pass1.models import Pass1EventCandidate
 from video_analyzer.pass2.cap_color_retry import REVIEW_OCR_CAP_COLOR_RETRY
-from video_analyzer.pass2.cap_resolver import BaseCapResolver, CapResolutionResult
+from video_analyzer.pass2.cap_resolver import BaseCapResolver, CapQuestion, CapResolutionResult
 from video_analyzer.pass2.color_constants import cap_color_rejected
 from video_analyzer.pass2.crop_selector import SelectedCrops
 from video_analyzer.pass2.failure_reasons import REVIEW_OCR_CAP_COLOR_MISMATCH
@@ -125,9 +125,22 @@ def read_cap(
         context: Team perspective; it tells the cap colors.
         allowed_cap_numbers: Caps that the player may wear.
     """
+    question = cap_question(candidate, context, allowed_cap_numbers)
+    return resolver.resolve(selected_crops=crops, **question)
+
+
+def cap_question(
+    candidate: Pass1EventCandidate, context: AnalysisContext, allowed_cap_numbers: list[int]
+) -> CapQuestion:
+    """Return what a resolver has to know to read the cap of the acting player.
+
+    Args:
+        candidate: Event of the player.
+        context: Team perspective; it tells the cap colors.
+        allowed_cap_numbers: Caps that the player may wear.
+    """
     profile = context.profile
-    return resolver.resolve(
-        selected_crops=crops,
+    return CapQuestion(
         allowed_cap_numbers=allowed_cap_numbers,
         cap_color_hint=expected_cap_color(candidate, context) or candidate.cap_color_hint,
         crop_subject=profile.pass2_crop_subject,

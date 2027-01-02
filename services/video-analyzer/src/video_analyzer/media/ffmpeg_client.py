@@ -11,7 +11,7 @@ import re
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from fractions import Fraction
@@ -1591,6 +1591,60 @@ class FFmpegClient:
                 )
             stream.finish()
         return extracted
+
+    def iter_sampled_frames(
+        self,
+        video_path: Path,
+        sample_fps: float,
+        frame_size: tuple[int, int],
+        *,
+        output_width: int,
+        duration_sec: float,
+        cancel_event: threading.Event | None = None,
+    ) -> Iterator[np.ndarray]:
+        """Decode a whole video once and yield small frames at a steady rate.
+
+        Frame ``n`` shows the video at about ``n / sample_fps`` seconds. Frames that no other
+        frame refers to are not decoded, which saves about a third of the time; the closest
+        decoded frame takes their place. At a rate that the keyframes of a review video can
+        serve, nothing else is decoded.
+
+        Args:
+            video_path: Video to read.
+            sample_fps: Frames per second of the video to yield.
+            frame_size: Width and height of the video.
+            output_width: Width of the yielded frames; their height keeps the proportions.
+            duration_sec: Duration of the video, which sets the time limit.
+            cancel_event: Stops FFmpeg as soon as it is set.
+
+        Yields:
+            BGR arrays. Each one is only valid until the next one is requested.
+
+        Raises:
+            FFmpegCancelledError: ``cancel_event`` was set.
+            RuntimeError: FFmpeg could not decode the video.
+            TimeoutError: The time limit was exceeded.
+        """
+        # Like ``scale=<width>:-2``, but the size of the raw frames has to be known here.
+        height = 2 * max(1, round(output_width * frame_size[1] / frame_size[0] / 2))
+        has_enough_keyframes = sample_fps * REVIEW_KEYFRAME_INTERVAL_SEC <= 1.0
+        cmd = [self._ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin"]
+        cmd += self._hwaccel_args(self._extraction_hwaccel)
+        cmd += ["-skip_frame", "nokey" if has_enough_keyframes else "noref"]
+        cmd += ["-i", str(video_path), *self._video_map_args(None), "-an", "-sn"]
+        cmd += ["-vf", f"fps={sample_fps:g},scale={output_width}:{height}", *_RAW_BGR_OUTPUT_ARGS]
+        with _RawFrameStream(
+            cmd,
+            frame_bytes=output_width * height * 3,
+            stage_name="ffmpeg sampled frames",
+            timeout_sec=max(
+                self._ffmpeg_timeout_sec, duration_sec * MEZZANINE_TIMEOUT_PER_SOURCE_SEC
+            ),
+            cancel_event=cancel_event,
+        ) as stream:
+            while (raw := stream.read_frame()) is not None:
+                yield np.frombuffer(raw, dtype=np.uint8).reshape(height, output_width, 3)
+            stream.finish()
 
     def extract_frame_at(
         self,

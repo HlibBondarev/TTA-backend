@@ -29,6 +29,7 @@ from video_analyzer.gemini.resilience import (
     job_scope,
     normalize_model_name,
 )
+from video_analyzer.schemas.draft import GeminiTokenUsage
 
 
 def _api_error(code: int, status: str, *, delay: str | None = None, quota_id: str = "", msg=""):
@@ -644,3 +645,60 @@ def test_secrets_are_redacted_before_the_detail_is_shortened_logged_or_stored(
     assert detail.startswith("HTTP 403")
     for text in (detail, exc_info.value.detail, str(exc_info.value), caplog.text):
         assert "TopSecret" not in text
+
+
+# ------------------------------------------------------------- answers of a batch job (#291)
+
+
+def _batch_usage(prompt: int) -> GeminiTokenUsage:
+    return GeminiTokenUsage(
+        call_count=1,
+        prompt_tokens=prompt,
+        candidates_tokens=0,
+        thoughts_tokens=0,
+        total_tokens=prompt,
+        is_batch=True,
+    )
+
+
+def test_answers_of_a_batch_spend_the_budget_at_half_the_price() -> None:
+    resilience = GeminiResilience("pass1", "m", pricing_table={"m": {"input": 2.0, "output": 1.0}})
+    scope = GeminiJobScope(max_cost_usd=1.5)
+
+    with job_scope(scope):
+        resilience.record_batch_answer(_batch_usage(1_000_000))
+        resilience.record_batch_answer(None)
+        assert (scope.budget.calls, scope.budget.estimated_cost_usd) == (2, 1.0)
+        resilience.call(lambda: "still allowed")
+
+        # An answer that is already paid for is never refused, but no call may follow it.
+        resilience.record_batch_answer(_batch_usage(1_000_000))
+        assert scope.budget.estimated_cost_usd == 2.0
+        with pytest.raises(GeminiCallBlockedError) as exc_info:
+            resilience.call(lambda: "too expensive")
+
+    assert exc_info.value.reason is BreakerReason.BUDGET_EXCEEDED
+
+
+def test_a_batch_has_to_fit_into_what_is_left_of_the_budget() -> None:
+    budget = JobBudget(max_calls=10, max_cost_usd=1.0)
+    for _ in range(4):
+        budget.add_call()
+
+    assert budget.excess_of(6) is None
+    assert "7 more calls after 4" in str(budget.excess_of(7))
+    budget.add_cost(1.0)
+    assert "GEMINI_MAX_ESTIMATED_COST_USD" in str(budget.excess_of(1))
+    assert "GEMINI_MAX_ESTIMATED_COST_USD" in str(budget.try_reserve_call())
+    assert JobBudget(max_calls=None, max_cost_usd=None).excess_of(1000) is None
+
+
+def test_a_batch_that_is_too_large_does_not_block_a_smaller_one() -> None:
+    resilience = GeminiResilience("pass2", "gemini-test")
+
+    with job_scope(GeminiJobScope(max_calls=5, max_cost_usd=None)):
+        with pytest.raises(GeminiCallBlockedError, match="6 more calls") as caught:
+            resilience.require_budget(6)
+        resilience.require_budget(5)
+
+    assert caught.value.reason is BreakerReason.BUDGET_EXCEEDED

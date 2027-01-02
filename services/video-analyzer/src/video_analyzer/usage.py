@@ -5,9 +5,10 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-from video_analyzer.config import normalize_gemini_model_name
+from video_analyzer.config import GEMINI_BATCH_PRICE_MULTIPLIER, normalize_gemini_model_name
 from video_analyzer.schemas.draft import (
     GeminiCostEstimate,
+    GeminiPricingTier,
     GeminiStageUsageDiagnostics,
     GeminiTokenUsage,
     GeminiUsageDiagnostics,
@@ -15,6 +16,10 @@ from video_analyzer.schemas.draft import (
 
 _TOKENS_PER_MILLION: float = 1_000_000.0
 _USD_DECIMAL_PLACES: int = 6
+_STANDARD_PRICE_MULTIPLIER: float = 1.0
+_TIER_STANDARD: GeminiPricingTier = "standard"
+_TIER_BATCH: GeminiPricingTier = "batch"
+_TIER_MIXED: GeminiPricingTier = "mixed"
 
 
 def _read_non_negative_int(source: Any, field_name: str) -> int | None:
@@ -115,7 +120,8 @@ def aggregate_token_usage(usages: Iterable[GeminiTokenUsage | None]) -> GeminiTo
     """Sum token counters across multiple Gemini API calls, ignoring None and zero-call entries.
 
     A call without any usable metadata keeps every counter unknown in the aggregate, including the
-    optional thoughts and cached counters, so totals are never understated.
+    optional thoughts and cached counters, so totals are never understated. For the same reason
+    the aggregate only counts as a batch when every call in it does.
     """
     active = [item for item in usages if item is not None and item.call_count > 0]
     if not active:
@@ -139,6 +145,7 @@ def aggregate_token_usage(usages: Iterable[GeminiTokenUsage | None]) -> GeminiTo
         cached_content_tokens=cached_tokens,
         total_tokens=_sum_strict_counter(active, "total_tokens"),
         has_unaccounted_tokens=has_unaccounted,
+        is_batch=all(item.is_batch for item in active),
     )
 
 
@@ -195,39 +202,30 @@ def estimate_stage_cost(
 ) -> GeminiCostEstimate:
     """Calculate estimated USD cost for a single stage's aggregated Gemini token usage.
 
-    Thinking tokens (``thoughts_tokens``) are billed at the output token rate.
+    Calls of the Batch API (``usage.is_batch``) cost :data:`GEMINI_BATCH_PRICE_MULTIPLIER` times
+    the configured rates. Thinking tokens (``thoughts_tokens``) are billed at the output token rate.
     When ``thoughts_tokens`` is absent and ``total_tokens`` is either absent or matches
     ``prompt_tokens + candidates_tokens``, absent thinking tokens are treated as 0 for billing.
     """
+    tier = _TIER_BATCH if usage.is_batch else _TIER_STANDARD
     rates = _lookup_model_pricing(model_name, pricing_table)
     if rates is None:
         normalized = normalize_gemini_model_name(model_name) or model_name
-        return GeminiCostEstimate(
-            currency="USD",
-            is_estimate=True,
+        return _unavailable_cost_estimate(
             pricing_configured=False,
-            input_cost_usd=None,
-            output_cost_usd=None,
-            total_cost_usd=None,
             note=f"No pricing configured for model '{normalized}'.",
+            pricing_tier=tier,
         )
 
     billable = _resolve_billable_tokens(usage)
     if isinstance(billable, str):
-        return GeminiCostEstimate(
-            currency="USD",
-            is_estimate=True,
-            pricing_configured=True,
-            input_cost_usd=None,
-            output_cost_usd=None,
-            total_cost_usd=None,
-            note=billable,
-        )
+        return _unavailable_cost_estimate(pricing_configured=True, note=billable, pricing_tier=tier)
 
     prompt_tokens, billable_output_tokens = billable
     input_rate, output_rate = rates
-    input_cost = (prompt_tokens / _TOKENS_PER_MILLION) * input_rate
-    output_cost = (billable_output_tokens / _TOKENS_PER_MILLION) * output_rate
+    multiplier = GEMINI_BATCH_PRICE_MULTIPLIER if usage.is_batch else _STANDARD_PRICE_MULTIPLIER
+    input_cost = (prompt_tokens / _TOKENS_PER_MILLION) * input_rate * multiplier
+    output_cost = (billable_output_tokens / _TOKENS_PER_MILLION) * output_rate * multiplier
     total_cost = input_cost + output_cost
 
     return GeminiCostEstimate(
@@ -237,6 +235,7 @@ def estimate_stage_cost(
         input_cost_usd=round(input_cost, _USD_DECIMAL_PLACES),
         output_cost_usd=round(output_cost, _USD_DECIMAL_PLACES),
         total_cost_usd=round(total_cost, _USD_DECIMAL_PLACES),
+        pricing_tier=tier,
     )
 
 
@@ -248,8 +247,8 @@ def estimate_call_cost_usd(
     """Estimate the USD cost of one call for budget enforcement.
 
     The figure is intentionally a conservative upper bound: every prompt token is billed at the
-    full input rate and cached-content discounts are ignored, so the budget breaker never
-    under-counts spend and its behavior stays predictable.
+    input rate of its tier (batch or standard) and cached-content discounts are ignored, so the
+    budget breaker never under-counts spend and its behavior stays predictable.
 
     Returns ``0.0`` when pricing or token metadata is unavailable, so an unpriced model never
     trips the cost breaker (the call-count limit still applies).
@@ -263,7 +262,9 @@ def _stage_model_label(stage: GeminiStageUsageDiagnostics) -> str:
     return normalize_gemini_model_name(stage.model or "") or (stage.model or "unknown")
 
 
-def _unavailable_cost_estimate(*, pricing_configured: bool, note: str) -> GeminiCostEstimate:
+def _unavailable_cost_estimate(
+    *, pricing_configured: bool, note: str, pricing_tier: GeminiPricingTier | None
+) -> GeminiCostEstimate:
     """Build a cost estimate carrying no amounts, only an explanatory note."""
     return GeminiCostEstimate(
         currency="USD",
@@ -272,18 +273,35 @@ def _unavailable_cost_estimate(*, pricing_configured: bool, note: str) -> Gemini
         input_cost_usd=None,
         output_cost_usd=None,
         total_cost_usd=None,
+        pricing_tier=pricing_tier,
         note=note,
     )
+
+
+def _combined_tier(stages: Iterable[GeminiStageUsageDiagnostics]) -> GeminiPricingTier | None:
+    """Return the tier that all stages share, or ``mixed``.
+
+    A stage of an older draft has no tier. It was interactive, because nothing else existed.
+    """
+    tiers = {stage.estimated_cost.pricing_tier for stage in stages if stage.estimated_cost}
+    if not tiers - {None}:
+        return None
+    named = {tier or _TIER_STANDARD for tier in tiers}
+    return named.pop() if len(named) == 1 else _TIER_MIXED
 
 
 def _combine_stage_costs(
     stages: Iterable[GeminiStageUsageDiagnostics],
 ) -> GeminiCostEstimate | None:
-    """Combine per-stage cost estimates across stages that recorded Gemini usage."""
+    """Combine per-stage cost estimates across stages that recorded Gemini usage.
+
+    Every estimate already has the multiplier of its own tier, so the amounts are only added.
+    """
     active_stages = [stage for stage in stages if stage.usage.call_count > 0]
     if not active_stages:
         return None
 
+    tier = _combined_tier(active_stages)
     unconfigured_models: list[str] = []
     has_incomplete_metadata = False
     input_total = 0.0
@@ -311,6 +329,7 @@ def _combine_stage_costs(
                 "Total estimated cost unavailable; "
                 f"unconfigured pricing for model(s): {models_str}."
             ),
+            pricing_tier=tier,
         )
 
     if has_incomplete_metadata:
@@ -320,6 +339,7 @@ def _combine_stage_costs(
                 "Total estimated cost unavailable due to incomplete token usage metadata "
                 "in one or more active stages."
             ),
+            pricing_tier=tier,
         )
 
     return GeminiCostEstimate(
@@ -329,6 +349,7 @@ def _combine_stage_costs(
         input_cost_usd=round(input_total, _USD_DECIMAL_PLACES),
         output_cost_usd=round(output_total, _USD_DECIMAL_PLACES),
         total_cost_usd=round(combined_total, _USD_DECIMAL_PLACES),
+        pricing_tier=tier,
     )
 
 
@@ -395,16 +416,17 @@ def usage_by_model(
     usages: Iterable[GeminiTokenUsage | None],
     pricing_table: Mapping[str, Mapping[str, float]],
 ) -> list[GeminiStageUsageDiagnostics]:
-    """One diagnostics entry per model that served the stage, in first-use order.
+    """One diagnostics entry per model and pricing tier that served the stage, in first-use order.
 
-    An untagged usage belongs to the stage's ``model_name``. Empty when the stage made no call.
+    An untagged usage belongs to the stage's ``model_name``. Batch and interactive calls of one
+    model have different prices and are never in one entry. Empty when the stage made no call.
     """
-    groups: dict[str, tuple[str | None, list[GeminiTokenUsage]]] = {}
+    groups: dict[tuple[str, bool], tuple[str | None, list[GeminiTokenUsage]]] = {}
     for item in usages:
         if item is None or item.call_count <= 0:
             continue
         effective = item.model_name or model_name
-        key = normalize_gemini_model_name(effective or "")
+        key = (normalize_gemini_model_name(effective or ""), item.is_batch)
         groups.setdefault(key, (effective, []))[1].append(item)
     return [
         _build_stage_diagnostics(effective, items, pricing_table)
