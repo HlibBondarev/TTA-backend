@@ -75,7 +75,11 @@ This contract extends the canonical coordinate system of [`README.md`, Section 8
   - **`Sprint Won` / `Sprint Lost`:** the exact center of the pool, `(50.00%, 50.00%)`.
 
 ### 2.6 Multi-Sport Data-Driven Event Rules & Analyzer Architecture
-TTA is a multi-sport platform, so the meaning of an event is data, not code. PR 4.5.2a and PR 4.5.2b (Stage 4.5) introduce this contract and replace the water polo rules that are still hardcoded in `video-analyzer` and Match Studio.
+TTA is a multi-sport platform, so the meaning of an event is data, not code. PR 4.5.2a and PR 4.5.2b (Stage 4.5) introduced this contract and replaced the universal rules that were hardcoded for water polo in `video-analyzer` and Match Studio with database metadata: paired coordinate sync, possession and exclusion release, scoring, and goalkeeper detection.
+
+Two sport-specific parts intentionally stay in the code of the water polo sport plugin:
+- **Projection of physical actions to events:** `ACTION_RULES` ([`physical_actions.py`](../services/video-analyzer/src/video_analyzer/studio/physical_actions.py)), applied by `project_action` ([`pass1_dual.py`](../services/video-analyzer/src/video_analyzer/studio/pass1_dual.py)), decides which events an action creates, e.g. `Penalty Committed` and `Penalty Earned`. The database pairs govern the coordinate sync separately and do not create these events.
+- **Paper protocol mapping:** the action codes of the FWP Ukraine match sheet.
 
 - **Core principle:** the `.NET` backend, the PostgreSQL routines, and `TTA-frontend` (including Match Studio UI logic) must **never** hardcode sport-specific event UUIDs or sport-specific event names (e.g., `'Goal'`, `Penalty Committed <-> Penalty Earned`, `Turnover <-> Steal`, `BALL_WINNING_TEAM`) for universal team-sport rules. All universal event semantics and inter-event pair rules belong in PostgreSQL and flow to clients via API contracts (`studio-snapshot` / `EventDefinitions`).
 
@@ -155,7 +159,7 @@ Keep a single `services/video-analyzer` service, split cleanly into a sport-agno
 
 ## 4. Phased Implementation Plan
 
-> **Status (December 2026):** Stages 1, 2, 3, and 4 are implemented and merged into `dev`, and the first full real match has been published end-to-end (Milestone 1a). Stage 4.5 is in progress: PR 4.5.1 and PR 4.5.2 are merged, and PR 4.5.2a is next. Milestone 1b and Stage 5 follow.
+> **Status (January 2027):** Stages 1, 2, 3, 4, and 4.5 are completed and merged into `dev`. Two full real matches are validated and published end-to-end: `Match-1` (Milestone 1a) and `Match-2` (Milestone 1b). Stage 4.6 is next, before `Match-3` (Milestone 1c) and Stage 5.
 
 ### Stage 1 — `video-analyzer` Hygiene & Core Accuracy (2–3 days)
 
@@ -295,7 +299,7 @@ Keep a single `services/video-analyzer` service, split cleanly into a sport-agno
 
 ### Stage 4.5 — Post-Match #1 Optimization & Block 2 Video Reports (5 PRs)
 
-**Status: 🚧 In progress** — PR 4.5.1 (`TTA-backend` `#286`) and PR 4.5.2 (`TTA-frontend` `#205`) are merged. PR 4.5.2a, PR 4.5.2b, PR 4.5.3, and Milestone 1b remain.
+**Status: ✅ Completed** — PR 4.5.1 (`TTA-backend` `#286`), PR 4.5.2 (`TTA-frontend` `#205`), PR 4.5.2a (`TTA-backend` `#289`), PR 4.5.2b (`TTA-frontend` `#207`), and PR 4.5.3 (`TTA-frontend` `#209`) are merged, and Milestone 1b is complete.
 
 > **Goal:** Remove the root causes measured in Milestone 1a, bring analyst time down toward the `15–25 min` target, move sport-specific event rules into PostgreSQL (Section 2.6), and deliver video-linked coach and player reports (Block 2) before the next two matches are processed.
 
@@ -325,6 +329,8 @@ Keep a single `services/video-analyzer` service, split cleanly into a sport-agno
 - **Report polish:** format clean timestamps concisely (`MM:SS` / `HH:MM:SS`) in `PlayerDetailedReportView` instead of raw 7-digit fractional ticks.
 
 #### PR 4.5.2a — Multi-Sport Data-Driven Event Rules & `Weak Shot on Goal` (`TTA-backend`)
+**Status: ✅ Completed** — `TTA-backend` PR `#289` (Issue `#288`) is merged into `dev`.
+
 - **Schema ([`01-Tables.sql`](../TTA.DataAccess/SQLScripts/01-Tables.sql)):** implement the contract of Section 2.6.
   - Add the `TTA.DataAccess.Enums.PossessionChange` enum (`None = 0`, `Gained = 1`, `Lost = 2`).
   - Add `possessionchange`, `isowngoal` (with its `CHECK` invariant), and `uix_eventdefinitions_id_sport` to `eventdefinitions`.
@@ -343,12 +349,16 @@ Keep a single `services/video-analyzer` service, split cleanly into a sport-agno
   - Sync `Weak Shot on Goal` (`WSG`) in [`waterpolo_default_snapshot.json`](../services/video-analyzer/sample_snapshots/waterpolo_default_snapshot.json) and [`test_system_catalog_ids.py`](../services/video-analyzer/tests/test_system_catalog_ids.py), keeping the AI default on the positive `Shot on Goal`.
 
 #### PR 4.5.2b — Remove Sport-Specific Hardcoding from Match Studio (`TTA-frontend`, `< 80` changed files)
+**Status: ✅ Completed** — `TTA-frontend` PR `#207` (Issue `#206`) is merged into `dev`.
+
 - Sync `src/api/swagger.json` and regenerate `src/api/types.ts` with `PossessionChange`, `isOwnGoal`, `eventDefinitionPairs`, `isGoalkeeper`, and `Weak Shot on Goal`.
 - Update `StudioEventDefinition`, `StudioSnapshot`, and the Dexie and EventDefinition configurator types as needed.
 - Replace the hardcoded `WATER_POLO_EVENT_IDS` logic in `spatialSyncUtils.ts`, `rosterStatusUtils.ts`, `deadTimeSkipUtils.ts`, `publishReadinessUtils.ts`, `reviewEditUtils.ts`, `EventInspector.tsx`, and `eventDefinitionIds.ts` with database-driven metadata: `eventDefinitionPairs`, `possessionChange`, `isOwnGoal`, `isGoalkeeper` (instead of a goalkeeper position ID or name), `score`, `isPositive`, `foulImpact`, `penaltyDurationSeconds`, and `isTeamEvent`.
 - Leave only the federation-specific FWP Ukraine paper protocol code mapping in `protocolConstants.ts`.
 
 #### PR 4.5.3 — Block 2: Video-Linked Coach & Player Reports (`TTA-frontend`, `< 80` changed files)
+**Status: ✅ Completed** — `TTA-frontend` PR `#209` (Issue `#208`) is merged into `dev`. Live browser playback is verified for local Match Studio engine URLs and for unlisted YouTube links, across `PlayerDetailedReportView`, `MatchSpatialMap`, and `MatchShotMap`.
+
 - Add a reusable `VideoClipModal` (built on `ModalDialog` with `inert` on the background) supporting all three `reviewVideoUrl` sources:
   1. Unlisted YouTube links (`youtube.com` / `youtu.be`).
   2. Direct `.mp4` / Cloudflare R2 / CDN URLs (HTML5 `<video>` with speed and `±5 s` controls).
@@ -356,10 +366,87 @@ Keep a single `services/video-analyzer` service, split cleanly into a sport-agno
 - Add a clickable **Play Video** trigger (starting at `videoTimeSec - 2 s`) to every timed event in `PlayerDetailedReportView`, `MatchSpatialReportView`, and `MatchShotMap`.
 - Check the `.NET` report DTOs and extend them only if an endpoint omits `reviewVideoUrl`.
 
-#### Milestone 1b — Upgraded End-to-End Validation (`Match-2` & `Match-3`)
-- Process `Match-2` (`12-10`) and `Match-3` (`22-8`) end-to-end on the upgraded pipeline.
-- Measure actual analyst turnaround time per match against the `15–25 min` goal.
-- Validate Block 2 video playback from the published dual-team reports.
+#### Milestone 1b — `Match-2` Baseline (✅ Completed)
+- **Match:** `Kharkiv Oblast Team` vs `VC "Kharkiv"`, `12-10`, `51:00` of video stitched into one `1080p` review file.
+- **Result:** the end-to-end publish succeeded with `182` events, `112` time anchors, `90` presences, and the final score `12:10`. Block 2 clip playback is verified in Chrome for the unlisted YouTube link and for the local engine URL.
+- **Measured against `Match-1`:**
+
+  | Metric | `Match-1` | `Match-2` |
+  |---|---|---|
+  | Stitched review video | `52:25` | `51:00` |
+  | Background analysis time | `~48 min` | `31 min` (`-35%`) |
+  | Gemini cost | `~$2.72` (`$2.69` in the draft diagnostics, at the prices of `config.py`) | `$3.62` (total spend, at the 2027 prices) |
+  | Published events / time anchors / presences | `205` / `120` / `141` | `182` / `112` / `90` |
+  | Players resolved, Home (white caps) | `60%` (`62` resolved / `42` unresolved) | `60%` (`53` / `35`) |
+  | Players resolved, Guest (blue caps) | `64%` (`63` / `35`) | `69%` (`58` / `26`) |
+  | Analyst time, Step 3 (`Substitutions`) | `~90 min` | `~60 min`, thanks to the `4K` Loupe |
+  | Analyst time, Step 4 (`Final Review & Publish`) | `~60 min` | `~60 min` |
+  | Analyst time, total (estimated) | `~150 min` | `~120 min` vs. the `15–25 min` target |
+
+- **Why `Match-2` cost more:** the introductory 50% discount expired on `2026-12-31`. Since `2027-01-01`, both `gemini-4-hydrogen` and `gemini-3.8-flash` cost `$1.50 / $7.50` per 1M input / output tokens on the [official price list](https://ai.google.dev/gemini-api/docs/pricing).
+  - **Pass 1 (`gemini-4-hydrogen`) is not the difference:** [`config.py`](../services/video-analyzer/src/video_analyzer/config.py) already prices it at `$1.50 / $7.50`, which gives `$2.49` for each match.
+  - **Price (`~$0.72`):** `config.py` still holds `$0.50 / $3.00` for `gemini-3.8-flash`, so the local estimate for `Match-2` was only `$2.90`.
+  - **Usage (`~$0.21` at the prices of `config.py`):** mostly the new `±25 s` timestamp refinement of PR 4.5.1. At the 2027 prices, the tokens of `Match-1` would cost `~$3.03`.
+- **Blue-cap attribution fix confirmed:** Guest blue caps now outperform Home white caps (`69%` vs. `60%`). Among the events that only the video reports (without protocol rows), the Guest share rose from `33%` to `45%`, while Home stayed at `34–35%`. All protocol goals and timeouts are preserved across P1–P4.
+- **Root causes observed:**
+  - (a) **Price:** the standard interactive price of `$1.50 / $7.50` for both models makes a run cost `~$3.62`, and the outdated `gemini-3.8-flash` price makes the local estimates too low.
+  - (b) **Missing earned fouls:** `20` of the `21` protocol exclusions and penalties had no `Exclusion Earned` / `Penalty Earned` partner.
+    - [`draft_assembly.py`](../services/video-analyzer/src/video_analyzer/studio/draft_assembly.py) mirrors a protocol foul only if the video shows it too (`placed.event is not None`).
+    - For exclusions, [`physical_actions.py`](../services/video-analyzer/src/video_analyzer/studio/physical_actions.py) also requires the fouled player to be seen (`mirror_needs_secondary=True`, `secondary_bbox`).
+    - Earned fouls added by hand have no `mirroredEventId`, so their field coordinates were not mirrored automatically.
+  - (c) **Manual search for substitutions:** Step 3 still required scrubbing through the match video (`~60 min`), because no local re-entry zone activity hints exist yet.
+  - (d) **Secretary errors:** genuine mistakes of the paper protocol (e.g., a roster foul mark for a player who never entered the water) cannot be dismissed, so their warnings persist in Steps 1, 2, and 4 and in the publish readiness check.
+  - (e) **Repeated paid rescans:** another cap-crop rescan queries unreadable crops again even if the same active 7 were already tried. Step 3 shows neither how many crops were rescanned nor how many unresolved events already have candidate suggestions.
+
+---
+
+### Stage 4.6 — `-50%` Batch API, Default Paired Fouls, Secretary-Error Dismissal & `$0` Re-entry Zone Detection (2 PRs, before `Match-3`)
+
+**Status: ⏭️ Next**
+
+> **Goal:** Remove the root causes measured in Milestone 1b: halve the Gemini cost without changing the models, stop adding earned fouls by hand, and shorten the substitution pass before `Match-3` is processed.
+
+**Model selection decision:**
+
+| Slot | Model | Decision |
+|---|---|---|
+| Pass 1 and Protocol OCR | `gemini-4-hydrogen` | Keep |
+| Pass 2 cap OCR and fast Verifier tier | `gemini-3.8-flash` | Keep |
+
+- **Reason for `gemini-3.8-flash`:** the benchmark of Issue `#209` measured `0` confident-wrong cap reads, `46/46` cap colors, and a higher recall than `gemini-4-hydrogen`. Its configured rate limit is `120 RPM` instead of `10 RPM`.
+- **Do not regress to `gemini-3.5-flash-lite`** to save cost.
+- **Cost reduction:** the same models through the **Gemini Batch API** at `$0.75 / $3.75` per 1M tokens, i.e. 50% off without a loss of model quality. The fast **Interactive** mode stays selectable whenever a quick turnaround is needed.
+
+#### PR 4.6.1 — `video-analyzer` Batch API (`-50%`), Default Removable Paired Fouls, Dismissable Roster Hints & `$0` Re-entry Activity Scanner (`TTA-backend`)
+- **Price sync:** set `gemini-3.8-flash` to `$1.50 / $7.50` in `DEFAULT_GEMINI_MODEL_PRICING_USD_PER_1M` ([`config.py`](../services/video-analyzer/src/video_analyzer/config.py)) and add a `0.5x` multiplier for the Batch tier, so that the estimated costs match Google AI Studio.
+- **Gemini Batch API mode (`executionMode: "interactive" | "batch"`):**
+  - Use it for Pass 1, and for Pass 2 and the Verifier where beneficial. Interactive mode remains available.
+  - Persist `batchJobName` on disk, so that a batch run in flight survives a restart of the service or the PC.
+  - **Expected cost of a full match:** `~$1.80` instead of `~$3.62` if all stages run as batches, or `~$2.37` if only Pass 1 does.
+  - **Turnaround:** Google targets `24 h` per batch job, although most finish much sooner. The stages depend on each other, so every batched stage adds its own wait.
+  - Before building on it, confirm with one real chunk that a batch request honors the uploaded video file and its `4 fps` sampling (`video_metadata`).
+- **Default-generated removable paired protocol fouls:**
+  - Generate a linked `Exclusion Earned` / `Penalty Earned` candidate (`mirroredEventId`, `needsReview = true`) by default for every protocol `Exclusion` (`В`) and `Penalty Committed` (`П`), with field coordinates mirrored through `eventDefinitionPairs`.
+  - Disciplinary or technical exclusions and penalties have **no fouled opponent**. The generated partner is therefore **not** locked as a protocol row: the analyst can delete it with 1 click in Step 4, which does not affect the protocol foul itself.
+- **Idempotent cap-crop rescan:** skip a crop only if its `evidence.rescan` already ran with the same configured cap-OCR model for the same `allowed_caps` or a superset of them. Persist the model on `StudioCapReading` for this check, so that a change of the configured model still rescans the unresolved crops. Return `rescannedCropCount` in the re-attribution diagnostics.
+- **Secretary-error dismissal (`dismissedRosterHints`):** persist dismissed `unplacedRosterHints` in `studio_project.json`, and exclude them from the protocol alignment and the warnings.
+- **`$0` Re-entry Box Activity Detector:** add a local OpenCV/FFmpeg scanner (`POST /v1/studio/projects/{id}/detect-reentry`, target `~15 s`, no paid API calls). It scans `match_review_1080p.mp4` inside the Home and Guest re-entry zones selected by the analyst and returns candidate substitution timestamps (`reentryActivityHints`) for Step 3.
+
+#### PR 4.6.2 — Studio Batch Toggle, Secretary-Error Ignore, Re-entry Scan & Map UX Polish (`TTA-frontend`, `< 80` changed files)
+- **Step 1:** add an **"Ignore (secretary error)"** / **"Restore"** action to each `unplacedRosterHint`. Ignoring a hint clears the `Player Fouls` error and the warnings of Step 2, Step 4, and the publish readiness check.
+- **Step 2:** add an **Interactive (Fast)** vs. **Batch API (-50%)** selector with the persisted batch job status and the estimated cost.
+- **Step 3:**
+  - Support separate Home and Guest `Re-entry Box` regions.
+  - Add **"Scan Re-entry Zones ($0)"** with quick-jump controls over the detected re-entry activity moments.
+  - Show an informative re-attribution summary (`N crops rescanned · M unresolved events have candidate suggestions`).
+- **Step 4:**
+  - Display the field map without unnecessary vertical scrolling, and persist the open/collapsed state of `Spatial Maps`.
+  - Ensure that the 1-click deletion of a default-generated `Exclusion Earned` / `Penalty Earned` never removes its linked protocol foul.
+  - Fix the missing punctuation between `Failed to fetch` and `TTA may have stored...` in `PublishDialog` / `useMatchPublish`.
+
+#### Milestone 1c — Upgraded Validation on `Match-3` (`22-8`)
+- Process `Match-3` (`SHVSM VC "Mariupol"` vs `VC "Kharkiv"`, 5 clips) end-to-end with the `-50%` Batch API, `$0` re-entry zone scanning, and default paired fouls.
+- Measure the turnaround time (background and analyst) and the cost against Milestones 1a and 1b before Stage 5 starts.
 
 ---
 
@@ -374,11 +461,11 @@ Keep a single `services/video-analyzer` service, split cleanly into a sport-agno
 #### PR 5.1 — Static 6.2K Pipeline, Lens Undistortion & Automatic `LocationX / LocationY`
 - Calibrate and remove Viltrox 9mm `>8%` complex/mustache distortion (`undistort`) and support 4-corner pool homography in Match Studio to populate **`LocationX / LocationY` (`0..100%`)** automatically for open-play TTAs of both teams.
 - Crop a tight `Pool ROI` directly inside FFmpeg before mezzanine encoding (`1920x640` water-only frame without ceiling/stands), disable `SparseOpticalFlowGMC` for tripod-mounted video, and introduce **2-tile (left/right half-pool) detector inference** to eliminate the `6240 -> 1280 -> 640` double downscale.
-- Add motion/player detection in a static re-entry corner ROI for automatic `$0` substitution hints on tripod-mounted 6.2K footage.
+- Add motion/player detection in a static re-entry corner ROI for automatic `$0` substitution hints on tripod-mounted 6.2K footage. This adapts and sharpens the `$0` re-entry activity detector of PR 4.6.1 for static `6.2K` footage.
 
 ---
 
 ### Stage 6 — Future Queue (Post-February 2027 Tour)
 
 1. **Fine-Tuned Local ONNX Detector (`YOLO11s/m`):** Train on 300–500 real Fujifilm X-M5 pool frames to eliminate external Roboflow API latency and cost.
-2. **Deferred `#237` Re-Evaluation:** Revisit conceded-goal and center-feed assist back-tracking recall only if gaps remain after Milestone 1b (see Section 3).
+2. **Deferred `#237` Re-Evaluation:** Revisit conceded-goal and center-feed assist back-tracking recall only if gaps remain after Milestone 1c (see Section 3).
