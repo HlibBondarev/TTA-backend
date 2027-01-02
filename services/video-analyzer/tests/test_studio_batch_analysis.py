@@ -19,6 +19,7 @@ from tests.cap_ocr_support import gemini_reply
 from tests.protocol_support import CLEAN_ROWS, FakeProtocolParser
 from tests.studio_analysis_support import (
     ACTOR_BOX,
+    GEMINI_KEY,
     FakeAnalysisFFmpeg,
     FakeCapResolver,
     FakeDetector,
@@ -33,7 +34,6 @@ from tests.studio_analysis_support import (
 )
 from tests.studio_batch_support import (
     ANSWER_TOKENS,
-    GEMINI_SECRET,
     PROMPT_TOKENS,
     MatchGemini,
     Reply,
@@ -91,15 +91,15 @@ class BatchStudio(FakeStudio):
         super().__init__(
             root,
             GeminiDualPass1Analyzer(
-                GEMINI_SECRET,
+                GEMINI_KEY,
                 names.gemini_pass1_model,
                 client=gemini,
                 resilience=GeminiResilience("pass1", names.gemini_pass1_model),
             ),
-            GeminiCropGridCapResolver(GEMINI_SECRET, names.gemini_pass2_model, client=gemini),
+            GeminiCropGridCapResolver(GEMINI_KEY, names.gemini_pass2_model, client=gemini),
             gemini.ffmpeg,
             GeminiBatchClient(
-                GEMINI_SECRET, client=gemini, poll_interval_sec=POLL_SEC, retry_base_sec=POLL_SEC
+                GEMINI_KEY, client=gemini, poll_interval_sec=POLL_SEC, retry_base_sec=POLL_SEC
             ),
             **options,
         )
@@ -268,7 +268,7 @@ def test_the_project_tells_what_the_analysis_waits_for(studio: BatchStudio) -> N
     assert set(job["uploadedFileNames"]) == set(studio.gemini.uploads)
     assert len(job["itemKeys"]) == len(studio.gemini.uploads)
     assert stored["request"]["executionMode"] == "batch"
-    assert GEMINI_SECRET not in json.dumps(stored)
+    assert GEMINI_KEY not in json.dumps(stored)
     studio.manager.shutdown()
     state = studio.analysis_state(project_id)
     assert (state.batch_job_name, state.batch_stage) == ("batches/0", "pass1")
@@ -632,7 +632,7 @@ def test_a_failed_pass_1_batch_ends_the_analysis(studio: BatchStudio, end_state:
 
 def test_a_refused_batch_ends_the_analysis(studio: BatchStudio) -> None:
     project_id = studio.add_project()
-    message = f"bad request with {GEMINI_SECRET}"
+    message = f"bad request with {GEMINI_KEY}"
     studio.gemini.create_errors = [errors.APIError(400, {"error": {"message": message}})]
 
     studio.start(project_id)
@@ -640,7 +640,7 @@ def test_a_refused_batch_ends_the_analysis(studio: BatchStudio) -> None:
 
     assert state.status == "failed"
     assert "batches.create failed" in str(state.error_message)
-    assert GEMINI_SECRET not in str(state.error_message)
+    assert GEMINI_KEY not in str(state.error_message)
     assert studio.gemini.jobs == {}
     assert studio.gemini.open_uploads == set()
 

@@ -14,7 +14,6 @@ from google.genai import types
 from tests.cap_ocr_support import gemini_reply
 from tests.studio_analysis_support import FakeAnalysisFFmpeg, FakeVision
 
-GEMINI_SECRET = "gemini-batch-secret-123"
 RUNNING, SUCCEEDED = types.JobState.JOB_STATE_RUNNING, types.JobState.JOB_STATE_SUCCEEDED
 PROMPT_TOKENS, ANSWER_TOKENS = 1000, 100
 

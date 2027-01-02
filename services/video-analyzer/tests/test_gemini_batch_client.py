@@ -14,7 +14,8 @@ import pytest
 from google import genai
 from google.genai import errors, types
 
-from tests.studio_batch_support import GEMINI_SECRET, FakeGemini, Reply, key_of
+from tests.studio_analysis_support import GEMINI_KEY
+from tests.studio_batch_support import FakeGemini, Reply, key_of
 from video_analyzer.gemini.batch_client import (
     ENDED_STATES,
     BatchRequest,
@@ -40,7 +41,7 @@ NEVER = threading.Event()
 
 def _client(gemini: Any, **options: Any) -> GeminiBatchClient:
     defaults = {"poll_interval_sec": 0.001, "retry_base_sec": 0.001}
-    return GeminiBatchClient(GEMINI_SECRET, client=gemini, **(defaults | options))
+    return GeminiBatchClient(GEMINI_KEY, client=gemini, **(defaults | options))
 
 
 def _echo(request: types.InlinedRequest, _: Path | None) -> Reply:
@@ -111,7 +112,7 @@ def test_the_sdk_sends_everything_that_a_request_needs(tmp_path: Path) -> None:
         return httpx.Response(200, json={"name": "batches/7"})
 
     http = httpx.Client(transport=httpx.MockTransport(handle))
-    sdk = genai.Client(api_key=GEMINI_SECRET, http_options=types.HttpOptions(httpx_client=http))
+    sdk = genai.Client(api_key=GEMINI_KEY, http_options=types.HttpOptions(httpx_client=http))
     fake = FakeGemini(_echo)
     gemini: Any = type("Gemini", (), {"batches": sdk.batches, "files": fake.files})
 
@@ -161,7 +162,7 @@ def test_answers_that_are_missing_or_failed_are_explained() -> None:
     def answer(request: types.InlinedRequest, _: Path | None) -> Reply:
         replies: dict[str, Reply] = {
             "good": {"ok": True},
-            "refused": types.JobError(code=3, message=f"Bad video for {GEMINI_SECRET}"),
+            "refused": types.JobError(code=3, message=f"Bad video for {GEMINI_KEY}"),
         }
         return replies.get(key_of(request))
 
@@ -176,7 +177,7 @@ def test_answers_that_are_missing_or_failed_are_explained() -> None:
     assert (lost.key, lost.response) == ("lost", None)
     assert "JOB_STATE_PARTIALLY_SUCCEEDED without an answer" in str(lost.error)
     assert "Bad video for" in str(refused.error)
-    assert GEMINI_SECRET not in str(refused.error)
+    assert GEMINI_KEY not in str(refused.error)
 
 
 def test_answers_without_metadata_are_told_apart_by_their_position() -> None:
@@ -208,7 +209,7 @@ def test_the_reason_of_a_failed_job_is_told() -> None:
     gemini.batches.get = lambda name: types.BatchJob(
         name=name,
         state=types.JobState.JOB_STATE_FAILED,
-        error=types.JobError(message=f"Quota of {GEMINI_SECRET}"),
+        error=types.JobError(message=f"Quota of {GEMINI_KEY}"),
     )
 
     (answer,) = client.wait(batch, NEVER, _ignore)
@@ -226,7 +227,7 @@ def test_a_lost_connection_does_not_end_the_waiting(caplog: pytest.LogCaptureFix
     client = _client(gemini)
     batch = client.submit(MODEL, [_request("a")], NEVER)
     gemini.poll_errors = [
-        httpx.ConnectError(f"no route for {GEMINI_SECRET}"),
+        httpx.ConnectError(f"no route for {GEMINI_KEY}"),
         _status(503),
         _status(429),
         *(ValueError("strange") for _ in range(4)),
@@ -237,14 +238,14 @@ def test_a_lost_connection_does_not_end_the_waiting(caplog: pytest.LogCaptureFix
 
     assert answer.response is not None
     assert "no route for [REDACTED]" in caplog.text
-    assert GEMINI_SECRET not in caplog.text
+    assert GEMINI_KEY not in caplog.text
 
 
 @pytest.mark.parametrize(
     ("failures", "expected"),
     [
         ([_status(404)], GeminiBatchLostError),
-        ([_status(403, f"bad key {GEMINI_SECRET}")], GeminiBatchError),
+        ([_status(403, f"bad key {GEMINI_KEY}")], GeminiBatchError),
         ([ValueError("strange")] * 5, GeminiBatchError),
     ],
 )
@@ -260,7 +261,7 @@ def test_a_hopeless_error_ends_the_waiting(
         client.wait(batch, NEVER, _ignore)
 
     assert type(caught.value) is expected
-    assert GEMINI_SECRET not in str(caught.value)
+    assert GEMINI_KEY not in str(caught.value)
     assert caught.value.__context__ is None, "a traceback would show the original error"
 
 
@@ -270,10 +271,11 @@ def test_a_job_is_only_created_again_if_google_has_refused_it(tmp_path: Path) ->
     gemini.create_errors = [_status(429), _status(503)]
     assert client.submit(MODEL, [_request("a")], NEVER).name == "batches/0"
 
+    requests = [_request("b", video=tmp_path / "b.mp4")]
     for error in (httpx.ReadTimeout("slow"), _status(504), _status(400)):
         gemini.create_errors = [error]
         with pytest.raises(GeminiBatchError, match="batches.create failed"):
-            client.submit(MODEL, [_request("b", video=tmp_path / "b.mp4")], NEVER)
+            client.submit(MODEL, requests, NEVER)
 
     assert list(gemini.jobs) == ["batches/0"]
     assert gemini.open_uploads == set(), "nobody needs the videos of a job that does not exist"
@@ -294,8 +296,9 @@ def test_an_upload_is_repeated_and_reported() -> None:
     assert batch.uploaded_file_names == ("files/0",)
 
     gemini.files.get = lambda name: types.File(name=name, state=types.FileState.FAILED)
+    requests = [_request("b", video=Path("b.mp4"))]
     with pytest.raises(GeminiBatchError, match="cannot use the uploaded video"):
-        client.submit(MODEL, [_request("b", video=Path("b.mp4"))], NEVER)
+        client.submit(MODEL, requests, NEVER)
     assert gemini.deleted == ["files/1"]
 
 
@@ -303,8 +306,9 @@ def test_an_upload_that_is_never_ready_is_given_up() -> None:
     gemini = FakeGemini(_echo)
     gemini.files.get = lambda name: types.File(name=name, state=types.FileState.PROCESSING)
 
+    client, requests = _client(gemini, timeout_sec=0.01), [_request("a", video=Path("a.mp4"))]
     with pytest.raises(GeminiBatchError, match="PROCESSING"):
-        _client(gemini, timeout_sec=0.01).submit(MODEL, [_request("a", video=Path("a.mp4"))], NEVER)
+        client.submit(MODEL, requests, NEVER)
 
 
 # --------------------------------------------------------------------- cancellation
@@ -336,8 +340,9 @@ def test_a_cancelled_submission_leaves_nothing_behind() -> None:
 
     gemini.files.upload = cancel_afterwards
 
+    requests = [_request("a", video=Path("a.mp4"))]
     with pytest.raises(GeminiBatchCancelledError):
-        client.submit(MODEL, [_request("a", video=Path("a.mp4"))], cancelled)
+        client.submit(MODEL, requests, cancelled)
 
     assert gemini.jobs == {}
     assert gemini.open_uploads == set()
@@ -347,7 +352,7 @@ def test_cleaning_up_never_fails(caplog: pytest.LogCaptureFixture) -> None:
     gemini = FakeGemini(_echo)
 
     def fail(*, name: str) -> None:
-        raise _status(500, f"{name} {GEMINI_SECRET}")
+        raise _status(500, f"{name} {GEMINI_KEY}")
 
     gemini.batches.cancel = gemini.files.delete = fail
     client = _client(gemini)
@@ -358,7 +363,7 @@ def test_cleaning_up_never_fails(caplog: pytest.LogCaptureFixture) -> None:
 
     assert "batches/0 could not be cancelled" in caplog.text
     assert "files/1 is still there" in caplog.text
-    assert GEMINI_SECRET not in caplog.text
+    assert GEMINI_KEY not in caplog.text
 
 
 def test_a_job_needs_an_api_key() -> None:
