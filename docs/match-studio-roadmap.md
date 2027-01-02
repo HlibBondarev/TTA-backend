@@ -75,7 +75,11 @@ This contract extends the canonical coordinate system of [`README.md`, Section 8
   - **`Sprint Won` / `Sprint Lost`:** the exact center of the pool, `(50.00%, 50.00%)`.
 
 ### 2.6 Multi-Sport Data-Driven Event Rules & Analyzer Architecture
-TTA is a multi-sport platform, so the meaning of an event is data, not code. PR 4.5.2a and PR 4.5.2b (Stage 4.5) introduced this contract and replaced the water polo rules that were hardcoded in `video-analyzer` and Match Studio.
+TTA is a multi-sport platform, so the meaning of an event is data, not code. PR 4.5.2a and PR 4.5.2b (Stage 4.5) introduced this contract and replaced the universal rules that were hardcoded for water polo in `video-analyzer` and Match Studio with database metadata: paired coordinate sync, possession and exclusion release, scoring, and goalkeeper detection.
+
+Two sport-specific parts intentionally stay in the code of the water polo sport plugin:
+- **Projection of physical actions to events:** `ACTION_RULES` ([`physical_actions.py`](../services/video-analyzer/src/video_analyzer/studio/physical_actions.py)), applied by `project_action` ([`pass1_dual.py`](../services/video-analyzer/src/video_analyzer/studio/pass1_dual.py)), decides which events an action creates, e.g. `Penalty Committed` and `Penalty Earned`. The database pairs govern the coordinate sync separately and do not create these events.
+- **Paper protocol mapping:** the action codes of the FWP Ukraine match sheet.
 
 - **Core principle:** the `.NET` backend, the PostgreSQL routines, and `TTA-frontend` (including Match Studio UI logic) must **never** hardcode sport-specific event UUIDs or sport-specific event names (e.g., `'Goal'`, `Penalty Committed <-> Penalty Earned`, `Turnover <-> Steal`, `BALL_WINNING_TEAM`) for universal team-sport rules. All universal event semantics and inter-event pair rules belong in PostgreSQL and flow to clients via API contracts (`studio-snapshot` / `EventDefinitions`).
 
@@ -424,7 +428,7 @@ Keep a single `services/video-analyzer` service, split cleanly into a sport-agno
 - **Default-generated removable paired protocol fouls:**
   - Generate a linked `Exclusion Earned` / `Penalty Earned` candidate (`mirroredEventId`, `needsReview = true`) by default for every protocol `Exclusion` (`В`) and `Penalty Committed` (`П`), with field coordinates mirrored through `eventDefinitionPairs`.
   - Disciplinary or technical exclusions and penalties have **no fouled opponent**. The generated partner is therefore **not** locked as a protocol row: the analyst can delete it with 1 click in Step 4, which does not affect the protocol foul itself.
-- **Idempotent cap-crop rescan:** skip crops whose `evidence.rescan` already ran for the same `allowed_caps` or a superset of them, and return `rescannedCropCount` in the re-attribution diagnostics.
+- **Idempotent cap-crop rescan:** skip a crop only if its `evidence.rescan` already ran with the same configured cap-OCR model for the same `allowed_caps` or a superset of them. Persist the model on `StudioCapReading` for this check, so that a change of the configured model still rescans the unresolved crops. Return `rescannedCropCount` in the re-attribution diagnostics.
 - **Secretary-error dismissal (`dismissedRosterHints`):** persist dismissed `unplacedRosterHints` in `studio_project.json`, and exclude them from the protocol alignment and the warnings.
 - **`$0` Re-entry Box Activity Detector:** add a local OpenCV/FFmpeg scanner (`POST /v1/studio/projects/{id}/detect-reentry`, target `~15 s`, no paid API calls). It scans `match_review_1080p.mp4` inside the Home and Guest re-entry zones selected by the analyst and returns candidate substitution timestamps (`reentryActivityHints`) for Step 3.
 
